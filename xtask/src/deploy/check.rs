@@ -28,7 +28,7 @@ use yaml_rust2::{Yaml, YamlLoader};
 const SERVER_PAGES: &str = "docs/server";
 
 /// The memory of a pod in MiB for `limit`, its `BICRAFT_MEMORY_LIMIT`: half as much again, and 256 MiB. Measured with 1 to 16
-/// askers at once (docs/dev/beyond-ram.md, "What a server holds beyond its limit").
+/// askers at once (docs/dev/memory-and-files.md, "What a server holds beyond its limit").
 pub fn pod_memory_mib(limit: u64) -> u64 {
     limit.saturating_add(limit / 2).saturating_add(256)
 }
@@ -137,7 +137,8 @@ pub fn run(root: &Path) -> Result<Summary, Vec<String>> {
                 check_flag(&rel, &flag, &known_flags, &mut errors);
                 s.flags.insert(flag);
             }
-            // the image's wasm-bindgen CLI must be the crate version of Cargo.lock (docs/dev/webui.md)
+            // the image's wasm-bindgen CLI must be the crate version of Cargo.lock (docs/dev/interface.md, "Building
+            // and embedding")
             let lock = std::fs::read_to_string(root.join("Cargo.lock")).unwrap_or_default();
             let want = crate::webui::locked_version(&lock, "wasm-bindgen").unwrap_or_default();
             if !text.contains(&format!(
@@ -1358,7 +1359,8 @@ fn check_dockerfile(rel: &str, text: &str, errors: &mut Vec<String>) -> Vec<Stri
     if !text.contains("TMPDIR=/tmp") {
         err("TMPDIR must be set".into());
     }
-    // Every release binary embeds the browser app (docs/dev/webui.md): built and required in the
+    // Every release binary embeds the browser app (docs/dev/interface.md, "Building and embedding"): built and
+    // required in the
     // build stage, checked on the binary that goes into the image (prebuilt ones too).
     for (needle, why) in [
         ("cargo xtask webui", "the build must run `cargo xtask webui`"),

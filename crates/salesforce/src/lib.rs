@@ -501,6 +501,7 @@ impl SfSource {
                 | Pred::NotNull(c)
                 | Pred::Compare { column: c, .. }
                 | Pred::AnyCase { column: c, .. }
+                | Pred::Among { column: c, .. }
                 | Pred::In { column: c, .. } => out.push(c.clone()),
                 Pred::And(v) | Pred::Or(v) => v.iter().for_each(|x| names(x, out)),
                 Pred::Collated { pred, .. } | Pred::Not(pred) => names(pred, out),

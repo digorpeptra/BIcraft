@@ -1,4 +1,5 @@
-//! Theme and formatting for the live-viewer snapshot (M8.2, `docs/dev/view-snapshot.md`).
+//! Theme and formatting for the live-viewer snapshot (M8.2, `docs/dev/interface.md`, "Formatting keys for the
+//! renderer").
 //!
 //! Role: convert theme colour
 //!
@@ -71,6 +72,15 @@ const COLOR_CLASSES: [(&str, &str); 7] = [
     ("backgroundLight", "background_light"),
     ("backgroundNeutral", "background_neutral"),
     ("tableAccent", "table_accent"),
+];
+/// The other name under which a theme file may set a colour class, in the public theme schema and in
+/// Microsoft Learn's "Create custom report themes" (its table of structural colours).
+const LEVEL_NAMES: [(&str, &str); 5] = [
+    ("foreground", "firstLevelElements"),
+    ("foregroundNeutralSecondary", "secondLevelElements"),
+    ("backgroundLight", "thirdLevelElements"),
+    ("foregroundNeutralTertiary", "fourthLevelElements"),
+    ("backgroundNeutral", "secondaryBackground"),
 ];
 /// Text classes the snapshot lists (those Customize theme edits).
 const SNAPSHOT_TEXT_CLASSES: [&str; 4] = ["label", "title", "callout", "header"];
@@ -182,6 +192,15 @@ fn color_text(v: Option<&Value>) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The colour `doc` gives the class `key`, under either of its names.
+fn class_color(doc: &Value, key: &str) -> Option<String> {
+    let other = LEVEL_NAMES
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, other)| *other);
+    color_text(doc.get(key)).or_else(|| other.and_then(|o| color_text(doc.get(o))))
+}
+
 /// Overlays a theme document on `t`.
 fn overlay(t: &mut Theme, doc: &Value) {
     if let Some(name) = doc.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()) {
@@ -197,10 +216,10 @@ fn overlay(t: &mut Theme, doc: &Value) {
             t.data_colors = colors;
         }
     }
-    if let Some(c) = color_text(doc.get("background")) {
+    if let Some(c) = class_color(doc, "background") {
         t.background = c;
     }
-    if let Some(c) = color_text(doc.get("foreground")) {
+    if let Some(c) = class_color(doc, "foreground") {
         t.foreground = c;
     }
     if let Some(c) = color_text(doc.get("tableAccent")) {
@@ -266,7 +285,7 @@ pub(crate) fn of_doc(doc: &Value) -> Theme {
     let mut t = builtin("default");
     overlay(&mut t, doc);
     for (key, _) in COLOR_CLASSES {
-        if let Some(c) = color_text(doc.get(key)) {
+        if let Some(c) = class_color(doc, key) {
             t.classes.insert(key.into(), json!(c));
         }
     }
@@ -386,7 +405,7 @@ pub(crate) fn resolve(r: &Report) -> Option<Theme> {
     t.classic = base.is_none();
     for doc in base_doc.iter().chain(&custom_doc) {
         for (key, _) in COLOR_CLASSES {
-            if let Some(c) = color_text(doc.get(key)) {
+            if let Some(c) = class_color(doc, key) {
                 t.classes.insert(key.into(), json!(c));
             }
         }
@@ -742,6 +761,50 @@ fn sources<'a>(v: &'a Visual, theme: Option<&'a Theme>, object: &str) -> Vec<(&'
     out
 }
 
+/// What the theme's styles say of `object` on the visuals of type `ty` in each button state (`$id`: `default`
+/// where there is none), in the form a visual's own file says it (`{selector: {id}, properties}`).
+pub(crate) fn state_styles(ty: &str, theme: Option<&Theme>, object: &str) -> Vec<Value> {
+    let quoted = |t: &str| json!({"expr": {"Literal": {"Value": format!("'{}'", t.replace('\'', "''"))}}});
+    let literal = |t: String| json!({"expr": {"Literal": {"Value": t}}});
+    let mut states: Map<String, Value> = Map::new();
+    let of_type = |styles: &Value| {
+        let mut types = styles.as_object()?.iter();
+        let found = types.find(|(k, _)| k.eq_ignore_ascii_case(ty))?.1;
+        found.get("*")?.get(object)?.as_array().cloned()
+    };
+    for entry in theme
+        .into_iter()
+        .flat_map(|t| &t.styles)
+        .filter_map(of_type)
+        .flatten()
+        .take(64)
+    {
+        let Some(props) = entry.as_object() else { continue };
+        let id = props.get("$id").and_then(Value::as_str).unwrap_or("default");
+        let Some(held) = states
+            .entry(id.to_string())
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+        else {
+            continue;
+        };
+        for (name, _) in props.iter().filter(|(k, _)| *k != "$id").take(64) {
+            let value = match prop(&entry, name, true, theme) {
+                Some(Prop::Bool(b)) => literal(b.to_string()),
+                Some(Prop::Num(x)) => literal(format!("{x}D")),
+                Some(Prop::Text(t)) => quoted(&t),
+                Some(Prop::Color(c)) => json!({"solid": {"color": quoted(&c)}}),
+                None => continue,
+            };
+            held.insert(name.clone(), value);
+        }
+    }
+    states
+        .into_iter()
+        .map(|(id, properties)| json!({"selector": {"id": id}, "properties": properties}))
+        .collect()
+}
+
 /// `(output key, property names)`: the first property name that is set wins.
 type PropMap<'a> = (&'a str, &'a [&'a str]);
 
@@ -797,6 +860,9 @@ pub(crate) fn visual_format(v: &Visual, theme: Option<&Theme>) -> Value {
         ("labels_color", &["labelColor"]),
         ("title_color", &["titleColor"]),
         ("font_size", &["fontSize"]),
+        ("font_family", &["fontFamily"]),
+        ("bold", &["bold"]),
+        ("italic", &["italic"]),
         ("display_units", &["labelDisplayUnits"]),
         ("precision", &["labelPrecision"]),
         // category layout (categoryAxis): bar gaps, minimum category width, label room
@@ -816,9 +882,24 @@ pub(crate) fn visual_format(v: &Visual, theme: Option<&Theme>) -> Value {
         ("log", &["secLogAxisScale"]),
         ("labels_color", &["secLabelColor"]),
         ("font_size", &["secFontSize"]),
+        ("font_family", &["secFontFamily"]),
+        ("bold", &["secBold"]),
+        ("italic", &["secItalic"]),
         ("display_units", &["secLabelDisplayUnits"]),
         ("precision", &["secLabelPrecision"]),
     ];
+    // a funnel's names take `color`, not `labelColor`
+    let stages: Vec<PropMap<'_>> = axis
+        .iter()
+        .map(|(key, names)| match *key {
+            "labels_color" => (*key, &["color", "labelColor"][..]),
+            _ => (*key, *names),
+        })
+        .collect();
+    let of_funnel = v
+        .visual_type
+        .as_deref()
+        .is_some_and(|t| t.eq_ignore_ascii_case("funnel"));
     let objects: [(&str, &str, &[PropMap<'_>]); 11] = [
         (
             "title",
@@ -827,6 +908,7 @@ pub(crate) fn visual_format(v: &Visual, theme: Option<&Theme>) -> Value {
                 ("show", &["show"]),
                 ("font_size", &["fontSize"]),
                 ("color", &["fontColor"]),
+                ("background", &["background"]),
                 ("alignment", &["alignment"]),
                 ("font_family", &["fontFamily"]),
                 ("bold", &["bold"]),
@@ -902,7 +984,7 @@ pub(crate) fn visual_format(v: &Visual, theme: Option<&Theme>) -> Value {
                 ("style", &["style"]),
             ],
         ),
-        ("x_axis", "categoryAxis", axis),
+        ("x_axis", "categoryAxis", if of_funnel { &stages } else { axis }),
         ("y_axis", "valueAxis", axis),
         ("y2_axis", "valueAxis", axis2),
         (

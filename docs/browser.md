@@ -51,12 +51,21 @@ Some views have an address of their own. Take the address the browser shows, whi
   choice before you apply it.
 - **Reports**, at the bottom, lists the other reports you may open; pin the ones you use.
 - **Share** copies the address of the report, without any password or token: whoever opens it signs in first.
-- **Two fingers** bring the page nearer, a swipe turns it, and turning the phone keeps your place.
+- **Two fingers** bring the page nearer, one moves it and it glides on when you let go, a swipe turns it, and turning
+  the phone keeps your place.
 
 ## Keys and screen readers
 
 The keys are [those of the app](desktop.md#keys), except **New**, which is Alt+N. The browser may keep some for itself,
 such as F6 or Alt. Screen readers get the report in words: its pages, its visuals and their values.
+
+## Several tabs, and a page left open
+
+- Open as many pages of a server as you like: one that is behind another tab reads its report again when you come
+  back to it.
+- A file open in a tab behind the one you look at is read again as soon as somebody else saves it.
+- If the server restarts, a file opens again by itself. Changes you had not saved are offered back when the server
+  [keeps them](recovery.md); if it does not, the tab says that they are lost.
 
 ## Limits
 
@@ -66,5 +75,5 @@ such as F6 or Alt. Screen readers get the report in words: its pages, its visual
 - On a computer, the browser has no list of a server's reports: someone who may only read sees the one that is open there, or
   the one the address names. A phone lists them by itself.
 
-How the browser app is built and served: [one interface, two shells](dev/webui.md). For a server:
+How the browser app is built and served: [one interface, two shells](dev/interface.md#one-interface-two-shells). For a server:
 [start it](server/README.md), [every setting](server/settings.md).

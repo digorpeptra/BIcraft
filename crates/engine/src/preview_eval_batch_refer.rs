@@ -1,5 +1,6 @@
 //! What the plan by blocks makes of the functions of dates, and of measures in a model that has calculation groups
-//! (`docs/dev/batch-evaluation.md`, "Dates" and "Calculation groups"): the first are tables of dates that filter, the second
+//! (`docs/dev/engine.md`, "Functions of dates" and "Calculation groups"): the first are tables of dates that filter,
+//! the second
 //! references, whose expressions are translated once, apart from who refers to them.
 //!
 //! Role: parse dax-expression measure

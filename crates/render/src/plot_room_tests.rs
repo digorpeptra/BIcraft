@@ -134,10 +134,10 @@ fn a_ribbon_takes_a_column_charts_plot() {
     let rows: Vec<Value> = (0..5)
         .flat_map(|k| ["a", "b"].map(|s| json!([format!("K{k}"), s, 40 + 10 * k])))
         .collect();
-    let plot = |ty: &str, gap: f32| {
+    let plot = |ty: &str, gap: f32, padding: Value| {
         let img = draw(
             json!({"name": "v", "type": ty, "x": 0, "y": 0, "width": 400, "height": 330,
-            "format": {"x_axis": {"inner_padding": 50}, "legend": {"show": false}},
+            "format": {"x_axis": {"inner_padding": padding}, "legend": {"show": false}},
             "data": {"status": "ok",
                 "columns": [{"name": "K", "role": "Category", "kind": "column", "data_type": "string"},
                             {"name": "S", "role": "Series", "kind": "column", "data_type": "string"},
@@ -150,7 +150,10 @@ fn a_ribbon_takes_a_column_charts_plot() {
         };
         (mid("K4") - mid("K0")) / 4.0 * (5.8 - gap)
     };
-    let (ribbon, columns) = (plot("ribbonChart", 0.6), plot("columnChart", 0.5));
+    let (ribbon, columns) = (
+        plot("ribbonChart", 0.6, Value::Null),
+        plot("columnChart", 0.5, json!(50)),
+    );
     assert!(close(ribbon, columns, 0.6), "{ribbon} and {columns}");
 }
 

@@ -221,20 +221,22 @@ fn render_on(
     // the windows below are read under the same overrides as the snapshot
     let _view = crate::call_scope::view(ui_language, display, as_of);
     let _ki = crate::call_scope::key_influencers(key_influencers);
-    let snap = match view {
-        Some(v) => s.snapshot_view_with(v, &limits),
-        None => s.snapshot_with(&limits),
-    };
-    let pages: Vec<usize> = match &page_sel {
-        Some(sel) => vec![
-            bicraft_render::find_page(&snap, sel)
-                .ok_or_else(|| format!("no page `{sel}` (use a page name, display name or 0-based index)"))?,
-        ],
-        None => (0..bicraft_render::page_count(&snap)).collect(),
+    let shown = view.unwrap_or(&s.interactions);
+    let (snap, pages) = match &page_sel {
+        Some(sel) => s.snapshot_picked(shown, &limits, |undrawn| {
+            let i = bicraft_render::find_page(undrawn, sel)
+                .ok_or_else(|| format!("no page `{sel}` (use a page name, display name or 0-based index)"))?;
+            Ok(vec![i])
+        })?,
+        None => {
+            let snap = s.snapshot_view_with(shown, &limits);
+            let every = (0..bicraft_render::page_count(&snap)).collect();
+            (snap, every)
+        }
     };
     // each visual drawn as on screen: from the reader's scroll position, its rows past the
     // snapshot's read as the app reads them (#35)
-    let drawn = crate::export_windows::windows(s, view.unwrap_or(&s.interactions), &snap, &pages, &scroll);
+    let drawn = crate::export_windows::windows(s, shown, &snap, &pages, &scroll);
     let assets: HashMap<String, Arc<[u8]>> =
         s.snapshot_assets().into_iter().map(|a| (a.id, a.bytes)).collect();
     let fonts = FontBook::with(dirs, system);
@@ -373,7 +375,7 @@ fn render_on(
     if !lacking.is_empty() {
         r["fonts_missing"] = json!(lacking);
     }
-    // characters no font has: drawn as boxes, listed once per render (docs/dev/render.md, "Text")
+    // characters no font has: drawn as boxes, listed once per render (docs/dev/render.md, "Characters no face has")
     let missing = fonts.missing_glyphs();
     if !missing.is_empty() {
         let shown: Vec<String> = missing

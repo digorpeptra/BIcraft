@@ -8,10 +8,11 @@
 //! `float` (the shortest text that reads back as the same double; `NaN`, `Inf`, `-Inf`),
 //! `text`, `logical` (`1`, `0`), `date` (`2024-01-31`), `datetime` (`2024-01-31T08:30:00.250`),
 //! `datetimezone` (written in UTC, `…+00:00`; read with any offset or `Z`) and `time`
-//! (`08:30:00.250`). Fractions of seconds read back to the millisecond.
+//! (`08:30:00.250`). Fractions of seconds are written in thousandths, or to 100 ns
+//! (a `time`, whose digits Python counts, to the microsecond) when there are digits below, and read back to 100 ns.
 
 use bicraft_data::connect::{
-    ConnectError, ConnectErrorKind, RemoteColumn, RemoteRows, RemoteType, RemoteValue,
+    ConnectError, ConnectErrorKind, RemoteColumn, RemoteRows, RemoteType, RemoteValue, ticks_below,
 };
 use bicraft_locale::calendar::{civil_from_days, days_from_civil};
 
@@ -87,6 +88,9 @@ fn time_text(millis: i64) -> String {
     )
 }
 
+/// The offset every moment with one is written with.
+const UTC: &str = "+00:00";
+
 fn cell(v: &RemoteValue) -> Result<String, ConnectError> {
     Ok(match v {
         RemoteValue::Null => String::new(),
@@ -124,12 +128,22 @@ fn cell(v: &RemoteValue) -> Result<String, ConnectError> {
             let utc = local - i64::from(*offset_minutes) * 60_000;
             let (y, m, d) = civil_from_days(utc.div_euclid(MS_PER_DAY));
             format!(
-                "{}T{}+00:00",
+                "{}T{}{UTC}",
                 date_text(y, m, d),
                 time_text(utc.rem_euclid(MS_PER_DAY))
             )
         }
         RemoteValue::Time { millis } => time_text(i64::from(*millis)),
+        // the digits after the millisecond's; Python's time of day holds six in all
+        RemoteValue::Ticks { date, .. } => {
+            let (whole, below) = v.coarse().unwrap_or((RemoteValue::Null, 0));
+            let text = cell(&whole)?;
+            let (text, offset) = text.strip_suffix(UTC).map_or((text.as_str(), ""), |t| (t, UTC));
+            match date {
+                Some(_) => format!("{text}{below:04}{offset}"),
+                None => format!("{text}{:03}", below / 10),
+            }
+        }
         other => return Err(malformed(format!("a value a script cannot take: {other:?}"))),
     })
 }
@@ -301,6 +315,7 @@ fn value(kind: &str, s: &str) -> Option<RemoteValue> {
                 day,
                 millis: time(t)?,
             }
+            .finer(ticks_below(t))
         }
         "datetimezone" => {
             let (s, offset_minutes) = split_offset(s)?;
@@ -313,8 +328,9 @@ fn value(kind: &str, s: &str) -> Option<RemoteValue> {
                 millis: time(t)?,
                 offset_minutes,
             }
+            .finer(ticks_below(t))
         }
-        "time" => RemoteValue::Time { millis: time(s)? },
+        "time" => RemoteValue::Time { millis: time(s)? }.finer(ticks_below(s)),
         _ => return None,
     })
 }
@@ -483,6 +499,21 @@ mod tests {
                     RemoteValue::Time { millis: 1 },
                 ],
                 vec![
+                    RemoteValue::Int(1),
+                    RemoteValue::Double(0.5),
+                    RemoteValue::Null,
+                    RemoteValue::Null,
+                    RemoteValue::Null,
+                    RemoteValue::DateTime {
+                        year: 2024,
+                        month: 2,
+                        day: 29,
+                        millis: 7,
+                    }
+                    .finer(1234),
+                    RemoteValue::Time { millis: 1 }.finer(1230),
+                ],
+                vec![
                     RemoteValue::Null,
                     RemoteValue::Double(-1e300),
                     RemoteValue::Text(String::new()),
@@ -538,6 +569,8 @@ mod tests {
         assert_eq!(back.rows, vec![vec![utc]]);
         let v = value("datetimezone", "2024-01-01T01:00:00.5-05:30");
         assert_eq!(v, Some(at(-330, 1, 3_600_500)));
+        let fine = cell(&at(-330, 1, 3_600_500).finer(1234)).unwrap();
+        assert_eq!(fine, "2024-01-01T06:30:00.5001234+00:00");
     }
 
     /// What the wrappers write and BIcraft reads: other spellings, and malformed fields refused.
@@ -549,11 +582,14 @@ mod tests {
         assert_eq!(t.rows[0][0], RemoteValue::Double(f64::INFINITY));
         assert_eq!(t.rows[1][0], RemoteValue::Null);
         assert!(matches!(
-            t.rows[0][1],
-            RemoteValue::DateTime {
-                millis: 11_045_678,
-                ..
-            }
+            t.rows[0][1].coarse(),
+            Some((
+                RemoteValue::DateTime {
+                    millis: 11_045_678,
+                    ..
+                },
+                9010
+            ))
         ));
         assert_eq!(t.rows[0][2], RemoteValue::Null);
         assert_eq!(t.rows[1][2], RemoteValue::Text("x".into()));

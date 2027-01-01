@@ -150,7 +150,8 @@ fn packages_without_a_model_or_with_garbage_are_errors() {
     assert!(write_model(&pkg, &model).is_err());
 }
 
-/// F3 (docs/dev/fuzzing.md): a `DataModel` part may expand to at most `max_ratio` × its size (with a
+/// F3 (docs/dev/checks.md, "What the readers cap"): a `DataModel` part may expand to at most `max_ratio` × its size
+/// (with a
 /// floor for small models), checked from the declared sizes before decompressing.
 #[test]
 fn data_model_expansion_is_capped_relative_to_the_part() {

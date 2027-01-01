@@ -1,5 +1,5 @@
 //! `table.rows`: one page of a table's rows for the app's Data view (Power BI Desktop's table
-//! view; docs/dev/mcp.md "Data view"), read from the same columns the DAX evaluator reads ([`super`]:
+//! view; docs/dev/mcp.md "Data view reads"), read from the same columns the DAX evaluator reads ([`super`]:
 //! the PBIX `DataModel`, a PBIP's data, literal partitions), so a table of tens of millions of
 //! rows is paged without building its rows.
 //!

@@ -1,6 +1,6 @@
 //! A filter over the rows of a fact table (`CALCULATE([Sales], FILTER(Sales, Sales[Amount] >
-//! 1000))`) kept as what selects the rows instead of as a list of them (`docs/dev/storage-engine.md`,
-//! "Filters over the fact table"; G239).
+//! 1000))`) kept as what selects the rows instead of as a list of them (`docs/dev/engine.md`,
+//! "Conditions over the rows of a fact"; G239).
 //! Role: filter table row (fast-path)
 //!
 //! `FILTER(T, condition)` as a filter argument filters every column of `T`'s expanded table: `T`
@@ -32,7 +32,9 @@
 //! condition is not evaluated by blocks, and any evaluation error, which that path reports or not
 //! as before.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+#[cfg(test)]
+use super::topn::Lazy;
+use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
@@ -45,7 +47,6 @@ use super::once::{Bound, Rows};
 use super::storage::blocks::{Part, Program, Shared, rows_of_combos};
 use super::storage::keyed::{ByKey, for_blocks, ours};
 use super::storage::{MAX_SET_CARD, RelKey, most_codes, pure_function, rel_key, rel_key_of, word_argument};
-use super::topn::Lazy;
 use super::{
     Agg, Bind, ColId, Engine, Env, FCtx, FKind, Fail, Filter, Link, NONE, RelOverride, Scope, Tab, TabId, V,
     hops_to, internal, truth,
@@ -67,11 +68,6 @@ const MIN_ONE_SIDE: usize = limit(MAX_SET_CARD, MAX_SET_CARD / 16);
 
 /// Conditions of several columns whose rows are held for the cells to come.
 const HELD_CONDS: usize = 8;
-
-/// The rows of a table compared one by one while a filter over the whole table is made, as a part of
-/// the table ([`Engine::better_listed`]).
-const LISTED: usize = 256;
-const MAX_ASKED: usize = 4096;
 
 /// Combinations of values a condition is evaluated for whatever the rows asked for (few in tests, so
 /// that they pass them).
@@ -150,8 +146,6 @@ pub(super) struct Facts {
     /// Conditions whose value depends on the row alone, by their text (with their variables'
     /// values).
     conds: HashMap<(TabId, String, RelKey), Known>,
-    /// The rows compared one by one with a condition, by its text ([`Engine::better_listed`]).
-    asked: HashMap<(TabId, String, RelKey), usize>,
     /// The last conditions of several columns evaluated by blocks, by their content hash.
     held: VecDeque<Arc<CondRows>>,
     /// The combinations of values of the columns of a table.
@@ -220,7 +214,6 @@ impl Engine<'_, '_> {
             kept = vec![f];
         }
         filters.extend(kept);
-        hit();
         let fact = Arc::new(FactRows {
             filters,
             rels: s.fc.rels.clone(),
@@ -303,77 +296,7 @@ impl Engine<'_, '_> {
             };
             name = x;
         }
-        hit();
         Ok(Some((name, t, out)))
-    }
-
-    /// The filter context whose rows of a fact table are those of `e`, `FILTER` of that table, and the
-    /// table: what an iterator over `e` whose body reads the row alone, or a count of its rows, reads
-    /// instead of a list. `None`: the general path.
-    pub(super) fn kept_context(&mut self, e: &Expr, s: &Scope) -> Result<Option<(TabId, FCtx)>, Fail> {
-        if off() || self.store.is_none() {
-            return Ok(None);
-        }
-        let mut conds = Vec::new();
-        let Some((t, all)) = self
-            .fact_source(e, s.env, &mut conds)
-            .filter(|_| !conds.is_empty())
-        else {
-            return Ok(None);
-        };
-        if !all && self.better_listed(t, &conds, e, s)? {
-            return Ok(None);
-        }
-        let Some(filters) = self.fact_filters(e, s)? else {
-            return Ok(None);
-        };
-        let mut fc = s.fc.child();
-        let replaced: HashSet<ColId> = filters.iter().flat_map(|f| f.cols.iter().copied()).collect();
-        self.remove_cols(&mut fc.filters, &replaced)?;
-        // (`ALL` takes no filter around it, wherever it comes from)
-        if all {
-            let reach = self.reach(&fc, t)?;
-            if fc
-                .filters
-                .iter()
-                .any(|f| reach.get(f.table).copied().unwrap_or(true))
-            {
-                return Ok(None);
-            }
-        }
-        fc.filters.extend(filters);
-        Ok(Some((t, fc)))
-    }
-
-    /// Whether the few rows of `t` that `s` shows cost less to list, and to compare one by one, than the
-    /// filter that `conds`, those of `e`, make over the whole table: when the condition reads a value
-    /// of the filter context, or has not been asked for as many rows in all yet (another in each
-    /// cell, by a variable, never is).
-    fn better_listed(&mut self, t: TabId, conds: &[&Expr], e: &Expr, s: &Scope) -> Result<bool, Fail> {
-        // (every row is shown)
-        if s.fc.filters.is_empty() {
-            return Ok(false);
-        }
-        let mut contextual = false;
-        for c in conds {
-            match self.cond_deps(c, t, s, &mut Vec::new(), &mut Vec::new(), 0)? {
-                Some(of_context) => contextual |= of_context,
-                // (a measure of the row: each is evaluated in a context of its own)
-                None => return Ok(false),
-            }
-        }
-        let shown = self.rows_shown(t, s.fc)?;
-        let few = self.rows(t)? / LISTED;
-        if contextual || shown >= few {
-            return Ok(shown < few);
-        }
-        let key = (t, cond_text(e, s.env), rel_key(s.fc));
-        if self.facts.asked.len() > MAX_ASKED {
-            self.facts.asked.clear();
-        }
-        let asked = self.facts.asked.entry(key).or_insert(0);
-        *asked = asked.saturating_add(shown);
-        Ok(*asked < few)
     }
 
     /// The model table `e` filters, whether all its rows are (`ALL`), and the conditions its rows
@@ -667,15 +590,6 @@ impl Engine<'_, '_> {
         Ok(k)
     }
 
-    /// The filter that keeps the rows `m` of `t`, whose content hash is `fp`.
-    pub(super) fn rows_filter(&mut self, t: TabId, fp: u64, m: Vec<bool>) -> Result<Filter, Fail> {
-        let k = match self.held_cond(fp) {
-            Some(k) => k,
-            None => self.hold_cond(fp, m)?,
-        };
-        Ok(cond_filter(t, Arc::new(self.value_cols(t)), k))
-    }
-
     /// The rows a condition on several columns keeps.
     pub(super) fn cond_mask(&mut self, k: &CondRows) -> Result<Arc<Vec<bool>>, Fail> {
         if let Some(m) = k.mask.get() {
@@ -961,22 +875,21 @@ impl Engine<'_, '_> {
                 Some(kept) => kept,
                 None => return Ok(None),
             },
-            None if let Some(made) = self.part_by_plan(t, &rows, e, s) => {
-                let mut kept = Vec::with_capacity(rows.len());
-                for (r, v) in rows.iter().zip(made?) {
-                    if truth(&v.map_err(|e| Fail::clone(&e))?)? {
-                        kept.push(*r);
-                    }
-                }
-                kept
-            }
-            None => match self.filter_tab(&Tab::rows_of(t, rows), e, s)? {
-                Tab::Rows { rows, .. } => rows.to_vec(),
-                Tab::Tuples { .. } => return Ok(None),
-            },
+            None => self.rows_holding(t, rows, e, s)?,
         };
         let codes: Vec<u32> = kept.iter().filter_map(|r| d.codes.get(*r as usize)).collect();
         self.codes_filter(c, &codes).map(Some)
+    }
+
+    /// Those of `rows` of `t` where the condition `e` holds.
+    fn rows_holding(&mut self, t: TabId, rows: Vec<u32>, e: &Expr, s: &Scope) -> Result<Vec<u32>, Fail> {
+        let mut kept = Vec::with_capacity(rows.len());
+        for (r, v) in rows.iter().zip(self.part_by_plan(t, &rows, e, s)?) {
+            if truth(&v.map_err(|e| Fail::clone(&e))?)? {
+                kept.push(*r);
+            }
+        }
+        Ok(kept)
     }
 
     /// Those of `rows` where the condition `p` holds; `None`: it fails in one.
@@ -1085,10 +998,7 @@ impl Engine<'_, '_> {
                 None => return Ok(None),
             }
         } else {
-            match self.filter_tab(&Tab::rows_of(t, rows), e, s)? {
-                Tab::Rows { rows, .. } => rows,
-                Tab::Tuples { .. } => return Ok(None),
-            }
+            Arc::new(self.rows_holding(t, rows, e, s)?)
         };
         // (both ascending)
         let mut kept = Vec::with_capacity(rows.len());
@@ -1109,76 +1019,20 @@ impl Engine<'_, '_> {
         Ok(Some(cond_filter(t, Arc::new(cols.to_vec()), k)))
     }
 
-    /// The binding of a table variable whose expression is `e`: a filter over a fact table's rows
-    /// by what selects them, its rows made when something reads them ([`Engine::force_lazy`]).
-    #[track_caller]
+    /// The binding of a table variable whose expression is `e`: rows are a filter by the relationships in use here,
+    /// wherever they are one.
+    #[cfg(test)]
     pub(super) fn table_bind(&mut self, e: &Expr, s: &Scope) -> Result<Bind, Fail> {
-        let door = self.enter();
-        let r = self.table_bind_inside(e, s);
-        self.leave(door);
-        r
-    }
-
-    fn table_bind_inside(&mut self, e: &Expr, s: &Scope) -> Result<Bind, Fail> {
-        if matches!(e, Expr::Call { .. })
-            && let Some(filters) = self.fact_filters(e, s)?
-        {
-            return Ok(Bind::L(Rc::new(Lazy {
-                expr: e.clone(),
-                env: Env::new(),
-                cell: Default::default(),
-                fact: Some(FactVar { filters }),
-                rels: s.fc.rels.clone(),
-            })));
-        }
-        if self.store.is_some() && super::topn::lists(e) && self.at_top(s) {
-            return Ok(Bind::L(Rc::new(Lazy {
-                expr: e.clone(),
-                env: s.env.clone(),
-                cell: Default::default(),
-                fact: None,
-                rels: Vec::new(),
-            })));
-        }
         let made = self.table(e, s)?;
-        // (rows filter by the relationships in use here, wherever they are a filter)
-        if !s.fc.rels.is_empty() && matches!(made, Tab::Rows { .. }) {
-            return Ok(Bind::L(Rc::new(Lazy {
-                expr: e.clone(),
-                env: Env::new(),
-                cell: std::cell::OnceCell::from(made),
-                fact: None,
-                rels: s.fc.rels.clone(),
-            })));
+        if s.fc.rels.is_empty() || !matches!(made, Tab::Rows { .. }) {
+            return Ok(Bind::T(made));
         }
-        Ok(Bind::T(made))
-    }
-
-    /// Whether `s` is the top level of a query, where its own variables are evaluated: no filter, no row.
-    fn at_top(&self, s: &Scope) -> bool {
-        let fc = s.fc;
-        let alone =
-            fc.filters.is_empty() && fc.rels.is_empty() && fc.applied.is_empty() && fc.untold.is_empty();
-        alone && s.rc.is_empty() && s.mdepth == 0 && self.no_dynamic()
-    }
-
-    /// The rows of a table variable held as the filters that select them.
-    pub(super) fn fact_var_rows(&mut self, f: &FactVar) -> Result<Tab, Fail> {
-        let made = f.filters.iter().find_map(|f| match &f.kind {
-            FKind::Fact(k, 0) => Some((f.table, Arc::clone(k))),
-            _ => None,
-        });
-        let Some((t, k)) = made else {
-            return internal();
-        };
-        let m = self.fact_mask(&k, 0)?;
-        self.tick(m.len())?;
-        let kept = m.iter().enumerate().filter(|(_, k)| **k);
-        let rows: Vec<u32> = kept.filter_map(|(r, _)| u32::try_from(r).ok()).collect();
-        let n = rows.len();
-        let tab = Tab::rows_of(t, rows);
-        self.hold_tab(&tab, &move || format!("the table of a variable ({n} rows)"))?;
-        Ok(tab)
+        Ok(Bind::L(Rc::new(Lazy {
+            expr: e.clone(),
+            env: Env::new(),
+            cell: std::cell::OnceCell::from(made),
+            rels: s.fc.rels.clone(),
+        })))
     }
 
     /// `fc` for the rows of `t`, its filters over `t`'s rows replaced by those they are made of and
@@ -1345,27 +1199,6 @@ impl FactRows {
     }
 }
 
-/// A table variable held as the filters its rows are made of: on the tables they reach by the relationships in use where it is
-/// defined, wherever it is a filter.
-#[derive(Debug)]
-pub(super) struct FactVar {
-    filters: Vec<Filter>,
-}
-
-impl Lazy {
-    /// The table whose rows the variable holds, when it holds what selects them.
-    pub(super) fn fact_table(&self) -> Option<TabId> {
-        let filters = self.fact.iter().flat_map(|f| &f.filters);
-        let mut own = filters.filter(|f| matches!(f.kind, FKind::Fact(_, 0)));
-        own.next().map(|f| f.table)
-    }
-
-    /// The filters of the variable, a fact table's rows, as a filter argument; `None`: from its rows.
-    pub(super) fn fact_filters(&self) -> Option<Vec<Filter>> {
-        self.fact.as_ref().map(|f| f.filters.clone())
-    }
-}
-
 /// Both lists of filters in one.
 fn joined(a: &[Filter], b: &[Filter]) -> Vec<Filter> {
     a.iter().chain(b).cloned().collect()
@@ -1496,22 +1329,14 @@ fn same_filter(a: &Filter, b: &Filter) -> bool {
 
 #[cfg(test)]
 thread_local! {
-    /// The path turned off (every filter over a table's rows is a list of rows), and the filters
-    /// it made, for the tests.
+    /// The path turned off (every filter over a table's rows is a list of rows), for the tests.
     static OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Turns the path off (`true`) or on, on this thread (tests).
 #[cfg(test)]
 pub(super) fn set_facts_off(off: bool) {
     OFF.with(|o| o.set(off));
-}
-
-/// The filters made this way so far on this thread.
-#[cfg(test)]
-pub(super) fn facts_hits() -> usize {
-    HITS.with(std::cell::Cell::get)
 }
 
 fn off() -> bool {
@@ -1523,11 +1348,6 @@ fn off() -> bool {
     {
         false
     }
-}
-
-fn hit() {
-    #[cfg(test)]
-    HITS.with(|h| h.set(h.get().saturating_add(1)));
 }
 
 #[cfg(test)]

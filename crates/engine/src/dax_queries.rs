@@ -48,10 +48,18 @@ fn next_generation() -> u64 {
     GENERATION.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
 }
 
-/// Where the queries are saved: `project` (the open file is a PBIP project, or a new model that
-/// a save makes one), else `session` (a PBIX, PBIT or model.bim keeps them for the session).
-fn saved_in(s: &Session) -> &'static str {
+/// Where the tabs of `view` are saved: `project` (the open file is a PBIP project, or a new model that
+/// a save makes one), else `session` (a PBIX, PBIT or model.bim keeps them for the session, and so does a
+/// report over a published model for the TMDL scripts).
+fn saved_in(s: &Session, view: View) -> &'static str {
     match &s.source {
+        Some(Source::Project { project, .. }) if view == View::Tmdl => {
+            if bicraft_pbip::keeps_tmdl_scripts(project) {
+                "project"
+            } else {
+                "session"
+            }
+        }
         Some(Source::Project { .. }) | None => "project",
         _ => "session",
     }
@@ -194,7 +202,7 @@ pub(crate) fn snapshot_of(s: &Session, view: View) -> Value {
         "generation": st.generation,
         "tabs": st.queries.tabs.iter().map(|t| json!({"name": t.name, "text": t.text})).collect::<Vec<_>>(),
         "default_tab": st.queries.default_tab,
-        "saved_in": saved_in(s),
+        "saved_in": saved_in(s, view),
     })
 }
 
@@ -206,7 +214,9 @@ pub(crate) fn snapshot(s: &Session) -> Value {
 /// The DAX queries or the TMDL scripts have changes a save writes (`dirty.queries` of the
 /// snapshot).
 pub(crate) fn unsaved(s: &Session) -> bool {
-    (s.dax_queries.dirty || s.tmdl_scripts.dirty) && saved_in(s) == "project"
+    View::ALL
+        .iter()
+        .any(|&v| v.state(s).dirty && saved_in(s, v) == "project")
 }
 
 impl Session {
@@ -214,11 +224,28 @@ impl Session {
     /// since it was opened or saved, and every one of a file that cannot keep them. A server shows
     /// a reader the saved file, so not these (`crates/mcp`, "Read views").
     pub fn unsaved_tabs(&self) -> bool {
-        let kept = saved_in(self) == "project";
-        View::ALL.iter().any(|v| {
+        View::ALL.iter().any(|&v| {
             let st = v.state(self);
-            st.dirty && (kept || !st.queries.tabs.is_empty())
+            st.dirty && (saved_in(self, v) == "project" || !st.queries.tabs.is_empty())
         })
+    }
+
+    /// Whether closing the session would lose something: edits of the model or the report, or the text of a tab.
+    pub fn holds_unsaved(&self) -> bool {
+        self.dirty || self.report_dirty || self.unsaved_tabs()
+    }
+
+    /// Takes the unsaved tabs of `old`, a session of the same file before it was replaced.
+    pub fn take_tabs(&mut self, old: &Session) {
+        for view in View::ALL {
+            let theirs = view.state(old);
+            if theirs.dirty {
+                *view.state_mut(self) = State {
+                    generation: next_generation(),
+                    ..theirs.clone()
+                };
+            }
+        }
     }
 }
 
@@ -307,7 +334,7 @@ fn set_tabs(s: &mut Session, view: View, p: &Value) -> Result<Value, String> {
         "tabs": tabs,
         "changed": changed,
         "dirty": dirty,
-        "saved_in": saved_in(s),
+        "saved_in": saved_in(s, view),
     }))
 }
 
@@ -321,7 +348,7 @@ pub(crate) fn tmdl_set_scripts(s: &mut Session, p: &Value) -> Result<Value, Stri
     set_tabs(s, View::Tmdl, p)
 }
 
-/// `file.save` of a project: writes the DAX queries and TMDL scripts that changed. Returns a
+/// `file.save`: writes the DAX queries and TMDL scripts that changed and are not written yet. Returns a
 /// warning for a file that cannot hold them.
 pub(crate) fn save(s: &mut Session) -> Result<Vec<String>, String> {
     let mut warnings = Vec::new();
@@ -330,12 +357,17 @@ pub(crate) fn save(s: &mut Session) -> Result<Vec<String>, String> {
             continue;
         }
         match &s.source {
-            Some(Source::Project { project, .. }) => {
+            Some(Source::Project { project, .. }) if saved_in(s, view) == "project" => {
                 view.write(project, &view.state(s).queries)
                     .map_err(|e| format!("the {} could not be saved: {e}", view.what()))?;
                 view.state_mut(s).dirty = false;
             }
             _ if view.state(s).queries.tabs.is_empty() => {}
+            Some(Source::Project { .. }) => warnings.push(format!(
+                "the {} tabs are kept for this session only: they are saved in the folder of a semantic \
+                 model, and this project has a report alone",
+                view.what()
+            )),
             _ => warnings.push(format!(
                 "the {} tabs are kept for this session only: BIcraft saves them in a PBIP project's {} \
                  folder, not in this kind of file (save as .pbip to keep them)",
@@ -357,6 +389,10 @@ pub(crate) fn into_new_project(s: &mut Session) -> Vec<String> {
         };
         if view.state(s).queries.tabs.is_empty() {
             view.state_mut(s).dirty = false;
+            continue;
+        }
+        if saved_in(s, view) != "project" {
+            view.state_mut(s).dirty = true;
             continue;
         }
         match view.write(project, &view.state(s).queries) {

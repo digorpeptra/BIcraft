@@ -1,8 +1,9 @@
-//! The UI control channel (ROADMAP M11.6, docs/dev/desktop.md "Control channel", docs/dev/webui.md): an
+//! The UI control channel (ROADMAP M11.6, docs/dev/interface.md "The control channel", docs/dev/interface.md,
+//! "Control channel in the browser"): an
 //! agent drives the running app and looks at it, through the same code as a person's clicks.
 //! Opt-in in every shell, never OS-level synthetic input.
 //!
-//! The protocol is the Crafting Apps' JSON-lines shape (DeckCraft's `docs/control-protocol.md`):
+//! The protocol is the Crafting Apps' JSON-lines shape (DeckCraft's `control-protocol.md`):
 //! one request object `{"id", "method", "params", "token"}`, one reply
 //! `{"id", "ok": true, "result"}` or `{"id", "ok": false, "error"}`. This module is the part both
 //! shells share: [`parse`] checks a request, [`Job`] carries it to the window, and [`pump`] runs
@@ -52,7 +53,7 @@ const SHOT_SECS: f64 = 10.0;
 const WAIT_SECS: f64 = 55.0;
 
 /// The methods, their parameters and what they do (`methods` returns this list;
-/// docs/dev/desktop.md has the same table).
+/// docs/dev/interface.md, "The control channel" has the same table).
 pub const METHODS: &[(&str, &str, &str)] = &[
     ("methods", "", "this list"),
     (

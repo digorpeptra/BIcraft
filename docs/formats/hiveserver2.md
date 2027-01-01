@@ -203,7 +203,7 @@ name and password, or Impala's anonymous access.
 
 On TCP a statement's calls must be answered within `CommandTimeout` however slowly the server
 sends, and the sign-in within the connect and command timeouts; over HTTP each request is bounded
-by `CommandTimeout`, and the fetches by the row cap ([fuzzing.md](../dev/fuzzing.md#servers-that-never-stop-database-clients)).
+by `CommandTimeout`, and the fetches by the row cap ([checks.md](../dev/checks.md#servers-that-never-stop)).
 
 A `TStatus` of `ERROR_STATUS` (3) or `INVALID_HANDLE_STATUS` (4) becomes the M error
 `DataSource.Error` "Spark: error 10001 (42S02): Table not found: …" (the product, the
@@ -224,7 +224,7 @@ negotiation or HTTP 401 is a credentials error.
 | DECIMAL | Decimal | `stringVal`, the exact digits |
 | STRING, VARCHAR, CHAR | Text | `stringVal` |
 | DATE | Date | `stringVal`, `yyyy-mm-dd` |
-| TIMESTAMP | DateTime | `stringVal`, `yyyy-mm-dd hh:mm:ss[.fffffffff]`, cut to milliseconds |
+| TIMESTAMP | DateTime | `stringVal`, `yyyy-mm-dd hh:mm:ss[.fffffffff]`, cut to 100 ns |
 | BINARY | Binary | `binaryVal` (or `stringVal`'s bytes) |
 | NULL | any | any member, every value null |
 | ARRAY, MAP, STRUCT, UNIONTYPE, USER_DEFINED, VARIANT, INTERVAL_*, TIMESTAMP WITH LOCAL TIME ZONE, UNKNOWN | Text | `stringVal`, the server's text form |

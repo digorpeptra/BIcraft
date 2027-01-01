@@ -438,6 +438,12 @@ fn save_package(
     } else {
         None
     };
+    // the tables stay as they are stored: what they were read from still says when to run their queries again
+    let read_from = if !unchanged && now.is_none() && built.model.is_none() {
+        crate::refresh_kept::entries(s, path)
+    } else {
+        Vec::new()
+    };
     let gone = Cell::new(false);
     let check = |tmp: &Path| {
         gone.set(disk::check(seen, source)? == disk::State::Gone);
@@ -460,7 +466,10 @@ fn save_package(
     out.insert("backup".into(), json!(bak.map(|b| b.display().to_string())));
     out.insert("unchanged".into(), json!(unchanged));
     out.insert("warnings".into(), json!(warnings));
-    out.extend(adopt_package(s, path, built));
+    out.extend(adopt_package(s, path.clone(), built));
+    if !read_from.is_empty() {
+        crate::refresh_kept::remember(s, &path, read_from);
+    }
     Ok(Value::Object(out))
 }
 
@@ -679,9 +688,13 @@ fn with_data_root(
 pub(crate) fn file_save(s: &mut Session, p: &Value) -> Result<Value, String> {
     // a BIcraft visual the edited report no longer uses leaves with its package (ROADMAP M12.4)
     let ends = bicraft_env::deadline::here();
+    let shown = crate::preview::before_save(s, p);
     let before = crate::builtin_visuals::drop_unused(s);
     let (saved, files) =
         placed::during(|| kept_unless_saved(s, before, |s| with_data_root(s, p, file_save_inner)));
+    if let (Ok(_), Some(shown)) = (&saved, shown) {
+        crate::preview::after_save(s, shown);
+    }
     bicraft_env::pause::here("the project is let go, saved");
     // (a save that wrote some of its files, and was refused the others, knows them for its own)
     if saved.is_ok() || !files.is_empty() {
@@ -709,7 +722,7 @@ fn warn_direction(s: &Session, out: &mut Value) {
     }
     if s.report.as_ref().is_some_and(crate::turn::on) && !crate::convert::source_is_legacy(s) {
         let (count, left) = crate::turn_left::of(s);
-        for w in crate::turn_left::warnings(s, count, &left) {
+        for w in crate::turn_left::warnings(count, &left) {
             push_warning(out, w);
         }
         if !left.is_empty()
@@ -762,10 +775,14 @@ pub(crate) fn file_save_as(s: &mut Session, p: &Value) -> Result<Value, String> 
         (Some(rows), Some(tmdl)) => crate::kept_data::make_ready(s, rows, tmdl)?,
         _ => None,
     };
+    let shown = crate::preview::before_save(s, p);
     let before = crate::builtin_visuals::drop_unused(s);
     let (saved, files) =
         placed::during(|| kept_unless_saved(s, before, |s| with_data_root(s, p, file_save_as_inner)));
     let mut out = saved?;
+    if let Some(shown) = shown {
+        crate::preview::after_save(s, shown);
+    }
     bicraft_env::pause::here("the project is let go, saved");
     disk::wrote_new(s, &files);
     let (_, files) = placed::during(|| rows_and_tabs(s, p, rows, ready, ends, &mut out));
@@ -842,7 +859,8 @@ fn file_save_noted(s: &mut Session, p: &Value, journal: &RefCell<Recovery>) -> R
             if let Some((message, _)) = crate::paths::describe(&long) {
                 warnings.push(message);
             }
-            if s.model.is_none() && report.is_none() {
+            // (the query tabs of a report over a published model are saved without either)
+            if s.model.is_none() && report.is_none() && !crate::dax_queries::unsaved(s) {
                 model(s)?;
             }
             let diagram = crate::diagram_layout::to_write(s);
@@ -861,7 +879,8 @@ fn file_save_noted(s: &mut Session, p: &Value, journal: &RefCell<Recovery>) -> R
                 diagram: diagram.in_project(),
                 editor: editor.in_project(),
                 dax_queries: s.dax_queries.dirty.then_some(&s.dax_queries.queries),
-                tmdl_scripts: s.tmdl_scripts.dirty.then_some(&s.tmdl_scripts.queries),
+                tmdl_scripts: (s.tmdl_scripts.dirty && bicraft_pbip::keeps_tmdl_scripts(project))
+                    .then_some(&s.tmdl_scripts.queries),
             };
             bicraft_pbip::save(project, &save, &mut |files| {
                 if !overwrite {
@@ -933,12 +952,13 @@ fn file_save_noted(s: &mut Session, p: &Value, journal: &RefCell<Recovery>) -> R
     if report_saved {
         s.report_dirty = false;
     }
-    if matches!(s.source, Some(Source::Project { .. })) {
+    if let Some(Source::Project { project, .. }) = &s.source {
         s.dax_queries.dirty = false;
-        s.tmdl_scripts.dirty = false;
-    } else {
-        warnings.extend(crate::dax_queries::save(s)?);
+        if bicraft_pbip::keeps_tmdl_scripts(project) {
+            s.tmdl_scripts.dirty = false;
+        }
     }
+    warnings.extend(crate::dax_queries::save(s)?);
     Ok(json!({
         "saved": path,
         "format": format,

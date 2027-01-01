@@ -14,17 +14,16 @@ use serde_json::json;
 use super::super::same_tests::{reference, var};
 use super::super::storage_fuzz::Rng;
 use super::super::storage_tests::evaluate;
-use super::set_by_blocks;
 use super::tests::{as_the_reference, by_blocks};
 use crate::Session;
 use crate::preview::store::{Codes, ColData, Derived};
 
-fn run(s: &mut Session, id: &str, p: serde_json::Value) {
+pub(super) fn run(s: &mut Session, id: &str, p: serde_json::Value) {
     s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
 }
 
 /// A column of the values `values` after a blank, `codes` telling which each row holds, stored as a load leaves it.
-fn column(values: impl Iterator<Item = CellValue>, codes: Vec<u32>) -> ColData {
+pub(super) fn column(values: impl Iterator<Item = CellValue>, codes: Vec<u32>) -> ColData {
     let values: Vec<CellValue> = std::iter::once(CellValue::Null).chain(values).collect();
     let plain = ColData {
         codes: Codes::Plain(codes),
@@ -38,7 +37,7 @@ fn column(values: impl Iterator<Item = CellValue>, codes: Vec<u32>) -> ColData {
 }
 
 /// `rows` codes of `n` values, none blank, in no order.
-fn drawn(r: &mut Rng, rows: usize, n: usize) -> Vec<u32> {
+pub(super) fn drawn(r: &mut Rng, rows: usize, n: usize) -> Vec<u32> {
     (0..rows).map(|_| 1 + r.below(n as u64) as u32).collect()
 }
 
@@ -249,11 +248,9 @@ fn at_full_size() {
         pool.reset_peak();
         let (before, counted) = (told_by_the_system("VmRSS"), pool.stats().used);
         let p = json!({"query": format!("EVALUATE {q}"), "max_rows": 1000, "timeout_ms": ms});
-        set_by_blocks(true);
         let from = Instant::now();
         let a = s.execute("dax.evaluate", &p);
         let took = from.elapsed().as_millis() as u64;
-        set_by_blocks(false);
         let real = told_by_the_system("VmHWM").saturating_sub(before);
         (a, took, real, pool.stats().peak.saturating_sub(counted) >> 20)
     };
@@ -438,13 +435,11 @@ fn by_members() {
                 pool.reset_peak();
                 let counted = pool.stats().used;
                 let p = json!({"query": format!("EVALUATE ROW(\"a\", {q})"), "timeout_ms": ms});
-                set_by_blocks(true);
                 let from = Instant::now();
                 bicraft_scan::set_threads(Some(threads));
                 let a = s.execute("dax.evaluate", &p);
                 bicraft_scan::set_threads(None);
                 let took = from.elapsed().as_secs_f64() * 1e3;
-                set_by_blocks(false);
                 (a, took, pool.stats().peak.saturating_sub(counted) >> 20)
             };
             let all = std::thread::available_parallelism().map_or(1, |n| n.get());
@@ -467,7 +462,7 @@ fn by_members() {
     }
 }
 
-fn alike(s: &mut Session, q: &str) -> serde_json::Value {
+pub(super) fn alike(s: &mut Session, q: &str) -> serde_json::Value {
     let q = format!("EVALUATE {q}");
     let (got, why) = by_blocks(s, &q);
     assert_eq!(why, None, "{q}");

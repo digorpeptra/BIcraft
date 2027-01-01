@@ -21,6 +21,7 @@ use crate::identity::{self, Mark};
 use crate::inks::Ink;
 use crate::legends::Key;
 use crate::look::{Look, text_w};
+use crate::named::Named;
 use crate::side_legend;
 use crate::spec::{Prim, TextOpts, dressed, unit_text};
 use crate::visual_words::word;
@@ -291,6 +292,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         }
     }
     let k = k.led_by(parts.iter().map(|p| p.name.as_str()));
+    let by_name = Named::of(&k);
     let base = opt_color(o, "partFill", "");
     let colors: Vec<String> = parts
         .iter()
@@ -303,7 +305,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             } else {
                 own
             };
-            fill_at(input, "colors.default", row as i64).unwrap_or(own)
+            fill_at(input, "colors.default", row as i64).unwrap_or_else(|| by_name.ink(&p.name, own))
         })
         .collect();
     k.push_card(&mut out.prims, w, h);
@@ -436,13 +438,14 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                     title: &title,
                     ink: &k.label,
                     key: Key::Bar,
+                    first: super::table::whole(input.get("legendFirst"), 1_000_000, 0),
                 };
                 let names = written(side_legend::room(&k, side, Key::Bar.reach(&k)));
                 let items = names
                     .iter()
                     .map(String::as_str)
                     .zip(colors.iter().map(String::as_str));
-                side_legend::draw(
+                out.legend = side_legend::draw(
                     &mut out.prims,
                     &side_look,
                     &column,

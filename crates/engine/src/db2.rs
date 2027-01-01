@@ -141,10 +141,11 @@ fn connector_of(s: &Session, drda: Drda) -> Result<Arc<Db2Connector>, String> {
     };
     let store = drda.store(s).clone();
     let credentials = Arc::new(move |server: &str| credential(drda, &store, server));
-    Ok(Arc::new(match drda {
+    let c = match drda {
         Drda::Db2 => Db2Connector::new(credentials, settings),
         Drda::Informix => Db2Connector::informix(credentials, settings),
-    }))
+    };
+    Ok(Arc::new(c.with_told(crate::call_scope::told_now())))
 }
 
 /// `source.credentials {kind: db2 | informix, server, user, password?, clear?}`.

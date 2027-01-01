@@ -226,6 +226,49 @@ fn the_line_of_a_combo_with_a_legend_goes_through_the_values_lit() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// A window of a chart's categories (`visual.rows`) has the lit part of its rows as the snapshot has it, its
+/// columns' and its line's, sorted by the category or by the value.
+#[test]
+fn a_window_of_a_chart_keeps_the_part_lit() {
+    for by_value in [false, true] {
+        let mut s = quarters();
+        let fields = [
+            ("Category", "Sales[Quarter]"),
+            ("Series", "Sales[Channel]"),
+            ("Y", "[High]"),
+            ("Y2", "[Products]"),
+        ];
+        let v = add(&mut s, "lineStackedColumnComboChart", &fields);
+        if by_value {
+            let p = json!({"page": page(&s), "visual": v, "field": "[High]", "direction": "desc"});
+            run(&mut s, "visual.set_sort", p);
+        }
+        let cities = add(
+            &mut s,
+            "barChart",
+            &[("Category", "Sales[City]"), ("Y", "[Total]")],
+        );
+        click(&mut s, &cities, "Lyon");
+        let whole = alone(&s, &v)["report"]["pages"][0]["visuals"][0]["data"].clone();
+        let p = json!({"page": page(&s), "visual": v, "offset": 1, "limit": 2});
+        let window = run(&mut s, "visual.rows", p)["data"].clone();
+        let lit = |d: &Value| -> Vec<(Value, Value)> {
+            let list = |k: &str| d[k].as_array().cloned().unwrap_or_default();
+            list("rows").into_iter().zip(list("highlights")).collect()
+        };
+        let (all, got) = (lit(&whole), lit(&window));
+        assert!(!got.is_empty() && got.len() < all.len(), "{window}");
+        assert!(got.iter().all(|r| all.contains(r)), "{got:?}, not of {all:?}");
+        assert!(
+            got.iter()
+                .any(|(_, h)| h.as_array().is_some_and(|h| h.iter().any(|x| !x.is_null())))
+        );
+        let line = |d: &Value| d["line_highlights"].as_array().cloned().unwrap_or_default();
+        assert_eq!(line(&window).len(), 2, "{window}");
+        assert!(line(&window).iter().all(|r| line(&whole).contains(r)));
+    }
+}
+
 /// The same in small multiples, and where the lit rows have no column: the line has its value there.
 #[test]
 fn the_lit_line_has_its_values_in_multiples_and_without_a_lit_column() {

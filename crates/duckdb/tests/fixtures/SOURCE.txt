@@ -180,3 +180,13 @@ the same shell for the ALP and ALPRD reader.
 - localsql-queries9.sql and localsql-answers9.json (written by hand and recorded on 2026-12-31 by DuckDB
   2.0.1, the package `duckdb` on PyPI, MIT licence, each row as an object, over localsql.duckdb): RIGHT, FULL
   and NATURAL joins, named windows, GROUPS frames and what a frame leaves out.
+- localsql-queries10.sql and localsql-answers10.json (written by hand and recorded on 2026-12-31 by DuckDB
+  1.5.6, the package `duckdb` on PyPI, MIT licence, each row as an object, over localsql.duckdb): UNION BY
+  NAME, * REPLACE, * RENAME, and the names DuckDB prints for windows, subqueries and NOT.
+- make-generated.sql, generated.duckdb.gz, generated2.duckdb.gz and generated.csv (2026-12-31): the statements,
+  written by hand, the files DuckDB 1.5.6 and 2.0.1 (packages on PyPI) wrote from them, and the rows both
+  answer: a generated column of each kind of expression.
+- make-variant.sql, variant.duckdb.gz, variant.duckdb.wal.gz, variant2.duckdb.gz, variant2.duckdb.wal.gz and
+  variant.tsv.gz (2026-12-31): the statements, written by hand, what DuckDB 1.5.6 and 2.0.1 (packages on PyPI) wrote from
+  them (16 KiB blocks, ROW_GROUP_SIZE 2048, STORAGE_VERSION 'v1.5.0' and 'v2.0.0', variant_minimum_shredding_size 100,
+  closed without a checkpoint), and the rows as DuckDB 2.0.1 prints them, those of a value of each kind left out.

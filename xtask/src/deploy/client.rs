@@ -396,12 +396,23 @@ fn meta(html: &str, name: &str) -> Option<String> {
 }
 
 /// A viewer page: its private view id and interaction token.
-struct Page {
+pub struct Page {
     vid: String,
     token: String,
 }
 
-fn view_page(ep: &Endpoint, extra: &[(&str, &str)], auth: bool) -> Result<Page, String> {
+impl Page {
+    /// The view that `POST …/api/session` opened.
+    pub fn of(answer: &Value) -> Option<Page> {
+        let text = |k: &str| answer.get(k).and_then(Value::as_str).map(str::to_owned);
+        Some(Page {
+            vid: text("view")?,
+            token: text("token")?,
+        })
+    }
+}
+
+pub fn view_page(ep: &Endpoint, extra: &[(&str, &str)], auth: bool) -> Result<Page, String> {
     let path = format!("/w/{}/view/?ui=html", ep.workspace);
     let r = request(ep, "GET", &path, extra, b"", auth)?;
     expect(r.status == 200, "viewer page", || {
@@ -418,7 +429,7 @@ fn view_page(ep: &Endpoint, extra: &[(&str, &str)], auth: bool) -> Result<Page, 
 
 /// The first value of visual `visual` in the page's snapshot (waiting out visuals without data),
 /// and the session that served it.
-fn view_value(
+pub fn view_value(
     ep: &Endpoint,
     extra: &[(&str, &str)],
     auth: bool,
@@ -460,7 +471,7 @@ fn view_value(
     }
 }
 
-fn run_ok(ep: &Endpoint, command: &str, params: Value) -> Result<Value, String> {
+pub fn run_ok(ep: &Endpoint, command: &str, params: Value) -> Result<Value, String> {
     let r = call(
         ep,
         "run_command",
@@ -473,7 +484,7 @@ fn run_ok(ep: &Endpoint, command: &str, params: Value) -> Result<Value, String> 
     Ok(r.get("structuredContent").cloned().unwrap_or_default())
 }
 
-/// The live viewer (docs/dev/kubernetes.md, "Viewer"), after [`checks`] opened the fixture as the
+/// The live viewer (docs/dev/web-deployment.md, "The pages on a server"), after [`checks`] opened the fixture as the
 /// editor (`ep`): a page with a slicer and a card is added and saved; the page and one data call
 /// as a reader (`reader_token`) and as the editor; a reader's slicer changes that view only (not
 /// the reader's second page, not the editor's); the CSRF check; the one-time browser login.

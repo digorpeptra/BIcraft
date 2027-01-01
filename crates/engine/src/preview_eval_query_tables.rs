@@ -181,6 +181,7 @@ impl Engine<'_, '_> {
     /// `[name]` read in a row of the query's table `table` is its column, also where a measure has
     /// that name. The storage engine's paths take such a name for the measure: when the rest of the
     /// query (`text`) writes one, it runs without them.
+    #[cfg(test)]
     pub(super) fn heed_measure_names(&mut self, table: &str, q: &Query, text: &str) {
         if self.store.is_none() {
             return;
@@ -198,7 +199,10 @@ impl Engine<'_, '_> {
         let pieces = pieces(q);
         let others = pieces
             .iter()
-            .filter(|p| p.table.is_none_or(|of| !of.eq_ignore_ascii_case(table)))
+            .filter(|p| match p.at.and_then(|i| q.defines.get(i)) {
+                Some(Define::Table { name, .. }) => !name.eq_ignore_ascii_case(table),
+                _ => true,
+            })
             .map(|p| p.span);
         // (a measure of the query may iterate the table)
         let measures = q.defines.iter().filter_map(|d| match d {
@@ -219,6 +223,7 @@ impl Engine<'_, '_> {
 }
 
 /// Whether `text` writes `[name]` without a table's name right before it.
+#[cfg(test)]
 fn written_alone(text: &str, name: &str) -> bool {
     let (text, name) = (text.to_lowercase(), name.replace(']', "]]").to_lowercase());
     let name = format!("[{name}]");
@@ -236,8 +241,6 @@ struct Piece<'q> {
     span: Span,
     /// The definition's place among the query's; `None`: a statement's.
     at: Option<usize>,
-    /// The table it defines.
-    table: Option<&'q str>,
     /// The table whose rows a `COLUMN` is computed over.
     home: Option<&'q str>,
 }
@@ -245,16 +248,15 @@ struct Piece<'q> {
 fn pieces(q: &Query) -> Vec<Piece<'_>> {
     let mut out = Vec::new();
     for (i, d) in q.defines.iter().enumerate() {
-        let (span, table, home) = match d {
-            Define::Var { expr_span, .. } => (*expr_span, None, None),
-            Define::Table { name, expr_span, .. } => (*expr_span, Some(name.as_str()), None),
-            Define::Column { table, expr_span, .. } => (*expr_span, None, Some(table.as_str())),
+        let (span, home) = match d {
+            Define::Var { expr_span, .. } => (*expr_span, None),
+            Define::Table { expr_span, .. } => (*expr_span, None),
+            Define::Column { table, expr_span, .. } => (*expr_span, Some(table.as_str())),
             Define::Measure { .. } | Define::Function { .. } => continue,
         };
         out.push(Piece {
             span,
             at: Some(i),
-            table,
             home,
         });
     }
@@ -263,7 +265,6 @@ fn pieces(q: &Query) -> Vec<Piece<'_>> {
         out.extend(std::iter::once(st.expr_span).chain(keys).map(|span| Piece {
             span,
             at: None,
-            table: None,
             home: None,
         }));
     }

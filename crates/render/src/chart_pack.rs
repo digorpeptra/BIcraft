@@ -148,6 +148,9 @@ pub struct Out {
     pub prims: Vec<Prim>,
     /// `{row, prim, …}`: `prim` indexes `prims`, `row` the input row (or -1).
     pub hits: Vec<Value>,
+    /// The points of thousands that others hide from the pointer: their primitive, their row and whether they
+    /// are faded. A selection dims them as the others.
+    pub(crate) under: Vec<(usize, usize, bool)>,
     /// The primitives a visual read from right to left keeps as they are (a dial).
     pub kept: Vec<crate::direction::Kept>,
     /// A line chart's plot area (x, y, w, h), its points among the hits (`series`, `point`).
@@ -328,7 +331,7 @@ pub fn layout(kind: &str, input: &Value, w: f64, h: f64) -> Out {
     let lang = lang_of(input);
     let mut drawn_rows = Vec::new();
     if k.id.is_some() || icons.is_some() {
-        let cells = rows_of(input, cuts::MAX_ROWS);
+        let cells = rows_of(input, most_rows(kind));
         let drawn: Vec<(usize, usize)> = out
             .hits
             .iter()
@@ -380,6 +383,7 @@ pub fn layout(kind: &str, input: &Value, w: f64, h: f64) -> Out {
     if out.cuts.empty() || unplaced {
         out.prims.clear();
         out.hits.clear();
+        out.under.clear();
         out.scroll.clear();
         out.legend = None;
         out.plot = None;
@@ -503,6 +507,14 @@ fn turned_input(input: &Value) -> bool {
     crate::direction::turned(direction, locale)
 }
 
+/// The most rows read by the visuals of `kind`.
+fn most_rows(kind: &str) -> usize {
+    match kind {
+        "scatter" => scatter::MAX_POINTS,
+        _ => cuts::MAX_ROWS,
+    }
+}
+
 /// The layout of a `w`×`h` visual whose notice leaves `room` of its height, each part in its zone
 /// when one is set (`crate::zones`).
 fn laid_out(kind: &str, input: &Value, k: &Look, (w, h): (f64, f64), room: f64) -> Out {
@@ -518,12 +530,7 @@ fn laid_out(kind: &str, input: &Value, k: &Look, (w, h): (f64, f64), room: f64) 
     } else {
         layout_of(kind, input, w, room)
     };
-    let most = if kind == "scatter" {
-        scatter::MAX_POINTS
-    } else {
-        cuts::MAX_ROWS
-    };
-    match cuts::unread(input, most) {
+    match cuts::unread(input, most_rows(kind)) {
         // Scatter+ names its points in its own note
         Some((_, Some(_))) if kind == "scatter" => {}
         Some((read, all)) => out.cuts.rows(read, all),
@@ -800,17 +807,23 @@ pub(crate) fn opt_color(o: &Value, k: &str, def: &str) -> String {
 }
 
 /// `named` as `texts` spell them: a name that is one of them itself, else the first of them equal to
-/// it up to the case of ASCII letters, else the name (the TypeScript's `respelled`, which has no
-/// better rule: Power BI does not tell a visual the model's language). BIcraft's own drawing has
-/// the values already as the model tells them apart ([`spell`]).
-pub(crate) fn respelled<'a>(named: &[String], texts: impl Iterator<Item = &'a str> + Clone) -> Vec<String> {
+/// it in the model's language, the options' `modelLanguage` ("": up to the case of ASCII letters), else
+/// the name (the TypeScript's `respelled`). BIcraft's own drawing has the values already as the model
+/// tells them apart ([`spell`]).
+pub(crate) fn respelled<'a>(
+    options: &Value,
+    named: &[String],
+    texts: impl Iterator<Item = &'a str> + Clone,
+) -> Vec<String> {
     let all: HashSet<&str> = texts.clone().collect();
     if named.iter().all(|n| all.contains(n.as_str())) {
         return named.to_vec();
     }
-    let mut low: HashMap<String, &str> = HashMap::new();
+    let language = opt_text(options, "modelLanguage", 35);
+    let same = TextIdentity::for_culture(Some(language.as_str()).filter(|l| !l.is_empty()));
+    let mut low: HashMap<EquivalenceKey, &str> = HashMap::new();
     for t in texts {
-        low.entry(t.to_ascii_lowercase()).or_insert(t);
+        low.entry(same.key(t)).or_insert(t);
     }
     named
         .iter()
@@ -818,7 +831,7 @@ pub(crate) fn respelled<'a>(named: &[String], texts: impl Iterator<Item = &'a st
             if all.contains(n.as_str()) {
                 return n.clone();
             }
-            low.get(&n.to_ascii_lowercase())
+            low.get(&same.key(n))
                 .map_or_else(|| n.clone(), |t| (*t).to_string())
         })
         .collect()
@@ -954,7 +967,7 @@ pub(crate) fn respelled_in<'a>(
     if input.get("spelled") == Some(&Value::Bool(true)) {
         named
     } else {
-        respelled(&named, texts)
+        respelled(options_of(input), &named, texts)
     }
 }
 
@@ -1108,6 +1121,11 @@ pub(crate) fn legend(
     };
     let want = table::whole(input.get("legendFirst"), 1_000_000, 0);
     let row = crate::legends::row(names, &|s| fit(s, size, 140.0), at, want, &k.text);
+    if row.squeezed && !k.earlier && !title.is_empty() {
+        // the title left too little room for the entries: the entries alone
+        out.prims.truncate(from);
+        return legend(out, input, k, "", names, colors, x0, y, right, t, key, ink);
+    }
     for (i, x, name) in row.entries {
         let color = colors.get(i).map_or("", String::as_str);
         key.push(&mut out.prims, k, x, cy, color, ink(i));
@@ -1173,6 +1191,7 @@ pub(crate) fn legend_title(input: &Value, field: usize) -> String {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn legend_aside(
     out: &mut Out,
+    input: &Value,
     k: &Look,
     place: &'static str,
     title: &str,
@@ -1195,12 +1214,13 @@ pub(crate) fn legend_aside(
             title,
             ink: &k.label,
             key,
+            first: table::whole(input.get("legendFirst"), 1_000_000, 0),
         };
         let items = names
             .iter()
             .map(String::as_str)
             .zip(colors.iter().map(String::as_str));
-        side_legend::draw(&mut out.prims, k, &side, items, t, (w, h), ink);
+        out.legend = side_legend::draw(&mut out.prims, k, &side, items, t, (w, h), ink);
         out.beside(place, wide);
     }
     wide
@@ -1502,6 +1522,7 @@ pub fn input_of(v: &Value, ds: &Dataset, lang: &str) -> Value {
         "scatter" => &["details", "legend"],
         "mekko" => &["category", "series"],
         "gauge" => &["trend", "multiples"],
+        "ring" | "card" => &["category"],
         _ => &[],
     };
     if !ds.row_colors.is_empty()
@@ -1520,6 +1541,12 @@ pub fn input_of(v: &Value, ds: &Dataset, lang: &str) -> Value {
     // today, as the snapshot resolved it (Line / Area+'s forecast from today)
     if let Some(t) = cp.get("today").and_then(Value::as_f64).filter(|t| t.is_finite()) {
         input["today"] = json!(t);
+    }
+    // what the engine says of all of a Scatter+'s points, when it gives some of them (`crate::crowd`)
+    let crowd = &get(v, "data")[crate::crowd::KEY];
+    if kind == "scatter" && crowd.is_object() {
+        input["crowd"] = crowd.clone();
+        input["figures"] = get(crowd, "figures").clone();
     }
     // the measures of Scatter+'s thresholds, each its values row by row (`bands::thresholds`)
     if kind == "scatter" && !ds.empty {
@@ -1601,6 +1628,15 @@ pub(crate) fn matrix_totals_shown(v: &Value, ctx: &Ctx<'_>) -> crate::tables::To
     )
 }
 
+/// The first figure BIcraft Card `v` shows, as it is written there; `None`: it makes a card for each value of a
+/// category.
+pub(crate) fn card_figure(v: &Value, ds: &Dataset, ctx: &Ctx<'_>) -> Option<String> {
+    let mut input = input_of(v, ds, &ctx.own_lang);
+    input["theme"] = crate::spec::theme_value(v, ctx);
+    input["locale"] = json!(ctx.locale);
+    card::figure(&input)
+}
+
 /// The body of a visual of the pack: its layout over its data, drawn as its TypeScript draws
 /// it in Power BI (unselected, every node as its saved collapse state says); what it leaves out
 /// past its limits, in English.
@@ -1661,6 +1697,9 @@ pub(crate) fn body(
         input["options"]["whole"] = json!(ctx.whole_trees);
         // a file has no button to press
         input["options"]["still"] = json!(!ctx.ix.on());
+    }
+    if kind == "scatter" {
+        input["asks"] = json!(ctx.ix.on());
     }
     if kind == "gauge" {
         crate::item_scroll::Reader::add(&mut input, ctx);
@@ -1971,6 +2010,20 @@ fn row_targets(
                 let sel = day.and_then(|z| days.get(&z)).cloned();
                 (sel.unwrap_or_else(|| one(row)), tip)
             }
+            // the words that draw the points the other way
+            "scatter" if h.get("drawing").is_some() => {
+                let what = match sk(h, "drawing") {
+                    "points" => "Show the points",
+                    _ => "Show the heat map",
+                };
+                list.push(Target {
+                    prims: vec![prim],
+                    tip: vec![(String::new(), word(ctx, what))],
+                    send: Some(json!({"action": "scatter_drawing", "drawing": sk(h, "drawing")})),
+                    ..Target::default()
+                });
+                continue;
+            }
             "scatter" => match h.get("rows").and_then(Value::as_array) {
                 // a density cell: its rows, and how many points it holds
                 Some(all) => {
@@ -1983,6 +2036,21 @@ fn row_targets(
                         tip.push((word(ctx, "Zone"), s(h, "zone")));
                     }
                     tip.push((word(ctx, "Points"), num_text(ds, None, num(h, "n"), ctx)));
+                    let lead = get(h, "lead");
+                    if let (Some(name), Some(n)) = (lead.get(0).and_then(Value::as_str), lead.get(1)) {
+                        let n = num_text(ds, None, n.as_f64().unwrap_or(0.0), ctx);
+                        tip.push((word(ctx, "Most of them"), format!("{name} ({n})")));
+                    }
+                    for (role, key) in [("x", "x"), ("y", "y")] {
+                        let ends = get(h, key);
+                        let of = |i: usize| ends.get(i).and_then(Value::as_f64);
+                        if let (Some(c), Some(a), Some(b)) = (col(role), of(0), of(1)) {
+                            let name = ds.cols.get(c).map(|c| c.name.clone()).unwrap_or_default();
+                            let (a, b) = (num_text(ds, Some(c), a, ctx), num_text(ds, Some(c), b, ctx));
+                            tip.push((name, if a == b { a } else { format!("{a} – {b}") }));
+                        }
+                    }
+                    let part = h.get("part").filter(|p| p.is_object()).cloned();
                     if let Some(more) = h.get("more").and_then(Value::as_array) {
                         // a zone's name: its swatch, its words and its number in the zone
                         let more = more.iter().filter_map(|p| usize::try_from(p.as_u64()?).ok());
@@ -1990,6 +2058,17 @@ fn row_targets(
                             rows: sel,
                             prims: std::iter::once(prim).chain(more).collect(),
                             tip,
+                            part,
+                            ..Target::default()
+                        });
+                        continue;
+                    }
+                    if part.is_some() {
+                        list.push(Target {
+                            prims: vec![prim],
+                            tip,
+                            part,
+                            faded: h.get("fade").and_then(Value::as_bool) == Some(true),
                             ..Target::default()
                         });
                         continue;
@@ -2072,15 +2151,26 @@ fn row_targets(
                 }
             }
         };
+        // what is drawn with the mark (an org chart's bar, avatar and texts) goes with it
+        let more = h.get("more").and_then(Value::as_array).into_iter().flatten();
+        let more = more.filter_map(|p| usize::try_from(p.as_u64()?).ok());
         list.push(Target {
             rows: rows_sel,
             prims: vec![prim],
+            with: more.collect(),
             at: Vec::new(),
             tip,
             faded: h.get("fade").and_then(Value::as_bool) == Some(true),
             ..Target::default()
         });
     }
+    list.extend(out.under.iter().map(|(prim, row, faded)| Target {
+        rows: vec![*row],
+        prims: vec![*prim],
+        faded: *faded,
+        under: true,
+        ..Target::default()
+    }));
     list
 }
 

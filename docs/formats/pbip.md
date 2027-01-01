@@ -13,7 +13,7 @@ privately by the maintainers.
 | Source | Used for |
 |---|---|
 | `pbix-package.md` §6 (Desktop 2.158.1304.0) | File inventory, `version` values and what they gate, `$schema` matching rule (major version must be known), UTF-8 without BOM, `.gitignore` lines |
-| Microsoft's public JSON schemas, <https://github.com/microsoft/json-schemas/tree/main/fabric> (fetched 2026-10-13; not vendored) | Required properties and the latest schema version of every file; release dates in each `CHANGELOG.md` |
+| Microsoft's public JSON schemas, <https://github.com/microsoft/json-schemas/tree/main/fabric> (fetched 2026-10-13; those of the four files outside the report's definition are vendored for tests, `crates/pbip/schemas/`, and every one BIcraft writes is checked against the schema it names) | Required properties and the latest schema version of every file; release dates in each `CHANGELOG.md` |
 | A project saved by Power BI Desktop 2.157 on the development machine (not committed) | What Desktop actually writes today: property order, 2-space indentation, which files carry `$schema`, PBIR schema versions, report `settings` |
 
 ## Files created
@@ -190,7 +190,7 @@ turns `parallelQueryLoading` off in the editor settings (a PBIX's
 below). The tables' results and errors keep the model's order, so a parallel refresh writes what a serial one writes; while a
 Databricks or Snowflake connector logs its statements, tables load one at a time so that each
 reports its own. A PBIX refresh loads its tables the same way, writing the bytes a serial refresh
-writes ([mcp.md](../dev/mcp.md), *On a PBIX*).
+writes ([mcp.md](../dev/mcp.md#refreshing-data)).
 
 **PBIX: the `Settings` part.** A PBIX keeps the same options in its `Settings` part, UTF-16LE
 JSON (Power BI Desktop 2.160.1233.0, Store; a synthetic PBIX saved after each change, 2026-12-13):
@@ -242,7 +242,7 @@ Desktop opens a newer minor version of a schema major it knows (ORA-j12), so the
 
 All these values live in one table, `crates/versions/src/lib.rs` (`bicraft-versions`), which the
 writers use. `cargo xtask schema-watch` compares that table with the schemas Microsoft publishes
-(see [../schema-watch.md](../dev/schema-watch.md)).
+(see [../checks.md](../dev/checks.md#format-version-watch)).
 
 ## Deliberate differences from Desktop's own output
 
@@ -284,7 +284,7 @@ and `project.new` (`bicraft_pbip::blank_report` and the created project) now wri
 `baseTheme` reference alone, with Desktop's `reportVersionAtImport`
 (`NEW_REPORT_BASE_THEME`), so a new BIcraft report opens in Desktop as Desktop's own new report
 does. BIcraft's renderer draws such a report with its own measurements of Desktop's Fluent 2
-look (2026-12-14, [render.md](../dev/render.md), "Fluent 2 base theme").
+look (2026-12-14, [render.md](../dev/render.md#the-fluent-2-look), "Fluent 2 base theme").
 
 `report.new {base_theme: "none"}` writes `themeCollection: {}` as before, the table's first row, for
 a report whose own theme was drawn over that look: the built-in report templates

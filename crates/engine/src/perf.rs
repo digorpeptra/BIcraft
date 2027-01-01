@@ -1,4 +1,4 @@
-//! The Performance analyzer (ROADMAP review lot 14, `docs/target-app-parity.md` row 14): a
+//! The Performance analyzer (ROADMAP review lot 14, `docs/history/target-app-parity.md` row 14): a
 //! recording of how long BIcraft's own evaluator takes for each visual, with the DAX query text
 //! BIcraft writes for it and the render time the app measures.
 //!
@@ -13,8 +13,7 @@
 //!   app sends the times of the drawing that shows them, after Refresh visuals and after the
 //!   viewer's own evaluations alike.
 //! - `visual.rows` records the whole result it evaluates for the windows past the snapshot's
-//!   rows (`cause: "window"`, no render time expected): its detail says how a chart over a
-//!   continuous axis chose its points (`continuous_axis`, G212).
+//!   rows (`cause: "window"`, no render time expected).
 //! - `perf.results` returns the events; `perf.export {out}` writes them as JSON.
 //! - Each event carries its query detail (`detail`, as `dax.evaluate {detail: true}` returns it):
 //!   the time in BIcraft's column-store requests and in the rest of the evaluation, and the

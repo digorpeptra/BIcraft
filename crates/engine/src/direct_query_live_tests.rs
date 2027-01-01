@@ -890,6 +890,18 @@ fn random_measure(r: &mut Rng, depth: usize) -> String {
         "SUMX(Sales, Sales[Qty] * Sales[Price])",
         "SUMX(FILTER(Sales, Sales[Region] = \"EAST\"), Sales[Qty])",
         "[Unit Price]",
+        // dates, amounts beside other numbers and columns of texts, row by row
+        "SUMX(FILTER(Sales, Sales[OrderDate] >= dt\"2023-05-17\"), Sales[Qty])",
+        "COUNTROWS(FILTER(Sales, NOT(Sales[OrderDate] < DATE(2023, 5, 17))))",
+        "SUMX(FILTER(Sales, RELATED(Calendar[Day]) <> DATE(2022, 1, 3)), Sales[Amount])",
+        "SUMX(Sales, IF(Sales[Qty] > 2, Sales[Amount], Sales[Qty]) + 1)",
+        "AVERAGEX(Sales, SWITCH(Sales[Qty], 1, Sales[Amount], 2, 7, -Sales[Amount]) * Sales[Qty])",
+        "MINX(Sales, IF(Sales[Qty] > 2, Sales[Amount], Sales[Price]))",
+        "MAXX(Sales, Sales[Qty] - Sales[Amount])",
+        "AVERAGEX(Sales, Sales[Amount] + Sales[Price])",
+        "COUNTROWS(FILTER(Sales, RELATED(Product[Name]) <> RELATED(Customer[Name])))",
+        "COUNTROWS(FILTER(Sales, Sales[Region] > RELATED(Product[Category])))",
+        "SUMX(FILTER(Sales, RELATED(Customer[Name]) > \"m\"), Sales[Qty])",
     ];
     if depth == 0 {
         return (*r.pick(LEAVES)).to_string();
@@ -1206,8 +1218,8 @@ fn compare_random(
 /// case or accent, moments before 1900 and to the millisecond, 64-bit whole numbers, decimals of 38
 /// digits, as members, under aggregations and conditions of measures, and under filters: those of
 /// the same table imported. No condition names a text another value equals by DAX's `=` alone (`é` and
-/// `É`, `ß` and `ss`): there the two differ on purpose (docs/formats/model-objects.md, "DirectQuery and
-/// imported texts").
+/// `É`, `ß` and `ss`): there the two differ on purpose (docs/formats/model-objects.md, "Composite
+/// measures from the groups").
 #[test]
 fn live_difficult_values_are_those_of_the_data_imported() {
     const FIELDS: &[&str] = &[

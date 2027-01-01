@@ -107,6 +107,10 @@ fn kept(r: &mut Draw, (k, home, beside): (&str, &str, &str)) -> String {
     if r.chance(10) {
         tests.push(format!("{k} <> c"));
     }
+    // (a limit on another number)
+    if r.chance(12) && row != "[Units]" {
+        tests.push(format!("[Units] {} m", r.pick::<&str>(&[">", ">=", "<", "<="])));
+    }
     if r.chance(10) && !k.contains("Tag") {
         let at = r.below(1 + tests.len() as u64) as usize;
         tests.insert(at, format!("MOD(INT({k}) + INT(c), 2) = 0"));
@@ -159,12 +163,20 @@ fn asked(r: &mut Draw, key: (&str, &str, &str)) -> String {
         };
         let value = r.pick::<&str>(&["", "", "[Units] * 2", "[Units]", "3"]);
         let order = r.pick::<&str>(&["", ", ASC", ", DESC, DENSE", ", ASC, DENSE"]);
-        // (a rank by what goes back to the filters around is asked pair by pair: G1094, what is left)
-        let v = if v.contains("ALLSELECTED") { "[Units]" } else { v };
         return format!("RANKX({of}, {v}, {value}{order})");
     }
     let t = some(r, key);
-    match r.below(12) {
+    match r.below(14) {
+        12 | 13 => format!(
+            "SUMX({}, {})",
+            if r.chance(25) { format!("ALL({k})") } else { t },
+            r.pick::<&str>(&[
+                "[Units] - m",
+                "m - [Lines]",
+                "[Units] + m",
+                "[Amt] - CONVERT(m, CURRENCY)"
+            ])
+        ),
         0 => format!("COUNTROWS({t})"),
         1 => format!("CONCATENATEX({t}, [Units], \"|\")"),
         2 => format!("CALCULATE({v}, KEEPFILTERS({t}))"),
@@ -183,7 +195,10 @@ fn asked(r: &mut Draw, key: (&str, &str, &str)) -> String {
                 "[Mass]",
                 "[Lines] + 1",
                 "IF([Units] > 2, [Amt])",
-                "[Mean]"
+                "[Mean]",
+                "[Units] - m",
+                "m + [Lines]",
+                "[Amt] - CONVERT(m, CURRENCY)"
             ])
         ),
         _ => format!("CALCULATE({v}, {t})"),
@@ -207,7 +222,13 @@ pub(in super::super) fn members(r: &mut Draw) -> String {
         false => format!("CALCULATE(MAX({beside}))"),
     };
     let cell = format!("VAR c = {k} VAR b = {b} VAR m = [Units] RETURN {x}");
-    match r.below(6) {
+    match r.below(8) {
+        // (kinds of cells: what the members are compared by depends on a column of three numbers)
+        6 | 7 => format!(
+            "EVALUATE ADDCOLUMNS(CROSSJOIN({around}, SELECTCOLUMNS({{0, 1, 2}}, \"g\", [Value])), \"a\", {})",
+            cell.replace(", [Units] <", ", [Units] + [g] <")
+                .replace(", [Units] >", ", [Units] * [g] >")
+        ),
         0 => format!(
             "EVALUATE SUMMARIZECOLUMNS({k}, \"u\", [Lines], \"a\", VAR c = MAX({k}) VAR b = MAX({beside}) VAR m = [Units] RETURN {x})"
         ),
@@ -238,6 +259,9 @@ pub(in super::super) fn pairs(r: &mut Draw) -> String {
         "CROSSJOIN(VALUES(Prod[Id]), VALUES(Sales[Qty]))",
         "FILTER(CROSSJOIN(VALUES(Prod[Id]), VALUES(Sales[Qty])), MOD(Prod[Id] + Sales[Qty], 2) = 0)",
         "FILTER(CROSSJOIN(ALL(Prod[Name]), ALL(Cal[Date])), [Units] > 1)",
+        "TOPN(3, SUMMARIZE(Sales, Prod[Cat], Cal[Month]), [Units])",
+        "TOPN(4, SUMMARIZE(Sales, Prod[Name], Sales[Tag], Cal[Year]), [Amt], ASC)",
+        "FILTER(CROSSJOIN(VALUES(Prod[Cat]), VALUES(Cal[Year])), [Units] > 2)",
         "SUMMARIZE(Sales, Prod[Id], Cal[Date])",
         "FILTER(SUMMARIZE(Sales, Prod[Id], Sales[Tag]), [Units] > 2)",
         "FILTER(Sales, [Units] > 1)",
@@ -253,9 +277,10 @@ pub(in super::super) fn pairs(r: &mut Draw) -> String {
         0 => format!("KEEPFILTERS({t})"),
         _ => t.to_string(),
     };
-    let x = match r.below(4) {
+    let x = match r.below(5) {
         0 => format!("CALCULATE({v}, {t}, Sales[Qty] > 0)"),
         1 => format!("CALCULATE({v}, {t}) - [Units]"),
+        2 => format!("CALCULATE(DIVIDE([Amt], [Units]) + MEDIAN(Sales[Qty]), {t})"),
         _ => format!("CALCULATE({v}, {t})"),
     };
     let g = r.pick::<&str>(&[
@@ -290,10 +315,11 @@ fn members_among_the_others_answer_as_the_general_evaluator() {
     compared(wider, &[("members", members)]);
     let after = super::run::between_hits();
     let ways: Vec<usize> = after.iter().zip(before).map(|(a, b)| a - b).collect();
-    // (as filters, folded, and written out, whatever the seed)
+    // (as filters, folded, written out, by kinds of cells, and beside a number of the cell, whatever the seed)
     let trees = TREES.with(std::cell::Cell::get) - trees;
     assert!(
-        ways.iter().all(|n| *n > 3) && trees > 0 || !ways_are_counted(),
+        ways.iter().take(3).all(|n| *n > 3) && ways.iter().all(|n| *n > 0) && trees > 0
+            || !ways_are_counted(),
         "{ways:?}, {trees} from a tree"
     );
 }
@@ -303,26 +329,27 @@ fn members_among_the_others_answer_under_calculation_groups_and_roles() {
     compared(whole_of_them, &[("members", members)]);
 }
 
-/// A table of the members `0..m`, each with one of `values` numbers.
+/// A table of the members `0..m`, each with one of `values` numbers, `q`, which is an amount in `p`.
 fn members_of(m: usize, values: usize) -> Session {
     let mut s = Session::new();
     let rows: Vec<String> = (0..m)
-        .map(|k| format!("{{{k}, {}}}", (k * 7919) % values))
+        .map(|k| format!("{{{k}, {0}, {0}}}", (k * 7919) % values))
         .collect();
     let rows = format!(
-        "#table(type table [k = Int64.Type, q = Int64.Type], {{{}}})",
+        "#table(type table [k = Int64.Type, q = Int64.Type, p = Currency.Type], {{{}}})",
         rows.join(", ")
     );
     let mut run = |id: &str, p: serde_json::Value| s.execute(id, &p).unwrap();
     run("model.new", json!({"name": "Members"}));
     let from = json!({"source_type": "m", "expression": rows});
     run("table.add", json!({"name": "T", "partition": from}));
-    for c in ["k", "q"] {
-        run(
-            "column.add",
-            json!({"table": "T", "name": c, "data_type": "int64"}),
-        );
+    for (c, of) in [("k", "int64"), ("q", "int64"), ("p", "decimal")] {
+        run("column.add", json!({"table": "T", "name": c, "data_type": of}));
     }
+    run(
+        "measure.add",
+        json!({"table": "T", "name": "A", "expression": "SUM(T[p])"}),
+    );
     run(
         "measure.add",
         json!({"table": "T", "name": "M", "expression": "SUM(T[q])"}),
@@ -374,6 +401,11 @@ fn members_among_the_others_are_not_paired() {
         "SUMX(FILTER(ALL(T[k]), [M] >= m && [M] < m + 300), [M])".to_string(),
         "CALCULATE([M], FILTER(ALL(T[k]), [M] >= m))".to_string(),
         "CALCULATE([M], FILTER(ALL(T), T[k] >= c - 900 && T[k] < c))".to_string(),
+        // (a number of the cell beside that of each member)
+        "SUMX(FILTER(ALL(T[k]), [M] >= m), [M] - m)".to_string(),
+        "SUMX(FILTER(ALL(T[k]), [M] >= m), m - [M])".to_string(),
+        "VAR a = [A] RETURN SUMX(FILTER(ALL(T[k]), [A] >= a), [A] - a)".to_string(),
+        "SUMX(ALL(T[k]), [M] - m)".to_string(),
     ] {
         let around = if x.contains("ALL(T), [M]") {
             "ALL(T)"
@@ -386,5 +418,141 @@ fn members_among_the_others_are_not_paired() {
         let (got, why) = with_work_budget(100_000, || by_blocks(&mut s, &q));
         assert_eq!(why, None, "{q}");
         assert!(got.is_ok(), "{q}: {got:?}");
+    }
+}
+
+/// Members compared by what a few kinds of cells share are put in order once for each kind, and not for each cell.
+/// (Few members: the tests cut what goes past 2,048 rows.)
+#[test]
+fn members_ahead_in_a_few_kinds_of_cells_are_not_paired() {
+    let mut by_row = members_of(160, 61);
+    // (four numbers, and so four kinds of cells in a visual by member and number)
+    let mut by_cell = members_of(160, 4);
+    let iterated = [
+        "COUNTROWS(FILTER(ALL(T[k]), [M] + [g] > m))",
+        "SUMX(FILTER(ALL(T[k]), [M] + [g] > m), [M])",
+        "AVERAGEX(FILTER(ALL(T[k]), [M] > m), [M] * [g])",
+        "SUMX(FILTER(ALL(T[k]), [M] * [g] >= m), [M] - m)",
+        "MAXX(FILTER(ALL(T[k]), [M] - [g] < m), [M])",
+    ]
+    .map(|x| {
+        format!(
+            "EVALUATE ROW(\"a\", SUMX(ADDCOLUMNS(VALUES(T[k]), \"g\", MOD(T[k], 4)), VAR m = [M] RETURN {x}))"
+        )
+    });
+    // (in the cells of a visual by a member and what it is of, where the list goes back to what the visual shows)
+    let shown = ["ALLSELECTED()", "ALLSELECTED(T[k])"].map(|all| {
+        format!(
+            "EVALUATE SUMMARIZECOLUMNS(T[k], T[q], \"a\", VAR m = [M] + 0 RETURN \
+             COUNTROWS(FILTER(CALCULATETABLE(VALUES(T[k]), {all}), [M] + 1 > m)))"
+        )
+    });
+    for (i, q) in iterated.into_iter().chain(shown).enumerate() {
+        let s = if i < 5 { &mut by_row } else { &mut by_cell };
+        let before = super::run::between_hits();
+        let (got, why) = by_blocks(s, &q);
+        assert_eq!(why, None, "{q}");
+        assert!(
+            super::run::between_hits()[3] > before[3] || !ways_are_counted(),
+            "{q}: not by kinds of cells"
+        );
+        let want = reference(s, &q);
+        assert!(as_the_reference(&want, &got, false), "{q}\n  {want:?}\n  {got:?}");
+    }
+}
+
+/// Values of a dimension that the rows of a table lead to, counted in cells of any column and under any filter.
+fn met(r: &mut Draw) -> String {
+    let c = *r.pick::<&str>(&[
+        "Prod[Name]",
+        "Prod[Cat]",
+        "Prod[Id]",
+        "Cat[Rank]",
+        "Cal[Year]",
+        "Cal[Month]",
+        "Sales[Tag]",
+    ]);
+    let x = match r.below(4) {
+        0 => format!("COUNTROWS(VALUES({c}))"),
+        1 => format!("COUNTROWS(DISTINCT({c}))"),
+        _ => format!("DISTINCTCOUNT({c})"),
+    };
+    let t = *r.pick::<&str>(&[
+        "Sales",
+        "Sales",
+        "Sales",
+        "Sales",
+        "Prod",
+        "Cal",
+        "ALL(Sales)",
+        "KEEPFILTERS(Sales)",
+    ]);
+    let x = match r.below(6) {
+        0 => format!("CALCULATE({x}, {t}, Sales[Qty] > 1)"),
+        1 => format!("CALCULATE(CALCULATE({x}, {t}), Prod[Id] > 1)"),
+        2 => format!("CALCULATE(CALCULATE({x}, {t}), USERELATIONSHIP(Sales[Ship], Cal[Date]))"),
+        _ => format!("CALCULATE({x}, {t})"),
+    };
+    let g = r.pick::<&str>(&[
+        "Prod[Id]",
+        "Prod[Cat]",
+        "Prod[Name]",
+        "Sales[Tag]",
+        "Sales[Qty]",
+        "Cal[Year]",
+        "Cal[Month]",
+    ]);
+    match r.below(5) {
+        0 => format!("EVALUATE ROW(\"a\", {x})"),
+        1 => format!(
+            "EVALUATE SUMMARIZECOLUMNS({g}, TREATAS({{1, 2, 3}}, Prod[Id]), \"a\", {x}, \"u\", [Units])"
+        ),
+        2 => format!("EVALUATE ADDCOLUMNS(VALUES({g}), \"a\", CALCULATE({x}))"),
+        _ => format!("EVALUATE SUMMARIZECOLUMNS({g}, \"a\", {x}, \"u\", [Units])"),
+    }
+}
+
+#[test]
+fn values_that_rows_lead_to_are_counted_as_the_general_evaluator_does() {
+    let before = super::run::met_hits();
+    compared(wider, &[("met", met)]);
+    compared(whole_of_them, &[("met", met)]);
+    assert!(
+        super::run::met_hits() > before + 3 || !ways_are_counted(),
+        "{} among the rows",
+        super::run::met_hits() - before
+    );
+}
+
+/// A period is a stretch of the calendar, whatever its days: three thousand days with the year of each until it, half a million
+/// days if each was written, are as many stretches.
+#[test]
+fn a_period_of_each_day_is_not_written_day_by_day() {
+    let mut s = Session::new();
+    let days: Vec<String> = (0..3_000)
+        .map(|k| format!("{{Date.AddDays(#date(2015, 1, 1), {k})}}"))
+        .collect();
+    let rows = format!("#table(type table [d = date], {{{}}})", days.join(", "));
+    let mut run = |id: &str, p: serde_json::Value| s.execute(id, &p).unwrap();
+    run("model.new", json!({"name": "Days"}));
+    run(
+        "table.add",
+        json!({"name": "T", "partition": {"source_type": "m", "expression": rows}}),
+    );
+    run(
+        "column.add",
+        json!({"table": "T", "name": "d", "data_type": "dateTime"}),
+    );
+    for period in [
+        "DATESYTD(T[d])",
+        "DATESINPERIOD(T[d], MAX(T[d]), -200, DAY)",
+        "PREVIOUSYEAR(T[d])",
+        "DATESBETWEEN(T[d], BLANK(), MAX(T[d]))",
+    ] {
+        let q = format!("EVALUATE SUMMARIZECOLUMNS(T[d], \"a\", CALCULATE(COUNTROWS(T), {period}))");
+        let (got, why) = with_work_budget(100_000, || by_blocks(&mut s, &q));
+        assert_eq!(why, None, "{q}");
+        let want = reference(&mut s, &q);
+        assert!(as_the_reference(&want, &got, false), "{q}\n  {want:?}\n  {got:?}");
     }
 }

@@ -73,7 +73,7 @@ fn number(s: &Session, model: &SemanticModel, t: &Table, text: &str) -> Option<u
     if let Some(n) = known {
         return n;
     }
-    let n = first_column(s, model, t, text).and_then(|n| n.first().and_then(counted));
+    let n = first_column(s, model, t, text, None).and_then(|n| n.first().and_then(counted));
     learn(s, |c| c.counts.insert(key, n));
     n
 }

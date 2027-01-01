@@ -62,6 +62,8 @@ pub(super) struct Zone {
     named: bool,
     /// The input's rows of its points.
     rows: Vec<usize>,
+    /// How many points it has, drawn or not.
+    n: usize,
 }
 
 /// The thresholds of the two axes, in order, and their zones: along x first, then up y.
@@ -83,7 +85,7 @@ pub(super) struct Bands {
 
 /// The keys of an axis's thresholds: its measures in the input's `limits`, and its options.
 pub(super) struct Axis {
-    limits: &'static str,
+    pub limits: &'static str,
     at: [&'static str; MAX_THRESHOLDS],
     value: [&'static str; MAX_THRESHOLDS],
 }
@@ -99,57 +101,62 @@ pub(super) const Y: Axis = Axis {
     value: ["yValue1", "yValue2", "yValue3", "yValue4"],
 };
 
-/// The thresholds of `axis` in order, the measures' first, over the drawn points (their `rows` and
-/// `values`), and how many are left out: a measure that is not one number, and those past the fourth.
-pub(super) fn thresholds(
-    input: &Value,
-    o: &Value,
-    axis: &Axis,
-    rows: &[usize],
-    values: &[f64],
-) -> (Vec<f64>, usize) {
-    let mut out: Vec<f64> = Vec::new();
-    let mut left = 0;
+/// The measures' thresholds of `axis` over the drawn points (their `rows`): each its value, `None` where it
+/// is not one number.
+pub(super) fn measured(input: &Value, axis: &Axis, rows: &[usize]) -> Vec<Option<f64>> {
     let given = input.get("limits").and_then(|l| l.get(axis.limits));
-    for list in given
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .take(2 * MAX_THRESHOLDS)
-    {
-        let mut one: Option<f64> = None;
-        let mut same = true;
-        for v in rows.iter().filter_map(|r| super::cell_num(list.get(*r))) {
-            same = same && one.is_none_or(|x| x == v);
-            one = Some(v);
-        }
-        match one.filter(|v| same && v.abs() <= 1e15) {
-            Some(v) => out.push(v),
-            None => left += 1,
-        }
+    let lists = given.and_then(Value::as_array).into_iter().flatten();
+    let one = |list: &Value| one_number(rows.iter().map(|r| super::cell_num(list.get(*r))));
+    lists.take(2 * MAX_THRESHOLDS).map(one).collect()
+}
+
+/// The number that each of `values` with one has; `None` when they are not the same.
+pub(super) fn one_number(values: impl Iterator<Item = Option<f64>>) -> Option<f64> {
+    let mut one: Option<f64> = None;
+    let mut same = true;
+    for v in values.flatten() {
+        same = same && one.is_none_or(|x| x == v);
+        one = Some(v);
     }
-    let mut sorted: Vec<f64> = values.to_vec();
-    sorted.sort_by(f64::total_cmp);
+    one.filter(|v| same && v.abs() <= 1e15)
+}
+
+/// The thresholds of `axis` in order, the measures' (`given`) first, over the points' `values`, and how many
+/// are left out: a measure that is not one number, and those past the fourth.
+pub(super) fn thresholds(given: &[Option<f64>], o: &Value, axis: &Axis, values: &[f64]) -> (Vec<f64>, usize) {
+    let mut out: Vec<f64> = given.iter().flatten().copied().collect();
+    let mut left = given.len() - out.len();
+    let kinds = ["none", "value", "average", "median", "percentile"];
+    let kind = |at: &'static str| opt_enum(o, at, &kinds, "none");
+    let mut sorted: Vec<f64> = Vec::new();
+    if axis
+        .at
+        .iter()
+        .any(|at| matches!(kind(at), "median" | "percentile"))
+    {
+        sorted = values.to_vec();
+        sorted.sort_by(f64::total_cmp);
+    }
     for (at, key) in axis.at.iter().zip(axis.value) {
-        out.push(
-            match opt_enum(
-                o,
-                at,
-                &["none", "value", "average", "median", "percentile"],
-                "none",
-            ) {
-                "value" => opt_num(o, key, -1e15, 1e15, 0.0),
-                "average" => values.iter().sum::<f64>() / values.len().max(1) as f64,
-                "median" => quantile(&sorted, 0.5),
-                "percentile" => quantile(&sorted, opt_num(o, key, 0.0, 100.0, 50.0) / 100.0),
-                _ => continue,
-            },
-        );
+        out.push(match kind(at) {
+            "value" => opt_num(o, key, -1e15, 1e15, 0.0),
+            "average" => values.iter().sum::<f64>() / values.len().max(1) as f64,
+            "median" => quantile(&sorted, 0.5),
+            "percentile" => quantile(&sorted, opt_num(o, key, 0.0, 100.0, 50.0) / 100.0),
+            _ => continue,
+        });
     }
     left += out.len().saturating_sub(MAX_THRESHOLDS);
     out.truncate(MAX_THRESHOLDS);
     out.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
     (out, left)
+}
+
+/// The zone of a point between the thresholds `xs` and `ys`: one on a threshold is in the zone after it, to
+/// the right or above.
+pub(super) fn zone_at(xs: &[f64], ys: &[f64], x: f64, y: f64) -> usize {
+    let past = |l: &[f64], v: f64| l.iter().filter(|t| v >= **t).count();
+    past(ys, y) * (xs.len() + 1) + past(xs, x)
 }
 
 /// A colour of the scale from bad (0) to good (1).
@@ -218,6 +225,7 @@ impl Bands {
                         name
                     },
                     rows: Vec::new(),
+                    n: 0,
                 }
             })
             .collect();
@@ -240,15 +248,38 @@ impl Bands {
             out.total += 1;
             if let Some(z) = out.zones.get_mut(i) {
                 z.rows.push(row);
+                z.n += 1;
             }
         }
         out
     }
 
-    /// The zone of a point: one on a threshold is in the zone after it, to the right or above.
+    /// The zone of a point ([`zone_at`]).
     pub(super) fn zone(&self, x: f64, y: f64) -> usize {
-        let past = |l: &[f64], v: f64| l.iter().filter(|t| v >= **t).count();
-        past(&self.ys, y) * (self.xs.len() + 1) + past(&self.xs, x)
+        zone_at(&self.xs, &self.ys, x, y)
+    }
+
+    /// Takes `n`, how many points each zone has of them all, where the points drawn are some of them: a zone's
+    /// name then stands for the points between its thresholds, not for those drawn.
+    pub(super) fn count_all(&mut self, n: &[usize]) {
+        self.total = n.iter().sum();
+        for (z, n) in self.zones.iter_mut().zip(n) {
+            z.n = *n;
+            z.rows.clear();
+        }
+    }
+
+    /// The thresholds around zone `i`: along x, then up y; `None` where it has no end.
+    fn ends(&self, i: usize) -> [Option<f64>; 4] {
+        let across = self.xs.len() + 1;
+        let of = |l: &[f64], k: usize| {
+            [
+                k.checked_sub(1).and_then(|k| l.get(k)).copied(),
+                l.get(k).copied(),
+            ]
+        };
+        let ([a, b], [c, d]) = (of(&self.xs, i % across), of(&self.ys, i / across));
+        [a, b, c, d]
     }
 
     /// The colour of a point of zone `i` whose own is `c`.
@@ -359,8 +390,8 @@ impl Bands {
     /// The share or the number of the points of `z` ("" when neither is asked).
     fn count(&self, z: &Zone, lang: &str) -> String {
         match self.figure {
-            "share" => pct_label(z.rows.len() as f64 / self.total.max(1) as f64 * 100.0, 0, lang),
-            "count" => local_num(&fmt_fixed(z.rows.len() as f64, 0), lang),
+            "share" => pct_label(z.n as f64 / self.total.max(1) as f64 * 100.0, 0, lang),
+            "count" => local_num(&fmt_fixed(z.n as f64, 0), lang),
             _ => String::new(),
         }
     }
@@ -492,15 +523,15 @@ impl Bands {
 
     /// A click on a zone's name selects its points.
     pub(super) fn hits(&self, out: &mut Out, parts: &[Vec<usize>]) {
-        for (z, l) in self.zones.iter().zip(parts) {
+        for (i, (z, l)) in self.zones.iter().zip(parts).enumerate() {
             let Some((first, more)) = l.split_first() else {
                 continue;
             };
-            out.hit_at(
-                -1,
-                *first,
-                json!({"zone": z.label, "n": z.rows.len(), "rows": z.rows, "more": more}),
-            );
+            let mut hit = json!({"zone": z.label, "n": z.n, "rows": z.rows, "more": more});
+            if z.n > z.rows.len() {
+                hit["part"] = crate::crowd::Part::Zone(self.ends(i)).to_json();
+            }
+            out.hit_at(-1, *first, hit);
         }
     }
 }

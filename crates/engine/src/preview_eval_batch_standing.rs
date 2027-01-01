@@ -1,4 +1,5 @@
-//! One order for every question of place in the plan by blocks (`docs/dev/batch-evaluation.md`, "One order"): the different values
+//! One order for every question of place in the plan by blocks (`docs/dev/engine.md`, "One order for every question
+//! of place"): the different values
 //! of each cell in their order, with how many of its rows come up to each. The place of a value is a count of those before it;
 //! the value at a place is looked for among the numbers of a cell without a sort; the rows between two places are cut out of the
 //! others.
@@ -1176,18 +1177,18 @@ impl Run<'_, '_, '_> {
 
     /// The number at the place that each row of `f` asks for among those of its table, whose rows several of them may share: put in
     /// order once where many places are asked of one, else looked for. `None`: values that are no plain numbers, or an
-    /// expression that tells the rows of `f` apart.
+    /// expression that goes back to the filters around.
     pub(super) fn numbers_at(&mut self, l: &Ordered, with: &Column, f: &Rc<Frame>) -> Out<Option<Column>> {
         let Read::Nth(up) = l.read else { return Ok(None) };
         if let Some(made) = self.nth_by_store((l, up), with, f)? {
             return Ok(Some(made));
         }
         let needs = self.outer(l.rows, |r, n| r.needs_x(&l.body, &HashSet::new(), n));
-        if !needs.none() {
+        if needs.shown {
             return Ok(None);
         }
         let t = self.table(&l.table, f)?;
-        let (inner, t) = self.opened(t, l.rows, f, &needs)?;
+        let (inner, t) = self.opened_alike(t, l.rows, f, &needs)?;
         let (c, err) = self.scalar(&l.body, &inner)?.split();
         let Some(numbers) = Numbered::of(&c, t.rel.n) else {
             return Ok(None);
@@ -1321,8 +1322,6 @@ impl Run<'_, '_, '_> {
             fc: &ctx.base,
             rc: &[],
             env: &self.env,
-            depth: 0,
-            mdepth: 0,
         };
         let nth = Nth::new(up, place);
         let made = self

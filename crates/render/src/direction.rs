@@ -51,6 +51,19 @@ pub fn turned(direction: Option<&str>, locale: &str) -> bool {
     }
 }
 
+/// Whether snapshot visual `v` is drawn from right to left: by the direction given to it or its page, else
+/// by the Style card of one of BIcraft's own, whose `auto` follows `locale` (the snapshot's language).
+pub fn drawn_turned(v: &Value, locale: &str) -> bool {
+    let direction = [
+        "/spec/style/direction",
+        "/chart_pack/options/styleDirection",
+        "/bicraft_visual/options/style/direction",
+    ]
+    .iter()
+    .find_map(|p| v.pointer(p)?.as_str());
+    crate::reads_rtl(v) || turned(direction, locale)
+}
+
 /// Sets the `key` of the Style options `style` to right to left: a page or visual given that
 /// direction in BIcraft (`page.set_direction`) turns the visual whatever its card says.
 pub(crate) fn set(style: &mut Value, key: &str) {

@@ -81,24 +81,7 @@ fn literal(v: &Val) -> Option<String> {
         Val::Num(_) => return None,
         Val::Text(t) => text_literal(t),
         Val::Bool(b) => if *b { "TRUE()" } else { "FALSE()" }.to_string(),
-        Val::Date(d) => {
-            if !d.is_finite() || d.abs() > 3_000_000.0 {
-                return None;
-            }
-            let days = d.floor();
-            let secs = ((d - days) * 86_400.0).round() as i64;
-            let (y, m, dd) = bicraft_locale::calendar::civil_from_serial(days as i64);
-            if secs == 0 {
-                format!("DATE({y}, {m}, {dd})")
-            } else {
-                format!(
-                    "(DATE({y}, {m}, {dd}) + TIME({}, {}, {}))",
-                    secs / 3600,
-                    secs / 60 % 60,
-                    secs % 60
-                )
-            }
-        }
+        Val::Date(d) => return super::filters::date_dax(*d),
     })
 }
 

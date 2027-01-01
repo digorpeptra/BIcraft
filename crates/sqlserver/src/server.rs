@@ -44,6 +44,12 @@ pub fn is_synapse(host: &str) -> bool {
         .is_some_and(|sub| sub.ends_with('.') && sub.len() > 1)
 }
 
+/// Whether `host` is a Power BI datamart's SQL endpoint, under `pbidedicated.windows.net`.
+pub fn is_datamart(host: &str) -> bool {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    h.ends_with(".pbidedicated.windows.net")
+}
+
 fn bad(text: &str, why: &str) -> String {
     format!("`{text}` is not a SQL Server name ({why}); expected host, host,port or host\\instance")
 }

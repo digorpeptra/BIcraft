@@ -5,12 +5,12 @@
 //!
 //! The report is kept in pieces: each page, bookmark and resource, and the rest (its *frame*). An edit
 //! of one page copies that page, whatever the report holds, and the steps weigh what their edits
-//! changed. The model is kept whole.
+//! changed. So is the model: each measure, each table without its measures, and the rest.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
-use bicraft_model::SemanticModel;
+use bicraft_model::{Measure, SemanticModel, Table};
 use bicraft_report::{NamedDocument, Page, Report, Resource};
 use bicraft_scan::pool::Once as _;
 use serde::Serialize;
@@ -44,10 +44,6 @@ impl<T: Clone> Piece<T> {
 }
 
 impl<T> Piece<T> {
-    pub(crate) fn get(&self) -> &T {
-        &self.value
-    }
-
     /// Its size the first time `seen` meets it, else 0.
     fn weigh(self: &Arc<Self>, seen: &mut HashSet<usize>, size: impl FnOnce(&T) -> usize) -> usize {
         if seen.insert(Arc::as_ptr(self).addr()) {
@@ -70,24 +66,205 @@ pub(crate) trait Part: Sized {
     fn weigh(kept: &Self::Kept, seen: &mut HashSet<usize>) -> usize;
 }
 
-impl Part for SemanticModel {
-    type Kept = Arc<Piece<SemanticModel>>;
+/// A table in pieces.
+#[derive(Debug)]
+struct KeptTable {
+    /// The table without its measures.
+    frame: Arc<Piece<Table>>,
+    measures: Vec<Arc<Piece<Measure>>>,
+}
 
-    fn same(kept: &Self::Kept, live: &Self) -> bool {
-        kept.value == *live
+impl KeptTable {
+    fn same(&self, live: &Table) -> bool {
+        same_table_frame(&self.frame.value, live) && same_list(&self.measures, &live.measures)
     }
 
-    fn keep(_: Option<&Self::Kept>, live: &Self) -> Self::Kept {
-        Piece::copy(live)
+    fn keep(old: Option<&Self>, live: &Table) -> Self {
+        let frame = match old {
+            Some(o) if same_table_frame(&o.frame.value, live) => Arc::clone(&o.frame),
+            _ => Piece::copy(&table_frame_of(live)),
+        };
+        Self {
+            frame,
+            measures: keep_list(old.map(|o| o.measures.as_slice()), &live.measures, |m| &m.name),
+        }
+    }
+
+    fn whole(&self) -> Table {
+        Table {
+            measures: whole_list(&self.measures),
+            ..self.frame.value.clone()
+        }
+    }
+
+    fn weigh(&self, seen: &mut HashSet<usize>) -> usize {
+        let measures = self.measures.iter().map(|m| m.weigh(seen, twice_json));
+        let measures = measures.fold(0usize, usize::saturating_add);
+        measures.saturating_add(self.frame.weigh(seen, twice_json))
+    }
+}
+
+/// A model in pieces.
+#[derive(Debug)]
+pub(crate) struct KeptModel {
+    /// The model without its tables.
+    frame: Arc<Piece<SemanticModel>>,
+    tables: Vec<Arc<KeptTable>>,
+    /// Put together again, for who reads it as a model.
+    model: OnceLock<SemanticModel>,
+}
+
+impl KeptModel {
+    /// The model whole, put together the first time it is asked for.
+    pub(crate) fn get(&self) -> &SemanticModel {
+        self.model.once(|| self.put_together())
+    }
+
+    fn put_together(&self) -> SemanticModel {
+        SemanticModel {
+            tables: self.tables.iter().map(|t| t.whole()).collect(),
+            ..self.frame.value.clone()
+        }
+    }
+}
+
+impl Part for SemanticModel {
+    type Kept = KeptModel;
+
+    fn same(kept: &Self::Kept, live: &Self) -> bool {
+        same_model_frame(&kept.frame.value, live)
+            && kept.tables.len() == live.tables.len()
+            && kept.tables.iter().zip(&live.tables).all(|(k, l)| k.same(l))
+    }
+
+    fn keep(old: Option<&Self::Kept>, live: &Self) -> Self::Kept {
+        let frame = match old {
+            Some(o) if same_model_frame(&o.frame.value, live) => Arc::clone(&o.frame),
+            _ => Piece::copy(&model_frame_of(live)),
+        };
+        let old = old.map(|o| o.tables.as_slice());
+        let mut before = Before::of(old, |t: &KeptTable| &t.frame.value.name);
+        let tables = live.tables.iter().enumerate();
+        let tables = tables.map(|(i, l)| {
+            // (a table renamed in its place shares its measures)
+            let was = before.find(i, &l.name).or_else(|| old?.get(i));
+            match was.filter(|w| w.same(l)) {
+                Some(w) => Arc::clone(w),
+                None => Arc::new(KeptTable::keep(was.map(Arc::as_ref), l)),
+            }
+        });
+        KeptModel {
+            frame,
+            tables: tables.collect(),
+            model: OnceLock::new(),
+        }
     }
 
     fn whole(kept: &Self::Kept) -> Self {
-        kept.value.clone()
+        match kept.model.get() {
+            Some(m) => m.clone(),
+            None => kept.put_together(),
+        }
     }
 
     fn weigh(kept: &Self::Kept, seen: &mut HashSet<usize>) -> usize {
-        kept.weigh(seen, twice_json)
+        let mut total = kept.frame.weigh(seen, twice_json);
+        for t in &kept.tables {
+            if seen.insert(Arc::as_ptr(t).addr()) {
+                total = total.saturating_add(t.weigh(seen));
+            }
+        }
+        if kept.model.get().is_some() && seen.insert(std::ptr::from_ref(kept).addr()) {
+            // what the pieces weigh, held a second time
+            let mut all = HashSet::new();
+            total = total.saturating_add(kept.frame.weigh(&mut all, twice_json));
+            for t in &kept.tables {
+                total = total.saturating_add(t.weigh(&mut all));
+            }
+        }
+        total
     }
+}
+
+/// Everything of `m` but its tables. No `..`: a new field of the model must be placed here and in
+/// [`same_model_frame`].
+fn model_frame_of(m: &SemanticModel) -> SemanticModel {
+    SemanticModel {
+        name: m.name.clone(),
+        compatibility_level: m.compatibility_level,
+        culture: m.culture.clone(),
+        description: m.description.clone(),
+        tables: Vec::new(),
+        relationships: m.relationships.clone(),
+        expressions: m.expressions.clone(),
+        roles: m.roles.clone(),
+        annotations: m.annotations.clone(),
+        database_extra: m.database_extra.clone(),
+        extra: m.extra.clone(),
+    }
+}
+
+fn same_model_frame(frame: &SemanticModel, live: &SemanticModel) -> bool {
+    let SemanticModel {
+        name,
+        compatibility_level,
+        culture,
+        description,
+        tables: _,
+        relationships,
+        expressions,
+        roles,
+        annotations,
+        database_extra,
+        extra,
+    } = live;
+    frame.name == *name
+        && frame.compatibility_level == *compatibility_level
+        && frame.culture == *culture
+        && frame.description == *description
+        && frame.relationships == *relationships
+        && frame.expressions == *expressions
+        && frame.roles == *roles
+        && frame.annotations == *annotations
+        && frame.database_extra == *database_extra
+        && frame.extra == *extra
+}
+
+/// Everything of `t` but its measures. No `..`, as [`model_frame_of`].
+fn table_frame_of(t: &Table) -> Table {
+    Table {
+        name: t.name.clone(),
+        description: t.description.clone(),
+        lineage_tag: t.lineage_tag.clone(),
+        is_hidden: t.is_hidden,
+        columns: t.columns.clone(),
+        measures: Vec::new(),
+        partitions: t.partitions.clone(),
+        annotations: t.annotations.clone(),
+        extra: t.extra.clone(),
+    }
+}
+
+fn same_table_frame(frame: &Table, live: &Table) -> bool {
+    let Table {
+        name,
+        description,
+        lineage_tag,
+        is_hidden,
+        columns,
+        measures: _,
+        partitions,
+        annotations,
+        extra,
+    } = live;
+    frame.name == *name
+        && frame.description == *description
+        && frame.lineage_tag == *lineage_tag
+        && frame.is_hidden == *is_hidden
+        && frame.columns == *columns
+        && frame.partitions == *partitions
+        && frame.annotations == *annotations
+        && frame.extra == *extra
 }
 
 /// A report in pieces.
@@ -192,32 +369,49 @@ fn whole_list<T: Clone>(kept: &[Arc<Piece<T>>]) -> Vec<T> {
     kept.iter().map(|k| k.value.clone()).collect()
 }
 
+/// The items of the step before, found by their place or their name.
+struct Before<'a, K, N> {
+    items: &'a [Arc<K>],
+    name: N,
+    named: Option<HashMap<&'a str, &'a Arc<K>>>,
+}
+
+impl<'a, K, N: Fn(&'a K) -> &'a str> Before<'a, K, N> {
+    fn of(items: Option<&'a [Arc<K>]>, name: N) -> Self {
+        Self {
+            items: items.unwrap_or_default(),
+            name,
+            named: None,
+        }
+    }
+
+    /// The item of name `key`: the one at place `i`, else the one that moved.
+    fn find(&mut self, i: usize, key: &str) -> Option<&'a Arc<K>> {
+        let (items, name) = (self.items, &self.name);
+        if let Some(there) = items.get(i).filter(|o| name(o) == key) {
+            return Some(there);
+        }
+        let named = self
+            .named
+            .get_or_insert_with(|| items.iter().map(|o| (name(o), o)).collect());
+        named.get(key).copied()
+    }
+}
+
 /// `live` in pieces: an item equal to the one of its place, or of its name when items moved, is that
 /// one.
 fn keep_list<T: Clone + PartialEq>(
     old: Option<&[Arc<Piece<T>>]>,
     live: &[T],
-    name: impl Fn(&T) -> &str,
+    name: fn(&T) -> &str,
 ) -> Vec<Arc<Piece<T>>> {
-    let old = old.unwrap_or_default();
-    let mut named: Option<HashMap<&str, &Arc<Piece<T>>>> = None;
-    live.iter()
-        .enumerate()
-        .map(|(i, l)| {
-            let key = name(l);
-            let found = match old.get(i).filter(|o| name(&o.value) == key) {
-                Some(o) => Some(o),
-                None => named
-                    .get_or_insert_with(|| old.iter().map(|o| (name(&o.value), o)).collect())
-                    .get(key)
-                    .copied(),
-            };
-            match found.filter(|o| o.value == *l) {
-                Some(o) => Arc::clone(o),
-                None => Piece::copy(l),
-            }
-        })
-        .collect()
+    let mut before = Before::of(old, |o: &Piece<T>| name(&o.value));
+    let items = live.iter().enumerate();
+    let items = items.map(|(i, l)| match before.find(i, name(l)).filter(|o| o.value == *l) {
+        Some(o) => Arc::clone(o),
+        None => Piece::copy(l),
+    });
+    items.collect()
 }
 
 /// Writes nothing, counts bytes.

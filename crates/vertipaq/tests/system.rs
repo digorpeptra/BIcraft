@@ -3,7 +3,7 @@
 //! The expected arrays come from a synthetic model of ours (calculated tables only) that the
 //! Analysis Services engine of Power BI Desktop 2.158.1304.0 processed: they are the values the
 //! engine wrote into its own `H$` / `R$` / `U$` files (see
-//! `docs/formats/vertipaq-system-tables.md`, "Oracle"). No real data is involved.
+//! `docs/formats/vertipaq-system-tables.md`, "Verification"). No real data is involved.
 
 use bicraft_vertipaq::system::{
     AttributeHierarchyOptions, Collation, SystemTableError, UserHierarchyLevel, build_attribute_hierarchy,

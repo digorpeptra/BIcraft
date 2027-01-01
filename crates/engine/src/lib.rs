@@ -116,6 +116,7 @@ mod kusto;
 mod label_contrast;
 mod layout;
 mod lineage;
+mod live_refresh;
 mod m_assist;
 mod m_error_context;
 mod m_export;
@@ -123,9 +124,12 @@ mod macro_file;
 mod macro_record;
 mod macro_run;
 mod macros;
+mod measure_clip;
 mod measure_template;
 mod merge;
 mod merge_check;
+mod merge_names;
+mod merge_package;
 mod merge_project;
 mod model_data;
 mod model_doc;
@@ -135,6 +139,7 @@ mod model_lint;
 mod model_lint_roles;
 mod model_props;
 mod model_structure;
+mod motifs;
 mod mquery;
 mod mysql;
 mod netezza;
@@ -145,6 +150,7 @@ mod obs;
 mod opensearch;
 mod optimize;
 mod oracle;
+mod own_language;
 mod packed_rows;
 mod param_values;
 mod parameters;
@@ -202,7 +208,9 @@ mod redact_values;
 mod redact_wide;
 mod refresh;
 mod refresh_cache;
+mod refresh_cached;
 mod refresh_info;
+mod refresh_kept;
 mod refresh_parallel;
 mod refresh_pbix;
 mod refresh_policy;
@@ -270,12 +278,14 @@ mod template;
 mod theme;
 mod theme_edit;
 mod tmdl_effects;
+mod tmdl_nested;
 mod tmdl_script;
 mod translations;
 mod translations_io;
 mod turn;
 mod turn_left;
 mod turn_rules;
+mod turn_state;
 mod udf;
 mod udf_quick;
 mod udf_refs;
@@ -302,6 +312,7 @@ pub mod visual_runtime;
 mod visual_series;
 mod visual_states;
 mod visual_type_names;
+mod visual_versions;
 mod vpax;
 pub mod watch;
 mod webdata;
@@ -361,6 +372,8 @@ pub use bicraft_report;
 pub use bicraft_report::Report;
 pub use bicraft_resourcegraph::{Settings as ResourceGraphSettings, Token as ResourceGraphToken};
 pub use bicraft_salesforce::{Settings as SalesforceSettings, Token as SalesforceToken};
+/// From now on a long question leaves a processor to those that come beside it: a server's.
+pub use bicraft_scan::pool::share as share_processors;
 pub use bicraft_snowflake::{Token as SnowflakeToken, token_from_env as snowflake_token_from_env};
 pub use bicraft_sqlserver::{Credential as SqlCredential, Password as SqlPassword, Settings as SqlSettings};
 pub use bicraft_trino::{
@@ -401,11 +414,12 @@ pub use file_advice::advised as advised_about_file;
 pub use google_analytics::GoogleAnalyticsCredentials;
 pub use google_sheets::GoogleSheetsCredentials;
 pub use hana::HanaCredentials;
-pub use history::{DEFAULT_MAX_BYTES, DEFAULT_MAX_STEPS, HistoryLimits};
+pub use history::{DEFAULT_MAX_BYTES, DEFAULT_MAX_STEPS, Edits, HistoryLimits};
 pub use hive::HiveCredentials;
 pub use images::SnapshotAsset;
 pub use interact::{Interactions, ViewAs};
 pub use kusto::KustoTokens;
+pub use live_refresh::LiveFor;
 pub use mysql::MySqlCredentials;
 pub use netezza::NetezzaCredentials;
 pub use obs::{EngineGauges, SecuredGauge, engine_gauges};
@@ -773,6 +787,8 @@ pub struct Session {
     /// Which DirectQuery tables' sources the session queries live (`view.set_direct_query`,
     /// `direct_query.rs`): in memory only, never saved or journaled.
     pub(crate) direct_query: direct_query::Settings,
+    /// The revisions between which only live values were read again ([`Session::same_edits`]): from, to.
+    pub(crate) renewed: Option<(u64, u64)>,
     /// Tests: a fake Databricks warehouse the connector talks to instead of the real host.
     #[cfg(any(test, feature = "fake-endpoints"))]
     pub(crate) test_endpoint: Option<refresh::TestEndpoint>,
@@ -802,7 +818,8 @@ pub struct Session {
     /// Refresh state of the open file's backup, per revision (`refresh_info.rs`).
     refresh: refresh_info::Cache,
     /// What the last refresh of a PBIX read, so the next one keeps the tables whose sources did
-    /// not change (`refresh_cache.rs`); a project keeps it in its data snapshot instead.
+    /// not change (`refresh_cache.rs`), also kept for the next session (`refresh_kept.rs`); a project keeps it in
+    /// its data snapshot instead.
     refresh_reuse: Option<refresh_cache::PbixReuse>,
     /// Server mode (`sandbox.rs`, `docs/dev/server-mode.md`): the workspace root every path parameter is
     /// resolved under, and the command policy. `None` (the default): local mode, as before. Set
@@ -836,6 +853,8 @@ pub struct Session {
     pub(crate) tmdl_scripts: dax_queries::State,
     /// The macros being recorded (`macro_record.rs`).
     pub(crate) recordings: macro_record::Recordings,
+    /// What of the report's edits the older layout of its file cannot hold (`convert.rs`).
+    pub(crate) legacy: convert::LegacyLeft,
     /// What `dax.cancel` moves on to stop the running `dax.evaluate` runs (`dax_queries.rs`).
     dax_cancel: dax_queries::Cancel,
     /// The order of [`Session::last_command`] among the session's runs (shared runs included).
@@ -1340,8 +1359,20 @@ impl Session {
     /// [`Session::execute`] for a caller that sends the result as compact JSON: its text, the bytes
     /// `serde_json` writes for the value. A query's rows are written without a value per row.
     pub fn execute_text(&mut self, id: &str, params: &Value) -> Result<String, String> {
+        let (value, rows) = self.execute_apart(id, params, false)?;
+        preview::text_of(&value, &rows)
+    }
+
+    /// [`Session::execute`] with the rows of a query (`dax.evaluate`) apart, as the text of each of its results
+    /// ([`preview::text_of`]); `batched`: a step of an atomic batch.
+    pub(crate) fn execute_apart(
+        &mut self,
+        id: &str,
+        params: &Value,
+        batched: bool,
+    ) -> Result<(Value, Vec<Vec<u8>>), String> {
         let mut rows = Vec::new();
-        let value = self.run_command(id, params, false, &mut |cmd, s, p| {
+        let value = self.run_command(id, params, batched, &mut |cmd, s, p| {
             if cmd.id != "dax.evaluate" {
                 return (cmd.run)(s, p);
             }
@@ -1349,7 +1380,7 @@ impl Session {
             rows = text;
             Ok(value)
         })?;
-        preview::text_of(&value, &rows)
+        Ok((value, rows))
     }
 
     /// [`Session::execute`], the command run by `run`; `batched`: a step of an atomic batch.
@@ -1360,6 +1391,16 @@ impl Session {
         batched: bool,
         run: &mut dyn FnMut(&Command, &mut Session, &Value) -> Result<Value, String>,
     ) -> Result<Value, String> {
+        // (what it was written from: no command's own)
+        let read = history::read_revision(params);
+        let own = params.get(history::READ_REVISION).map(|_| {
+            let mut own = params.clone();
+            if let Some(o) = own.as_object_mut() {
+                o.shift_remove(history::READ_REVISION);
+            }
+            own
+        });
+        let params = own.as_ref().unwrap_or(params);
         // `recovery.apply` replays commands through this function: each is its own history step
         // and journal line, so the apply itself is neither
         // and so does `template.new`, whose steps run as one batch (one undo step, one journal
@@ -1388,7 +1429,7 @@ impl Session {
         } else {
             history::before(self, id, batched)
         };
-        let journal = if replaying || probe {
+        let mut journal = if replaying || probe {
             None
         } else {
             recovery::before(self, id, params)
@@ -1400,11 +1441,11 @@ impl Session {
             macro_record::before(self, id)
         };
         // (what is shown from another reading of the sources follows, as after a refresh)
-        if direct_query::renew(self) {
-            self.revision = self.revision.saturating_add(1);
-            self.preview.revised();
-        }
+        self.renew_due(direct_query::due(self, None));
         let kept = history::keeps_others(self, id);
+        let written = read
+            .filter(|_| before.is_some())
+            .and_then(|_| history::written_from(self));
         let within = self.within_limits([id]);
         let _scripts = call_scope::scripts_kept();
         let _question = call_scope::question();
@@ -1414,7 +1455,8 @@ impl Session {
             || matches!(id, "model.new" | "model.refresh");
         let takes = matches!(id, "file.save" | "file.save_as") && !self.read_rows.is_empty();
         if takes {
-            self.read_rows.spare(self.model.as_ref());
+            let pool = self.preview.memory_pool();
+            self.read_rows.spare(self.model.as_ref(), pool);
         } else if forgets {
             self.read_rows.clear();
         }
@@ -1463,8 +1505,7 @@ impl Session {
             mquery::after(self, queries);
             // (nothing is read from a source until a connector is allowed)
             if !self.direct_query.allow.is_empty() && direct_query::changes_sources(id, params) {
-                self.direct_query.invalidate();
-                self.preview.dq_clear();
+                direct_query::read_again(self);
             }
         }
         // a visual bound to a field parameter follows the model (part of the command's undo
@@ -1477,6 +1518,12 @@ impl Session {
                 .any(|p| id.starts_with(p))
         {
             if field_param_queries::sync(self.model.as_ref(), self.report.as_mut()) {
+                self.report_dirty = true;
+            }
+            // and the visuals that find a value by its name have the model's language (G420)
+            if (self.report_dirty || matches!(id, "model.set" | "model.set_properties"))
+                && own_language::write(self)
+            {
                 self.report_dirty = true;
             }
             if let Some(r) = self.report.as_mut().filter(|_| self.report_dirty) {
@@ -1501,6 +1548,16 @@ impl Session {
         {
             fetched::follow(self, id, answer);
         }
+        // what somebody else did since the caller read what it wrote back stays
+        if result.is_ok()
+            && let (Some(read), Some(written)) = (read, &written)
+        {
+            match history::settle(self, read, written) {
+                Ok(true) => recovery::merged(&mut journal),
+                Ok(false) => {}
+                Err(why) => result = Err(why),
+            }
+        }
         history::after(self, id, before, result.is_ok());
         let failed = match &result {
             Err(e) if id == "model.refresh" => preview::no_values::of_refresh(e).or(self.refresh_failed),
@@ -1522,6 +1579,12 @@ impl Session {
             disk::note_rows(self);
         }
         recovery::after(self, id, params, journal, result.is_ok());
+        if let Ok(Value::Object(out)) = &mut result
+            && !probe
+            && let Some(said) = convert::left_by_the_layout(self, id)
+        {
+            out.insert("legacy_layout".into(), said);
+        }
         if result.is_ok() {
             macro_record::after(self, id, params, recorded);
         }
@@ -1572,6 +1635,11 @@ mod m92_tests;
 mod m_error_context_tests;
 #[cfg(test)]
 use preview::fuzz::smoke::pace;
+#[cfg(test)]
+#[path = "../../../testsupport/both_engines.rs"]
+mod both_engines;
+#[cfg(test)]
+mod pages_both_ways_tests;
 #[cfg(test)]
 mod query_check_tests;
 #[cfg(test)]

@@ -7,7 +7,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use bicraft_model::{Measure, SemanticModel};
-use bicraft_report::Visual;
+use bicraft_report::{FieldBinding, FieldRef, Visual};
 use serde_json::Value;
 
 use super::PreviewLimits;
@@ -23,6 +23,9 @@ pub(crate) struct Moments {
     /// lower case.
     measures: Vec<String>,
 }
+
+/// Nested deeper, a visual is taken to read the time.
+const MAX_DEPTH: usize = 128;
 
 /// The functions that read the time of day.
 const THE_MOMENT: &[&str] = &["NOW", "UTCNOW"];
@@ -179,10 +182,43 @@ impl Moments {
         if self.every {
             return true;
         }
-        let own = serde_json::to_string(&(&v.fields, &v.visual_extra, &v.filter_config))
-            .unwrap_or_default()
-            .to_lowercase();
-        self.named_in(&own)
+        let field = |b: &FieldBinding| match &b.field {
+            FieldRef::Measure { measure, .. } => self.in_text(measure),
+            FieldRef::Other { raw } => self.in_value(raw, 0),
+            _ => false,
+        };
+        // (read where they are: a snapshot asks this of every visual of the report)
+        v.fields.iter().any(field)
+            || v.visual_extra
+                .iter()
+                .any(|(k, x)| self.in_text(k) || self.in_value(x, 0))
+            || v.filter_config.as_ref().is_some_and(|f| self.in_value(f, 0))
+    }
+
+    /// Whether a text of `v` calls the functions or names a measure that does.
+    fn in_value(&self, v: &Value, depth: usize) -> bool {
+        if depth > MAX_DEPTH {
+            return true;
+        }
+        let depth = depth.saturating_add(1);
+        match v {
+            Value::String(t) => self.in_text(t),
+            Value::Array(l) => l.iter().any(|x| self.in_value(x, depth)),
+            Value::Object(o) => o.iter().any(|(k, x)| self.in_text(k) || self.in_value(x, depth)),
+            _ => false,
+        }
+    }
+
+    fn in_text(&self, text: &str) -> bool {
+        if self.measures.is_empty() {
+            return calls(text, self.functions);
+        }
+        let lower = text.to_lowercase();
+        // (the names are kept as JSON writes them)
+        match lower.contains(|c: char| matches!(c, '"' | '\\') || c.is_control()) {
+            true => self.named_in(&Value::String(lower).to_string()),
+            false => self.named_in(&lower),
+        }
     }
 
     /// Whether `text`, in lower case, calls the functions or names a measure that does.

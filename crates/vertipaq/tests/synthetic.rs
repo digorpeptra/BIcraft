@@ -486,7 +486,7 @@ fn row_limit_applies_to_rle_runs() {
     ));
 }
 
-/// F2 (docs/dev/fuzzing.md): one 8-byte RLE run of 2^26 rows used to decode to 67M cells
+/// F2 (docs/dev/checks.md, "What the readers cap"): one 8-byte RLE run of 2^26 rows used to decode to 67M cells
 /// (~1.9 GB) under the default limits. Now the default row cap refuses it before allocating.
 #[test]
 fn rle_bomb_is_refused_by_default_limits() {

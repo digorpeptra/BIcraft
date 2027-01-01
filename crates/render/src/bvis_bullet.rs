@@ -7,6 +7,7 @@ use super::{
     Axis, Data, Lines, Opts, PAD, Title, Units, axis_domain, fit, gutter_extra, label_width, lang_in,
     names_of, plot_back, room_for, row_extra, scale, text_at, x_axis, x_grid, y_grid, y_labels,
 };
+use crate::inks::Ink;
 use crate::item_scroll::{Reader, SIDE, View};
 use crate::look::Look;
 use crate::spec::{Prim, TextOpts, dressed, est, fmt_auto, line, local_num, r2, text, unit_text};
@@ -151,7 +152,8 @@ fn value_bar(
         out.push(bar(v));
         return;
     }
-    out.push(crate::look::dim(bar(v)));
+    // (in high contrast the whole is an outline, its highlighted part filled)
+    out.push(crate::look::dim(bar(v)).inked(Ink::Empty));
     if let Some(p) = crate::look::part(v, d.col("value", 0).and_then(|c| c.hl(i))) {
         marks.push(out.len());
         out.push(bar(p));

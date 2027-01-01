@@ -29,13 +29,14 @@ const SOME: Seam = Seam::new("vertipaq::texts::SOME", if cfg!(test) { 64 } else 
 type PageTexts<'t> = (&'t [u8], u32, &'t [u32]);
 
 /// Whether nothing of a text is lost when it is stored, as its bytes tell at once for most: no character
-/// below the space, none of those that start as U+FFFE and U+FFFF do, no blank at its end.
+/// below the space, none of U+FFFE and U+FFFF, no blank at its end.
 #[inline]
 pub(crate) fn is_kept_whole(text: &[u8]) -> bool {
-    text.last() != Some(&b' ')
-        && text
-            .iter()
-            .fold(true, |kept, c| kept & (*c >= b' ') & (*c != 0xef))
+    let (kept, some) = (text.iter()).fold((true, false), |(kept, some), c| {
+        (kept & (*c >= b' '), some | (*c == 0xef))
+    });
+    // (full-width and half-width characters start as those two do)
+    kept && text.last() != Some(&b' ') && !(some && crate::utf8::has_lost(text))
 }
 
 /// Texts one after the other in a buffer, to be searched together.
@@ -49,6 +50,18 @@ pub struct TextBlock<'a> {
     pub start: u32,
     /// The bytes of `all` before each that are no part of it.
     pub gap: u32,
+}
+
+impl<'a> TextBlock<'a> {
+    /// The bytes of each text, in turn.
+    pub fn each(self) -> impl Iterator<Item = &'a [u8]> {
+        let mut before = self.start;
+        self.ends.iter().map(move |end| {
+            let from = before.saturating_add(self.gap);
+            before = *end;
+            self.all.get(from as usize..*end as usize).unwrap_or_default()
+        })
+    }
 }
 
 /// Texts by row. A text met twice is kept once while that saves enough: once more than three

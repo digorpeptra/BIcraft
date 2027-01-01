@@ -1,9 +1,8 @@
 //! What a question costs the DAX evaluator, counted and compared with a reviewed file
-//! (`docs/dev/ci.md`, "The engine's work, counted"): a change that makes the engine slower is seen
+//! (`docs/dev/checks.md`, "The engine's work, counted"): a change that makes the engine slower is seen
 //! before it is merged, on machines too busy to time anything.
 //!
-//! `counts_by_blocks.txt`, and `counts.txt` for the old evaluator (`BICRAFT_BATCH=0`), holds some sixty questions, over the sales star of the engine bench and three models
-//! drawn from a seed (`xtask/src/engine_unseen/models.rs`), with the scans, passes over a column, blocks
+//! `counts.txt` holds some sixty questions, over the sales star of the engine bench and three models drawn from a seed (`xtask/src/engine_unseen/models.rs`), with the scans, passes over a column, blocks
 //! and values read, rows scanned, steps of the evaluator, rows it took one by one and bytes allocated of
 //! each. More than a tenth over one of them fails; `cargo xtask work-counts --accept` writes the new counts, for a
 //! reviewer to read.
@@ -15,14 +14,10 @@
 //!
 //! A binary of its own: `allocation-counter` puts its allocator in place of the system's.
 
-/// The file of the counts: that of the engine that is asked, for they do not read the same rows as often.
+/// The file of the counts.
 fn counts() -> String {
-    let file = match std::env::var("BICRAFT_BATCH").as_deref() {
-        Ok("0") => "counts.txt",
-        _ => "counts_by_blocks.txt",
-    };
     format!(
-        "{}/../engine/tests/work_counts/{file}",
+        "{}/../engine/tests/work_counts/counts.txt",
         env!("CARGO_MANIFEST_DIR")
     )
 }

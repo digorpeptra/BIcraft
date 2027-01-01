@@ -121,6 +121,8 @@ bicraft-scan = { workspace = true, features = ["drawn-seams"] }
 cap = "0.1"
 # time zones by their POSIX rules (testsupport/zones.rs)
 jiff.workspace = true
+# database files written by SQLite itself (src/query_combine_tests.rs)
+rusqlite.workspace = true
 # JUnit structure checks of `project.test` (already in the tree through usvg)
 roxmltree = "0.21"
 # the rows of the DataModels the generated chains of conversions write (tests/files/chains_tests.rs)

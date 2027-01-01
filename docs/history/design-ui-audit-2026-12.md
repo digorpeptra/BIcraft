@@ -13,7 +13,7 @@ clicks and keys drove the dialogs and menus, and all but two pictures have their
 stay out of the repository; this page names their files. Not covered: a real window (native file
 pickers, dragging), a server session with a reader's role (the reading view was opened from the
 editor), a browser. Desktop was not started: its places come from
-[parity-checklist.md](../parity-checklist.md#desktop-ui-inventory) (Desktop 2.160.1151.0, read
+[standing.md](../standing.md#desktop-ui-inventory) (Desktop 2.160.1151.0, read
 2026-12-02), and "not recorded" means that record does not say.
 
 **Verdict.** The visual base is sound: one icon family, one type scale, three complete themes, no
@@ -42,7 +42,7 @@ Effort, estimated: S under a day, M one to three days, L more.
 | 10 | **Closed 2026-12-22** (without the retry countdown of section 4). **An error turns the window "offline".** After any refused command the status bar's connection pill goes red and says offline, for a local file | `click-model-properties.png` | Tie the pill to the connection, and hide it for a local file | S | Defect |
 | 11 | **Fixed 2026-12-23.** **Dialogs whose buttons are out of sight.** New date table and Icons open at a default height and scroll their Create or Insert button away, with room left below | `dlg-model.add_date_table.png`, `dlg-icon.add.png`, `dlg-date-table-1100.png` | A fixed footer under the scrolling body (finding 13's shared footer). **Done 2026-12-23** (section 6) | S | Defect |
 | 12 | **Closed 2026-12-23**: section 2's eight groups; the tab fits at 1100 in English and at 1440 in the seven languages. **Usual modeling commands are missing from Modeling.** No New measure, Quick measure, New column or Manage roles; instead New role and Role filter (raw forms), four calculation-group buttons and four translation ones. The tab overflows at 1440 in every language, so View as is never seen | `tab-model-1440.png`, `tab-model-1100.png` | Section 2: seven groups that fit at 1100 | M | Taste |
-| 13 | **Fixed 2026-12-23.** **Three rules for dialog buttons.** Right, Cancel then primary (forms, Connect); left, primary then Cancel (Get data, Enter data, relationship, parameters, theme, quick measure); right, primary then Cancel (Options). Close is primary at the right in one manager, primary at the left in another, plain at the top of answers. [design.md](../dev/design.md) §7 asks for right, primary then Cancel | `dlg-relationship.add.png`, `dlg-role.set_filter.png`, `dlg-options.png`, `rc-dlg-relationships.png`, `rc-dlg-roles.png` | One `widgets::dialog_footer` used by all; a manager's Close is plain. **Done 2026-12-23** (section 6): right, primary then Cancel, the maintainer's choice | M | Defect (one rule), Taste (which) |
+| 13 | **Fixed 2026-12-23.** **Three rules for dialog buttons.** Right, Cancel then primary (forms, Connect); left, primary then Cancel (Get data, Enter data, relationship, parameters, theme, quick measure); right, primary then Cancel (Options). Close is primary at the right in one manager, primary at the left in another, plain at the top of answers. [design.md](design.md) §7 asks for right, primary then Cancel | `dlg-relationship.add.png`, `dlg-role.set_filter.png`, `dlg-options.png`, `rc-dlg-relationships.png`, `rc-dlg-roles.png` | One `widgets::dialog_footer` used by all; a manager's Close is plain. **Done 2026-12-23** (section 6): right, primary then Cancel, the maintainer's choice | M | Defect (one rule), Taste (which) |
 | 14 | **Fixed 2026-12-23.** **Engineer's words in the status and title rows.** `✓ file.open`, `✓ view.interact`, `rev 0`, `live`, also for readers | `tab-home-1440.png`, `reader-1440.png` | "Saved", "Unsaved changes", or the last action in words ("Page added"), gone after 6 s; the ids stay in the palette and in a developer option | S | Taste |
 | 15 | **Fixed 2026-12-23.** **Tooltips in English with the command's id, in every language** | `tip-relationships-fr.png` | One translated sentence per ribbon button (about 150 strings, estimated), the shortcut, no id | M | Defect (language), Taste (id) |
 | 16 | **Closed 2026-12-23**: a caption line, in the Power Query editor too. **Ribbon groups have no name,** though the registry knows them | `tab-insert-1440.png` | A caption line under each group (about 14 px higher, estimated), or names as tooltips on the separators | S | Taste |
@@ -60,7 +60,7 @@ Effort, estimated: S under a day, M one to three days, L more.
 
 **Done 2026-12-23**: the proposals of this section are in the app, and the tables below stay as they
 were read on 2026-12-22. What differs: Mark as date table keeps its form, and the Validation view
-stays on the rail (finding 17). [desktop.md](../dev/desktop.md#the-window) describes the ribbon as it is.
+stays on the rail (finding 17). [desktop.md](desktop.md#the-window) describes the ribbon as it is.
 
 Every ribbon button, from the registry ([commands-ui.md](../agents/commands-ui.md)) and the groups the app adds
 itself (in brackets). **Same**: at Desktop's place. **Moved**: Desktop has it elsewhere, or has it and
@@ -264,9 +264,9 @@ French. In English whatever the language: tooltips (15), forms (6), answers (7),
 `high-contrast-format.png`, `high-contrast-file.png`). Nothing to fix there was seen; contrast ratios
 were not measured again.
 
-**Documentation behind the code.** [desktop.md](../dev/desktop.md) still says "Reader only: no editing, no saving" in its Limits;
-[webui.md](../dev/webui.md)'s checklist marks as missing the validation jumps the Problems pane has;
-[parity-checklist.md](../parity-checklist.md) says Save and Settings are in the title bar.
+**Documentation behind the code.** [desktop.md](desktop.md) still says "Reader only: no editing, no saving" in its Limits;
+[webui.md](webui.md)'s checklist marks as missing the validation jumps the Problems pane has;
+[standing.md](../standing.md) says Save and Settings are in the title bar.
 
 ## 4. The old HTML viewer: what it has that the app lacks
 

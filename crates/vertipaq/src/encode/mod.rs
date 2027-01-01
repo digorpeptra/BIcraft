@@ -162,6 +162,9 @@ impl Default for EncodeOptions {
 pub struct EncodedColumn<B = Vec<u8>> {
     pub idf: Vec<u8>,
     pub idfmeta: Vec<u8>,
+    /// The segments of each partition, for a column of several: there are then none of the whole column, whose files above
+    /// are empty.
+    pub partitions: Vec<EncodedRows>,
     /// Hash encoding only.
     pub dictionary: Option<B>,
     /// Value encoding with [`EncodeOptions::build_hidx`] only.
@@ -316,7 +319,7 @@ pub fn encode_coded_on(
     run: Runner<'_>,
 ) -> Result<EncodedColumn, Error> {
     let texts = values.pool().map(|p| &**p);
-    encode_aside(values, texts, logical_type, options, run, None)?.held()
+    encode_aside(values, texts, logical_type, options, &[], run, None)?.held()
 }
 
 /// [`encode_coded_on`] of a column of texts, `texts` being its distinct ones, each at the place before its
@@ -327,7 +330,7 @@ pub fn encode_texts_on(
     options: &EncodeOptions,
     run: Runner<'_>,
 ) -> Result<EncodedColumn, Error> {
-    encode_aside(values, Some(texts), LogicalType::String, options, run, None)?.held()
+    encode_aside(values, Some(texts), LogicalType::String, options, &[], run, None)?.held()
 }
 
 impl EncodedColumn<FileBytes> {
@@ -337,6 +340,7 @@ impl EncodedColumn<FileBytes> {
         Ok(EncodedColumn {
             idf: self.idf,
             idfmeta: self.idfmeta,
+            partitions: self.partitions,
             dictionary: held(self.dictionary)?,
             hidx: held(self.hidx)?,
             ids: self.ids,
@@ -352,12 +356,15 @@ pub(crate) fn unwritten(e: std::io::Error) -> Error {
 }
 
 /// [`encode_coded_on`], or [`encode_texts_on`] with `texts`: the dictionary and the hash index, which take the most of a
-/// column of many values, are set `aside` as they are made when they are large.
+/// column of many values, are set `aside` as they are made when they are large. `partitions`: the rows of each, for a column
+/// of several, each then having segments of its own in the place of the whole column's
+/// ([`EncodedColumn::partitions`]): their statistics are those of all these segments.
 pub fn encode_aside(
     values: &CodedColumn,
     texts: Option<&TextPool>,
     logical_type: LogicalType,
     options: &EncodeOptions,
+    partitions: &[usize],
     run: Runner<'_>,
     aside: Option<&SetAside>,
 ) -> Result<EncodedColumn<FileBytes>, Error> {
@@ -376,8 +383,35 @@ pub fn encode_aside(
     check_common(values.len() as u64, options)?;
     let mut assigned = ids::assign(values, texts, logical_type, options)?;
     let value_encoded = assigned.kind == EncodingKind::Value;
-    let rows = (values.codes(), 0, values.len());
-    let (idf, idfmeta, segs) = segments::encode_hybrid(rows, &assigned.by_code, value_encoded, options, run)?;
+    let mut ranges = Vec::with_capacity(partitions.len().max(1));
+    let mut from = 0usize;
+    for &rows in partitions {
+        ranges.push((from, rows));
+        from = from.saturating_add(rows);
+    }
+    if ranges.is_empty() {
+        ranges.push((0, values.len()));
+    } else if from != values.len() {
+        return Err(Error::LimitExceeded(
+            "the partitions are not the column's rows".into(),
+        ));
+    }
+    let rows = (values.codes(), ranges.as_slice());
+    let mut made = segments::encode_hybrid(rows, &assigned.by_code, value_encoded, options, run)?;
+    let (mut idf, mut idfmeta, mut segs) = Default::default();
+    let mut parts = Vec::new();
+    if partitions.is_empty() {
+        (idf, idfmeta, segs) = made.pop().unwrap_or_default();
+    } else {
+        for (idf, idfmeta, segments) in made {
+            segs.extend_from_slice(&segments);
+            parts.push(EncodedRows {
+                idf,
+                idfmeta,
+                segments,
+            });
+        }
+    }
     // A hash-encoded column holding only blanks has no `.dictionary` (engine-written:
     // `DictionaryStorage.StorageFileID` 0).
     let only_blanks = assigned.kind == EncodingKind::Hash && assigned.distinct == 0 && !values.is_empty();
@@ -408,6 +442,7 @@ pub fn encode_aside(
     Ok(EncodedColumn {
         idf,
         idfmeta,
+        partitions: parts,
         dictionary: dictionary_file,
         hidx,
         ids: assigned.by_code,
@@ -438,9 +473,10 @@ pub fn encode_rows(
     if from.checked_add(rows).is_none_or(|end| end > values.len()) {
         return Ok(None);
     }
-    let rows = (values.codes(), from, rows);
+    let rows = (values.codes(), &[(from, rows)][..]);
     let value_encoded = kind == EncodingKind::Value;
-    let (idf, idfmeta, segments) = segments::encode_hybrid(rows, ids, value_encoded, options, &in_turn)?;
+    let made = segments::encode_hybrid(rows, ids, value_encoded, options, &in_turn)?.pop();
+    let (idf, idfmeta, segments) = made.unwrap_or_default();
     Ok(Some(EncodedRows {
         idf,
         idfmeta,
@@ -496,6 +532,7 @@ pub fn encode_row_number_from(
     Ok(EncodedColumn {
         idf,
         idfmeta,
+        partitions: Vec::new(),
         dictionary: None,
         hidx: None,
         ids: Vec::new(),

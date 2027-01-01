@@ -1,4 +1,4 @@
-//! Renderer formatting keys (M9.6, `docs/dev/view-snapshot.md`, "Renderer formatting"): data label
+//! Renderer formatting keys (M9.6, `docs/dev/interface.md`, "Formatting keys for the renderer"): data label
 //! units, precision, position, density and background; line markers, style and steps; the new
 //! card's accent bar, callout, label, reference labels, layout and image; gauge axis bounds and
 //! callout; pie/donut slices. Resolved like the other `format` keys: the theme's visual styles
@@ -230,6 +230,17 @@ const KPI_STATUS: &Spec = &[
 const KPI_GOALS: &Spec = &[
     ("goal_color", "goalFontColor", K::Plain),
     ("distance_color", "distanceFontColor", K::Plain),
+    ("goal", "showGoal", K::Plain),
+    ("goal_text", "goalText", K::Plain),
+    ("goal_font_size", "fontSize", K::Num),
+    ("distance", "showDistance", K::Plain),
+    ("distance_label", "distanceLabel", K::Lower),
+];
+
+/// A KPI's trend (`trendline`).
+const KPI_TREND: &Spec = &[
+    ("trend", "show", K::Plain),
+    ("trend_transparency", "transparency", K::Num),
 ];
 
 /// Whether KPI `v` is good under its goal: its `direction` is `Negative` (the published theme schema's
@@ -351,6 +362,22 @@ const CATEGORY_LABELS: &Spec = &[
     ("show", "show", K::Plain),
     ("color", "color", K::Plain),
     ("font_size", "fontSize", K::Num),
+];
+
+/// The names of a map's places (`categoryLabels`), and the box under each.
+const MAP_NAMES: &Spec = &[
+    ("show", "show", K::Plain),
+    ("color", "color", K::Plain),
+    ("font_size", "fontSize", K::Num),
+    ("background", "enableBackground", K::Plain),
+    ("background_color", "backgroundColor", K::Plain),
+    ("background_transparency", "backgroundTransparency", K::Num),
+];
+
+/// A map's background (`mapStyles`).
+const MAP_STYLES: &Spec = &[
+    ("theme", "mapTheme", K::Plain),
+    ("labels", "showLabels", K::Plain),
 ];
 
 /// Whether a visual object entry applies to the whole visual: no selector, or the `default`
@@ -766,7 +793,11 @@ pub(super) fn add(o: &mut Map<String, Value>, v: &Visual, theme: Option<&Theme>)
     }
     if is_type(v, &["kpi"]) {
         let mut k = collect(v, theme, "indicator", KPI_INDICATOR).unwrap_or_default();
-        for (object, spec) in [("status", KPI_STATUS), ("goals", KPI_GOALS)] {
+        for (object, spec) in [
+            ("status", KPI_STATUS),
+            ("goals", KPI_GOALS),
+            ("trendline", KPI_TREND),
+        ] {
             if let Some(x) = collect(v, theme, object, spec) {
                 k.extend(x);
             }
@@ -795,6 +826,16 @@ pub(super) fn add(o: &mut Map<String, Value>, v: &Visual, theme: Option<&Theme>)
     {
         o.insert("category_labels".into(), Value::Object(x));
     }
+    if is_type(v, &["map", "filledMap"]) {
+        for (key, object, spec) in [
+            ("category_labels", "categoryLabels", MAP_NAMES),
+            ("map", "mapStyles", MAP_STYLES),
+        ] {
+            if let Some(x) = collect(v, theme, object, spec) {
+                o.insert(key.into(), Value::Object(x));
+            }
+        }
+    }
     if let Some(x) = collect(v, theme, "seriesLabels", END_LABELS) {
         o.insert("end_labels".into(), Value::Object(x));
     }
@@ -805,6 +846,15 @@ pub(super) fn add(o: &mut Map<String, Value>, v: &Visual, theme: Option<&Theme>)
         }
         if let Some(x) = collect(v, theme, "categoryLabels", CATEGORY_LABELS) {
             sc.insert("category_labels".into(), Value::Object(x));
+        }
+        // how its points are drawn, and how many Power BI shows (`preview_scatter.rs`), where they are set
+        let drawing = crate::preview::scatter::saved(v);
+        if drawing != bicraft_render::crowd::Drawing::Auto {
+            sc.insert("drawing".into(), json!(drawing.as_str()));
+        }
+        let shown = crate::preview::scatter::volume(v);
+        if shown != bicraft_render::crowd::USUAL {
+            sc.insert("data_volume".into(), json!(shown));
         }
         if !sc.is_empty() {
             o.insert("scatter".into(), Value::Object(sc));
@@ -836,9 +886,9 @@ pub(super) fn add(o: &mut Map<String, Value>, v: &Visual, theme: Option<&Theme>)
     }
 }
 
-/// Per-series label and line settings (`labels` / `lineStyles` entries whose selector is
-/// `{"metadata": queryRef}`): `(snapshot key, [{column, …}])`. `refs` are the projections'
-/// `queryRef`s in field order.
+/// Per-series label and line settings: `(snapshot key, [{column, …}])` for the `labels` / `lineStyles`
+/// entries whose selector is `{"metadata": queryRef}`, with `{field, value}` too for those of one
+/// member (`selector.data`). `refs` are the projections' `queryRef`s in field order.
 pub(crate) fn series_format(v: &Visual, refs: &[Option<String>]) -> Vec<(String, Value)> {
     let mut out = Vec::new();
     for (key, object, spec) in [
@@ -858,14 +908,18 @@ pub(crate) fn series_format(v: &Visual, refs: &[Option<String>]) -> Vec<(String,
             let Some(sel) = e.get("selector") else {
                 continue;
             };
-            let Some(r) = sel.get("metadata").and_then(Value::as_str) else {
-                continue;
-            };
-            if sel.get("data").is_some() {
-                continue;
-            }
-            let Some(column) = refs.iter().position(|x| x.as_deref() == Some(r)) else {
-                continue;
+            let of = if sel.get("data").is_some() {
+                // one value of the legend, or one category of a chart of a single series
+                let Some(m) = crate::snapshot::member_of(v, sel).filter(|m| m.contains_key("column")) else {
+                    continue;
+                };
+                m
+            } else {
+                let r = sel.get("metadata").and_then(Value::as_str);
+                let Some(column) = r.and_then(|r| refs.iter().position(|x| x.as_deref() == Some(r))) else {
+                    continue;
+                };
+                Map::from_iter([("column".to_string(), json!(column))])
             };
             let mut item = Map::new();
             apply(&mut item, e, false, None, spec);
@@ -875,7 +929,7 @@ pub(crate) fn series_format(v: &Visual, refs: &[Option<String>]) -> Vec<(String,
             if item.is_empty() {
                 continue;
             }
-            item.insert("column".into(), json!(column));
+            item.extend(of);
             items.push(Value::Object(item));
         }
         if !items.is_empty() {

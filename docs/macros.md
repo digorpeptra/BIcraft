@@ -14,7 +14,8 @@ list of BIcraft's own commands with their parameters, kept in a small readable f
    choose it, **Preview** to read what would change, and **Run**.
 
 A run is **one step of Undo**. When one step does not apply, nothing at all is changed, and the message says
-which step and why; the preview says it for every step. Untick a step to play the others.
+which step and why; the preview says it for every step. Untick a step to play the others. **Values**, beside a step, shows what it gives (a title, a size, a colour) and lets you
+change it without recording again.
 
 What you undo while recording leaves the recording. So does a batch that failed.
 
@@ -31,6 +32,8 @@ meant, and you change it from the list beside each step:
 | one page | the page shown |
 | the same change of several tables, columns or measures | each one whose name matches what the names have in common (`Dim*`); type another pattern, `*` for any text, `?` for one character |
 | a table, a column or a measure a formula or a field names | a question asked at the start, answered with the recorded name when the report has it |
+| a hierarchy | the same question; the levels are those of the hierarchy you answer with |
+| a visual pasted while recording | a question for each field it shows, those you chose after the paste included |
 | a page, a visual or a bookmark made while recording | the one the macro has just made |
 
 ## What a macro can hold
@@ -68,7 +71,7 @@ keep it under your own name.
 | `macro.list`, `macro.get {name}` | the macros; one with its steps in sentences and the targets each can take |
 | `macro.check {name, page?, visuals?, values?, without?}` | what a run would change and what does not apply, played on a copy |
 | `macro.run` (the same parameters) | plays it, one undo step, all or nothing |
-| `macro.save {macro \| path}`, `macro.edit`, `macro.remove` | keeps, changes, deletes one |
+| `macro.save {macro \| path}`, `macro.edit`, `macro.remove` | keeps, changes (a step's target, its values with `set`, its place, a question), deletes one |
 
 `page` and `visuals` stand for the page shown and the visuals selected; `values` answers the questions by their `id`;
 `without` lists the steps left out. Every command also takes a whole macro as `macro` in place of `name`.
@@ -89,7 +92,7 @@ keep it under your own name.
 }
 ```
 
-- `ask`: the questions. `kind` is `table`, `column`, `measure`, `text`, `number` or `color`.
+- `ask`: the questions. `kind` is `table`, `column`, `measure`, `hierarchy` (`Shop[Places]`), `text`, `number` or `color`. A column may be answered by a level, `Shop[Places].[Town]`.
 - `{{id}}` is replaced by the answer; `{{id:dax}}` writes a name as DAX does, `{{id:table}}` and `{{id:name}}` give its
   parts; `{{target}}` is what the step is being run on. Two braces that are only text are written `{{{{`.
 - `target`: what the step is run on; without it, what `params` names. `recorded` keeps the names it replaced.
@@ -98,4 +101,5 @@ keep it under your own name.
 ## Limits
 
 - A macro holds what changes a report or a model, not what loads data.
+- A picture read from a file while recording is left out, and said; a picture pasted is kept.
 - The names of the report it was recorded on are guesses to check: read the preview before you run it elsewhere.

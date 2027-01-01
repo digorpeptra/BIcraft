@@ -38,6 +38,7 @@
 mod agg;
 pub(super) use agg::formats::DONE as FORMATS_DONE;
 pub(in crate::preview) use agg::others::{distinct_keys, many_side, unmatched};
+pub(in crate::preview) use agg::query::{Rewritten, answer as query_from_groups};
 pub(in crate::preview) use agg::valued_by_rows;
 #[path = "preview_dq_codes.rs"]
 pub(super) mod codes;
@@ -129,8 +130,8 @@ pub(super) struct Cache {
     inputs: Option<u64>,
     /// Since when something is kept.
     since: Option<Instant>,
-    /// When the network last failed a source that was asked.
-    failed: Option<Instant>,
+    /// Since when a source that failed is left alone, and for how long.
+    retry: Option<(Instant, Duration)>,
 }
 
 impl Cache {
@@ -138,19 +139,27 @@ impl Cache {
         *self = Cache::default();
     }
 
-    /// Whether what is kept is older than `most`.
-    pub(super) fn older_than(&self, most: Duration) -> bool {
-        self.since.is_some_and(|t| t.elapsed() >= most)
+    /// The time left before what is kept is `most` old.
+    pub(super) fn old_in(&self, most: Duration) -> Option<Duration> {
+        self.since.map(|t| most.saturating_sub(t.elapsed()))
     }
 
-    /// Whether the network failed a source, `most` ago or more.
-    pub(super) fn failed_since(&self, most: Duration) -> bool {
-        self.failed.is_some_and(|t| t.elapsed() >= most)
+    /// The time left before a source that failed is asked again.
+    pub(super) fn retry_in(&self) -> Option<Duration> {
+        self.retry
+            .map(|(since, after)| after.saturating_sub(since.elapsed()))
+    }
+
+    /// A source failed, to be asked again `after` a while: the soonest of those that did.
+    fn failed(&mut self, after: Duration) {
+        if self.retry_in().is_none_or(|left| after < left) {
+            self.retry = Some((Instant::now(), after));
+        }
     }
 
     /// What a source did not tell may be asked again; what it told is kept.
     pub(super) fn forget_failures(&mut self) {
-        self.failed = None;
+        self.retry = None;
         self.folds.retain(|_, told| *told);
         self.upper.retain(|_, told| *told);
         self.texts.retain(|_, told| told.is_some());
@@ -441,17 +450,23 @@ fn together<T: Sync, R: Send>(
         .collect()
 }
 
-/// `ask`, which asks a source; a failure of the network is noted: the source is asked again after a while
-/// (`crate::direct_query::renew`). Credentials that were refused are not: an account may be locked for trying.
+/// `ask`, which asks a source; a failure of the network, or an answer that did not come in the time a source is given, is noted:
+/// the source is asked again after a while (`crate::direct_query::retry_after`). Credentials that were refused are not: an account may
+/// be locked for trying.
 fn asking<T>(s: &Session, ask: impl FnOnce() -> T) -> T {
     use bicraft_data::connect::{ConnectErrorKind, take_failure};
     let _ = take_failure();
     // (a statement nobody waits for any more is stopped at the source)
     let _ends =
         (!bicraft_env::deadline::is_placed()).then(|| bicraft_env::deadline::stop_with(s.cancel_flags()));
+    let started = Instant::now();
     let told = ask();
-    if take_failure() == Some(ConnectErrorKind::Network) && !s.is_cancelled() {
-        cache(s).failed = Some(Instant::now());
+    let network = take_failure() == Some(ConnectErrorKind::Network);
+    let most = Duration::from_millis(MAX_MILLIS);
+    if let Some(after) = crate::direct_query::retry_after(network, started.elapsed(), most)
+        && !s.is_cancelled()
+    {
+        cache(s).failed(after);
     }
     told
 }
@@ -1234,18 +1249,34 @@ pub(super) fn keys_of(
     agg::others::keys(s, model, t, c)
 }
 
+/// [`keys_of`] the data column `c` of `t`, at most `most` of them (`None`: more), a blank among them.
+pub(super) fn values_of(
+    s: &Session,
+    model: &SemanticModel,
+    t: &Table,
+    c: &bicraft_model::Column,
+    most: usize,
+) -> Option<Arc<Vec<CellValue>>> {
+    agg::others::few_keys(s, model, t, c, most)
+}
+
+/// Whether the source of `t` holds no row that meets `cond`; `None`: it does not say.
+pub(super) fn holds_no_row(s: &Session, model: &SemanticModel, t: &Table, cond: &str) -> Option<bool> {
+    agg::others::holds_no_row(s, model, &only(t, cond)?)
+}
+
 /// Whether relationship `r` gives its one side a blank row; `None` when the sources do not tell.
 pub(super) fn gives_blank(
     s: &Session,
     model: &SemanticModel,
     r: &bicraft_model::Relationship,
 ) -> Option<bool> {
-    agg::others::gives_blank(s, model, r, 0)
+    agg::others::gives_blank(s, model, r, 0, true)
 }
 
 /// Whether the network failed a source that was asked, and nothing was asked again since.
 pub(super) fn failed(s: &Session) -> bool {
-    cache(s).failed.is_some()
+    cache(s).retry.is_some()
 }
 
 /// How many values the column `key` of `t` has when its source holds each once ([`agg::held_once`]).
@@ -1378,7 +1409,7 @@ fn pushable<'m>(
     v: &Visual,
     applied: &Applied,
 ) -> Vec<(&'m Table, Vec<Pushed>)> {
-    if st.security.is_some() || s.direct_query.allow.is_empty() {
+    if st.held_to_roles() || s.direct_query.allow.is_empty() {
         return Vec::new();
     }
     let p = plan(applied);
@@ -1527,14 +1558,14 @@ fn answered(s: &Session, st: &mut State, v: &Visual, applied: &Applied, limits: 
     // under roles the source is asked nothing about this visual: the rows they keep are places in
     // the table as it was read whole for them (`preview_rls.rs`), which another read of the source
     // may give in another order, and a top N of every row is not the caller's
-    if st.security.is_some() {
+    if st.held_to_roles() {
         return over_rows(s, st, v, applied, limits);
     }
     let over = st.dq_model.clone();
     let tops = over
         .as_deref()
         .or(s.model.as_ref())
-        .and_then(|model| agg::having::tops(s, st, model, v, applied));
+        .and_then(|model| agg::having::tops(s, st, model, v, applied, limits));
     let Some((applied, queries)) = tops else {
         return compute_under(s, st, v, applied, limits);
     };
@@ -1566,7 +1597,7 @@ fn compute_under(
     }
     // under roles, the state holds which rows of each table they keep, by their place in the rows it
     // read: another read of fewer columns may send them in another order
-    let wanted = if s.direct_query.every_column || st.security.is_some() {
+    let wanted = if s.direct_query.every_column || st.held_to_roles() {
         HashMap::new()
     } else {
         wanted_columns(model, v, applied)
@@ -1613,7 +1644,7 @@ fn over_rows(s: &Session, st: &mut State, v: &Visual, applied: &Applied, limits:
     let used = std::mem::replace(&mut st.dq_used, before);
     let used = bound(s, model, v, used);
     note(s, model, &mut d, &used, &HashMap::new(), st.security.as_deref());
-    if st.security.is_some() && crate::call_scope::served_now().is_none() {
+    if st.held_to_roles() && crate::call_scope::served_now().is_none() {
         rows_because(&mut d, super::rls::groups::why_rows(s));
     }
     d

@@ -223,18 +223,27 @@ pub(crate) fn web_credentials(s: &mut Session, p: &Value) -> Result<Value, Strin
         .to_ascii_lowercase();
     let c = match method.as_str() {
         "anonymous" => Credential::Anonymous,
-        "basic" => {
-            let user = str_param(p, "user")?;
+        "basic" | "windows" => {
+            let basic = method == "basic";
+            let user = opt_str(p, "user")?.unwrap_or_default();
+            if user.is_empty() && !basic {
+                return Err(
+                    "a web source is signed in on with a Windows account's name and password: give `user` \
+                     (DOMAIN\\user or user@domain) and `password`"
+                        .into(),
+                );
+            }
             if user.is_empty()
                 || user.len() > 1024
-                || user.contains(':')
+                || (basic && user.contains(':'))
                 || user.chars().any(char::is_control)
             {
                 return Err("`user` must be a user name of 1 to 1024 bytes, without `:`".into());
             }
-            Credential::Basic {
-                user: user.to_string(),
-                password: Secret::new(secret(p, "password")?),
+            let (user, password) = (user.to_string(), Secret::new(secret(p, "password")?));
+            match basic {
+                true => Credential::Basic { user, password },
+                false => Credential::Windows { user, password },
             }
         }
         "key" => {
@@ -267,16 +276,9 @@ pub(crate) fn web_credentials(s: &mut Session, p: &Value) -> Result<Value, Strin
                 token: Secret::new(token),
             }
         }
-        "windows" => {
-            return Err(
-                "Windows authentication is not supported by bicraft's web connectors: use basic, a Web API key \
-                 or a bearer token"
-                    .into(),
-            );
-        }
         other => {
             return Err(format!(
-                "unknown `authentication` `{other}` (expected anonymous, basic, key or bearer)"
+                "unknown `authentication` `{other}` (expected anonymous, basic, windows, key or bearer)"
             ));
         }
     };
@@ -985,6 +987,14 @@ mod tests {
         .unwrap();
         assert_eq!(r["url"], "https://contoso.example.com/sites/a");
         assert!(!r.to_string().contains("tok-secret"));
+        let account = json!({"kind": "web", "url": "https://h/", "authentication": "windows", "user": "NET\\jane", "password": "tok-secret"});
+        let r = web_credentials(&mut s, &account).unwrap();
+        assert!(r["authentication"] == "windows" && !r.to_string().contains("tok-secret"));
+        web_credentials(
+            &mut s,
+            &json!({"kind": "web", "url": "https://h/", "clear": true}),
+        )
+        .unwrap();
         for p in [
             json!({"source": "https://h/"}),
             json!({"source": "https://h/", "level": "secret"}),

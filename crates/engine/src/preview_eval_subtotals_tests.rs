@@ -1,8 +1,7 @@
-//! The first rows of a grouping with subtotals (`preview_eval_subtotals.rs`) are those the general
+//! The first rows of a grouping with subtotals are those the general
 //! evaluator chooses among all of them: random models, columns, levels, filters, values and orders.
 //! `BICRAFT_FUZZ_CASES` and `BICRAFT_FUZZ_SEED` run more or others.
 
-use super::super::subtotals::LEVEL_TOPS;
 use super::*;
 
 /// `TOPN` over a matrix; the same through a variable of the query now and then.
@@ -122,10 +121,10 @@ pub(super) fn same_refusal(why: &str, variable: &str) -> bool {
 
 #[test]
 fn the_first_rows_of_a_matrix_are_the_general_evaluators() {
-    let _evaluator = crate::preview::by_evaluator();
+    // (a type the judge tells by the values it met, G656)
+    let _own = crate::preview::general::batch::own_types();
     let cases = var("BICRAFT_FUZZ_CASES", 240);
     let start = var("BICRAFT_FUZZ_SEED", 0x0762_0001);
-    let read = LEVEL_TOPS.with(std::cell::Cell::get);
     let mut tally = Tally::default();
     for m in 0..cases.div_ceil(PER_MODEL) {
         let seed = start.wrapping_add(m);
@@ -148,9 +147,4 @@ fn the_first_rows_of_a_matrix_are_the_general_evaluators() {
         tally.answered, tally.refused, tally.errors
     );
     assert!(tally.answered > tally.refused * 2, "{tally:?}");
-    let read = LEVEL_TOPS.with(std::cell::Cell::get) - read;
-    assert!(
-        read as u64 > cases,
-        "{read} of {cases} queries read level by level"
-    );
 }

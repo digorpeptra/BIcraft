@@ -1,5 +1,6 @@
 //! The variance of numbers from their count, their sum and the sum of their squares, none of which has an error
-//! (`docs/dev/storage-engine.md`, "Deviations"; G1122): `n Σx² − (Σx)²` is a whole number of units, rounded once, then
+//! (`docs/dev/engine.md`, "Variances and deviations"; G1122): `n Σx² − (Σx)²` is a whole number of units, rounded
+//! once, then
 //! divided. It is the same whatever the order of the values, the number of threads and the way they are grouped, and the
 //! groups of one scan add up to those of another.
 //!

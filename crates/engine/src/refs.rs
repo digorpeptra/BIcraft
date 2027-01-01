@@ -269,6 +269,9 @@ pub(crate) fn field_text(f: &FieldRef) -> String {
             let (table, column) = bicraft_report::query::group_ref(raw).unwrap_or_default();
             dax_column(&table, &column)
         }
+        FieldRef::Other { raw } if bicraft_report::query::hierarchy_level(raw).is_some() => {
+            crate::report_fix::level_text(&bicraft_report::query::hierarchy_level(raw).unwrap_or_default())
+        }
         FieldRef::Other { .. } => match bicraft_report::query::visual_calc(f) {
             Some(c) => format!("visual calculation [{}]", c.name),
             None => match bicraft_report::query::sparkline(f) {

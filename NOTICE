@@ -45,6 +45,15 @@ the licence texts are under licenses/. `bicraft-cli licenses` prints all of them
   renamed "BIcraft Metric Sans" as the Reserved Font Name requires. SIL Open Font License 1.1,
   Copyright 2013 The Carlito Project Authors, with Reserved Font Name "Carlito".
   licenses/carlito/OFL-Carlito.txt.
+- Arimo (version 1.341), Tinos (1.340), Cousine (1.241), Caladea (1.001) and Gelasio (1.008), glyph
+  subsets, and Noto Sans Thai (2.002), from https://github.com/google/fonts through the npm packages
+  @expo-google-fonts/*. SIL Open Font License 1.1, Copyright 2020 and 2026 The Arimo Project Authors,
+  2026 The Tinos Project Authors, 2026 The Cousine Project Authors, 2012 The Caladea Project Authors,
+  2022 The Gelasio Project Authors, 2022 The Noto Project Authors. licenses/arimo/, licenses/tinos/,
+  licenses/cousine/, licenses/caladea/, licenses/gelasio/, licenses/noto-sans-thai/.
+- Noto Color Emoji (version 2.055) without its SVG table, from https://github.com/googlefonts/noto-emoji
+  through the npm package @expo-google-fonts/noto-color-emoji. SIL Open Font License 1.1, Copyright 2021
+  Google Inc. licenses/noto-color-emoji/.
 - UI code ported from DeckCraft (https://github.com/storytold/deckcraft, crates/ui-egui, commit
   0ec0cc5e815caea982a7deec51bc437f3ba187ad): design tokens, widgets and the icon toolkit; and the
   File view (Backstage) layout, from commit c252a681a0e219b8a12ca4568822411e90b01a39. MIT

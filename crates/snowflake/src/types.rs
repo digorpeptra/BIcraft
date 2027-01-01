@@ -99,16 +99,17 @@ pub(crate) fn value(cell: &Value, ty: RemoteType) -> Result<RemoteValue, String>
             RemoteValue::Date { year, month, day }
         }
         RemoteType::Time => {
-            let ms = millis(t).ok_or_else(bad)?;
+            let (ms, below) = millis(t).ok_or_else(bad)?;
             if !(0..MS_PER_DAY).contains(&ms) {
                 return Err(bad());
             }
             RemoteValue::Time {
                 millis: u32::try_from(ms).map_err(|_| bad())?,
             }
+            .finer(below)
         }
         RemoteType::DateTime => {
-            let ms = millis(t).ok_or_else(bad)?;
+            let (ms, below) = millis(t).ok_or_else(bad)?;
             let (year, month, day, millis) = split(ms).ok_or_else(bad)?;
             RemoteValue::DateTime {
                 year,
@@ -116,6 +117,7 @@ pub(crate) fn value(cell: &Value, ty: RemoteType) -> Result<RemoteValue, String>
                 day,
                 millis,
             }
+            .finer(below)
         }
         RemoteType::DateTimeZone => {
             let (secs, off) = t.split_once(' ').ok_or_else(bad)?;
@@ -124,8 +126,10 @@ pub(crate) fn value(cell: &Value, ty: RemoteType) -> Result<RemoteValue, String>
                 .checked_sub(1440)
                 .filter(|o| (-1440..=1440).contains(o))
                 .ok_or_else(bad)?;
-            let local = millis(secs)
-                .and_then(|ms| ms.checked_add(offset.checked_mul(60_000)?))
+            let (ms, below) = millis(secs).ok_or_else(bad)?;
+            let local = offset
+                .checked_mul(60_000)
+                .and_then(|o| ms.checked_add(o))
                 .ok_or_else(bad)?;
             let (year, month, day, millis) = split(local).ok_or_else(bad)?;
             RemoteValue::DateTimeZone {
@@ -135,6 +139,7 @@ pub(crate) fn value(cell: &Value, ty: RemoteType) -> Result<RemoteValue, String>
                 millis,
                 offset_minutes: i16::try_from(offset).map_err(|_| bad())?,
             }
+            .finer(below)
         }
         RemoteType::Binary => RemoteValue::Binary(hex(t).ok_or_else(bad)?),
     })
@@ -164,9 +169,9 @@ const MS_PER_DAY: i64 = 86_400_000;
 const MIN_SECS: i64 = -62_135_596_800 - 86_400;
 const MAX_SECS: i64 = 253_402_300_800 + 86_400;
 
-/// `[-]seconds[.fraction]` → milliseconds, rounded down (fractions beyond the millisecond are
-/// dropped toward the earlier instant).
-fn millis(t: &str) -> Option<i64> {
+/// `[-]seconds[.fraction]` → milliseconds and the ticks of 100 ns after them, both rounded down (fractions beyond the tick
+/// are dropped toward the earlier instant).
+fn millis(t: &str) -> Option<(i64, u16)> {
     let (neg, body) = match t.strip_prefix('-') {
         Some(b) => (true, b),
         None => (false, t.strip_prefix('+').unwrap_or(t)),
@@ -179,24 +184,30 @@ fn millis(t: &str) -> Option<i64> {
         return None;
     }
     let secs: i64 = int.parse().ok()?;
-    // Whole milliseconds of the magnitude, and whether a fraction of one is left (counted in
-    // milliseconds: nanoseconds from 0001 to 9999 do not fit an i64).
-    let mut ms: i64 = 0;
-    for b in frac.bytes().chain(std::iter::repeat(b'0')).take(3) {
-        ms = ms * 10 + i64::from(b - b'0');
+    if secs > MAX_SECS {
+        return None;
     }
-    let below_ms = frac.bytes().skip(3).any(|b| b != b'0');
-    let total = secs.checked_mul(1000)?.checked_add(ms)?;
+    // Whole ticks of the magnitude, and whether a fraction of one is left (nanoseconds from 0001 to 9999 do not fit an
+    // i64).
+    let mut part: i64 = 0;
+    for b in frac.bytes().chain(std::iter::repeat(b'0')).take(7) {
+        part = part * 10 + i64::from(b - b'0');
+    }
+    let below_tick = frac.bytes().skip(7).any(|b| b != b'0');
+    let total = secs.checked_mul(10_000_000)?.checked_add(part)?;
     let total = if neg {
-        total.checked_neg()?.checked_sub(i64::from(below_ms))?
+        total.checked_neg()?.checked_sub(i64::from(below_tick))?
     } else {
         total
     };
-    let s = total.div_euclid(1000);
+    let s = total.div_euclid(10_000_000);
     if !(MIN_SECS..=MAX_SECS).contains(&s) {
         return None;
     }
-    Some(total)
+    Some((
+        total.div_euclid(10_000),
+        u16::try_from(total.rem_euclid(10_000)).ok()?,
+    ))
 }
 
 fn ymd(days: i64) -> Option<(i32, u8, u8)> {
@@ -317,7 +328,7 @@ mod tests {
         );
         assert_eq!(
             v(json!("49510.123456789"), RemoteType::Time),
-            RemoteValue::Time { millis: 49_510_123 }
+            RemoteValue::Time { millis: 49_510_123 }.finer(4567)
         );
         assert_eq!(
             v(json!("1767620710.123000000"), RemoteType::DateTime),
@@ -326,7 +337,7 @@ mod tests {
         // before the epoch: rounded toward the earlier instant
         assert_eq!(
             v(json!("-0.0005"), RemoteType::DateTime),
-            dt(1969, 12, 31, 86_399_999)
+            dt(1969, 12, 31, 86_399_999).finer(5000)
         );
         // 960 = 1440 - 480: UTC-08:00, the local clock 8 hours earlier
         assert_eq!(
@@ -373,16 +384,19 @@ mod tests {
         assert_eq!(v("-62135596800.000000000", RemoteType::DateTime), dt(1, 1, 1, 0));
         assert_eq!(
             v("253402300799.999999999", RemoteType::DateTime),
-            dt(9999, 12, 31, 86_399_999)
+            dt(9999, 12, 31, 86_399_999).finer(9999)
         );
-        assert_eq!(v("-62135596799.9995", RemoteType::DateTime), dt(1, 1, 1, 0));
+        assert_eq!(
+            v("-62135596799.9995", RemoteType::DateTime),
+            dt(1, 1, 1, 0).finer(5000)
+        );
         assert_eq!(
             v("-11676096000.5", RemoteType::DateTime),
             dt(1599, 12, 31, 86_399_500)
         );
         assert_eq!(
             v("-11676096000.0005", RemoteType::DateTime),
-            dt(1599, 12, 31, 86_399_999)
+            dt(1599, 12, 31, 86_399_999).finer(5000)
         );
         assert_eq!(
             v("-11676096000.000000000 1440", RemoteType::DateTimeZone),

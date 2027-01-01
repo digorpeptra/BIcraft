@@ -1,6 +1,6 @@
 //! `report.export_pdf`: report pages to one PDF file, as Power BI Desktop's File > Export >
 //! Export to PDF does, through the same snapshot and renderer as `report.render`
-//! (`docs/dev/render.md`, "PDF"): one PDF page per report page at its size, shapes and charts as
+//! (`docs/dev/render.md`, "PDF and printing"): one PDF page per report page at its size, shapes and charts as
 //! vector paths, text as real text with embedded font subsets (selectable and searchable).
 //!
 //! Role: export pdf page
@@ -255,19 +255,26 @@ pub(crate) fn pdf_on(
         data_budget_ms: DATA_BUDGET_MS,
         ..SnapshotLimits::default()
     };
+    // the words of a document nobody chose a language for are in the document's own, which its numbers and its tags have
+    let culture = s.model.as_ref().and_then(|m| m.culture.as_deref());
+    let own = || s.ui_language_now().or_of(format_culture.as_deref().or(culture));
+    let ui_language = ui_language.or_else(own);
     // the view's own state (snapshot_view also applies its View as)
     // the windows below are read under the same overrides as the snapshot
     let _view = crate::call_scope::view(ui_language, None, as_of);
-    let snap = s.snapshot_view_with(view, &limits);
+    let (snap, picked) = s.snapshot_picked(view, &limits, |undrawn| {
+        let pages = snapshot_pages(undrawn);
+        let picked = pick(&pages, p.get("pages"), hidden, active.as_deref())?;
+        if picked.is_empty() {
+            return Err(if pages.is_empty() {
+                "the report has no page".into()
+            } else {
+                "no page to export (every page picked is hidden: pass `hidden: true` to include them)".into()
+            });
+        }
+        Ok(picked)
+    })?;
     let pages = snapshot_pages(&snap);
-    let picked = pick(&pages, p.get("pages"), hidden, active.as_deref())?;
-    if picked.is_empty() {
-        return Err(if pages.is_empty() {
-            "the report has no page".into()
-        } else {
-            "no page to export (every page picked is hidden: pass `hidden: true` to include them)".into()
-        });
-    }
     let assets: HashMap<String, Arc<[u8]>> =
         s.snapshot_assets().into_iter().map(|a| (a.id, a.bytes)).collect();
     let fonts = FontBook::with(dirs, system);
@@ -443,7 +450,7 @@ fn print_path(dir: &Path, title: &str) -> Result<PathBuf, String> {
     ))
 }
 
-/// `report.print {pages?, hidden?, title?, out?, dry_run?}`: the pages as `report.export_pdf`
+/// `report.print {pages?, hidden?, title?, out?, dry_run?, high_contrast?}`: the pages as `report.export_pdf`
 /// writes them, to a PDF handed to the operating system's default application for printing
 /// (on a server, written only: the browser prints it).
 pub(crate) fn report_print(s: &Session, p: &Value) -> Result<Value, String> {
@@ -457,12 +464,20 @@ pub(crate) fn report_print(s: &Session, p: &Value) -> Result<Value, String> {
             "dry_run",
             "ui_language",
             "scroll",
+            "high_contrast",
         ],
     )?;
     let dry_run = opt_bool(p, "dry_run")?.unwrap_or(false);
     let server = s.server_config().is_some();
     let mut q = serde_json::Map::new();
-    for k in ["pages", "hidden", "title", "ui_language", "scroll"] {
+    for k in [
+        "pages",
+        "hidden",
+        "title",
+        "ui_language",
+        "scroll",
+        "high_contrast",
+    ] {
         if let Some(v) = p.get(k) {
             q.insert(k.into(), v.clone());
         }

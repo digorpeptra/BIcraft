@@ -183,6 +183,35 @@ fn the_zones_of_a_visual_go_to_others_and_with_its_copy() {
     assert_eq!(charts(&t, &names[..2]), charts(&s, &names[..2]));
 }
 
+/// The colours of values given through `visual.series`, as for a native chart, reach a visual of ours as its colours
+/// by name, by any spelling of the name; `null` takes one away (G151).
+#[test]
+fn colours_of_values_go_to_our_visuals_by_name() {
+    let (mut s, page, names) = report();
+    let named = |s: &Session| zone(s, &names[0], "fills")["named"].clone();
+    let give = |s: &mut Session, v: &str, p: Value| {
+        let mut all = json!({"page": page, "visual": v});
+        for (k, x) in p.as_object().unwrap() {
+            all[k] = x.clone();
+        }
+        s.execute("visual.series", &all)
+    };
+    let two = json!({"colors": {"T[Kind]=A": "#AA0001", "T[Kind]=B": "#00AA02"}});
+    give(&mut s, &names[0], two).unwrap();
+    let pairs = bicraft_render::named::pairs(named(&s).as_str().unwrap());
+    let pair = |n: &str, c: &str| (n.to_string(), c.to_string());
+    assert_eq!(pairs, [pair("A", "#AA0001"), pair("B", "#00AA02")]);
+    give(
+        &mut s,
+        &names[0],
+        json!({"series": [{"target": "T[Kind]=a", "color": "#0000AA"}]}),
+    )
+    .unwrap();
+    give(&mut s, &names[0], json!({"colors": {"T[Kind]=B": null}})).unwrap();
+    let pairs = bicraft_render::named::pairs(named(&s).as_str().unwrap());
+    assert_eq!(pairs, [pair("A", "#0000AA")]);
+}
+
 /// `BICRAFT_ZONE_SHOTS=DIR` writes each of our visuals with its zones set, wide, narrow and 360 px wide,
 /// light and dark, plain and in two ready identities, one picture for each set of zones, to look at.
 #[test]

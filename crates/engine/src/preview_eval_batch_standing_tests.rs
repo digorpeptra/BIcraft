@@ -1,4 +1,5 @@
-//! Questions of place in the plan by blocks (`docs/dev/batch-evaluation.md`, "One order"), against the general evaluator: the place of
+//! Questions of place in the plan by blocks (`docs/dev/engine.md`, "One order for every question of place"), against
+//! the general evaluator: the place of
 //! a value, the value at a place, the first rows and those between two places, drawn together with ties, blanks, filters and
 //! places that are computed.
 

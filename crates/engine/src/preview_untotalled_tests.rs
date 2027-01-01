@@ -1,4 +1,5 @@
-//! A total that could not be computed is not the sum of the rows (docs/dev/drawing-limits.md "What was cut short"): what a
+//! A total that could not be computed is not the sum of the rows (docs/dev/render.md "A total that is not there"):
+//! what a
 //! table or a matrix writes when the time or the memory ends at each of its questions, or in the middle of one, is
 //! what it writes when nothing ends, or that it was not computed. And the totals of a visual filtered by a measure.
 

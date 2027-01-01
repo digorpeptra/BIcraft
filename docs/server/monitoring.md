@@ -41,8 +41,8 @@ curl http://127.0.0.1:9090/metrics
 `/readyz`, and nothing else. `--metrics-tls` puts the server's certificate on it. `--metrics-workspace-label` adds series
 for each workspace, by its folder's name.
 
-A Grafana dashboard is ready in [`deploy/grafana/`](../../deploy/grafana/). On Kubernetes, the charts turn all this on
-([Kubernetes](kubernetes.md)).
+A Grafana dashboard is ready in [`deploy/grafana/`](../../deploy/grafana/). On Kubernetes, the chart of a workspace turns all
+this on ([Kubernetes](kubernetes.md)). The workspaces that [the controller](controller.md) makes write the log, but give no figures.
 
 ## What to look at
 

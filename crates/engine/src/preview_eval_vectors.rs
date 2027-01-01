@@ -1,5 +1,5 @@
-//! Row expressions computed on vectors of one type, inside the grouped scan (`docs/dev/storage-engine.md`,
-//! "Row expressions on vectors"): the usual bodies and conditions of an iterator, `IF`, `SWITCH`,
+//! Row expressions computed on vectors of one type, inside the grouped scan (`docs/dev/engine.md`,
+//! "Expressions computed by blocks"): the usual bodies and conditions of an iterator, `IF`, `SWITCH`,
 //! `DIVIDE`, comparisons, logic and arithmetic on whole numbers, Currency and doubles.
 //!
 //! Role: evaluate dax-expression vector (fast-path)

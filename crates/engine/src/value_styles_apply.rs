@@ -1017,8 +1017,22 @@ pub(crate) fn apply(s: &mut Session, scope: &Scope) -> Result<Value, String> {
                     let stale: Vec<Value> = fills
                         .iter()
                         .filter(|f| {
-                            let sc = vs::value_scalar(&f.lit.to_json(), c.kind);
-                            f.color.as_ref().is_some_and(|e| owned(sc.as_ref(), e))
+                            // the value as the data spells it: a rule that is exact took that spelling
+                            let spelled = vals
+                                .iter()
+                                .find(|v| lit_of(v, kind).is_some_and(|l| l.same(&f.lit)))
+                                .or_else(|| {
+                                    vals.iter().find(|v| {
+                                        lit_of(v, kind).is_some_and(|l| f.lit.same_value(&l, &keys))
+                                    })
+                                });
+                            let own = f.lit.to_json();
+                            f.color.as_ref().is_some_and(|e| {
+                                [Some(&own), spelled]
+                                    .into_iter()
+                                    .flatten()
+                                    .any(|v| owned(vs::value_scalar(v, c.kind).as_ref(), e))
+                            })
                         })
                         .map(|f| fill_item(f.target.clone(), None))
                         .collect();

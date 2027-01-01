@@ -1,6 +1,6 @@
 //! The places of a column's values in a visual's order, of all of them or of those that its first rows hold: putting the ten
 //! million different texts of a table of its own rows in order takes seconds, and the first rows, in the order of a number, read
-//! a few hundred of them (`docs/dev/batch-evaluation.md`, "The first rows of many groups").
+//! a few hundred of them (`docs/dev/engine.md`, "The first rows of many groups").
 //! Role: sort column value (fast-path)
 
 use std::sync::Arc;

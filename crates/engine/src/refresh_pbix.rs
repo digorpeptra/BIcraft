@@ -23,7 +23,7 @@
 //!   ([`WriteMemory`]): over the limit the refresh is refused before anything is written. The other
 //!   tables are never decoded.
 //!
-//! See `docs/dev/mcp.md`, *Refreshing data with BIcraft*, and `docs/formats/datamodel-fresh.md`,
+//! See `docs/dev/mcp.md`, *Refreshing data*, and `docs/formats/datamodel-fresh.md`,
 //! *Refresh of an existing PBIX*.
 
 use std::cell::RefCell;
@@ -372,6 +372,7 @@ fn refresh_file(s: &mut Session, req: Request) -> Result<Value, String> {
         ranges: Vec::new(),
         halt: Some(&halt),
         told: s.writing.clone(),
+        diagnostics: Some(&s.query_diagnostics),
         ..Load::default()
     };
     // the tables whose refresh policy is applied: the file's model takes the partitions of the day,
@@ -379,16 +380,12 @@ fn refresh_file(s: &mut Session, req: Request) -> Result<Value, String> {
     let day = ranges_of_the_day(s, &req.policy, &mut base, &editor, &mut plan, &ld)
         .map_err(|e| format!("nothing was refreshed, the file is unchanged: {e}"))?;
     ld.ranges = day.ranges;
+    let policy_not_applied = day.not_applied;
     let mut warnings = day.warnings;
     let by_ranges = |n: &str| ld.ranges.iter().any(|r| r.table.eq_ignore_ascii_case(n));
-    // the import tables whose query, options and sources did not change since this session's
-    // last refresh of the file keep their storage (refresh_cache.rs)
-    let valid: Vec<crate::refresh_cache::Entry> = s
-        .refresh_reuse
-        .as_ref()
-        .and_then(|r| r.valid_for(&path))
-        .map(<[_]>::to_vec)
-        .unwrap_or_default();
+    // the import tables whose query, options and sources did not change since the file's last
+    // refresh, by this session or one before, keep their storage (refresh_cache.rs, refresh_kept.rs)
+    let valid = crate::refresh_kept::entries(s, &path);
     let mut entries: Vec<crate::refresh_cache::Entry> = Vec::new();
     let mut reused: Vec<String> = day.whole;
     for name in plan.refresh.iter().filter(|n| !req.full && !by_ranges(n)) {
@@ -452,6 +449,7 @@ fn refresh_file(s: &mut Session, req: Request) -> Result<Value, String> {
             "phases_ms": {"load": 0, "encode": 0, "write_verify": 0},
             "elapsed_ms": crate::pbix_struct::millis_since(started),
             "warnings": warnings,
+            "policy_not_applied": policy_not_applied,
         }));
     }
     // The import tables loaded for the first time: a PBIX lists no earlier loads, so those the
@@ -565,6 +563,7 @@ fn refresh_file(s: &mut Session, req: Request) -> Result<Value, String> {
     let bytes = made
         .and_then(|bytes| stored.settled().map(|()| bytes))
         .map_err(|e| format!("nothing was refreshed, the file is unchanged: {e}"))?;
+    warnings.extend(memory.told());
     memory.part_made();
     let stats = gathered.stats;
     let partition_rows = gathered.partitions;
@@ -649,13 +648,7 @@ fn refresh_file(s: &mut Session, req: Request) -> Result<Value, String> {
         crate::model_props::mark_options_only(s);
     }
     s.refresh = Default::default();
-    s.refresh_reuse = bicraft_data::stamp::stamp(bicraft_data::stamp::SourceKind::File, &path).map(|file| {
-        crate::refresh_cache::PbixReuse {
-            path: path.clone(),
-            file,
-            entries,
-        }
-    });
+    crate::refresh_kept::remember(s, &path, entries);
     let bytes_now = std::fs::metadata(&path).map(|m| m.len()).ok();
     let tables: Vec<Value> = stats
         .iter()
@@ -708,6 +701,7 @@ fn refresh_file(s: &mut Session, req: Request) -> Result<Value, String> {
         "phases_ms": {"load": load_ms, "encode": encode_ms, "write_verify": write_ms},
         "elapsed_ms": crate::pbix_struct::millis_since(started),
         "warnings": warnings,
+        "policy_not_applied": policy_not_applied,
     });
     if req.schema {
         out["schema"] = schema_out;
@@ -725,6 +719,8 @@ struct Day {
     /// The tables whose partitions are the same with nothing to read: their storage is kept.
     whole: Vec<String>,
     warnings: Vec<String>,
+    /// The tables whose policy was not applied, never asked for.
+    not_applied: Vec<String>,
 }
 
 /// Gives the tables of `plan` whose refresh policy is applied (`refresh_ranges.rs`) the partitions
@@ -737,7 +733,7 @@ fn ranges_of_the_day(
     plan: &mut Plan,
     ld: &Load<'_>,
 ) -> Result<Day, String> {
-    use crate::refresh_ranges::{Decision, decide, declared, poll, ranged};
+    use crate::refresh_ranges::{Decision, decide, poll, ranged};
     let mut out = Day::default();
     let info = crate::refresh_info::load(s);
     let mut left: Vec<String> = Vec::new();
@@ -750,28 +746,13 @@ fn ranges_of_the_day(
             continue;
         };
         let times = info.as_ref().and_then(|i| i.table(&t.name));
-        let ticks = |p: &str| times.and_then(|x| x.partition(p)).and_then(|p| p.refreshed);
-        let iso = |p: &str| {
-            ticks(p)
-                .and_then(crate::refresh_info::filetime_iso)
-                .unwrap_or_default()
-        };
         // the partitions in the order of the rows stored
-        let held = if ranged(t) {
-            let stored = editor.stored_partitions(&t.name).map_err(|e| e.to_string())?;
-            let rows = |p: &str| {
-                stored
-                    .iter()
-                    .find(|(n, _)| n == p)
-                    .and_then(|(_, n)| usize::try_from(*n).ok())
-                    .unwrap_or(0)
-            };
-            let place = |p: &str| stored.iter().position(|(n, _)| n == p);
-            let mut held = declared(t, rows, iso).map_err(|e| format!("table '{}': {e}", t.name))?;
-            held.sort_by_key(|h| place(&h.name));
-            (held.len() == stored.len() && held.iter().all(|h| place(&h.name).is_some())).then_some(held)
-        } else {
-            None
+        let held = match ranged(t) {
+            true => {
+                let read_at = |p: &str| crate::refresh_cached::read_at(info.as_deref(), &t.name, p);
+                crate::refresh_cached::held(t, editor, read_at)?
+            }
+            false => None,
         };
         let polled = |source: &str, polling: &str, start: i64, end: i64| {
             if ld.halt.is_some_and(crate::refresh_parallel::Halt::stops) {
@@ -795,6 +776,7 @@ fn ranges_of_the_day(
                 Decision::Plain => continue,
                 Decision::NotApplied => {
                     out.warnings.push(crate::refresh::not_applied(&t.name));
+                    out.not_applied.push(t.name.clone());
                     continue;
                 }
                 Decision::Skip(reason) => {

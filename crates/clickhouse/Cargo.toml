@@ -12,7 +12,7 @@ exclude.workspace = true
 [features]
 # A scripted ClickHouse HTTP server on 127.0.0.1 for the tests of this crate, the engine and the
 # UI (src/fake.rs).
-fake-server = []
+fake-server = ["bicraft-data/fake-server"]
 
 [dependencies]
 bicraft-data = { workspace = true, features = ["http"] }

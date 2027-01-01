@@ -91,6 +91,35 @@ fn the_prompt_recovers_through_the_engine() {
     h.get_by_label("Recovery: 1 edit");
 }
 
+/// An edit this version refuses stops the recovery: the prompt names it and offers to go on without it, once for
+/// each, until all the others are back.
+#[test]
+fn the_prompt_goes_on_without_the_edit_refused() {
+    let dir = Scratch::new("prompt-stopped");
+    let (path, cfg) = crashed(&dir);
+    let id = bicraft_engine::recovery_offers(&cfg)[0]["id"].clone();
+    let journal = cfg.dir.join(format!("{}.jsonl", id.as_str().unwrap()));
+    let text = std::fs::read_to_string(&journal).unwrap();
+    let line = text.lines().last().unwrap().to_string();
+    let refused = line.replace("\"name\":\"Kept\"", "\"name\":\"Lost\",\"of_a_later_version\":1");
+    let after = line.replace("\"name\":\"Kept\"", "\"name\":\"After\"");
+    assert!(refused != line && after != line, "{line}");
+    std::fs::write(&journal, format!("{text}{refused}\n{refused}\n{after}\n")).unwrap();
+    let mut h = recovering_app(&path, &cfg);
+    h.get_by_label("Recover").click();
+    steps(&mut h, 4);
+    for _ in 0..2 {
+        assert!(!snap(&h).to_string().contains("\"After\""));
+        h.get_by_label_contains("could not be made again (measure.add)");
+        h.get_by_label("Leave it out and go on").click();
+        steps(&mut h, 4);
+    }
+    assert!(h.query_by_label("Leave it out and go on").is_none());
+    let s = snap(&h);
+    assert!(s.to_string().contains("\"Kept\"") && s.to_string().contains("\"After\""));
+    assert_eq!(s.pointer("/recovery/offers"), Some(&json!([])));
+}
+
 #[test]
 fn discard_and_later_answer_the_prompt() {
     let dir = Scratch::new("discard");

@@ -1,4 +1,4 @@
-//! The DAX query view's quick queries as commands (G190, docs/dev/desktop.md "Right-click menus"):
+//! The DAX query view's quick queries as commands (G190, docs/dev/interface.md "Right-click menus"):
 //! `daxq.quick_query` writes the query a table's, a column's or a measure's menu in the view's
 //! Data pane runs (a table's first 100 rows, a column's distinct values, a measure's value, a
 //! table's measures defined, a measure defined with the measures it references), and

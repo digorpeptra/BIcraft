@@ -1024,8 +1024,6 @@ fn an_expression_at_the_address_of_a_former_one_is_read_for_itself() {
             fc: &fc,
             rc: std::slice::from_ref(if in_days { &d } else { &w }),
             env: &vars,
-            depth: 0,
-            mdepth: 0,
         };
         let got = eng.scalar(&e, &scope).ok();
         assert_eq!(format!("{got:?}"), format!("{:?}", Some(want)), "{lhs} = {rhs}");

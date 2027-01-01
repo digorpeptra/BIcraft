@@ -1,5 +1,5 @@
 //! The reader's drill, matrix expansion, drillthrough and report-page tooltips
-//! (`docs/dev/view-snapshot.md`, "Drill, drillthrough and page tooltips"). Like the rest of the
+//! (`docs/dev/interface.md`, "The state of a drill, a drillthrough and a page tooltip"). Like the rest of the
 //! interaction state, nothing here reaches the files on its own: the state is applied to the
 //! derived reports of [`Interactions::effective`] with the fields Power BI Desktop writes when it
 //! saves a drilled visual (the projections' `active` flags, `filterConfig` containers with
@@ -602,7 +602,15 @@ pub(crate) fn apply(v: &mut Visual, d: &Drill) {
                 })
         };
         list.retain(|f| !ours(f));
-        list.extend(drill_containers(d, DRILL));
+        let named = |f: &Value, n: &str| f.get("name").and_then(Value::as_str) == Some(n);
+        for (i, mut f) in drill_containers(d, DRILL).into_iter().enumerate() {
+            // (the matrix's other axis is drilled too: a filter's name is the only one of the visual)
+            let name = f.get("name").and_then(Value::as_str).unwrap_or_default();
+            if list.iter().any(|x| named(x, name)) {
+                f["name"] = json!(format!("{DRILL}-{}-{i}", d.hier.role));
+            }
+            list.push(f);
+        }
     }
     if d.hier.matrix {
         // a matrix drilled into shows the member it drilled into as an expanded parent row
@@ -897,6 +905,11 @@ impl<'a> Destinations<'a> {
             drillthrough: of_kind("Drillthrough"),
             tooltip: of_kind("Tooltip"),
         }
+    }
+
+    /// Whether the report has a drillthrough page.
+    pub(crate) fn drills(&self) -> bool {
+        !self.drillthrough.is_empty()
     }
 
     /// The drillthrough pages a visual can reach: `(page, columns of the point that feed it)`.
@@ -1401,28 +1414,49 @@ pub(crate) struct Captured {
     pub filters: Vec<Value>,
 }
 
-/// The drill state of visual `v` of `page` the session shows, as a bookmark holds it (`None`:
-/// not drilled by the reader).
+/// The drill state of visual `v` of `page` the session shows, as a bookmark holds it, both axes of a
+/// matrix (`None`: not drilled by the reader).
 pub(crate) fn capture(view: &Interactions, page: &str, v: &Visual) -> Option<Captured> {
-    let d = pick(view.drills.get(&(page.to_string(), v.name.clone()))?, None)?;
+    let ds = view.drills.get(&(page.to_string(), v.name.clone()))?;
+    if ds.is_empty() {
+        return None;
+    }
     let mut shown = v.clone();
-    apply(&mut shown, d);
-    let fields: Vec<Value> = projections(&shown, &d.hier.role)?
-        .iter()
-        .filter(|p| p.get("active").and_then(Value::as_bool) == Some(true))
-        .filter_map(|p| p.get("field").cloned())
-        .collect();
+    for d in ds {
+        apply(&mut shown, d);
+    }
     let mut active = Map::new();
-    active.insert(d.hier.role.clone(), Value::Array(fields));
-    let expansion = if d.hier.matrix && d.exp.is_some() {
+    let mut names: Vec<String> = Vec::new();
+    for d in ds {
+        let fields: Vec<Value> = projections(&shown, &d.hier.role)?
+            .iter()
+            .filter(|p| p.get("active").and_then(Value::as_bool) == Some(true))
+            .filter_map(|p| p.get("field").cloned())
+            .collect();
+        active.insert(d.hier.role.clone(), Value::Array(fields));
+    }
+    let expansion = if ds.iter().any(|d| d.hier.matrix && d.exp.is_some()) {
         shown.visual_extra.get("expansionStates").cloned()
     } else {
         None
     };
-    let filters = drill_containers(d, DRILL)
-        .into_iter()
-        .map(|f| {
-            json!({"name": f.get("name"), "type": "Categorical", "expression": f.get("field"),
+    let drilled = ds.iter().flat_map(|d| {
+        drill_containers(d, DRILL)
+            .into_iter()
+            .map(|f| (d.hier.role.clone(), f))
+    });
+    let filters = drilled
+        .map(|(role, f)| {
+            let mut name = f
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            if names.contains(&name) {
+                name = format!("{DRILL}-{role}-{}", names.len());
+            }
+            names.push(name.clone());
+            json!({"name": name, "type": "Categorical", "expression": f.get("field"),
                    "filter": f.get("filter"), "howCreated": BOOKMARK_DRILL})
         })
         .collect();
@@ -1533,31 +1567,39 @@ pub(crate) fn restore<'a>(
     for v in visuals {
         let key = (page.name.clone(), v.name.clone());
         let c = containers.and_then(|m| m.get(&v.name));
-        let role = c
+        let mut hiers: Vec<Hier> = Vec::new();
+        let roles = c
             .and_then(|c| c.pointer("/singleVisual/activeProjections"))
             .and_then(Value::as_object)
-            .and_then(|a| a.keys().next())
-            .map(String::as_str);
-        let hier = hierarchy(model, v, role).or_else(|| hierarchy(model, v, None));
-        let want = hier
-            .as_ref()
-            .and_then(|h| c.and_then(|c| from_container(v, h, c)));
+            .into_iter()
+            .flat_map(|a| a.keys().map(String::as_str))
+            .take(MAX_LEVELS)
+            .filter_map(|r| hierarchy(model, v, Some(r)));
+        for h in roles {
+            if !hiers.iter().any(|x| x.role.eq_ignore_ascii_case(&h.role)) {
+                hiers.push(h);
+            }
+        }
+        if hiers.is_empty() {
+            hiers.extend(hierarchy(model, v, None));
+        }
+        let mut want: Vec<Drill> = hiers.iter().filter_map(|h| from_container(v, h, c?)).collect();
         let before = view.drills.get(&key).cloned();
-        // the drill mode stays as it was (Desktop's bookmarks do not hold it)
-        let mode = before.as_ref().is_some_and(|ds| ds.iter().any(|d| d.mode));
-        match (want, hier) {
-            (Some(mut d), _) => {
-                d.mode = mode;
-                view.drills.insert(key.clone(), vec![d]);
+        // the drill mode stays as it was (Desktop's bookmarks do not hold it), on the axis it was on
+        let on = before.iter().flatten().find(|d| d.mode).map(|d| &d.hier.role);
+        if let Some(role) = on {
+            let same = |d: &Drill| d.hier.role.eq_ignore_ascii_case(role);
+            if !want.iter().any(same)
+                && let Some(h) = hierarchy(model, v, Some(role))
+            {
+                want.push(stored(v, &h));
             }
-            (None, Some(h)) if mode => {
-                let mut d = stored(v, &h);
-                d.mode = true;
-                view.drills.insert(key.clone(), vec![d]);
-            }
-            (None, _) => {
-                view.drills.remove(&key);
-            }
+            want.iter_mut().for_each(|d| d.mode = same(d));
+        }
+        if want.is_empty() {
+            view.drills.remove(&key);
+        } else {
+            view.drills.insert(key.clone(), want);
         }
         changed |= view.drills.get(&key) != before.as_ref();
     }

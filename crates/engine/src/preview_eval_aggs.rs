@@ -1,4 +1,4 @@
-//! Report-deried aggregations, engine half (`docs/dev/storage-engine.md`, "Aggregations"): the
+//! Report-deried aggregations, engine half (`docs/dev/engine.md`, "Which aggregations are chosen"): the
 //! requirements read from the report ([`crate::aggs_derive`]) mapped onto each fact table, the
 //! aggregations chosen under the size rule and built from the data, and the planner that answers
 //! a grouped scan of the storage engine ([`Engine::compute_with`]) from the smallest aggregation
@@ -10,6 +10,7 @@
 //! constant on each class: the rows it selects per group are then unions of aggregation rows.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::BuildHasherDefault;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
@@ -18,6 +19,7 @@ use bicraft_locale::collation::TextOrder;
 use bicraft_scan::pool::Once as _;
 use serde_json::{Value, json};
 
+use super::super::super::dq::codes::Mix;
 use super::super::super::store::{ColData, Kinds};
 use super::super::{Agg, ColId, Engine, FCtx, Fail, TabId};
 use super::{Acc, Entry, Lut, MAX_ENTRY_BYTES, PredSet, hist_card, scan};
@@ -248,7 +250,7 @@ fn whens_of(distinct: &[(ColId, Option<ColId>)]) -> BTreeSet<(ColId, ColId)> {
 
 /// Whether an aggregated column keeps its rows per code: asked for (`MEDIAN`, `STDEV`, `VAR`), or
 /// a column of real numbers (no exact sums: the storage engine sums them from a histogram when
-/// it fits, `docs/dev/storage-engine.md`).
+/// it fits, `docs/dev/engine.md`).
 fn wants_hist(spread: &BTreeSet<ColId>, c: ColId, reals: bool, exact_sums: bool) -> bool {
     spread.contains(&c) || !exact_sums && reals
 }
@@ -620,6 +622,45 @@ struct Need {
 
 /// A class map: (code → class, classes).
 type ClassMap = (Arc<Vec<u32>>, usize);
+
+/// The class of each of `card` values that `columns` give a code each: values with the same codes are of one, and
+/// the classes are numbered as they are first met. With their number.
+pub(in crate::preview) fn classes_of(card: usize, columns: &[Vec<u32>]) -> (Vec<u32>, usize) {
+    const NONE: u32 = u32::MAX;
+    let mut class = vec![0u32; card];
+    let mut classes = card.min(1);
+    // (a column at a time: a pair of the class so far and a code, never a list for each value)
+    for codes in columns {
+        let width = codes.iter().max().map_or(0, |m| *m as usize).saturating_add(1);
+        let places = classes.saturating_mul(width);
+        let mut next = 0u32;
+        let mut number = |known: &mut u32| {
+            if *known == NONE {
+                *known = next;
+                next = next.saturating_add(1);
+            }
+            *known
+        };
+        if places <= card.saturating_mul(4).saturating_add(1 << 16) {
+            let mut known = vec![NONE; places];
+            for (c, code) in class.iter_mut().zip(codes) {
+                if let Some(k) =
+                    known.get_mut((*c as usize).saturating_mul(width).saturating_add(*code as usize))
+                {
+                    *c = number(k);
+                }
+            }
+        } else {
+            let mut known: HashMap<u64, u32, BuildHasherDefault<Mix>> = HashMap::default();
+            for (c, code) in class.iter_mut().zip(codes) {
+                let pair = (u64::from(*c) << 32) | u64::from(*code);
+                *c = number(known.entry(pair).or_insert(NONE));
+            }
+        }
+        classes = next as usize;
+    }
+    (class, classes)
+}
 
 fn covers(a: &GrainSet, v: &GrainSet) -> bool {
     v.iter().all(|(f, xs)| {
@@ -993,22 +1034,21 @@ impl Engine<'_, '_> {
             }
             maps.push(Some(l));
         }
-        let mut ids: HashMap<Vec<u32>, u32> = HashMap::new();
-        let mut class = Vec::with_capacity(card);
-        let mut tuple = vec![0u32; maps.len()];
-        for code in 0..card {
-            let c = u32::try_from(code).unwrap_or(u32::MAX);
-            for (slot, m) in tuple.iter_mut().zip(&maps) {
-                *slot = match m {
-                    None => c,
-                    Some(l) => l.map.as_ref().map_or(c, |m| m.at(c)),
-                };
-            }
-            let next = u32::try_from(ids.len()).unwrap_or(u32::MAX);
-            let id = *ids.entry(tuple.clone()).or_insert(next);
-            class.push(id);
+        // (where a column's own codes tell the values apart, each is a class)
+        let mut codes = Vec::with_capacity(maps.len());
+        for m in &maps {
+            let Some(m) = m.as_ref().and_then(|l| l.map.as_ref()) else {
+                let last = u32::try_from(card).unwrap_or(u32::MAX);
+                return Ok(Some((Arc::new((0..last).collect()), card)));
+            };
+            codes.push(
+                (0..card)
+                    .map(|c| m.at(u32::try_from(c).unwrap_or(u32::MAX)))
+                    .collect(),
+            );
         }
-        Ok(Some((Arc::new(class), ids.len())))
+        let (class, classes) = classes_of(card, &codes);
+        Ok(Some((Arc::new(class), classes)))
     }
 
     /// Chooses the aggregations of fact `t` (see the module docs and the size rule).
@@ -1422,7 +1462,8 @@ impl Engine<'_, '_> {
     }
 
     /// Most bytes of the aggregations of one fact: 1 GiB, and a quarter of the session's memory
-    /// budget under one (`docs/dev/beyond-ram.md`); no limit for the tests on small facts.
+    /// budget under one (`docs/dev/memory-and-files.md`, "Aggregations: building and keeping"); no limit for the
+    /// tests on small facts.
     fn agg_byte_budget(&self) -> usize {
         if TEST_LOOSE.with(std::cell::Cell::get) {
             return usize::MAX / 2;
@@ -1710,25 +1751,32 @@ impl Engine<'_, '_> {
             }
             maps.push((si, m));
         }
-        let mut ids: HashMap<Vec<u32>, usize> = HashMap::new();
-        let mut row_of = Vec::with_capacity(src.rows());
-        let mut keys: Vec<Vec<u32>> = vec![Vec::new(); grain.len()];
-        let mut tuple = vec![0u32; grain.len()];
-        for r in 0..src.rows() {
-            for (slot, (si, m)) in tuple.iter_mut().zip(&maps) {
-                let sc = src.keys.get(*si).and_then(|k| k.get(r)).copied().unwrap_or(0);
-                *slot = m.get(sc as usize).copied().unwrap_or(0);
-            }
-            let next = ids.len();
-            let id = *ids.entry(tuple.clone()).or_insert_with(|| {
-                for (k, v) in keys.iter_mut().zip(&tuple) {
-                    k.push(*v);
+        let grains = maps.iter().map(|(si, m)| {
+            let of = src.keys.get(*si);
+            (0..src.rows())
+                .map(|r| {
+                    of.and_then(|k| k.get(r))
+                        .and_then(|sc| m.get(*sc as usize))
+                        .copied()
+                        .unwrap_or(0)
+                })
+                .collect()
+        });
+        let grains: Vec<Vec<u32>> = grains.collect();
+        let (row_of, rows) = classes_of(src.rows(), &grains);
+        // the codes of each row: those of the first source row that is of it
+        let mut keys: Vec<Vec<u32>> = vec![Vec::with_capacity(rows); grain.len()];
+        let mut met = 0usize;
+        for (r, id) in row_of.iter().enumerate() {
+            if *id as usize == met {
+                met = met.saturating_add(1);
+                for (k, g) in keys.iter_mut().zip(&grains) {
+                    k.push(g.get(r).copied().unwrap_or(0));
                 }
-                next
-            });
-            row_of.push(id);
+            }
         }
-        let rows = ids.len();
+        drop(grains);
+        let row_of: Vec<usize> = row_of.iter().map(|id| *id as usize).collect();
         let mut count = vec![0u64; rows];
         for (r, id) in row_of.iter().enumerate() {
             if let (Some(c), Some(x)) = (count.get_mut(*id), src.count.get(r)) {
@@ -2419,7 +2467,8 @@ struct JobIn {
     kept: Option<disk::Place>,
     cancel: Arc<AtomicBool>,
     activity: Arc<Activity>,
-    /// The session's memory budget setting (`docs/dev/beyond-ram.md`): the job's own columns and its
+    /// The session's memory budget setting (`docs/dev/memory-and-files.md`, "Aggregations: building and keeping"):
+    /// the job's own columns and its
     /// aggregations stay under it.
     memory: Option<Option<u64>>,
     /// The session's memory pool (lot 5): the job's reservations are background work there, and it

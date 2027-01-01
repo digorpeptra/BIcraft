@@ -5,7 +5,7 @@
 //!
 //! `cargo xtask oracle-gen fluent2 OUT.pbix CMDS.json LAYOUT.json`, then
 //! `bicraft-cli run --file CMDS.json` writes OUT.pbix (page Fluent). What Desktop drew is in
-//! docs/dev/render.md ("Fluent 2 base theme").
+//! docs/dev/render.md ("The Fluent 2 look").
 
 use std::path::Path;
 

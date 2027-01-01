@@ -1,5 +1,5 @@
 //! The connectors' tests against the scripted servers, in one binary: each one links
-//! everything the crate uses again (docs/dev/ci.md, "Fewer test binaries"). A test is named after its
+//! everything the crate uses again (docs/dev/checks.md, "Few test binaries"). A test is named after its
 //! file (`sdmx::…`). `cargo test` runs them all in one process: a file that changes something
 //! of the whole process (its clock, its memory limit) is a binary of its own, named in `Cargo.toml`.
 
@@ -31,6 +31,8 @@ mod sharepoint_auth;
 mod smartsheet;
 #[path = "../web_contents.rs"]
 mod web_contents;
+#[path = "../windows_account.rs"]
+mod windows_account;
 
 #[test]
 fn every_test_file_is_in_a_binary() {

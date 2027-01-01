@@ -26,13 +26,16 @@
 //! Under View as or a server's model roles the functions list only what the roles may see: no
 //! object hidden by object-level security, no measure reading one (`role_metadata.rs`).
 
+#[cfg(test)]
+use super::Scope;
+#[cfg(test)]
 use bicraft_dax::ast::Expr;
 use bicraft_model::{Column, DataType, SemanticModel, Table};
 use serde_json::Value;
 
 use super::super::Fail;
 use super::tables::parse_date_text;
-use super::{Engine, Scope, TCol, Tab, V, dax_error, equal_vals, text_of};
+use super::{Engine, TCol, Tab, V, dax_error, equal_vals, text_of};
 use crate::refresh_info::{RefreshInfo, TableRefresh};
 
 /// Most rows an INFO function returns (one per object of the model).
@@ -782,6 +785,7 @@ fn restriction_matches(cell: &V, want: &V) -> bool {
 
 impl Engine<'_, '_> {
     /// The INFO functions of this module; `None` for the others.
+    #[cfg(test)]
     pub(super) fn info_table(
         &mut self,
         up: &str,

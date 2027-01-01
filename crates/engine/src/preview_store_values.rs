@@ -1,5 +1,5 @@
 //! The distinct values of a column, by code (code 0: blank). A column of the backup with many
-//! values keeps what its file has (`docs/dev/beyond-ram.md`, "Values read when a query needs them"):
+//! values keeps what its file has (`docs/dev/memory-and-files.md`, "Values read when a query needs them"):
 //! the data id of each code, and the `.dictionary` file as it is stored, read the first time a
 //! query needs a value. Counting ten million order numbers, grouping by a key or summing a column
 //! reads its codes only. A loaded column of many texts keeps them where they were read, one of many
@@ -24,7 +24,7 @@ use bicraft_vertipaq::{
 };
 
 use super::super::{limit, seam};
-use super::{Backing, Miss, admitted, read_backing, read_unsettled};
+use super::{Backing, Miss, admitted, read_backing};
 
 /// Columns of the backup with at least this many values keep them as their file does. A smaller
 /// column's take 16 MB at most and are read at once: a filter on a text compares it with every
@@ -336,8 +336,7 @@ pub(super) fn some_of(
             }
             held.push(super::Ahead::of(ranged, &places));
         }
-        let bytes = |r: &Range<usize>| read_unsettled(abf, r, |b| Ok(b.into_owned())).ok();
-        places.iter().map(bytes).collect()
+        super::read_each_unsettled(abf, &places)
     };
     bicraft_vertipaq::some_values(at.len(), wanted, &mut read)
 }

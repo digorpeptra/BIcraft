@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use bicraft_data::Doubt;
 use bicraft_data::m::entered::{self, Cell, EnteredType};
-use bicraft_data::m::navigate::{Listed, NavKind, NavOptions};
+use bicraft_data::m::navigate::{FabricItem, Listed, NavKind, NavOptions};
 use bicraft_data::{Culture, Limits, SourceOptions};
 use serde_json::{Value, json};
 
@@ -265,6 +265,8 @@ pub(crate) fn source_navigate(s: &Session, p: &Value) -> Result<Value, String> {
         Some("analysisservices") => return crate::xmla::navigate(s, p),
         Some("atscale") => return crate::xmla::atscale_navigate(s, p),
         Some("cosmosdb_v2") => return navigate_cosmosdb_v2(s, p),
+        Some("fabric_warehouse") => return navigate_fabric_items(s, p, FabricItem::Warehouse),
+        Some("fabric_lakehouse") => return navigate_fabric_items(s, p, FabricItem::Lakehouse),
         Some("fabric_sql") => return navigate_fabric(s, p, false),
         Some("fabric_sql_analytics") => return navigate_fabric(s, p, true),
         Some("synapse_workspace") => return navigate_synapse(s, p),
@@ -552,8 +554,8 @@ pub(crate) fn source_navigate(s: &Session, p: &Value) -> Result<Value, String> {
     if kind.as_deref() == Some("clickhouse") {
         return navigate_clickhouse(s, p);
     }
-    if kind.as_deref() == Some("kusto") {
-        return navigate_kusto(s, p);
+    if let Some(kind @ ("kusto" | "kql_database")) = kind.as_deref() {
+        return navigate_kusto(s, p, kind == "kql_database");
     }
     if kind.as_deref() == Some("cosmosdb") {
         return navigate_cosmosdb(s, p);
@@ -976,6 +978,59 @@ fn navigate_synapse(s: &Session, p: &Value) -> Result<Value, String> {
     };
     out["truncated"] = json!(items.len() >= bicraft_data::m::navigate::MAX_ITEMS);
     out["items"] = json!(items);
+    Ok(out)
+}
+
+/// `source.navigate {kind: fabric_warehouse | fabric_lakehouse, workspace?, database?}`: one level of what the
+/// signed-in account reaches in Microsoft Fabric (docs/formats/fabric.md). Without `workspace`: the workspaces; with a
+/// workspace's id: its warehouses or lakehouses, each of which, and each workspace, has a `navigate` to list
+/// what it holds; with an item's id as `database`: its tables and views, each with its query.
+fn navigate_fabric_items(s: &Session, p: &Value, of: FabricItem) -> Result<Value, String> {
+    allow(p, &["kind", "workspace", "database"])?;
+    let kind = match of {
+        FabricItem::Warehouse => "fabric_warehouse",
+        FabricItem::Lakehouse => "fabric_lakehouse",
+    };
+    let workspace = opt_str(p, "workspace")?.map(str::trim);
+    let item = opt_str(p, "database")?.map(str::trim);
+    let named = |v: Option<&str>| v.is_none_or(|t| !t.is_empty());
+    if !named(workspace) || !named(item) || (workspace.is_none() && item.is_some()) {
+        return Err(
+            "`workspace` is a workspace id and `database` the id of an item of it (leave both out to list the \
+             workspaces)"
+                .into(),
+        );
+    }
+    let opts = connector_opts(s, "sqlserver")?;
+    let failed = |e: bicraft_data::Error| crate::datasrc::describe(&e, None);
+    let items: Vec<Value> = match (workspace, item) {
+        (Some(w), Some(i)) => {
+            let items = bicraft_data::m::navigate::fabric_tables(of, w, i, &opts).map_err(failed)?;
+            item_rows(items)
+        }
+        _ => {
+            let level = bicraft_data::m::navigate::fabric_level(of, workspace, &opts).map_err(failed)?;
+            let entry = |(name, id, what): (String, String, String)| {
+                let next = match workspace {
+                    None => json!({"kind": kind, "workspace": id}),
+                    Some(w) => json!({"kind": kind, "workspace": w, "database": id}),
+                };
+                json!({"name": name, "kind": what, "m": "", "hidden": false, "navigate": next})
+            };
+            level.into_iter().map(entry).collect()
+        }
+    };
+    let mut out = json!({
+        "kind": kind,
+        "truncated": items.len() >= bicraft_data::m::navigate::MAX_ITEMS,
+        "items": items,
+        "allow_connectors": ["sqlserver"],
+    });
+    for (k, v) in [("workspace", workspace), ("database", item)] {
+        if let Some(v) = v {
+            out[k] = json!(v);
+        }
+    }
     Ok(out)
 }
 
@@ -2070,7 +2125,7 @@ fn navigate_salesforce(s: &Session, p: &Value) -> Result<Value, String> {
 /// connector, each item's `m` the navigation query of `AzureDataExplorer.Contents` (one database)
 /// or `AzureDataExplorer.Databases`. The cluster is written as a URL, `https://` added to a bare
 /// host.
-fn navigate_kusto(s: &Session, p: &Value) -> Result<Value, String> {
+fn navigate_kusto(s: &Session, p: &Value, fabric: bool) -> Result<Value, String> {
     allow(p, &["kind", "server", "database"])?;
     let text = str_param(p, "server")?.trim();
     bicraft_kusto::cluster(text)?;
@@ -2081,12 +2136,18 @@ fn navigate_kusto(s: &Session, p: &Value) -> Result<Value, String> {
     };
     let database = opt_str(p, "database")?.map(str::trim).filter(|d| !d.is_empty());
     let opts = connector_opts(s, "kusto")?;
-    let (items, stopped) = bicraft_data::m::navigate::kusto(&cluster, database, &opts)
-        .map_err(|e| crate::datasrc::describe(&e, None))?;
+    let listed = match (fabric, database) {
+        (false, _) => bicraft_data::m::navigate::kusto(&cluster, database, &opts),
+        (true, Some(d)) => bicraft_data::m::navigate::kql_database(&cluster, d, &opts),
+        (true, None) => {
+            return Err("`database` must name the KQL database that the query URI serves".into());
+        }
+    };
+    let (items, stopped) = listed.map_err(|e| crate::datasrc::describe(&e, None))?;
     let truncated = stopped || items.len() >= bicraft_data::m::navigate::MAX_ITEMS;
     let items = item_rows(items);
     let mut out = json!({
-        "kind": "kusto",
+        "kind": if fabric { "kql_database" } else { "kusto" },
         "server": cluster,
         "items": items,
         "truncated": truncated,
@@ -2403,7 +2464,17 @@ fn navigate_url(s: &Session, p: &Value, kind: &str) -> Result<Value, String> {
 
 /// `source.load`: one import table per item, as one edit (all or nothing).
 pub(crate) fn source_load(s: &mut Session, p: &Value) -> Result<Value, String> {
-    allow(p, &["tables", "data_root", "allow_connectors", "external_links"])?;
+    allow(
+        p,
+        &[
+            "tables",
+            "data_root",
+            "allow_connectors",
+            "external_links",
+            "expand_records",
+        ],
+    )?;
+    let expand = opt_bool(p, "expand_records")?.unwrap_or(false);
     let list = p
         .get("tables")
         .and_then(Value::as_array)
@@ -2430,6 +2501,11 @@ pub(crate) fn source_load(s: &mut Session, p: &Value) -> Result<Value, String> {
             if let Some(v) = p.get(k) {
                 c[k] = v.clone();
             }
+        }
+        if expand {
+            let m = crate::query_expand::records_expanded(s, &c)
+                .map_err(|e| format!("table `{name}`: its records: {e}"))?;
+            c["m"] = json!(m);
         }
         calls.push(c);
     }
@@ -2482,7 +2558,8 @@ fn column(v: &Value, i: usize) -> Result<(String, Option<EnteredType>), String> 
         Some(t) if t.eq_ignore_ascii_case("auto") => None,
         Some(t) => Some(EnteredType::from_name(t).ok_or_else(|| {
             format!(
-                "columns[{i}]: unknown type `{t}` (expected auto, text, whole, number, fixed, date, datetime or logical)"
+                "columns[{i}]: unknown type `{t}` (expected auto, {})",
+                EnteredType::ALL.map(EnteredType::name).join(", ")
             )
         })?),
     };
