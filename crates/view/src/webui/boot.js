@@ -1,7 +1,7 @@
-// Starts the browser build of the BIcraft app (apps/bicraft-web, docs/dev/webui.md): the module that
+// Starts the browser build of the BIcraft app (apps/bicraft-web, docs/dev/interface.md, "Serving"): the module that
 // wasm-bindgen generated, then its WebAssembly. Its `main` takes over the canvas. A browser that
 // cannot run it is told so, with the link to the HTML page. On a phone, the page the report opens on
-// is shown meanwhile as the server drew it for this reader (docs/dev/webui.md, "The first page on a phone").
+// is shown meanwhile as the server drew it for this reader (docs/dev/interface.md, "The first page on a phone").
 
 const place = document.getElementById("bicraft_loading");
 // The sentences of this page, in the languages of the app.
@@ -167,7 +167,7 @@ function show(said, seen, alone, tabs) {
     all.append(bar);
   }
   if (said.roles) {
-    const band = make("div", "band");
+    const band = make("div", said.lying ? "band side" : "band");
     // a padlock
     const of = (tag, at) => {
       const e = document.createElementNS("http://www.w3.org/2000/svg", tag);
@@ -180,10 +180,12 @@ function show(said, seen, alone, tabs) {
     all.append(band);
   }
   if (!said.bar) all.append(make("span", "wait alone", loading));
-  const page = make("div", "page");
-  page.style.background = said.ground;
+  // (on its side a phone has the computer's page whole, in the middle of the room)
+  const page = make("div", said.lying ? "page lying" : "page");
+  if (!said.lying) page.style.background = said.ground;
   const sheet = make("div", "sheet");
   sheet.style.height = `${said.whole}px`;
+  if (said.lying) sheet.style.width = `${said.width}px`;
   const add = (src, i) => {
     const img = make("img");
     img.alt = "";
@@ -216,7 +218,9 @@ function show(said, seen, alone, tabs) {
   };
   first.live = (top) => {
     // (the band over the page is written in another font than the app's)
-    if (top >= 0) page.style.marginTop = `${top - (page.getBoundingClientRect().top - all.getBoundingClientRect().top)}px`;
+    const by = (e) => `${top - (e.getBoundingClientRect().top - all.getBoundingClientRect().top)}px`;
+    if (top >= 0 && said.lying) sheet.style.translate = `0 ${by(sheet)}`;
+    else if (top >= 0) page.style.marginTop = by(page);
     all.style.pointerEvents = "none";
     all.querySelector(".wait")?.remove();
   };
@@ -227,18 +231,27 @@ function show(said, seen, alone, tabs) {
   };
   if (place) place.style.visibility = "hidden";
   document.body.append(all);
+  // (the band took of the room that the page was drawn for: it stays whole, as the app shows it)
+  const part = said.lying ? Math.min(1, page.clientHeight / said.whole) : 1;
+  if (part < 1) {
+    sheet.style.width = `${said.width * part}px`;
+    sheet.style.height = `${said.whole * part}px`;
+    img.style.height = `${said.heights[0] * part}px`;
+  }
   tell(said);
   first.shown = true;
   return { add, img };
 }
 
-// Asks the server for the page of a phone held upright, and shows it.
+// Asks the server for the page of a phone, and shows it.
 async function ask() {
   const canvas = document.getElementById("bicraft_canvas");
   const query = new URLSearchParams(location.search);
   const [w, h] = [canvas.clientWidth, canvas.clientHeight];
   // (a page in high contrast is the app's to draw, one that turns by itself has another frame)
-  if (w >= 600 || kept.theme === "high-contrast" || kept.report_contrast || query.has("play") || query.has("webgl")) return;
+  // (a screen for fingers this low is a phone on its side, crates/ui/src/phone.rs)
+  const lying = w >= 600 && h < 480 && matchMedia("(pointer: coarse)").matches;
+  if ((w >= 600 && !lying) || kept.theme === "high-contrast" || kept.report_contrast || query.has("play") || query.has("webgl")) return;
   const headers = { "X-Bicraft-Language": language };
   const root = location.pathname.replace(/\/(app|embed)\/[^/]*$/, "/");
   let view = meta("view-id");
@@ -256,10 +269,13 @@ async function ask() {
   // (a page followed from this computer's own file has no view of a reader's)
   if (!/^[0-9a-f]{32}$/.test(view)) return;
   const alone = embedded || /^(1|true)$/.test(query.get("embed") || "");
-  const tabs = !alone || !/^(0|false)$/.test(query.get("tabs") || "");
-  const room = h - (alone ? (tabs ? 48 : 0) : 48 + 58);
+  // (a frame on its side has another bar, drawn or not by what its token allows)
+  if (lying && alone) return;
+  const tabs = !lying && (!alone || !/^(0|false)$/.test(query.get("tabs") || ""));
+  const room = h - (alone ? (tabs ? 48 : 0) : lying ? 48 : 48 + 58);
   let sent = `v=${view}&w=${w}&h=${Math.max(room, 100)}&d=${devicePixelRatio || 1}`;
   if (alone) sent += "&alone=1";
+  if (lying) sent += "&lying=1";
   if (query.get("page")) sent += `&page=${encodeURIComponent(query.get("page"))}`;
   let told;
   let given;

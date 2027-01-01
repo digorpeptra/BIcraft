@@ -1,6 +1,6 @@
 //! The icons of BIcraft's own visuals (ROADMAP M12.4): one drawing per visual, original work of
 //! the BIcraft contributors, written as marks on the UI icons' 24 × 24 design grid
-//! (docs/dev/design.md §6). The app's Visualizations pane paints them with its icon pen in the
+//! (docs/dev/interface.md, "Icons"). The app's Visualizations pane paints them with its icon pen in the
 //! theme's ink and the blue accent, exactly as it paints the built-in types (`bicraft-ui`
 //! `icons::paint_visual_type`); the engine rasterizes the same marks into each package's 20 × 20
 //! `assets/icon.png`. Nothing is traced from or modelled on any vendor's artwork (AGENTS.md §2).

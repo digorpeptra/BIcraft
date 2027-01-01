@@ -11,62 +11,29 @@
 //!
 //! Role: connect connector
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use bicraft_athena::{AccessKey, AthenaConnector, Settings};
 use serde_json::{Value, json};
 
 use crate::Session;
+use crate::credentials_kept::{Kept, KeptBy};
 use crate::params::{allow, opt_bool, opt_str, str_param};
 
-/// Most DSNs a session keeps an access key for.
-const MAX_SOURCES: usize = 1000;
-
 /// Access keys by DSN, shared by the connectors of the session.
-#[derive(Clone, Default)]
-pub struct AmazonAthenaCredentials(Arc<Mutex<HashMap<String, AccessKey>>>);
+pub type AmazonAthenaCredentials = Kept<Dsns>;
 
-impl std::fmt::Debug for AmazonAthenaCredentials {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let n = self.0.lock().map(|m| m.len()).unwrap_or(0);
-        write!(f, "AmazonAthenaCredentials({n} sources)")
-    }
-}
+/// What [`AmazonAthenaCredentials`] are kept by.
+pub struct Dsns;
 
-impl AmazonAthenaCredentials {
-    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, AccessKey>> {
-        match self.0.lock() {
-            Ok(m) => m,
-            Err(p) => p.into_inner(),
-        }
-    }
+impl KeptBy for Dsns {
+    type Held = AccessKey;
+    const NAME: &'static str = "AmazonAthenaCredentials";
+    const WHAT: &'static str = "access keys";
+    const SOURCES: &'static str = "DSNs";
 
-    /// Keeps `key` for the DSN `dsn`.
-    pub fn set(&self, dsn: &str, key: AccessKey) -> Result<(), String> {
-        let mut m = self.map();
-        let k = bicraft_athena::key(dsn);
-        if m.len() >= MAX_SOURCES && !m.contains_key(&k) {
-            return Err(format!("access keys are kept for {MAX_SOURCES} DSNs at most"));
-        }
-        m.insert(k, key);
-        Ok(())
-    }
-
-    pub fn clear(&self, dsn: &str) -> bool {
-        self.map().remove(&bicraft_athena::key(dsn)).is_some()
-    }
-
-    /// The access key of a DSN by its key ([`bicraft_athena::key`]).
-    pub fn get(&self, key: &str) -> Option<AccessKey> {
-        self.map().get(key).cloned()
-    }
-
-    /// The DSNs an access key is kept for (their keys), sorted.
-    pub fn sources(&self) -> Vec<String> {
-        let mut v: Vec<String> = self.map().keys().cloned().collect();
-        v.sort();
-        v
+    fn key(source: &str) -> String {
+        bicraft_athena::key(source)
     }
 }
 
@@ -101,10 +68,8 @@ pub(crate) fn connector(s: &Session) -> Result<Arc<AthenaConnector>, String> {
         None => Settings::from_env()?,
     };
     let store = s.amazonathena_credentials.clone();
-    Ok(Arc::new(AthenaConnector::new(
-        Arc::new(move |key: &str| credential(&store, key)),
-        settings,
-    )))
+    let c = AthenaConnector::new(Arc::new(move |key: &str| credential(&store, key)), settings);
+    Ok(Arc::new(c.with_told(crate::call_scope::told_now())))
 }
 
 /// The DSN a command names, checked.

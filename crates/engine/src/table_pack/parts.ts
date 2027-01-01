@@ -5,7 +5,7 @@
 // (crates/engine/tests/report/table_pack_tests.rs). Nothing here touches the browser.
 "use strict";
 
-import { Hit, Out, PAD, Prim, cellLabel, dressed, drawSaid, fit, fmtAuto, langOf, localNum, optBool, r2, rect, textOpts, turnedInput, unitText } from "./kit";
+import { FormatUnit, Hit, Out, PAD, Prim, cellLabel, dressed, drawSaid, fit, fmtAuto, langOf, localNum, optBool, r2, rect, textOpts, turnedInput } from "./kit";
 import { TextOpts } from "./spec";
 import { mirror } from "./runtime/direction";
 import { mirrorZones } from "./runtime/zones";
@@ -118,7 +118,7 @@ export function valueText(input: any, c: number, v: any, t: TextOpts | null, own
             return String(v === 0 ? 0 : v);
         }
         const s = numberText(v, f, lang);
-        return t ? unitText(t, v, Math.abs(v), lang, s) : s;
+        return t ? new FormatUnit(f, lang).label(t, v, Math.abs(v), s) : s;
     }
     const s = lineOf(typeof v === "string" && v.length > MAX_CHARS ? v : cellLabel(input, c, v), MAX_CHARS);
     return s === "" ? say(input, "(Blank)") : s;

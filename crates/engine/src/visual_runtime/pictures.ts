@@ -26,6 +26,8 @@ export interface Known {
 
 /** Where a primitive's image keeps its `data:` text: a symbol, which copies keep and which is no part of its JSON. */
 const TEXT = Symbol("text");
+/** Where a small motif (./motifs) keeps the drawing of its icon ("": an image). */
+const ART = Symbol("art");
 
 /** The images of the format object `idImages`, by name; a text that is no PNG of the kind the engine writes is left out. */
 export function imagesIn(object: any): { [name: string]: Known } {
@@ -63,12 +65,29 @@ export function knownImages(v: any): { [name: string]: Known } | null {
     return Object.keys(out).length > 0 ? out : null;
 }
 
+/** The image `name` of the report; undefined for one it does not hold. */
+export function knownOf(images: any, name: string): Known | undefined {
+    return images && Object.prototype.hasOwnProperty.call(images, name) ? images[name] : undefined;
+}
+
+/** The small motif laid as `pic` says, of the drawing `art` on the 24-unit grid or of an image (./motifs). */
+export function artPicture(pic: any, art: string, image: Known): any {
+    pic[TEXT] = image;
+    pic[ART] = art;
+    return pic;
+}
+
+/** Whether `pic` is a small motif over the mark's own colour. */
+export function isMotif(pic: any): boolean {
+    return !!pic && pic[ART] !== undefined;
+}
+
 const whole = (n: number) => Math.floor(n + 0.5);
 const cents = (n: number) => Math.round(n * 100) / 100;
 
 /** The image `name` as the settings `s` of a section lay it, over `back`, as a stencil in `ink` where they ask one; null for an image the report does not hold. */
 export function pictureOf(images: any, s: any, name: string, ink: string, back: string): any {
-    const image: Known | undefined = images && Object.prototype.hasOwnProperty.call(images, name) ? images[name] : undefined;
+    const image = knownOf(images, name);
     if (!image) {
         return null;
     }
@@ -139,7 +158,8 @@ function matrix(ink: string, opaque: boolean): string {
 export function laidPattern(defs: Defs, p: any): string {
     const pic = p.pic;
     const image: Known | undefined = pic[TEXT];
-    if (!image || !image.url) {
+    const art: string = pic[ART] || "";
+    if (!image || (!image.url && art === "")) {
         return "";
     }
     const url = image.url;
@@ -164,19 +184,25 @@ export function laidPattern(defs: Defs, p: any): string {
         corner = ` translate(${-cw / 2} ${-ch / 2})`;
         places = [[(cw - w) / 2, (ch - h) / 2, 0, 0]];
     } else {
-        const [sx, sy, half] = [w + pic.g, h + pic.g, whole(pic.g / 2)];
+        const gy = pic.gy === undefined ? pic.g : pic.gy;
+        const [sx, sy, half, low] = [w + pic.g, h + gy, whole(pic.g / 2), whole(gy / 2)];
         [cw, ch] = pic.r === "bricks" ? [sx, 2 * sy] : pic.r === "mirror" ? [2 * sx, 2 * sy] : [sx, sy];
         // (the one that leaves the cell on the right comes in again on the left)
-        places = pic.r === "bricks" ? [[half, half, 0, 0], [half + sx / 2, half + sy, 0, 0], [half - sx / 2, half + sy, 0, 0]] : pic.r === "mirror" ? [[half, half, 0, 0], [half + sx, half, 1, 0], [half, half + sy, 0, 1], [half + sx, half + sy, 1, 1]] : [[half, half, 0, 0]];
+        places = pic.r === "bricks" ? [[half, low, 0, 0], [half + sx / 2, low + sy, 0, 0], [half - sx / 2, low + sy, 0, 0]] : pic.r === "mirror" ? [[half, low, 0, 0], [half + sx, low, 1, 0], [half, low + sy, 0, 1], [half + sx, low + sy, 1, 1]] : [[half, low, 0, 0]];
     }
-    const held = defs(`picture ${pic.name} ${w} ${h}`, (id) => make("image", { id, href: url, width: w, height: h, preserveAspectRatio: "none" }));
-    const inked = pic.ink === "" ? "" : defs(`stencil ${pic.ink} ${image.opaque}`, (id) => {
+    const held = art !== "" ? defs(`motif ${art} ${w} ${pic.ink}`, (id) => {
+        // (its lines have the ink themselves: no filter)
+        const all = make("g", { id });
+        all.appendChild(make("path", { d: art, fill: "none", stroke: pic.ink, "stroke-width": 2, "stroke-linecap": "round", "stroke-linejoin": "round", transform: `scale(${w / 24})` }));
+        return all;
+    }) : defs(`picture ${pic.name} ${w} ${h}`, (id) => make("image", { id, href: url, width: w, height: h, preserveAspectRatio: "none" }));
+    const inked = pic.ink === "" || art !== "" ? "" : defs(`stencil ${pic.ink} ${image.opaque}`, (id) => {
         const f = make("filter", { id, x: 0, y: 0, width: 1, height: 1, "color-interpolation-filters": "sRGB" });
         f.appendChild(make("feColorMatrix", { type: "matrix", values: matrix(pic.ink, image.opaque) }));
         return f;
     });
     // one cell for all the shapes it fills, and for each the place it starts from
-    const cell = defs(`cell ${pic.name} ${[w, h, cw, ch, pic.r, pic.g, pic.o].join(" ")} ${pic.ink} ${pic.back}`, (id) => {
+    const cell = defs(`cell ${art || pic.name} ${[w, h, cw, ch, pic.r, pic.g, pic.o].join(" ")} ${pic.ink} ${pic.back}`, (id) => {
         const g = make("pattern", { id, width: cw, height: ch, patternUnits: "userSpaceOnUse" });
         if (pic.back !== "") {
             g.appendChild(make("rect", { x: 0, y: 0, width: cw, height: ch, fill: pic.back }));

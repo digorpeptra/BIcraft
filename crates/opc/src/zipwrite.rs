@@ -158,15 +158,13 @@ fn deflate_piece(piece: &[u8], last: bool) -> Result<Vec<u8>> {
 }
 
 /// [`WriteOptions::parallel`]: `data` deflated in pieces of [`PIECE`] bytes on up to as many
-/// threads as the machine runs, concatenated in order. A worker's panic is an error.
+/// threads as BIcraft may keep at work, concatenated in order. A worker's panic is an error.
 fn deflate_pieces(data: &[u8]) -> Result<Vec<u8>> {
     let pieces: Vec<&[u8]> = data.chunks(PIECE).collect();
     if pieces.len() < 2 {
         return deflate(data);
     }
-    let threads = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .min(pieces.len());
+    let threads = bicraft_env::threads::processors().min(pieces.len());
     let last = pieces.len().saturating_sub(1);
     let pieces = &pieces;
     let ends = &bicraft_env::deadline::here();
@@ -227,6 +225,19 @@ fn copy_deferred<W: Write>(out: &mut Counted<W>, d: &Deferred, stored: bool, nam
             "part `{name}`: {what}: the source package changed since it was read"
         )))
     };
+    if stored
+        && d.compressed_size >= crate::parread::PARALLEL_MIN
+        && let Some(open) = d.source.positional()
+    {
+        let crc = crate::parread::read_ahead(&*open?, d.data_offset, d.compressed_size, |piece| {
+            bicraft_env::deadline::check()?;
+            out.put(piece)
+        })?;
+        return match crc == d.crc32 {
+            true => Ok(()),
+            false => Err(changed("CRC mismatch")),
+        };
+    }
     let mut src = d.raw_reader()?;
     let mut buf = vec![0u8; COPY_CHUNK];
     let mut left = d.compressed_size;
@@ -275,7 +286,7 @@ pub(crate) fn write_parts<W: Write>(parts: &[Part], writer: W, opts: &WriteOptio
                 Body::Deferred(d, part.stored),
             ),
             None => {
-                let crc = crc32fast::hash(&part.data);
+                let crc = crate::parread::crc32(&part.data);
                 let (method, body): (u16, &[u8]) = if part.stored {
                     (METHOD_STORED, &part.data)
                 } else {

@@ -14,6 +14,7 @@ use crate::geometry;
 use crate::serial::{C, De, K, Node};
 use crate::table::{cell, column_data, decode_column, map_entry};
 use crate::value::{Phys, Ty, Type, Value, string_cell, ty_of};
+use crate::variant::{self, Store};
 use crate::{Result, corrupt, unsupported};
 
 /// The WAL version DuckDB 1.1 to 2.0 write (3 is an encrypted log).
@@ -518,6 +519,25 @@ fn flat(
                 });
             }
             out
+        }
+        // a VARIANT is the STRUCT of its store
+        Phys::Variant => {
+            if id != Some(103) {
+                return Err(corrupt("a VARIANT vector without its parts"));
+            }
+            let parts = &variant::store_ty().children;
+            if usize::try_from(de.varint()?).ok() != Some(parts.len()) {
+                return Err(corrupt("a VARIANT vector with the wrong number of parts"));
+            }
+            let parts = parts.iter().map(|part| vector(de, part, n, budget, depth + 1));
+            let store = Store::of_values(parts.collect::<Result<_>>()?, what)?;
+            let paid = |budget: &mut Budget, row| {
+                store.value(row, 0, what, (&mut budget.values, &mut budget.text), 0)
+            };
+            let values = valid.iter().enumerate();
+            values
+                .map(|(row, ok)| if *ok { paid(budget, row) } else { Ok(Value::Null) })
+                .collect::<Result<_>>()?
         }
         Phys::List => {
             if id != Some(104) {

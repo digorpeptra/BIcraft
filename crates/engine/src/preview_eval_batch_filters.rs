@@ -1,9 +1,10 @@
-//! Rows of a table kept by conditions, in the plan by blocks (`docs/dev/batch-evaluation.md`, "Rows as filters"):
+//! Rows of a table kept by conditions, in the plan by blocks (`docs/dev/engine.md`, "Rows as filters"):
 //! what reads these rows and nothing else is computed under filters that say the same, and no row is listed. A
 //! condition that does not depend on the cell is judged once; one that compares a column with a value of the cell stays such a comparison.
 //!
 //! Role: evaluate dax-expression filter (fast-path)
 
+use super::super::super::context::Every;
 use super::super::super::factrows::{ONE_A_ROW, ROWS_A_VALUE};
 use super::super::super::storage::batch_lists::members::Number;
 use super::super::func::comparison;
@@ -90,6 +91,15 @@ fn has_conditions(t: &T, depth: usize) -> bool {
     }
 }
 
+/// Whether `t` is every row of a table of the model, whatever filters it, or those of them that conditions keep.
+fn of_every_row(t: &T, depth: usize) -> bool {
+    match t {
+        T::Filter(src, ..) if depth < MAX_DEPTH => of_every_row(src, depth.saturating_add(1)),
+        T::Fixed("ALL" | "ALLNOBLANKROW", Every::Rows(_)) => true,
+        _ => false,
+    }
+}
+
 impl Run<'_, '_, '_> {
     /// The rows of `f` under the filters `c`, where they are the rows of one table that conditions keep and `x` reads that table
     /// alone: a row of it is seen when the filters around show it and the conditions of each of them keep it. `None`:
@@ -98,7 +108,12 @@ impl Run<'_, '_, '_> {
     /// Such rows replace the filters on what they lead to: for what reads the table alone, that is the filters there are and the
     /// conditions. It is not so of the members of another table, which they filter too, nor where another argument takes a filter away.
     pub(super) fn under_rows(&mut self, c: &Calc, x: &X, f: &Rc<Frame>) -> Out<Option<Rc<Frame>>> {
-        let plain = c.rows.is_empty() && c.same.is_empty() && c.set.is_empty() && c.when.is_empty();
+        // (every row of the table takes the place of the filters on it, a row around among them)
+        let every = c.kept.iter().all(|k| !k.keep && of_every_row(&k.table, 0));
+        let replaced = || every && f.ctx.base.rels.is_empty() && self.left_as_filters(c).is_empty();
+        let plain = (c.rows.is_empty() || replaced())
+            && (c.same.is_empty() && c.set.is_empty() && c.when.is_empty())
+            && (!every || f.ctx.base.rels.is_empty());
         // (rows that lead to others by relationships that are not in use here filter by these too)
         if !plain
             || !c.selected.is_empty()
@@ -123,8 +138,19 @@ impl Run<'_, '_, '_> {
             return Ok(None);
         }
         let mut under = Rc::clone(f);
+        if every {
+            let gone: HashSet<ColId> = self.eng.expanded_cols(home).into_iter().collect();
+            let mut ctx = f.ctx.child();
+            ctx.base.filters.extend(std::mem::take(&mut ctx.links));
+            self.eng.remove_cols(&mut ctx.base.filters, &gone)?;
+            let own = (&mut ctx.by, &mut ctx.when, &mut ctx.among, &mut ctx.rowed);
+            self.without(&gone, own)?;
+            self.eng.reset_groups(&mut ctx.base, &mut gone.iter().copied());
+            ctx.links = self.links_apart(&mut ctx.base);
+            under = Frame::new(f.n, Some((Rc::clone(f), None)), Rc::new(ctx));
+        }
         for k in &c.kept {
-            under = match self.conditions(&k.table, (f, &under), false, 0)? {
+            under = match self.conditions(&k.table, (f, &under), (false, every), 0)? {
                 Some((_, g)) => g,
                 None => return Ok(None),
             };
@@ -141,24 +167,27 @@ impl Run<'_, '_, '_> {
         &mut self,
         t: &T,
         (f, under): (&Rc<Frame>, &Rc<Frame>),
-        alike: bool,
+        (alike, every): (bool, bool),
         depth: usize,
     ) -> Out<Option<(TabId, Rc<Frame>)>> {
         let Some(d) = depth.checked_add(1).filter(|d| *d < MAX_DEPTH) else {
             return Ok(None);
         };
         match t {
-            T::Model(home, false) => Ok(Some((*home, Rc::clone(under)))),
+            T::Model(home, false) if !every => Ok(Some((*home, Rc::clone(under)))),
+            T::Fixed(_, Every::Rows(home)) if every => Ok(Some((*home, Rc::clone(under)))),
             T::Filter(src, own, tests) => {
                 if alike && !self.alike(*own, tests, f) {
                     return Ok(None);
                 }
-                let Some((home, g)) = self.conditions(src, (f, under), alike, d)? else {
+                let Some((home, g)) = self.conditions(src, (f, under), (alike, every), d)? else {
                     return Ok(None);
                 };
-                Ok(self.under_tests(home, *own, tests, (f, &g))?.map(|g| (home, g)))
+                Ok(self
+                    .under_tests(home, (*own, every), tests, (f, &g))?
+                    .map(|g| (home, g)))
             }
-            T::Slot(_) if self.hidden_are_there() => Ok(None),
+            T::Slot(_) if every || self.hidden_are_there() => Ok(None),
             // (a variable is the rows seen where it is defined: the same filters see the same)
             T::Slot(s) => {
                 let Some((at, t)) = self.written.get(*s).cloned().flatten() else {
@@ -171,18 +200,19 @@ impl Run<'_, '_, '_> {
                 if failing || !Rc::ptr_eq(&at.ctx, &f.ctx) || self.map(f, &at).is_err() {
                     return Ok(None);
                 }
-                self.conditions(&t, (f, under), alike, d)
+                self.conditions(&t, (f, under), (alike, every), d)
             }
             _ => Ok(None),
         }
     }
 
     /// The rows of `under`, those of `f` under other conditions, under the conditions `tests` too, on the rows `own` of `home`. What
-    /// these compare with is computed under the filters of `f`: no condition changes them for another.
+    /// these compare with is computed under the filters of `f`: no condition changes them for another. `every`: the rows are all those
+    /// of `home`, not those that the filters of `f` show, so that a condition that is no filter by a value is left (`None`).
     fn under_tests(
         &mut self,
         home: TabId,
-        own: Rows,
+        (own, every): (Rows, bool),
         tests: &[X],
         (f, under): (&Rc<Frame>, &Rc<Frame>),
     ) -> Out<Option<Rc<Frame>>> {
@@ -247,14 +277,17 @@ impl Run<'_, '_, '_> {
                 }
             };
         }
-        let by_store = match self.asked.get(&own).cloned().filter(|_| whole && several) {
+        let by_store = match self
+            .asked
+            .get(&own)
+            .cloned()
+            .filter(|_| whole && several && !every)
+        {
             Some(e) => {
                 let scope = Scope {
                     fc: &f.ctx.base,
                     rc: &[],
                     env: &self.env,
-                    depth: 0,
-                    mdepth: 0,
                 };
                 self.eng.fact_rows_where(home, &e, &scope)?
             }
@@ -279,6 +312,9 @@ impl Run<'_, '_, '_> {
                 Some(filter) => base.filters.push(filter),
                 None => left.push(x),
             }
+        }
+        if every && !left.is_empty() {
+            return Ok(None);
         }
         if !left.is_empty() {
             let Some(mask) = self.judged_once(home, own, &left, f)? else {
@@ -370,7 +406,7 @@ impl Run<'_, '_, '_> {
         if !has_conditions(t, 0) || !f.ctx.when.is_empty() {
             return Ok(None);
         }
-        let Some((home, kept)) = self.conditions(t, (f, f), true, 0)? else {
+        let Some((home, kept)) = self.conditions(t, (f, f), (true, false), 0)? else {
             return Ok(None);
         };
         match self.eng.counted_col(home) {
@@ -422,7 +458,7 @@ impl Run<'_, '_, '_> {
         if f.n.saturating_mul(FEW_ROWS.get()) > self.eng.rows(*home)? || self.eng.has_blank_row(*home)? {
             return Ok(None);
         }
-        match self.conditions(t, (f, f), false, 0)? {
+        match self.conditions(t, (f, f), (false, false), 0)? {
             Some((_, g)) => self.aggregate(agg, c, &g).map(Some),
             None => Ok(None),
         }

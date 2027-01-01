@@ -13,6 +13,8 @@ name = "bicraft"
 path = "src/main.rs"
 
 [lib]
+# no example in its doc comments: no rustdoc run (`cargo xtask ci`, xtask/src/doctest_crates.rs)
+doctest = false
 name = "bicraft_desktop"
 path = "src/lib.rs"
 
@@ -60,6 +62,11 @@ keepawake = { version = "0.6", default-features = false }
 # `--register` / `--unregister`: per-user (HKCU) entries (MIT OR Apache-2.0, safe API).
 windows-registry = "0.101"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# "Increase contrast" of the system's settings (src/contrast.rs; Zlib OR Apache-2.0 OR MIT): already in the macOS
+# build through the file dialogs.
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSAccessibility", "NSWorkspace"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 # The allocator (src/main.rs; MIT, `licenses/mimalloc`), as bicraft-cli's.
 mimalloc = "3.7"
@@ -71,6 +78,10 @@ zbus = { version = "5.19", default-features = false, features = ["async-io", "bl
 wayland-sys = { version = "0.31", features = ["client", "egl", "dlopen"] }
 x11-dl = "2.21"
 xkbcommon-dl = { version = "0.4", features = ["x11"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# a portal of the test's own at the other end of a socket (src/contrast.rs)
+zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api", "p2p"] }
 
 [dev-dependencies]
 egui_kittest = "0.38"

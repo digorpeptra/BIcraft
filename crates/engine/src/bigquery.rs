@@ -13,78 +13,22 @@
 //!
 //! Role: connect connector
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use bicraft_bigquery::{BigQueryConnector, Settings, Token};
 use serde_json::{Value, json};
 
 use crate::Session;
+use crate::credentials_kept::KeptOne;
 use crate::params::{allow, opt_bool, opt_str};
 
-#[derive(Default)]
-struct Slots {
-    /// The Google access token of `GoogleBigQuery.Database`.
-    google: Option<Token>,
-    /// The Microsoft Entra access token of `GoogleBigQueryAad.Database`.
-    entra: Option<Token>,
-}
-
 /// The session's BigQuery tokens, shared by its connectors.
-#[derive(Clone, Default)]
-pub struct BigQueryCredentials(Arc<Mutex<Slots>>);
-
-impl std::fmt::Debug for BigQueryCredentials {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let said = |has: bool| if has { "a token" } else { "none" };
-        write!(
-            f,
-            "BigQueryCredentials(google: {}, entra: {})",
-            said(self.has()),
-            said(self.has_entra())
-        )
-    }
-}
-
-impl BigQueryCredentials {
-    fn slot(&self) -> std::sync::MutexGuard<'_, Slots> {
-        match self.0.lock() {
-            Ok(m) => m,
-            Err(p) => p.into_inner(),
-        }
-    }
-
-    pub fn set(&self, t: Token) {
-        self.slot().google = Some(t);
-    }
-
-    pub fn clear(&self) -> bool {
-        self.slot().google.take().is_some()
-    }
-
-    pub fn has(&self) -> bool {
-        self.slot().google.is_some()
-    }
-
-    /// Stores the Microsoft Entra access token of `GoogleBigQueryAad.Database`.
-    pub fn set_entra(&self, t: Token) {
-        self.slot().entra = Some(t);
-    }
-
-    pub fn clear_entra(&self) -> bool {
-        self.slot().entra.take().is_some()
-    }
-
-    pub fn has_entra(&self) -> bool {
-        self.slot().entra.is_some()
-    }
-
-    fn get(&self) -> Option<Token> {
-        self.slot().google.clone()
-    }
-
-    fn get_entra(&self) -> Option<Token> {
-        self.slot().entra.clone()
-    }
+#[derive(Clone, Default, Debug)]
+pub struct BigQueryCredentials {
+    /// The Google access token of `GoogleBigQuery.Database`.
+    pub google: KeptOne<Token>,
+    /// The Microsoft Entra access token of `GoogleBigQueryAad.Database`.
+    pub entra: KeptOne<Token>,
 }
 
 /// The name sign-ins, credentials and privacy levels key `GoogleBigQueryAad` by.
@@ -95,6 +39,7 @@ pub(crate) fn aad_key() -> String {
 /// The session's token, else the environment's.
 fn token(store: &BigQueryCredentials) -> Result<Token, String> {
     store
+        .google
         .get()
         .or_else(|| Token::from_env(bicraft_bigquery::TOKEN_ENV))
         .ok_or_else(|| {
@@ -109,7 +54,7 @@ fn token(store: &BigQueryCredentials) -> Result<Token, String> {
 
 /// The Microsoft Entra token of `GoogleBigQueryAad.Database`: the session's, else its sign-in's.
 fn entra_token(store: &BigQueryCredentials, sign_ins: &crate::signin::SignIns) -> Result<Token, String> {
-    if let Some(t) = store.get_entra() {
+    if let Some(t) = store.entra.get() {
         return Ok(t);
     }
     match sign_ins.access_token("bigquery", &aad_key()) {
@@ -138,7 +83,8 @@ pub(crate) fn connector(s: &Session) -> Result<Arc<BigQueryConnector>, String> {
     let sign_ins = s.sign_ins.clone();
     Ok(Arc::new(
         BigQueryConnector::new(Arc::new(move || token(&store)), settings)
-            .with_entra(Arc::new(move || entra_token(&entra, &sign_ins))),
+            .with_entra(Arc::new(move || entra_token(&entra, &sign_ins)))
+            .with_told(crate::call_scope::told_now()),
     ))
 }
 
@@ -163,9 +109,9 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value) -> Result<Value, St
     };
     if opt_bool(p, "clear")?.unwrap_or(false) {
         let cleared = if entra {
-            s.bigquery_credentials.clear_entra()
+            s.bigquery_credentials.entra.clear()
         } else {
-            s.bigquery_credentials.clear()
+            s.bigquery_credentials.google.clear()
         };
         return Ok(json!({"kind": "bigquery", "server": source, "stored": false, "cleared": cleared}));
     }
@@ -196,7 +142,7 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value) -> Result<Value, St
     }
     let t = Token::new(text).ok_or("`token` is empty")?;
     if entra {
-        s.bigquery_credentials.set_entra(t);
+        s.bigquery_credentials.entra.set(t);
         return Ok(json!({
             "kind": "bigquery",
             "server": source,
@@ -206,7 +152,7 @@ pub(crate) fn source_credentials(s: &mut Session, p: &Value) -> Result<Value, St
                      does not renew a token entered here (source.sign_in {kind: bigquery, scope} signs in and renews)",
         }));
     }
-    s.bigquery_credentials.set(t);
+    s.bigquery_credentials.google.set(t);
     Ok(json!({"kind": "bigquery", "server": source, "authentication": "token", "stored": true}))
 }
 
@@ -221,7 +167,7 @@ mod tests {
         assert_eq!(r["stored"], true);
         assert!(!r.to_string().contains("hunter2"));
         assert!(!format!("{:?}", s.bigquery_credentials).contains("hunter2"));
-        assert!(s.bigquery_credentials.has());
+        assert!(s.bigquery_credentials.google.has());
         for bad in [
             json!({"kind": "bigquery"}),
             json!({"kind": "bigquery", "token": " "}),
@@ -233,6 +179,6 @@ mod tests {
         }
         let r = source_credentials(&mut s, &json!({"kind": "bigquery", "clear": true})).unwrap();
         assert_eq!(r["cleared"], true);
-        assert!(!s.bigquery_credentials.has());
+        assert!(!s.bigquery_credentials.google.has());
     }
 }

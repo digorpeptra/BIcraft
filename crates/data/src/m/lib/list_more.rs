@@ -247,11 +247,12 @@ fn percentile(interp: &mut Interp, a: &[Value]) -> Res<Value> {
             }
         };
         if mode == 2.0 {
-            let rank = (n + 1) as f64 * p;
-            if rank < 1.0 || rank > n as f64 {
+            let (ranks, last) = ((n + 1) as f64, n as f64);
+            if p < 1.0 / ranks || p > last / ranks {
                 Ok(Value::Null)
             } else {
-                at(interp, rank, 1)
+                // (49 * (1/49) is just under 1: the first value, not one before it)
+                at(interp, (ranks * p).clamp(1.0, last), 1)
             }
         } else if mode == 3.0 {
             let i = ((p * n as f64).ceil() as usize).saturating_sub(1).min(n - 1);

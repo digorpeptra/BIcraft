@@ -20,7 +20,7 @@ BICRAFT_DQ_VISUALS_WRITE=DIR cargo test -p bicraft-engine --lib the_shop_is_writ
 cargo test -p bicraft-engine --lib visuals_ask_for_their_groups -- --nocapture        # the table
 ```
 
-**At the default limit**, a million rows, 29 of the 67 visuals had no answer on PostgreSQL and 31 on MariaDB; 2 and 3 now: the pairs by year and the clients last year on both, the years of the ten best clients on MariaDB. **Asked twice**, PostgreSQL gave the same statements and rows, and
+**At the default limit**, a million rows, 29 of the 67 visuals had no answer on PostgreSQL and 31 on MariaDB; 2 and 3 on that day: the pairs by year and the clients last year on both, the years of the ten best clients on MariaDB, which are answered since ([below](#refused-before-answered-now)). **Asked twice**, PostgreSQL gave the same statements and rows, and
 211 s in all before, 154 s now, where the table has 208 and 122: the seconds of one visual tell little.
 
 "No answer": the visual said that its measures take longer than it may, or that there are too many rows.
@@ -171,10 +171,39 @@ cargo test -p bicraft-engine --lib visuals_ask_for_their_groups -- --nocapture  
 | Card, unit price | 37 | 37 | 7 | 7 | 1.6 | 1.5 |
 | **All** | 398,461,842 | 43,025,065 | 1,750 | 3,182 | 633.3 | 463.9 |
 
+## Refused before, answered now
+
+At the default limit of a million rows, over three million sales, 50,000 clients and four years of days, on PostgreSQL 16 and MariaDB 10.11 (Linux, 4 cores, BIcraft's test build, one run each). The database now counts or groups them
+([distinct counts](../formats/model-objects.md#distinct-counts-at-the-source-g1096-2026-12-29), [dates by period](../formats/model-objects.md#dates-grouped-by-period-g238-2026-12-31)):
+
+| Visual | PostgreSQL before | now, seconds | MariaDB before | now, seconds |
+|---|---|---|---|---|
+| Table, clients last year (by year, with the total) | no answer | 1.6 | no answer | 6.3 |
+| Table, pairs by year | no answer | 2.2 | not taken | 34.6 |
+| Table, last year by client | no answer | 3.4 | not taken | 47.5 |
+| Table, growth by client in a year | no answer | 3.6 | not taken | 35.4 |
+| Table, years of the ten best clients | 1.4 | 1.3 | no answer | 4.1 |
+| Table, clients by category | 2.8 | 2.1 | 28.8 | 7.1 |
+| Matrix, clients by category and year | 2.7 | 2.8 | 49.9 | 13.9 |
+
+The last year and the growth by client were added to the sixty-seven of the tables above, which were not measured again.
+
+Over three million sales on the same two servers, at the default limit of a million rows, what had no answer before (the last three were answered, and are here for their many cells):
+
+| Visual | PostgreSQL, rows | seconds | MariaDB, rows | seconds |
+|---|---|---|---|---|
+| Table, median order by category | 127,287 | 2.4 | not taken | |
+| Card, day basket (the mean total of a client's day) | 104,414 | 3.0 | 104,403 | 33.9 |
+| Table, day basket by year | 107,344 | 3.0 | 107,333 | 48.0 |
+| Card, client days (the pairs of a client and a day) | 31 | 2.4 | 36 | 32.5 |
+| Table, bonus by category (of each client whose total is above an amount) | 726,280 | 3.9 | not taken | |
+| Table, growth by client | 310,256 | 3.1 | not taken | |
+| Table, unit price by client and category | 722,280 | 5.1 | not taken | |
+
 ## Under a role
 
 The same sixty-seven visuals on the PostgreSQL of above, each asked alone as a reader held to one kind of role (View as), before and after
-[G1152](../gaps-open.md#g1152-what-a-visual-under-a-role-still-reads-rows-for-2026-12-29); [how](../formats/model-objects.md#groups-under-a-role-2026-12-29). Rows are PostgreSQL's own count.
+[G1152](../history/gaps-done.md#g1152-what-a-visual-under-a-role-still-reads-rows-for-2026-12-29-closed-2027-01-01); [how](../formats/model-objects.md#groups-under-a-role-2026-12-29). Rows are PostgreSQL's own count.
 
 **Before**, a visual read every row the role keeps, of every table the roles restrict, whatever it showed: the same number for each, measured on the five visuals whose name starts with "Card, turnover" (eleven visuals
 for the first role, two for the last). **Now** it brings what it asks, the keys of the role among it.
@@ -191,13 +220,22 @@ for the first role, two for the last). **Now** it brings what it asks, the keys 
 | `Sales[Channel] = "Web"`, the stores filtered as above | 4,770,423 | 16,695 | 149,589 | 1,838,315 | 3 | 18.2 | 2.1 | 5.8 |
 | `Product[Category] <> "Category 7"` | 12,082,500 | 19,806 | 222,227 | 9,338,046 | 0 | 48.6 | 3.2 | 19.8 |
 
+**More kinds of roles (2026-12-31).** The same visuals over one million sales on a PostgreSQL 16 of the same machine (4 cores), before and after the branch
+`claude/roles-at-speed`; "before" is measured on three cards, and is the same number for each visual:
+
+| Role | Rows before, each visual | Rows now: median | mean | most | Visuals still read as rows | Seconds before | now, median | now, longest |
+|---|---|---|---|---|---|---|---|---|
+| `Customer[Segment] IN {"S1", "S2"}` (20,000 clients, more than a statement names) | 1,324,614 | 28,782 | 69,752 | 432,952 | 5 | 4.4 | 0.4 | 2.8 |
+| `LEFT(Sales[Channel], 1) = "W"` | 575,475 | 8,782 | 40,677 | 179,609 | 8 | 2.2 | 0.4 | 1.6 |
+| `Sales[Price] > 19.5` (a double) | 1,350,414 | 8,777 | 96,794 | 976,009 | 4 | 5.2 | 0.5 | 3.2 |
+
 A visual read as rows here brings those of the columns it reads that its filters keep, not the table's: the source would send about as many groups as rows, mostly under the roles that keep few
 sales. The two errors of `Calendar[Year]` are the shipped quantities: a measure may not activate a relationship to a table that a role restricts, and every row is still read to say so.
 The clients of last year are the most rows of most roles, as without one.
 
-The values are those of the rows kept, for each of the nine roles and each visual, on a small shop of 200,000 sales (`BICRAFT_DQ_VISUALS_CHECK=1`).
+The values are those of the rows kept, for each of the twelve roles and each visual, on a small shop of 200,000 sales (`BICRAFT_DQ_VISUALS_CHECK=1`).
 
 ```sh
-BICRAFT_DQ_VISUALS_ROLE=category cargo test -p bicraft-engine --lib visuals_ask_for_their_groups -- --nocapture   # the nine names are SHOP_ROLES
+BICRAFT_DQ_VISUALS_ROLE=category cargo test -p bicraft-engine --lib visuals_ask_for_their_groups -- --nocapture   # the twelve names are SHOP_ROLES
 BICRAFT_DQ_VISUALS_OVER_ROWS=1 BICRAFT_DQ_VISUALS_ROLE=category …                                                 # as before
 ```

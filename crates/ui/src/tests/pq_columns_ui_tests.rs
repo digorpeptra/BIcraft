@@ -257,3 +257,66 @@ fn combine_files_says_why_it_cannot() {
     let button = h.get_by_label("Combine files");
     assert!(button.accesskit_node().is_disabled());
 }
+
+/// A column the example lacks is told with its file, in the window's language, and kept once asked.
+#[test]
+fn combine_files_tells_and_keeps_a_column_of_another_file() {
+    let (dir, mut h) = files();
+    std::fs::write(
+        dir.path().join("2024-03.csv"),
+        "Day,Shop,Units,Discount\n2024-03-01,Nice,7,2\n",
+    )
+    .unwrap();
+    crate::pq_editor::refresh_preview(h.state_mut());
+    preview(&mut h);
+    let ready = |a: &App| {
+        matches!(&a.cmd.pq.as_ref().and_then(|e| e.form.as_ref()),
+            Some(crate::pq_editor::Form::Combine(f)) if f.ready().is_some())
+    };
+    click(&mut h, "Combine files");
+    until(&mut h, "the example", ready);
+    steps(&mut h, 3);
+    assert!(h.query_by_label_contains("`Discount` of").is_some());
+    h.state_mut().lang = crate::i18n::Lang::Fr;
+    steps(&mut h, 3);
+    assert!(h.query_by_label_contains("est laissée de côté").is_some());
+    h.state_mut().lang = crate::i18n::Lang::En;
+    steps(&mut h, 3);
+    click(&mut h, "Keep the columns only other files have");
+    until(&mut h, "the example again", ready);
+    assert!(h.query_by_label_contains("is left out").is_none());
+    click(&mut h, "OK");
+    let (cols, rows) = preview(&mut h);
+    assert_eq!(cols, ["Source.Name", "Day", "Shop", "Units", "Discount"]);
+    assert_eq!(rows.last().and_then(|r| r.last()), Some(&json!(2)));
+}
+
+/// Change type › Using locale…: the culture asked, the texts read in it, and the gear opening it again.
+#[test]
+fn a_type_is_changed_with_the_culture_of_its_texts() {
+    let sales = "let\n    Source = #table({\"Day\"}, {{\"05/01/2026\"}, {\"28/02/2026\"}})\nin\n    Source";
+    let mut h = opened_with("en-US", || session_of(sales));
+    preview(&mut h);
+    click(&mut h, "Change type of Day");
+    click(&mut h, "Using locale…");
+    steps(&mut h, 3);
+    let form = |h: &Harness<'_, App>| match editor(h).form {
+        Some(crate::pq_editor::Form::ChangeType { ty, culture }) => (crate::pq_editor::TYPES[ty].0, culture),
+        f => panic!("{f:?}"),
+    };
+    assert_eq!(form(&h), ("date", Some("en-US".to_string())));
+    if let Some(crate::pq_editor::Form::ChangeType { culture, .. }) =
+        h.state_mut().cmd.pq.as_mut().and_then(|e| e.form.as_mut())
+    {
+        *culture = Some("fr-FR".into());
+    }
+    click(&mut h, "OK");
+    let days = values(&mut h, "Day");
+    assert!(
+        days[0].as_str().is_some_and(|d| d.starts_with("2026-01-05")),
+        "{days:?}"
+    );
+    // read back by the gear
+    click(&mut h, "Step settings");
+    assert_eq!(form(&h), ("date", Some("fr-FR".to_string())));
+}

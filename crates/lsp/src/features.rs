@@ -102,6 +102,10 @@ impl Functions {
                             )
                         })
                         .collect(),
+                    takes: arr(f.get("params"))
+                        .iter()
+                        .map(|p| dax::Takes::from_word(field(p, "takes")))
+                        .collect(),
                     description: (
                         field(f, "description").unwrap_or_default().to_string(),
                         field(f, "description_fr").unwrap_or_default().to_string(),
@@ -558,6 +562,7 @@ pub fn completion(doc: &Doc, s: &Session, funcs: &Functions, pos: Pos, home: Opt
                 &funcs.keywords,
                 slice.table.or(home),
                 false,
+                dax::takes_at(slice.text, cur, &funcs.funcs),
             )
             .into_iter()
             .map(|x| {

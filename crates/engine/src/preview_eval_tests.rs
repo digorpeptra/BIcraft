@@ -372,7 +372,7 @@ fn deep_measure_recursion_is_refused() {
 }
 
 /// In a browser the calls have the browser's stack, which ends the program where it is full: measures nested deep are
-/// refused before, by the plan as by the evaluator (G962).
+/// refused before, by the plan as by the judge (G962).
 #[test]
 fn where_the_stack_cannot_grow_deep_measures_are_refused() {
     let mut s = shop();
@@ -387,13 +387,7 @@ fn where_the_stack_cannot_grow_deep_measures_are_refused() {
         super::stack::with_fixed_calls(|| s.execute("dax.evaluate", &json!({"query": query})))
     };
     for plan in [false, true] {
-        let mut both = || (ask(50), ask(900));
-        let (few, many) = if plan {
-            super::batch::by_plan(both).0
-        } else {
-            let _evaluator = super::batch::by_evaluator();
-            both()
-        };
+        let (few, many) = super::asked_of(plan, || (ask(50), ask(900)));
         assert_eq!(
             few.unwrap()["results"][0]["rows"],
             json!([{"[x]": 51}]),

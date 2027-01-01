@@ -25,18 +25,20 @@ server names it: what the option does is in [every setting](settings.md). `0` or
 | `server.shutdownGraceSeconds`, `.terminationGraceMarginSeconds` | `30`, `5` | `--shutdown-grace`, and what the cluster adds before it kills the pod |
 | `server.maxUploadBytes`, `.maxBodyBytes`, `.queue` | `4G`, `0`, `0` | `--max-upload-bytes`, `--max-body-bytes`, `--queue` |
 | `server.maxConcurrentReads` | `0` | `--max-concurrent-reads` |
+| `server.maxWaitingReads` | `0` | `--max-waiting-reads` |
 | `server.maxConnections`, `.maxConnectionsPerAddress` | `0` | `--max-connections`, `--max-connections-per-address`: behind an ingress the second caps everybody |
 | `server.idleTimeoutSeconds`, `.readyMemoryPercent` | `0`: off | `--idle-timeout`, `--ready-memory-percent` |
 | `server.maxDaxTimeoutSeconds`, `.maxBatch`, `.maxCommandSeconds`, `.maxRefreshSeconds` | `0` | `--max-dax-timeout`, `--max-batch`, `--max-command-time`, `--max-refresh-time` |
 | `server.workspaceQuota` | none | `--workspace-quota`; below `persistence.size` by your largest file |
 | `server.rateLimit`, `.authFailureLimit` | none: off | `--rate-limit`, `--auth-failure-limit` |
 | `server.localOffset` | UTC | `--local-offset` |
+| `server.language` | English | `--lang`: a report's words for a reader whose browser gives no language BIcraft has |
 | `server.allowedOrigins` | none | `--allow-origin` |
 | `server.extraArgs`, `.extraEnv` | none | any other option or variable |
 | `viewer.enabled` | `true` | `false`: `--no-viewer` |
 | `viewer.copies`, `.maxViews` | `1`, `256` | `--viewer-copies`, `--max-viewers` |
 | `viewer.documentViews.perUser`, `.perWorkspace`, `.idleSeconds` | `0` | `--max-views-per-user`, `--max-views`, `--view-idle` |
-| `viewer.logins.enabled`, `.mountPath`, `.persistence.*` | `false`, `/var/lib/bicraft/logins`, `100Mi` | `--viewer-logins-dir`, on a volume of its own |
+| `viewer.logins.enabled`, `.mountPath`, `.persistence.*` | `false`, `/var/lib/bicraft/logins`, `100Mi` | `--viewer-logins-dir`, on a volume of its own; with several pods, `persistence.accessModes` is `[ReadWriteMany]` |
 | `viewer.control.enabled`, `.existingSecret`, `.key` | `false`, none, `token` | `--viewer-control`, its secret text from a Secret |
 | `viewer.embed.origins` | none | `BICRAFT_EMBED_ORIGINS` |
 | `viewer.embed.existingSecret`, `.key` | none, `secret` | `BICRAFT_EMBED_SECRET_FILE` |
@@ -74,9 +76,9 @@ server names it: what the option does is in [every setting](settings.md). `0` or
 
 ## The controller
 
-`auth`, `network`, `image`, `service`, `ingress` and `httpRoute` are as above, but: no `auth.ownerGrants`; no
+`auth`, `network`, `image`, `service`, `ingress` and `httpRoute` are as above, but: no
 `network.proxy.resolves`; `auth.requireBoundTokens` needs `auth.oidc.issuers` and `auth.trustedProxy.cidrs`; `network.ca` is
-not given to the workspaces' pods.
+also given to the workspaces' pods.
 
 | Value | Default | Sets |
 |---|---|---|
@@ -84,6 +86,8 @@ not given to the workspaces' pods.
 | `controller.admins` | none | who may make and delete workspaces (`token:admin`) |
 | `controller.replicas` | `1` | above 1, one leads and the others wait; needs `workspaces.gatewayTrustedCidrs` |
 | `controller.port`, `.intervalSeconds`, `.shutdownGraceSeconds`, `.terminationGraceMarginSeconds` | `7878`, `5`, `30`, `5` | its port, how often it looks, its stop |
+| `controller.maxConnections`, `.maxConnectionsPerAddress` | 512, 64 | `--max-connections`, `--max-connections-per-address`: what it serves at once; behind an ingress the second is for all readers together, their open pages apart |
+| `metrics.enabled`, `.port`, `.podAnnotations`, `.scrapeFrom` | `false`, `9090`, `true`, any pod | [the figures](monitoring.md#the-controller) of the controller and of its pods |
 | `controller.resources`, `.extraArgs`, `.extraEnv` | 1 processor and 256 MB at most | its pod |
 | `workspaces.classes`, `.defaultClass` | below, `small` | the sizes a workspace may ask for |
 | `workspaces.defaultIdleTimeoutSeconds` | `900` | when an unused workspace stops; `0`: never |
@@ -96,7 +100,7 @@ not given to the workspaces' pods.
 | `workspaces.pod.nodeSelector`, `.tolerations`, `.priorityClassName`, `.annotations` | none | where these pods go |
 | `workspaces.pod.maxViewsPerUser`, `.maxViews`, `.viewIdleSeconds` | `0` | as `viewer.documentViews.*` |
 | `workspaces.pod.workspaceQuota` | none | the most disk for each; a workspace may ask for less |
-| `workspaces.pod.allowAutosave`, `.localOffset` | `false`, UTC | `--allow-autosave`, `--local-offset` |
+| `workspaces.pod.allowAutosave`, `.localOffset`, `.language` | `false`, UTC, English | `--allow-autosave`, `--local-offset`, `--lang` |
 | `workspaces.pod.viewerLogins` | `false` | `--viewer-logins-dir`, on the recovery volume: turn it on with `embed`, or a stop forgets which tokens were ended |
 | `workspaces.pod.viewerControl.existingSecret`, `.key` | none, `token` | `--viewer-control`, for all workspaces |
 | `workspaces.pod.embed.origins`, `.existingSecret`, `.key` | none, none, `secret` | as `viewer.embed` |

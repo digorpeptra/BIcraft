@@ -58,6 +58,11 @@ pub fn protocol(message: impl Into<String>) -> ConnectError {
     bicraft_data::wire::protocol(PRODUCT, message)
 }
 
+/// A limit met on this side, or what the connector does not do: `message` says it whole.
+pub fn stopped(message: impl Into<String>) -> ConnectError {
+    bicraft_data::wire::stopped(PRODUCT, message)
+}
+
 pub fn io_error(e: &std::io::Error) -> ConnectError {
     bicraft_data::wire::io_error(PRODUCT, e)
 }

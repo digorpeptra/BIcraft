@@ -1,4 +1,4 @@
-//! What a reader's view keeps between two visits (docs/dev/view-snapshot.md, "Kept between visits"):
+//! What a reader's view keeps between two visits (docs/dev/interface.md, "What a reader's view keeps between visits"):
 //! the page, the slicers and the filter cards the reader changed, as JSON a server stores for that
 //! reader and gives back to a later view of the same report.
 //!
@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use super::bookmark::Scope;
 use super::{
     Interactions, MAX_VALUES, RANGE_PROPS, RELATIVE_PROPS, SlicerState, data_type, literal_text,
-    selection_options, slicer_action, slicer_field, stored_state,
+    selection_options, slicer_action, stored_state,
 };
 use crate::Session;
 use crate::filter_edit;
@@ -228,7 +228,7 @@ fn relative_of(st: &SlicerState) -> Option<Value> {
 
 /// A slicer's applied state as it is kept: `None` when it is the one the report stores.
 fn slicer_json(page: &str, v: &Visual, st: &SlicerState, model: Option<&SemanticModel>) -> Option<Value> {
-    let (table, column) = slicer_field(v)?;
+    let (table, column) = super::first_field(v, &super::levels::of(v, model))?;
     let stored = stored_state(v);
     let same = stored.filter == st.filter && stored.values == st.values && stored.inverted == st.inverted;
     if same && st.data.iter().all(|(_, x)| x.is_none()) {
@@ -257,7 +257,8 @@ fn slicer_from(
 ) -> Option<((String, String), SlicerState)> {
     let (page, name) = (text(j, "page")?, text(j, "visual")?);
     let v = visual(r, page, name).filter(|v| filters::is_slicer(v))?;
-    let field = slicer_field(v)?;
+    let levels = super::levels::of(v, model);
+    let field = super::first_field(v, &levels)?;
     let (table, column) = &field;
     let there = model?.table(table)?.column(column).is_some();
     let ty = format!("{:?}", data_type(model, table, column));
@@ -269,7 +270,16 @@ fn slicer_from(
         return None;
     }
     let act = |action: &str, p: &Value| {
-        slicer_action(action, p, v, &field, SlicerState::default(), model, today).ok()
+        slicer_action(
+            action,
+            p,
+            v,
+            (&field, &levels),
+            SlicerState::default(),
+            model,
+            today,
+        )
+        .ok()
     };
     let st = if let Some(rel) = j.get("relative") {
         act("slicer_relative", rel)?

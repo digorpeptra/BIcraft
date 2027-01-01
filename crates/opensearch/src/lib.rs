@@ -267,7 +267,7 @@ struct Call {
     tls: bool,
     /// `HostnameVerification` (default true).
     verify: bool,
-    /// Rows per page; `None` (`FetchSize = 0`): one answer, unpaged.
+    /// Rows per page.
     fetch_size: Option<u32>,
 }
 
@@ -305,8 +305,8 @@ fn arguments(function: &str, args: &[Arg], default_fetch: u32) -> Result<Call, C
     };
     let fetch_size = match args.get(4) {
         None | Some(Arg::Null) => Some(default_fetch),
-        Some(Arg::Number(n)) if *n == -1.0 => Some(default_fetch),
-        Some(Arg::Number(n)) if *n == 0.0 => None,
+        // (0 asks for no pages: the plugin would give the first 10,000 rows, `plugins.query.size_limit`, and say nothing)
+        Some(Arg::Number(n)) if *n == -1.0 || *n == 0.0 => Some(default_fetch),
         Some(Arg::Number(n)) if n.fract() == 0.0 && (1.0..=f64::from(MAX_FETCH_SIZE)).contains(n) => {
             Some(*n as u32)
         }
@@ -794,7 +794,8 @@ mod tests {
             n(0.0),
         ])
         .unwrap();
-        assert_eq!((c.verify, c.fetch_size), (false, None));
+        // (without pages the plugin gives the first 10,000 rows and says nothing)
+        assert_eq!((c.verify, c.fetch_size), (false, Some(1000)));
         assert_eq!(
             ok(vec![t("h"), n(1.0), Arg::Logical(true), Arg::Null, n(50.0)])
                 .unwrap()

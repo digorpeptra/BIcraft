@@ -1,4 +1,5 @@
-//! The process-wide memory limit (`docs/dev/beyond-ram.md`, lot 5), on sessions given a pool of their
+//! The process-wide memory limit (`docs/dev/memory-and-files.md`, "Tests of the memory limits"), on sessions
+//! given a pool of their
 //! own (so that the limit does not reach the other tests of the process): answers under a limit
 //! are the answers without one; what does not fit is refused cleanly and the session goes on;
 //! reservations come back to zero; two sessions share one limit; one session's kept memory is
@@ -431,7 +432,8 @@ fn the_decompression_buffers_are_reserved_and_a_refusal_leaves_no_file() {
     assert_eq!(files_in(spill.path()), 0);
 }
 
-/// The bench differential under memory limits (`docs/dev/beyond-ram.md`, lot 5): with
+/// The bench differential under memory limits (`docs/dev/memory-and-files.md`, "Tests of the memory limits"):
+/// with
 /// `BICRAFT_BUDGET_BENCH` naming a bench PBIX, the 22 queries of `xtask/engine-bench/queries.json`
 /// run twice in one session whose pool has each limit of `BICRAFT_LIMIT_LIST` (default
 /// `600M,300M,150M`; set before `file.open`), and must equal a session without a limit; the pool's

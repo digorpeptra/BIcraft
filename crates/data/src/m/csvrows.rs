@@ -17,7 +17,6 @@ use std::borrow::Cow;
 
 use super::convert::{self, CultureInfo};
 use super::fastcsv::{CellErr, Fast, Spec, general, plain};
-use super::value::Value;
 use super::written;
 use crate::csvscan::{self, Dialect, Quoting, Rec, Scan, Stop};
 use crate::stamp::Losing;
@@ -686,11 +685,17 @@ impl Shape<'_> {
     /// Notes the number `s` of the column `i` when its type step changes it.
     #[inline]
     fn note_changed(&self, s: &str, i: usize) {
-        if let Some(Some(losing)) = self.losing.get(i)
-            && (((losing.rounds() || losing.times()) && !s.bytes().all(|b| b.is_ascii_digit()))
-                || s.contains(self.culture.group))
+        convert::note_text(self.losing.get(i).and_then(Option::as_ref), s, self.culture);
+    }
+
+    /// Notes the `n` bytes at the start of `b`, read in place as a value of the column `i`, when they are a code whose
+    /// zeros in front are lost.
+    #[inline(always)]
+    fn note_zeros(&self, b: &[u8], n: usize, i: usize) {
+        if let [b'0', b'0'..=b'9', ..] = b
+            && let Some(Some(l)) = self.losing.get(i)
         {
-            convert::note_changed(Some(losing), &Value::text(s), self.culture);
+            l.note_zeros(b.get(..n).unwrap_or_default());
         }
     }
 
@@ -830,6 +835,7 @@ impl Shape<'_> {
         let (from, to, next) = if let [b'"', inside @ ..] = rest {
             let closed = |n: usize| inside.get(n) == Some(&b'"') && ends(n + 2);
             if let Some(n) = self.direct(inside, delim, closed, (column, spec), months) {
+                self.note_zeros(inside, n, i);
                 return Field::At(at + n + 2);
             }
             let mut close = at + 1;
@@ -848,6 +854,7 @@ impl Shape<'_> {
             (at + 1, close, close + 1)
         } else {
             if let Some(n) = self.direct(rest, delim, ends, (column, spec), months) {
+                self.note_zeros(rest, n, i);
                 return Field::At(at + n);
             }
             let end = field_end(b, at, delim);

@@ -168,19 +168,83 @@ impl Session {
         names: &[Option<String>],
         atomic: bool,
     ) -> Result<Vec<Value>, (usize, String, Vec<Value>)> {
+        self.batch_by(steps, names, atomic, |s, _, id, params| match atomic {
+            true => s.execute_step(id, params),
+            false => s.execute(id, params),
+        })
+    }
+
+    /// [`Session::batch_with_refs`] for a caller that sends the results as compact JSON: the text of their array,
+    /// the bytes `serde_json` writes for them. The rows of a query are written without a value per row, unless a
+    /// later step refers to its answer.
+    pub fn batch_text(
+        &mut self,
+        steps: Vec<(String, Value)>,
+        names: &[Option<String>],
+        atomic: bool,
+    ) -> Result<String, (usize, String, Vec<Value>)> {
+        let mut read = vec![false; steps.len()];
+        for (at, (_, params)) in steps.iter().enumerate() {
+            // (a reference that is wrong fails its step, below)
+            let _ = each_ref(params, |text| {
+                if let Some(r) = read.get_mut(parse(text, at, names, steps.len())?.step) {
+                    *r = true;
+                }
+                Ok(())
+            });
+        }
+        let mut apart: Vec<Vec<Vec<u8>>> = vec![Vec::new(); steps.len()];
+        let done = self.batch_by(steps, names, atomic, |s, at, id, params| {
+            if read.get(at) != Some(&false) {
+                return match atomic {
+                    true => s.execute_step(id, params),
+                    false => s.execute(id, params),
+                };
+            }
+            let (value, rows) = s.execute_apart(id, params, atomic)?;
+            if let Some(a) = apart.get_mut(at) {
+                *a = rows;
+            }
+            Ok(value)
+        });
+        let whole = |values: Vec<Value>| {
+            let each = values.into_iter().zip(&apart);
+            each.map(|(v, rows)| crate::preview::with_rows(v, rows)).collect()
+        };
+        let values = done.map_err(|(at, why, values)| (at, why, whole(values)))?;
+        let mut out = String::from("[");
+        for (at, (value, rows)) in values.iter().zip(&mut apart).enumerate() {
+            if at > 0 {
+                out.push(',');
+            }
+            let rows = std::mem::take(rows);
+            out.push_str(&crate::preview::text_of(value, &rows).map_err(|e| (at, e, Vec::new()))?);
+        }
+        out.push(']');
+        Ok(out)
+    }
+
+    /// Runs a batch, each step (its place, its command, its params once its references are replaced) by `run`.
+    fn batch_by(
+        &mut self,
+        steps: Vec<(String, Value)>,
+        names: &[Option<String>],
+        atomic: bool,
+        mut run: impl FnMut(&mut Session, usize, &str, &Value) -> Result<Value, String>,
+    ) -> Result<Vec<Value>, (usize, String, Vec<Value>)> {
         let commands: Vec<String> = steps.iter().map(|(id, _)| id.clone()).collect();
         // each step runs with the results of the steps before it, so its index is their count
         let fix =
             |params: &mut Value, results: &[Value]| resolve(params, results.len(), names, results, &commands);
         if atomic {
-            return self.batch_atomic_with(steps, fix);
+            return self.batch_atomic_by(steps, fix, run);
         }
         let _within = self.within_limits(commands.iter().map(String::as_str));
         let mut out = Vec::with_capacity(steps.len());
         for (i, (id, mut params)) in steps.into_iter().enumerate() {
             let ran = match fix(&mut params, &out) {
                 Ok(()) if self.is_cancelled() => Err(crate::CANCELLED.to_string()),
-                Ok(()) => self.execute(&id, &params),
+                Ok(()) => run(self, i, &id, &params),
                 Err(e) => Err(e),
             };
             match ran {

@@ -223,18 +223,27 @@ pub(crate) fn web_credentials(s: &mut Session, p: &Value) -> Result<Value, Strin
         .to_ascii_lowercase();
     let c = match method.as_str() {
         "anonymous" => Credential::Anonymous,
-        "basic" => {
-            let user = str_param(p, "user")?;
+        "basic" | "windows" => {
+            let basic = method == "basic";
+            let user = opt_str(p, "user")?.unwrap_or_default();
+            if user.is_empty() && !basic {
+                return Err(
+                    "a web source is signed in on with a Windows account's name and password: give `user` \
+                     (DOMAIN\\user or user@domain) and `password`"
+                        .into(),
+                );
+            }
             if user.is_empty()
                 || user.len() > 1024
-                || user.contains(':')
+                || (basic && user.contains(':'))
                 || user.chars().any(char::is_control)
             {
                 return Err("`user` must be a user name of 1 to 1024 bytes, without `:`".into());
             }
-            Credential::Basic {
-                user: user.to_string(),
-                password: Secret::new(secret(p, "password")?),
+            let (user, password) = (user.to_string(), Secret::new(secret(p, "password")?));
+            match basic {
+                true => Credential::Basic { user, password },
+                false => Credential::Windows { user, password },
             }
         }
         "key" => {
@@ -267,16 +276,9 @@ pub(crate) fn web_credentials(s: &mut Session, p: &Value) -> Result<Value, Strin
                 token: Secret::new(token),
             }
         }
-        "windows" => {
-            return Err(
-                "Windows authentication is not supported by bicraft's web connectors: use basic, a Web API key \
-                 or a bearer token"
-                    .into(),
-            );
-        }
         other => {
             return Err(format!(
-                "unknown `authentication` `{other}` (expected anonymous, basic, key or bearer)"
+                "unknown `authentication` `{other}` (expected anonymous, basic, windows, key or bearer)"
             ));
         }
     };
@@ -673,59 +675,22 @@ pub(crate) fn source_settings(s: &Session, p: &Value) -> Result<Value, String> {
             }
         }
     }
-    // an Azure Storage account's credential entered in Get data, its queries not loaded yet
-    for account in s.azstorage_credentials.accounts() {
-        found
-            .entry(("azurestorage".to_string(), normalize("azurestorage", &account)))
-            .or_insert_with(|| (account, Vec::new()));
-    }
-    // an Amazon S3 source's access key entered for the session, its queries not loaded yet
-    for source in s.amazons3_credentials.sources() {
-        found
-            .entry(("amazons3".to_string(), normalize("amazons3", &source)))
-            .or_insert_with(|| (source, Vec::new()));
-    }
-    // an Amazon Athena DSN's access key entered for the session, its queries not loaded yet
-    for source in s.amazonathena_credentials.sources() {
-        found
-            .entry(("amazonathena".to_string(), normalize("amazonathena", &source)))
-            .or_insert_with(|| (source, Vec::new()));
-    }
-    // a Delta Sharing server's token entered for the session, its queries not loaded yet
-    for source in s.deltasharing_tokens.sources() {
-        found
-            .entry(("deltasharing".to_string(), normalize("deltasharing", &source)))
-            .or_insert_with(|| (source, Vec::new()));
-    }
-    // a FHIR server's token entered for the session, its queries not loaded yet
-    for source in s.fhir_tokens.sources() {
-        found
-            .entry(("fhir".to_string(), normalize("fhir", &source)))
-            .or_insert_with(|| (source, Vec::new()));
-    }
-    // an OpenSearch cluster's credential entered for the session, its queries not loaded yet
-    for server in s.opensearch_credentials.servers() {
-        found
-            .entry(("opensearch".to_string(), normalize("opensearch", &server)))
-            .or_insert_with(|| (server, Vec::new()));
-    }
-    // an Elasticsearch cluster's credential entered for the session (by host), its queries not
-    // loaded yet
-    for server in s.elasticsearch_credentials.servers() {
-        found
-            .entry(("elasticsearch".to_string(), normalize("elasticsearch", &server)))
-            .or_insert_with(|| (server, Vec::new()));
-    }
-    // an Analysis Services or AtScale endpoint's credential entered for the session, its queries
-    // not loaded yet
-    for (kind, store) in [
-        ("analysisservices", &s.xmla_credentials),
-        ("atscale", &s.atscale_credentials),
+    // what a credential was entered for in this session, its queries not loaded yet
+    for (kind, sources) in [
+        ("azurestorage", s.azstorage_credentials.sources()),
+        ("amazons3", s.amazons3_credentials.sources()),
+        ("amazonathena", s.amazonathena_credentials.sources()),
+        ("deltasharing", s.deltasharing_tokens.sources()),
+        ("fhir", s.fhir_tokens.sources()),
+        ("opensearch", s.opensearch_credentials.sources()),
+        ("elasticsearch", s.elasticsearch_credentials.sources()),
+        ("analysisservices", s.xmla_credentials.sources()),
+        ("atscale", s.atscale_credentials.sources()),
     ] {
-        for server in store.sources() {
+        for source in sources {
             found
-                .entry((kind.to_string(), normalize(kind, &server)))
-                .or_insert_with(|| (server, Vec::new()));
+                .entry((kind.to_string(), normalize(kind, &source)))
+                .or_insert_with(|| (source, Vec::new()));
         }
     }
     for (prefix, _) in s.web_credentials.list() {
@@ -738,13 +703,13 @@ pub(crate) fn source_settings(s: &Session, p: &Value) -> Result<Value, String> {
             .entry((kind.to_string(), normalize(kind, &host)))
             .or_insert_with(|| (host, Vec::new()));
     }
-    if s.bigquery_credentials.has() {
+    if s.bigquery_credentials.google.has() {
         let shown = bicraft_bigquery::SOURCE.to_string();
         found
             .entry(("bigquery".to_string(), normalize("bigquery", &shown)))
             .or_insert_with(|| (shown, Vec::new()));
     }
-    if s.bigquery_credentials.has_entra() {
+    if s.bigquery_credentials.entra.has() {
         found
             .entry(("bigquery".to_string(), crate::bigquery::aad_key()))
             .or_insert_with(|| (bicraft_bigquery::SOURCE_AAD.to_string(), Vec::new()));
@@ -828,18 +793,18 @@ pub(crate) fn source_settings(s: &Session, p: &Value) -> Result<Value, String> {
                 "netezza" => s.netezza_credentials.get(&shown).map(|_| "database"),
                 "oracle" => s.oracle_credentials.get(&shown).map(|_| "database"),
                 "bigquery" if key == crate::bigquery::aad_key() => {
-                    s.bigquery_credentials.has_entra().then_some("token")
+                    s.bigquery_credentials.entra.has().then_some("token")
                 }
-                "bigquery" => s.bigquery_credentials.has().then_some("token"),
+                "bigquery" => s.bigquery_credentials.google.has().then_some("token"),
                 "googlesheets" => s.google_sheets_credentials.has().then_some("token"),
                 "googleanalytics" => s.google_analytics_credentials.has().then_some("token"),
                 "smartsheet" => s.smartsheet_credentials.has().then_some("token"),
                 "salesforce" => s.salesforce_tokens.get(&shown).map(|_| "token"),
-                "starburst" => s.starburst_credentials.kind(&shown),
-                "opensearch" => s.opensearch_credentials.kind(&shown),
-                "elasticsearch" => s.elasticsearch_credentials.kind(&shown),
+                "starburst" => s.starburst_credentials.get(&shown).map(|c| c.kind()),
+                "opensearch" => s.opensearch_credentials.get(&shown).map(|c| c.kind()),
+                "elasticsearch" => s.elasticsearch_credentials.get(&shown).map(|c| c.kind()),
                 "spark" | "impala" | "hivellap" | "azurehivellap" => crate::hive::flavor(&kind)
-                    .and_then(|f| s.hive_credentials.get(f, &shown))
+                    .and_then(|f| s.hive_credentials.get(&crate::hive::slot(f, &shown)))
                     .map(|c| if c.is_some() { "database" } else { "anonymous" }),
                 "snowflake" | "databricks" => s.cloud_tokens.has(&kind, &shown).then_some("token"),
                 _ => None,
@@ -929,7 +894,12 @@ mod tests {
         let ca = concat!(env!("CARGO_MANIFEST_DIR"), "/../postgres/testdata/ca.pem");
         for kind in ["postgresql", "mysql", "mariadb", "sqlserver"] {
             let mut s = Session::new();
-            let login = |ca: &str| json!({"kind": kind, "server": "db.example.com", "user": "u", "password": "p", "ca_file": ca});
+            let server = if kind == "informix" {
+                "db.example.com:9089"
+            } else {
+                "db.example.com"
+            };
+            let login = |ca: &str| json!({"kind": kind, "server": server, "user": "u", "password": "p", "ca_file": ca});
             for bad in [
                 concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"),
                 "no/such/file.pem",
@@ -954,6 +924,59 @@ mod tests {
                 _ => [0, 1, 0],
             };
             assert_eq!(trusted(&s), want, "{kind}");
+        }
+    }
+
+    /// Every database signed in to with a user name and its password takes its authority's file (G1331): a file without
+    /// a certificate is refused and no login is kept, one that has one is trusted once, whatever the connector.
+    #[test]
+    fn every_database_takes_its_authoritys_file() {
+        let ca = concat!(env!("CARGO_MANIFEST_DIR"), "/../postgres/testdata/ca.pem");
+        let count = |s: &Session| {
+            let of = [
+                s.pg_settings.as_ref().map(|x| x.extra_roots.len()),
+                s.db2_settings.as_ref().map(|x| x.extra_roots.len()),
+                s.hana_settings.as_ref().map(|x| x.extra_roots.len()),
+                s.clickhouse_settings.as_ref().map(|x| x.extra_roots.len()),
+                s.exasol_settings.as_ref().map(|x| x.extra_roots.len()),
+                s.oracle_settings.as_ref().map(|x| x.extra_roots.len()),
+                s.starburst_settings.as_ref().map(|x| x.extra_roots.len()),
+                Some(s.hive_authorities.len()),
+            ];
+            of.into_iter().flatten().sum::<usize>()
+        };
+        for kind in [
+            "vertica",
+            "datavirtuality",
+            "netezza",
+            "db2",
+            "informix",
+            "saphana",
+            "clickhouse",
+            "exasol",
+            "oracle",
+            "starburst",
+            "spark",
+            "impala",
+            "hivellap",
+            "azurehivellap",
+        ] {
+            let mut s = Session::new();
+            let server = if kind == "informix" {
+                "db.example.com:9089"
+            } else {
+                "db.example.com"
+            };
+            let login = |ca: &str| json!({"kind": kind, "server": server, "user": "u", "password": "p", "ca_file": ca});
+            let bad = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+            let e = s.execute("source.credentials", &login(bad)).unwrap_err();
+            assert!(e.contains("authority's file"), "{kind}: {e}");
+            assert_eq!(count(&s), 0, "{kind}");
+            for _ in 0..2 {
+                s.execute("source.credentials", &login(ca))
+                    .unwrap_or_else(|e| panic!("{kind}: {e}"));
+            }
+            assert_eq!(count(&s), 1, "{kind}");
         }
     }
 
@@ -985,6 +1008,14 @@ mod tests {
         .unwrap();
         assert_eq!(r["url"], "https://contoso.example.com/sites/a");
         assert!(!r.to_string().contains("tok-secret"));
+        let account = json!({"kind": "web", "url": "https://h/", "authentication": "windows", "user": "NET\\jane", "password": "tok-secret"});
+        let r = web_credentials(&mut s, &account).unwrap();
+        assert!(r["authentication"] == "windows" && !r.to_string().contains("tok-secret"));
+        web_credentials(
+            &mut s,
+            &json!({"kind": "web", "url": "https://h/", "clear": true}),
+        )
+        .unwrap();
         for p in [
             json!({"source": "https://h/"}),
             json!({"source": "https://h/", "level": "secret"}),

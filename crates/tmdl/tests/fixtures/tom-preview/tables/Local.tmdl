@@ -1,0 +1,9 @@
+table Local
+
+	column Value
+		isNameInferred
+		sourceColumn: [Value]
+
+	partition Local = calculated
+		source = {1, 2, 3}
+

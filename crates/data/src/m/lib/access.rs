@@ -103,7 +103,7 @@ fn m_value(v: bicraft_access::Value) -> Res<Value> {
         }
         // written as `Guid.From` writes GUIDs
         A::Guid(g) => {
-            let hex: String = g.iter().map(|b| format!("{b:02x}")).collect();
+            let hex = bicraft_env::encode::hex(&g);
             let part = |r: std::ops::Range<usize>| hex.get(r).unwrap_or_default();
             Value::text(format!(
                 "{}-{}-{}-{}-{}",

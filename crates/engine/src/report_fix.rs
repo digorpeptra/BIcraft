@@ -138,7 +138,7 @@ impl FieldName {
 }
 
 /// Whether `v` holds a reference to `f`.
-fn refers(v: &Value, f: &FieldName) -> bool {
+pub(crate) fn refers(v: &Value, f: &FieldName) -> bool {
     let mut hit = false;
     if let Some(level) = &f.level {
         crate::usage_report::level_refs(v, &mut |t, h, l| {
@@ -241,8 +241,10 @@ fn strip_objects(objects: &mut Map<String, Value>, f: &FieldName, out: &mut Stri
     let mut emptied: Vec<String> = Vec::new();
     for (key, entries) in objects.iter_mut() {
         let Some(list) = entries.as_array_mut() else {
+            // (no list of entries: nothing reads it as formatting, and it goes whole)
             if refers(entries, f) {
-                out.remaining = out.remaining.saturating_add(1);
+                out.removed = out.removed.saturating_add(1);
+                emptied.push(key.clone());
             }
             continue;
         };
@@ -420,6 +422,35 @@ const PLACED: &[&str] = &[
     "visualInteractions",
 ];
 
+/// The keys of an expression that names a field: what holds one goes whole, not a part of it.
+const EXPRESSION: &[&str] = &[
+    "expr",
+    "field",
+    "Column",
+    "Measure",
+    "Aggregation",
+    "HierarchyLevel",
+    "Hierarchy",
+    "GroupRef",
+    "Expression",
+    "SourceRef",
+];
+
+/// Removes from `v`, which is no list, the smallest members that name `f`, the others kept. Returns whether `v`
+/// is itself what names it, or has nothing left: it is to go too.
+fn strip_members(v: &mut Value, f: &FieldName, depth: usize, out: &mut Strip) -> bool {
+    let Value::Object(m) = v else {
+        out.removed = out.removed.saturating_add(1);
+        return true;
+    };
+    if depth > MAX_DEPTH || m.keys().any(|k| EXPRESSION.contains(&k.as_str())) {
+        out.removed = out.removed.saturating_add(1);
+        return true;
+    }
+    m.retain(|_, x| !refers(x, f) || !strip_members(x, f, depth.saturating_add(1), out));
+    m.is_empty()
+}
+
 /// Removes, from any other property kept as it was read, the entries of its lists naming `f` (a
 /// matrix's expanded rows, `expansionStates`); a property left an empty list goes.
 pub(crate) fn strip_properties(map: &mut Map<String, Value>, f: &FieldName) -> Strip {
@@ -428,11 +459,9 @@ pub(crate) fn strip_properties(map: &mut Map<String, Value>, f: &FieldName) -> S
     for (k, v) in map.iter_mut().filter(|(k, _)| !PLACED.contains(&k.as_str())) {
         let before = out.removed;
         strip_lists(v, f, 0, &mut out);
-        if out.removed > before && v.as_array().is_some_and(Vec::is_empty) {
+        let left_empty = refers(v, f) && strip_members(v, f, 0, &mut out);
+        if left_empty || (out.removed > before && v.as_array().is_some_and(Vec::is_empty)) {
             emptied.push(k.clone());
-        }
-        if refers(v, f) {
-            out.remaining = out.remaining.saturating_add(1);
         }
     }
     for k in emptied {
@@ -795,6 +824,32 @@ fn rebind_levels(
     out
 }
 
+/// The levels `from` of `doc` whose table a query's alias names, pointed at `to`, a level of another table, with an
+/// alias of their own. Returns how many.
+fn leave_alias(doc: &mut Value, from: &Level, to: &Level) -> usize {
+    crate::query_alias::split(doc, &from.0, &to.0, &mut |o, old, new| {
+        let Some(v) = o.get_mut("HierarchyLevel") else {
+            return false;
+        };
+        let is = |at: &str, name: &str| {
+            let t = v.pointer(at).and_then(Value::as_str);
+            t.is_some_and(|t| t.eq_ignore_ascii_case(name))
+        };
+        if !is("/Expression/Hierarchy/Hierarchy", &from.1)
+            || !is("/Level", &from.2)
+            || !crate::query_alias::repoint(v.pointer_mut("/Expression/Hierarchy/Expression"), old, new)
+        {
+            return false;
+        }
+        for (at, name) in [("/Expression/Hierarchy/Hierarchy", &to.1), ("/Level", &to.2)] {
+            if let Some(x) = v.pointer_mut(at) {
+                *x = json!(name);
+            }
+        }
+        true
+    })
+}
+
 /// [`rebind_levels`] on the value of one `HierarchyLevel`.
 fn rebind_level(v: &mut Value, scope: &[(String, String)], from: &Level, to: &Level) -> (usize, usize) {
     let text = |v: &Value, at: &str| v.pointer(at).and_then(Value::as_str).map(str::to_string);
@@ -899,8 +954,12 @@ fn rebind_hierarchy_level(s: &mut Session, from: &Level, to_text: &str) -> Resul
     }
     let (mut count, mut aliased) = (0usize, 0usize);
     for (_, doc) in crate::refs::raw_documents(&mut next) {
+        let moved = match from.0.eq_ignore_ascii_case(&to.0) {
+            true => 0,
+            false => leave_alias(doc, from, &to),
+        };
         let (n, a) = rebind_levels(doc, &mut Vec::new(), from, &to, 0);
-        count = count.saturating_add(n);
+        count = count.saturating_add(n).saturating_add(moved);
         aliased = aliased.saturating_add(a);
     }
     if aliased > 0 {

@@ -1,4 +1,4 @@
-//! Per-visual viewer fields beyond the M8.2 ones (`docs/dev/view-snapshot.md`, "Visual details"):
+//! Per-visual viewer fields beyond the M8.2 ones (`docs/dev/interface.md`, "Visual details"):
 //! text box paragraphs, button text and icon, slicer mode and selection, series and category
 //! colors, table column styles, reference lines and small multiples. Every field is optional
 //! and only present when the visual sets it.
@@ -7,7 +7,7 @@ use bicraft_report::{FieldRef, Visual};
 use serde_json::{Map, Value, json};
 
 use crate::bound_values::object_entry;
-use crate::preview::filters;
+use crate::preview::{filters, said};
 use crate::refs::{field_text, resolve_field, same_field};
 use bicraft_model::SemanticModel;
 
@@ -18,9 +18,9 @@ const MAX_RUNS: usize = 2000;
 /// Most characters of text carried for one text box.
 const MAX_TEXT: usize = 20_000;
 /// Most series / category colors carried.
-const MAX_COLORS: usize = 500;
+const MAX_COLORS: usize = 5_000;
 /// Most reference lines carried.
-const MAX_LINES: usize = 50;
+const MAX_LINES: usize = 500;
 
 /// Adds the fields of `v` to its snapshot object `o`; theme colours resolve under `theme`, relative dates
 /// from `today` (the session's, [`filters::clock`]).
@@ -35,6 +35,12 @@ pub(super) fn add(
     if ty.eq_ignore_ascii_case("textbox")
         && let Some(t) = text(v)
     {
+        if t.get("truncated").is_some() {
+            let why = format!(
+                "a text box shows {MAX_PARAGRAPHS} paragraphs, {MAX_RUNS} pieces of text and {MAX_TEXT} characters at most"
+            );
+            said::put(o, said::Lacks::Text, &why);
+        }
         o.insert("text".into(), t);
     }
     if ty.eq_ignore_ascii_case("actionButton")
@@ -48,7 +54,7 @@ pub(super) fn add(
         o.insert("shape".into(), sh);
     }
     if ty.eq_ignore_ascii_case("pageNavigator") || ty.eq_ignore_ascii_case("bookmarkNavigator") {
-        o.insert("navigator".into(), navigator(v));
+        o.insert("navigator".into(), navigator(&with_theme_states(v, theme)));
     }
     // the action of a button, image or shape, for the app's action editor (visual.set_action)
     if let Some(a) = crate::rich::action_json(v) {
@@ -446,7 +452,8 @@ pub(crate) fn text(v: &Visual) -> Option<Value> {
 }
 
 /// Button: `{text?, show_text?, font_size?, font_color?, align?, icon?, show_icon?,
-/// icon_placement?, icon_color?, fill?, fill_transparency?, show_fill?, show_outline?, outline?,
+/// icon_placement?, icon_color?, icon_size?, icon_weight?, icon_transparency?, icon_align?, icon_valign?,
+/// icon_margins?, valign?, text_margins?, fill?, fill_transparency?, show_fill?, show_outline?, outline?,
 /// outline_weight?, outline_transparency?, show_glow?, glow?, glow_blur?, glow_transparency?,
 /// show_shadow?, shadow?, shadow_blur?, shadow_distance?, shadow_angle?, shadow_transparency?,
 /// shape?: {tile?, adjust?, tail?}, states?: {hover?, press?, disabled?}}` from the default
@@ -462,6 +469,9 @@ fn button(v: &Visual) -> Option<Value> {
     }
     if !shape.is_empty() {
         o.insert("shape".into(), Value::Object(shape));
+    }
+    if let Some(a) = object_entry(v, "rotation", None).and_then(|r| lit_num(r, "textAngle")) {
+        o.insert("text_angle".into(), number(a.rem_euclid(360.0)));
     }
     let mut states = Map::new();
     for state in ["hover", "press", "disabled"] {
@@ -494,6 +504,16 @@ fn exact_state<'a>(v: &'a Visual, object: &str, state: &str) -> Option<&'a Map<S
         .as_object()
 }
 
+/// The margins (px) that a `text` or `icon` entry sets: `[left, top, right, bottom]`, 0 for a side it leaves.
+fn margins(t: &Map<String, Value>) -> Option<Value> {
+    let sides = ["leftMargin", "topMargin", "rightMargin", "bottomMargin"];
+    let of: Vec<Option<f64>> = sides.iter().map(|k| lit_num(t, k)).collect();
+    of.iter().any(Option::is_some).then(|| {
+        let px = of.iter().map(|x| number(x.unwrap_or(0.0).clamp(0.0, 1000.0)));
+        Value::Array(px.collect())
+    })
+}
+
 /// A button's text, icon, fill and outline properties of one state (`get` gives the state's
 /// entry of an object).
 fn button_props<'a>(get: impl Fn(&str) -> Option<&'a Map<String, Value>>) -> Map<String, Value> {
@@ -514,6 +534,12 @@ fn button_props<'a>(get: impl Fn(&str) -> Option<&'a Map<String, Value>>) -> Map
         if let Some(a) = lit_text(t, "horizontalAlignment") {
             o.insert("align".into(), json!(a.to_ascii_lowercase()));
         }
+        if let Some(a) = lit_text(t, "verticalAlignment") {
+            o.insert("valign".into(), json!(a.to_ascii_lowercase()));
+        }
+        if let Some(m) = margins(t) {
+            o.insert("text_margins".into(), m);
+        }
     }
     if let Some(i) = get("icon") {
         if let Some(x) = lit_text(i, "shapeType") {
@@ -527,6 +553,26 @@ fn button_props<'a>(get: impl Fn(&str) -> Option<&'a Map<String, Value>>) -> Map
         }
         if let Some(c) = lit_color(i, "lineColor") {
             o.insert("icon_color".into(), json!(c));
+        }
+        for (key, name) in [
+            ("icon_size", "iconSize"),
+            ("icon_weight", "lineWeight"),
+            ("icon_transparency", "lineTransparency"),
+        ] {
+            if let Some(x) = lit_num(i, name) {
+                o.insert(key.into(), number(x.clamp(0.0, 1000.0)));
+            }
+        }
+        for (key, name) in [
+            ("icon_align", "horizontalAlignment"),
+            ("icon_valign", "verticalAlignment"),
+        ] {
+            if let Some(a) = lit_text(i, name) {
+                o.insert(key.into(), json!(a.to_ascii_lowercase()));
+            }
+        }
+        if let Some(m) = margins(i) {
+            o.insert("icon_margins".into(), m);
         }
     }
     if let Some(f) = get("fill") {
@@ -559,7 +605,7 @@ fn button_props<'a>(get: impl Fn(&str) -> Option<&'a Map<String, Value>>) -> Map
 }
 
 /// A shape's `text` entry: `{text, show_text?, font_color?, font_size?, bold?, italic?, align?,
-/// valign?}` (the theme schema's `visual-shape` `text` object).
+/// valign?, margins?}` (the theme schema's `visual-shape` `text` object).
 fn shape_text(t: &Map<String, Value>, o: &mut Map<String, Value>) {
     if let Some(x) = lit_text(t, "text") {
         o.insert("text".into(), json!(x.chars().take(1000).collect::<String>()));
@@ -583,6 +629,9 @@ fn shape_text(t: &Map<String, Value>, o: &mut Map<String, Value>) {
     }
     if let Some(a) = lit_text(t, "verticalAlignment") {
         o.insert("valign".into(), json!(a.to_ascii_lowercase()));
+    }
+    if let Some(m) = margins(t) {
+        o.insert("margins".into(), m);
     }
 }
 
@@ -682,7 +731,7 @@ fn tile_shape(s: &Map<String, Value>, o: &mut Map<String, Value>) {
     }
 }
 
-/// Shape: `{tile?, adjust?: {<schema name>: n}, tail?, cap?, angle?, fill?, fill_transparency?,
+/// Shape: `{tile?, adjust?: {<schema name>: n}, tail?, cap?, angle?, text_angle?, fill?, fill_transparency?,
 /// show_fill?, line?, line_weight?, line_transparency?, show_line?}`, read where Desktop reads
 /// them (`docs/formats/visual-options.md`, "State selectors"): the tile shape and the rotation
 /// from the entries without selector, fill and outline from the `default` state (their `show`
@@ -695,10 +744,13 @@ fn shape(v: &Visual) -> Option<Value> {
             o.insert("cap".into(), json!(t.chars().take(30).collect::<String>()));
         }
     }
-    if let Some(r) = object_entry(v, "rotation", None)
-        && let Some(a) = lit_num(r, "shapeAngle").or_else(|| lit_num(r, "angle"))
-    {
-        o.insert("angle".into(), number(a.rem_euclid(360.0)));
+    if let Some(r) = object_entry(v, "rotation", None) {
+        if let Some(a) = lit_num(r, "shapeAngle").or_else(|| lit_num(r, "angle")) {
+            o.insert("angle".into(), number(a.rem_euclid(360.0)));
+        }
+        if let Some(a) = lit_num(r, "textAngle") {
+            o.insert("text_angle".into(), number(a.rem_euclid(360.0)));
+        }
     }
     let plain_show = |object: &str| object_entry(v, object, None).and_then(|e| lit_bool(e, "show"));
     let fill = default_state(v, "fill");
@@ -788,6 +840,9 @@ fn slicer(v: &Visual, today: f64) -> Value {
         && let Some(m) = sel.as_object()
     {
         o.extend(m.clone());
+    }
+    if let Some(open) = crate::interact::levels::open_json(v) {
+        o.insert("open".into(), open);
     }
     if let Some(sel) = object_entry(v, "selection", None) {
         if let Some(b) = lit_bool(sel, "singleSelect") {
@@ -1003,6 +1058,27 @@ fn literal_json(text: &str) -> Value {
     }
 }
 
+/// The member of a category or a legend that the `selector.data` of `sel` names:
+/// `{field, value, column?}`, `column` being its place among the fields of `v`.
+pub(crate) fn member_of(v: &Visual, sel: &Value) -> Option<Map<String, Value>> {
+    let cmp = sel
+        .get("data")?
+        .as_array()?
+        .first()?
+        .get("scopeId")?
+        .get("Comparison")?;
+    let (table, column) = cmp.get("Left").and_then(column_expr)?;
+    let value = cmp.get("Right")?.get("Literal")?.get("Value")?.as_str()?;
+    let field = FieldRef::Column { table, column };
+    let mut item = Map::new();
+    item.insert("field".into(), json!(field_text(&field)));
+    if let Some(i) = v.fields.iter().position(|b| same_field(&b.field, &field)) {
+        item.insert("column".into(), json!(i));
+    }
+    item.insert("value".into(), literal_json(value));
+    Some(item)
+}
+
 /// Explicit data colors: `[{column, color}]` for a series (`selector.metadata`) and
 /// `[{field, value, column?, color}]` for one category or legend value (`selector.data`). A
 /// theme data colour (`ThemeDataColor`) is drawn in `theme`'s colour.
@@ -1043,31 +1119,9 @@ fn series_colors(v: &Visual, theme: Option<&crate::theme::Theme>) -> Vec<Value> 
             }
             continue;
         }
-        let Some(cmp) = sel
-            .get("data")
-            .and_then(Value::as_array)
-            .and_then(|d| d.first())
-            .and_then(|d| d.get("scopeId"))
-            .and_then(|s| s.get("Comparison"))
-        else {
+        let Some(mut item) = member_of(v, sel) else {
             continue;
         };
-        let (Some((t, c)), Some(lit)) = (
-            cmp.get("Left").and_then(column_expr),
-            cmp.get("Right")
-                .and_then(|r| r.get("Literal"))
-                .and_then(|l| l.get("Value"))
-                .and_then(Value::as_str),
-        ) else {
-            continue;
-        };
-        let field = FieldRef::Column { table: t, column: c };
-        let mut item = Map::new();
-        item.insert("field".into(), json!(field_text(&field)));
-        if let Some(i) = v.fields.iter().position(|b| same_field(&b.field, &field)) {
-            item.insert("column".into(), json!(i));
-        }
-        item.insert("value".into(), literal_json(lit));
         item.insert("color".into(), json!(color));
         out.push(Value::Object(item));
     }
@@ -1289,7 +1343,64 @@ fn navigator(v: &Visual) -> Value {
         "hide_deselection_bookmark": bm.and_then(|p| lit_bool(p, "hideDeselectedBookmark")).unwrap_or(false),
         "show_hidden_pages": flag("showHiddenPages"),
         "show_tooltip_pages": flag("showTooltipPages"),
+        "show_pages": pages.and_then(|p| lit_bool(p, "showByDefault")).unwrap_or(true),
+        "pages": pages_by_name(v),
     })
+}
+
+/// `v` with the styles its theme gives the buttons of a navigator (`visualStyles.pageNavigator`,
+/// `bookmarkNavigator`), state by state, under its own: a property the visual sets in a state keeps its value.
+fn with_theme_states(v: &Visual, theme: Option<&crate::theme::Theme>) -> Visual {
+    const OBJECTS: [&str; 7] = ["fill", "outline", "text", "glow", "shadow", "accentBar", "shape"];
+    let mut out = Visual {
+        visual_type: v.visual_type.clone(),
+        ..Visual::default()
+    };
+    let mut objects = v
+        .visual_extra
+        .get("objects")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let ty = v.visual_type.as_deref().unwrap_or("");
+    for object in OBJECTS {
+        let mut entries = crate::theme::state_styles(ty, theme, object);
+        if entries.is_empty() {
+            continue;
+        }
+        for e in &mut entries {
+            let state = e.pointer("/selector/id").and_then(Value::as_str).unwrap_or("");
+            let own = state_entry(v, object, state);
+            if let (Some(own), Some(Value::Object(p))) = (own.cloned(), e.get_mut("properties")) {
+                p.extend(own);
+            }
+        }
+        // the states the theme leaves, and the entry for every state
+        let named = |x: &Value| x.pointer("/selector/id").cloned();
+        let of_theme: Vec<Option<Value>> = entries.iter().map(named).collect();
+        let own = objects.get(object).and_then(Value::as_array).cloned();
+        let rest = own.into_iter().flatten().take(64);
+        entries.extend(rest.filter(|x| !of_theme.contains(&named(x))));
+        objects.insert(object.into(), Value::Array(entries));
+    }
+    out.visual_extra.insert("objects".into(), Value::Object(objects));
+    out
+}
+
+/// The pages a page navigator leaves out or keeps by themselves (`pages.showPage`, in an entry whose
+/// selector's `id` is the page's name; no file of Desktop's was read with one): `{name: shown}`.
+fn pages_by_name(v: &Visual) -> Map<String, Value> {
+    let entries = v
+        .visual_extra
+        .get("objects")
+        .and_then(|o| o.get("pages"))
+        .and_then(Value::as_array);
+    let of = |e: &Value| {
+        let name = e.pointer("/selector/id")?.as_str()?;
+        let shown = lit_bool(e.get("properties")?.as_object()?, "showPage")?;
+        Some((name.to_string(), json!(shown)))
+    };
+    entries.into_iter().flatten().take(1_000).filter_map(of).collect()
 }
 
 /// The entry of `objects.<object>` for button state `state` (`selector.id`); for `"default"`,

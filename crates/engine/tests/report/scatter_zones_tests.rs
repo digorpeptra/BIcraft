@@ -122,6 +122,54 @@ pub(crate) fn cases() -> Vec<Case> {
             420.0,
             280.0,
         ),
+        // the names in a column after the groups', in rows at the foot, scrolled, and told by measures
+        (
+            "zones_column_left",
+            "scatter",
+            input(more(
+                &grid,
+                json!({"zoneNames": "legend", "legendPosition": "Left", "legendTitleShow": true,
+                       "zoneName1": "A first zone with a long name"}),
+            )),
+            520.0,
+            340.0,
+        ),
+        (
+            "zones_rows_at_the_foot_rtl",
+            "scatter",
+            input(more(
+                &bands(),
+                json!({"zoneNames": "legend", "legendPosition": "Bottom", "styleDirection": "rtl"}),
+            )),
+            520.0,
+            340.0,
+        ),
+        (
+            "zones_scrolled",
+            "scatter",
+            with(
+                input(json!({"zones": true, "zoneNames": "legend", "showLegend": false,
+                             "xAt1": "value", "xValue1": 10, "xAt2": "value", "xValue2": 30, "xAt3": "value", "xValue3": 50,
+                             "yAt1": "value", "yValue1": -10, "yAt2": "value", "yValue2": 10, "yAt3": "value", "yValue3": 30})),
+                json!({"legendFirst": 5}),
+            ),
+            360.0,
+            240.0,
+        ),
+        (
+            "zones_told",
+            "scatter",
+            with(
+                input(more(
+                    &bands(),
+                    json!({"zoneNames": "legend", "legendPosition": "Right"}),
+                )),
+                json!({"limits": {"x": [], "y": [], "names": [(0..40).map(|_| json!("Under the goal")).collect::<Vec<_>>()],
+                                  "colors": [(0..40).map(|i| json!(format!("#0000{i:02}"))).collect::<Vec<_>>()]}}),
+            ),
+            520.0,
+            340.0,
+        ),
         // the Line / Area+: between two values, between two dates, with an open end, and two that say nothing
         (
             "zones_line_values",
@@ -206,7 +254,8 @@ fn random(dice: &mut Dice) -> Value {
     let mut o = json!({"zones": true, "zoneNames": *pick::<&str>(dice, &["inside", "legend"]),
         "zoneCount": *pick::<&str>(dice, &["share", "count", "none"]), "zoneColors": *pick::<&str>(dice, &["scale", "tone", "one"]),
         "zonePoints": dice.next(2) == 0, "markerBorder": dice.next(3) > 0, "zoneOpacity": dice.next(101),
-        "density": *pick::<&str>(dice, &["off", "off", "on"]), "xLowGood": dice.next(2) == 0});
+        "density": *pick::<&str>(dice, &["off", "off", "on"]), "xLowGood": dice.next(2) == 0,
+        "legendPosition": *pick::<&str>(dice, &["Top", "Bottom", "Left", "Right"])});
     for axis in ["x", "y"] {
         for i in 1..=4 {
             let kind = *pick::<&str>(
@@ -223,7 +272,7 @@ fn random(dice: &mut Dice) -> Value {
         }
     }
     o["xAt1"] = json!("value");
-    json!({"rows": rows, "names": NAMES, "options": o})
+    json!({"rows": rows, "names": NAMES, "options": o, "legendFirst": dice.next(4)})
 }
 
 fn pick<'a, T>(dice: &mut Dice, l: &'a [T]) -> &'a T {
@@ -457,4 +506,142 @@ fn a_line_has_zones_between_values_and_dates() {
         draw(json!({})),
         "not switched on"
     );
+}
+
+/// The texts of a drawing, and where each starts.
+fn texts(out: &Value) -> Vec<(String, f64, f64)> {
+    let prims = out["prims"].as_array().unwrap().iter();
+    prims
+        .filter(|p| p["t"] == "text")
+        .map(|p| {
+            let n = |k: &str| p[k].as_f64().unwrap();
+            (p["text"].as_str().unwrap().to_string(), n("x"), n("y"))
+        })
+        .collect()
+}
+
+/// The zones' names stand on the side of the legend, and where they have no room the reader scrolls to each.
+#[test]
+fn the_names_of_the_zones_follow_the_legend_and_scroll() {
+    let named = |side: &str| {
+        let mut o = bands();
+        o["zoneNames"] = json!("legend");
+        o["legendPosition"] = json!(side);
+        let out = chart_pack::layout("scatter", &input(o), 520.0, 340.0).json();
+        let l = texts(&out);
+        let of = |s: &str| {
+            let (_, x, y) = l.iter().find(|t| t.0.starts_with(s)).unwrap();
+            (*x, *y)
+        };
+        let zones: Vec<(f64, f64)> = ["1. Losing", "2. Fair", "3. Strong"].map(of).to_vec();
+        let plot = out["prims"].as_array().unwrap().iter();
+        let fills: Vec<[f64; 2]> = plot
+            .filter(|p| p["role"] == "plot")
+            .map(|p| ["x", "w"].map(|k| p[k].as_f64().unwrap()))
+            .collect();
+        (zones, fills[0][0], fills[0][0] + fills[0][1])
+    };
+    for (side, left) in [("Left", true), ("Right", false)] {
+        let (zones, x0, x1) = named(side);
+        assert!(
+            zones.iter().all(|z| if left { z.0 < x0 } else { z.0 > x1 }),
+            "{side}"
+        );
+        assert!(
+            zones.windows(2).all(|z| z[0].1 < z[1].1),
+            "{side}: one under the other"
+        );
+    }
+    let (top, ..) = named("Top");
+    let (foot, ..) = named("Bottom");
+    assert!(
+        top.iter().all(|z| z.1 < 100.0) && foot.iter().all(|z| z.1 > 240.0),
+        "{top:?} {foot:?}"
+    );
+
+    // twenty-five zones in a small visual
+    let (_, _, mut many, w, h) = cases().into_iter().find(|c| c.0 == "zones_many_names").unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut first = 0;
+    loop {
+        many["legendFirst"] = json!(first);
+        let out = chart_pack::layout("scatter", &many, w, h).json();
+        let view = &out["legend"];
+        for h in names_of(&out) {
+            seen.insert(h["zone"].as_str().unwrap().to_string());
+        }
+        let shown = view["shown"].as_u64().unwrap();
+        let rest = format!("+{}", 25 - shown);
+        assert!(texts(&out).iter().any(|t| t.0 == rest), "{first}: {rest}");
+        if first >= view["last"].as_u64().unwrap() {
+            break;
+        }
+        first += 1;
+    }
+    assert_eq!(seen.len(), 25, "{seen:?}");
+}
+
+/// A measure names and colours the zone of its place in the well, before what is set; a text that changes from
+/// point to point, or that is no colour, is left out and said.
+#[test]
+fn a_measure_names_and_colours_a_zone() {
+    let all = |s: &str| (0..40).map(|_| json!(s)).collect::<Vec<_>>();
+    let varied: Vec<Value> = (0..40).map(|i| json!(format!("Month {i}"))).collect();
+    let draw = |names: Value, colors: Value| {
+        let told = json!({"limits": {"x": [], "y": [], "names": names, "colors": colors}});
+        chart_pack::layout("scatter", &with(input(bands()), told), 520.0, 340.0).json()
+    };
+    let fills = |out: &Value| -> Vec<String> {
+        let l = out["prims"].as_array().unwrap().iter();
+        l.filter(|p| p["role"] == "plot")
+            .map(|p| p["fill"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let plain = draw(json!([]), json!([]));
+    let told = draw(
+        json!([all("Under 0 in May"), varied]),
+        json!([[], all("#aa3377"), all("red")]),
+    );
+    let has = |out: &Value, s: &str| texts(out).iter().any(|t| t.0.starts_with(s));
+    assert!(has(&told, "Under 0 in May") && !has(&told, "Losing"));
+    assert!(has(&told, "Fair"), "a text that changes leaves the name set");
+    assert!(has(&told, "Names and colors of zones not read: 2"));
+    let (was, now) = (fills(&plain), fills(&told));
+    assert_eq!((now[1].as_str(), &now[0], &now[2]), ("#AA3377", &was[0], &was[2]));
+}
+
+/// The well of the zones' names takes a text measure of the model, and the drawing of the page says it.
+#[test]
+fn a_zone_is_named_by_a_measure_of_the_model() {
+    let mut s = bicraft_engine::Session::new();
+    let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+    run("model.new", json!({"name": "Shop"}));
+    run(
+        "table.import",
+        json!({"name": "T", "m": "#table(type table [K = text, X = Int64.Type, Y = Int64.Type], \
+               {{\"a\", 1, 5}, {\"b\", 2, 9}, {\"c\", 8, 3}, {\"d\", 9, 7}})"}),
+    );
+    run(
+        "measure.add",
+        json!({"table": "T", "name": "Low", "expression": "\"Best \" & CALCULATE(COUNTROWS(T), ALL(T))"}),
+    );
+    run("report.new", json!({}));
+    let made = run(
+        "visual.add",
+        json!({"page": "Page 1", "visual_type": "bicraftScatterPlus", "x": 0, "y": 0, "width": 600, "height": 400,
+               "fields": [{"role": "details", "field": "T[K]"}, {"role": "x", "field": "T[X]"}, {"role": "y", "field": "T[Y]"},
+                          {"role": "zoneNames", "field": "[Low]"}]}),
+    );
+    let object = |object: &str, property: &str, value: Value| json!({"object": object, "property": property, "value": value});
+    run(
+        "visual.format",
+        json!({"page": "Page 1", "visual": made["visual"], "objects": [object("zones", "show", json!(true)),
+               object("zonesX", "at1", json!("value")), object("zonesX", "value1", json!(5))]}),
+    );
+    let drawn = run(
+        "report.render",
+        json!({"page": "Page 1", "text_dump": true, "system_fonts": false}),
+    );
+    let texts = drawn["pages"][0]["texts"].to_string();
+    assert!(texts.contains("Best 4"), "{texts}");
 }

@@ -6,7 +6,7 @@
 use bicraft_model::{Column, DataType, Partition, Relationship, SemanticModel, Table};
 use bicraft_opc::Package;
 use bicraft_pbix::structural::{
-    Cell, ColumnValues, DataModelEditor, PartitionRows, StructuralData, TableValues,
+    Again, Cell, ColumnValues, DataModelEditor, PartitionRows, StructuralData, TableValues,
 };
 use bicraft_pbix::{DATA_MODEL, DataModelLimits, read_model};
 
@@ -1450,8 +1450,15 @@ fn keys_written_again_beside_other_edits_are_counted_and_read_back() {
             ..StructuralData::default()
         };
         let told = Mutex::new(Vec::new());
-        let count = |t: &str, c: &str, values: &bicraft_vertipaq::CodedColumn| {
-            told.lock().unwrap().push((format!("{t}[{c}]"), values.len()));
+        let count = |t: &str, c: &str, again: Again<'_>| {
+            let mut told = told.lock().unwrap();
+            match again {
+                // (told before it is read, then as it is)
+                Again::Rows(n) => told.push((format!("{t}[{c}]"), n as usize)),
+                Again::Read(values) => {
+                    assert_eq!(told.last().unwrap(), &(format!("{t}[{c}]"), values.len()));
+                }
+            }
             Ok(())
         };
         let bytes = editor(&stored)
@@ -1465,7 +1472,10 @@ fn keys_written_again_beside_other_edits_are_counted_and_read_back() {
             again.push(("Orders[Customer]".to_string(), 182));
         }
         assert_eq!(told, again, "{step}");
-        let refused = |_: &str, _: &str, _: &bicraft_vertipaq::CodedColumn| Err("no room".to_string());
+        let refused = |_: &str, _: &str, again: Again<'_>| {
+            assert!(matches!(again, Again::Rows(_)), "read without room");
+            Err("no room".to_string())
+        };
         let e = editor(&stored).with_count(&refused).write_at(&m, &edit, None);
         assert_eq!(e.unwrap_err().to_string(), "no room");
 

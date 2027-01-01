@@ -1580,6 +1580,110 @@ fn texts_equal_under_their_collation_are_told_apart() {
     }
 }
 
+/// G482: the same of a statement of the user's own that later steps fold over: the server is asked which columns such a
+/// collation orders.
+#[test]
+fn texts_of_a_native_query_are_told_apart() {
+    for loose in [true, false] {
+        let srv = fake::start(Script::new(
+            USER,
+            PASSWORD,
+            Arc::new(move |q: &str| match q {
+                sql::LOOSE_COLUMNS => {
+                    // (the fake says each column by its place, of the table 0)
+                    let rows: &[&[Option<&str>]] = if loose { &[&[Some("0"), Some("2")]] } else { &[] };
+                    Reply::rows(&[("t", oid::TEXT), ("c", oid::TEXT)], rows)
+                }
+                _ => Reply::rows(&[("id", oid::INT8), ("word", oid::TEXT), ("tag", oid::TEXT)], &[]),
+            }),
+        ))
+        .unwrap();
+        let c = connector(USER, PASSWORD);
+        let folds = |body: &str| {
+            let query = format!(
+                "Value.NativeQuery(PostgreSQL.Database(\"{}\", \"sales\"), \"SELECT * FROM words\", null, \
+                 [EnableFolding = true])",
+                srv.server()
+            );
+            let p = probe(&body.replace('@', &query), &options(&c)).unwrap();
+            p.folding == Folding::Folded
+        };
+        let groups =
+            |key: &str| format!("Table.Group(@, {{\"{key}\"}}, {{{{\"n\", each Table.RowCount(_)}}}})");
+        assert!(folds(&groups("tag")) && folds(&groups("id")));
+        assert_eq!(folds(&groups("word")), !loose);
+        assert_eq!(folds("Table.SelectRows(@, each [word] = \"a\")"), !loose);
+    }
+}
+
+/// The same on the server of [`real_server_opt_in`]: steps over a statement of the user's own give what they give over its
+/// rows, whether a column is a table's or computed.
+#[test]
+fn steps_over_a_native_query_of_a_real_server_are_those_of_its_rows() {
+    let var = |n: &str| std::env::var(n).ok();
+    let (Some(server), Some(user), Some(password)) = (
+        var("BICRAFT_POSTGRESQL_TEST_SERVER"),
+        var(bicraft_postgres::USER_ENV),
+        var(bicraft_postgres::PASSWORD_ENV),
+    ) else {
+        eprintln!("note: BICRAFT_POSTGRESQL_TEST_SERVER, _USER or _PASSWORD is unset; skipped");
+        return;
+    };
+    let db = var("BICRAFT_POSTGRESQL_TEST_DATABASE").unwrap_or_else(|| "postgres".into());
+    let c = connector_with(&user, &password, Settings::from_env().unwrap());
+    let run = |statement: &str| {
+        let query = Arg::Record(vec![(
+            "Query".into(),
+            Arg::Text(format!("{statement}; SELECT 1 AS ok")),
+        )]);
+        let args = [Arg::Text(server.clone()), Arg::Text(db.clone()), query];
+        let mut source = c.open("PostgreSQL.Database", &args).unwrap();
+        source.fetch(&RemoteQuery::default(), 1).unwrap();
+    };
+    run(
+        "DROP TABLE IF EXISTS bicraft_loose; DROP COLLATION IF EXISTS bicraft_loose_ci; \
+         CREATE COLLATION bicraft_loose_ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false); \
+         CREATE TABLE bicraft_loose (id int, word text COLLATE bicraft_loose_ci, tag text); \
+         INSERT INTO bicraft_loose VALUES (1, 'a', 'x'), (2, 'A', 'X'), (3, 'b', 'x'), (4, NULL, NULL), (5, 'B', 'x')",
+    );
+    let native = format!(
+        "Value.NativeQuery(PostgreSQL.Database(\"{server}\", \"{db}\"), \"SELECT id, word, word || '' AS made, tag \
+         FROM bicraft_loose\", null, [EnableFolding = true])"
+    );
+    let shown = |m: &str| match load_m_with(m, &options(&c)) {
+        Ok(t) => {
+            let rows = (0..t.row_count()).map(|r| {
+                let cells = t.columns().iter().map(|c| format!("{:?}", c.values[r]));
+                cells.collect::<Vec<_>>().join(" ")
+            });
+            let mut rows: Vec<String> = rows.collect();
+            rows.sort();
+            rows.join("\n")
+        }
+        Err(e) => e.to_string(),
+    };
+    let mut wrong = Vec::new();
+    for column in ["word", "made", "tag"] {
+        for step in [
+            "Table.Group(T, {\"$\"}, {{\"n\", each Table.RowCount(_)}})",
+            "Table.Distinct(Table.SelectColumns(T, {\"$\"}))",
+            "Table.SelectRows(T, each [$] = \"a\" or [$] = \"x\")",
+            "Table.SelectRows(T, each List.Contains({\"a\", \"X\"}, [$]))",
+        ] {
+            let of = |t: &str| shown(&format!("let T = {t} in {}", step.replace('$', column)));
+            let (folded, rows) = (of(&native), of(&format!("Table.Buffer({native})")));
+            if folded != rows {
+                wrong.push(format!("{column} {step}\n folded\n{folded}\n rows\n{rows}"));
+            }
+        }
+    }
+    let step = format!("Table.Group({native}, {{\"tag\"}}, {{{{\"n\", each Table.RowCount(_)}}}})");
+    let folds = probe(&step, &options(&c)).unwrap().folding == Folding::Folded;
+    run("DROP TABLE bicraft_loose; DROP COLLATION bicraft_loose_ci");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(folds, "a column of the usual collation is grouped at the source");
+}
+
 /// Behind a pooler that gives its connections to one client after another, a load signs in and reads the rows of its own
 /// statement, never those of the statement somebody else left there.
 #[test]
@@ -2919,4 +3023,20 @@ fn a_statement_of_a_real_server_stops_at_any_moment() {
             std::thread::sleep(Duration::from_millis(50));
         }
     }
+}
+
+/// A server without a table: a key matches no row, rather than a column being missing.
+#[test]
+fn a_server_without_tables_has_no_row_for_a_key() {
+    let srv = fake::start(Script::new(
+        USER,
+        PASSWORD,
+        Arc::new(|q: &str| match q {
+            sql::OBJECTS => Reply::rows(&["nspname", "relname", "relkind"].map(|n| (n, oid::TEXT)), &[]),
+            q => answer(q),
+        }),
+    ))
+    .unwrap();
+    let e = load(&srv, "\nin\n    public_orders").unwrap_err().to_string();
+    assert!(e.contains("The key didn't match any rows"), "{e}");
 }

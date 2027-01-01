@@ -5,10 +5,11 @@
 //! no value can change the statement.
 
 use bicraft_data::connect::{
-    AggFn, Arg, Grouping, Literal, RemoteColumn, RemoteQuery, RemoteType, RowKind, RowSql,
+    AggFn, Arg, CmpOp, Grouping, Literal, RemoteColumn, RemoteQuery, RemoteType, RowKind, RowSql,
+    TypedColumns,
 };
 #[cfg(test)]
-use bicraft_data::connect::{CmpOp, Join, Pred};
+use bicraft_data::connect::{Join, Pred};
 use bicraft_data::sql_text::{self, Dialect};
 use serde_json::{Value, json};
 
@@ -107,6 +108,8 @@ fn literal(st: &mut Statement, v: &Literal) -> Result<String, String> {
     Ok(match v {
         Literal::Logical(b) => st.param(b.to_string(), "BOOLEAN"),
         Literal::Int(n) => st.param(n.to_string(), "BIGINT"),
+        Literal::Fraction { digits, float: true } => st.param(digits.clone(), "DOUBLE"),
+        Literal::Fraction { .. } => return Err("Databricks: a decimal constant is not written".into()),
         Literal::Text(t) => st.param(t.clone(), "STRING"),
         Literal::Date { year, month, day } => st.param(format!("{year:04}-{month:02}-{day:02}"), "DATE"),
         Literal::DateTime { .. } | Literal::Time(_) | Literal::Duration(_) => {
@@ -115,13 +118,84 @@ fn literal(st: &mut Statement, v: &Literal) -> Result<String, String> {
     })
 }
 
-impl Dialect for Statement {
+/// The dialect of [`sql_text`], whose constants are bound in the statement.
+struct Databricks {
+    st: Statement,
+    /// The columns in scope that hold doubles.
+    doubles: Vec<String>,
+}
+
+impl Databricks {
+    fn double(&self, column: &str) -> bool {
+        self.doubles.iter().any(|c| c == column)
+    }
+
+    /// Whether the constant behind `marker` is a zero.
+    fn is_zero(&self, marker: &str) -> bool {
+        let named = |p: &&Value| p.get("name").and_then(Value::as_str) == marker.strip_prefix(':');
+        let p = self.st.parameters.iter().find(named);
+        let value = p.and_then(|p| p.get("value")?.as_str()?.parse::<f64>().ok());
+        value == Some(0.0)
+    }
+}
+
+/// Databricks runs Spark SQL: `NaN` is over every number there, where M has it over none (Databricks SQL language
+/// reference, "Special floating point values"), and a comparison with 0 reads one zero ([`sql_text::one_zero`]).
+/// It groups and sorts `NaN` and the two zeros as M.
+impl Dialect for Databricks {
     fn ident(&self, name: &str) -> String {
         ident(name)
     }
 
     fn literal(&mut self, v: &Literal) -> Result<String, String> {
-        literal(self, v)
+        literal(&mut self.st, v)
+    }
+
+    fn scope(&mut self, columns: &[RemoteColumn]) {
+        self.doubles = sql_text::doubles(columns);
+    }
+
+    fn scoped(
+        &mut self,
+        columns: &[RemoteColumn],
+        write: &mut dyn FnMut(&mut dyn Dialect) -> Result<String, String>,
+    ) -> Option<Result<String, String>> {
+        let inside = sql_text::doubles(columns);
+        let outside = std::mem::replace(&mut self.doubles, inside);
+        let written = write(self);
+        self.doubles = outside;
+        Some(written)
+    }
+
+    fn operand(&self, column: &str, value: &Literal) -> String {
+        let zero = match value {
+            Literal::Int(n) => *n == 0,
+            Literal::Fraction { digits, .. } => digits.parse() == Ok(0.0),
+            _ => false,
+        };
+        if zero && self.double(column) {
+            sql_text::one_zero(&ident(column))
+        } else {
+            ident(column)
+        }
+    }
+
+    fn one_of(&self, column: &str, operand: &str, constants: &[String]) -> String {
+        let zero = self.double(column) && constants.iter().any(|c| self.is_zero(c));
+        let one = zero.then(|| sql_text::one_zero(&ident(column)));
+        format!(
+            "{} IN ({})",
+            one.as_deref().unwrap_or(operand),
+            constants.join(", ")
+        )
+    }
+
+    fn ordered(&self, column: &str, op: CmpOp, comparison: String) -> String {
+        if self.double(column) {
+            sql_text::over_numbers(op, comparison, || format!("NOT isnan({})", ident(column)))
+        } else {
+            comparison
+        }
     }
 
     fn beyond_ascii(&self, operand: &str) -> Option<String> {
@@ -129,34 +203,49 @@ impl Dialect for Statement {
     }
 }
 
-/// `SELECT … FROM catalog.schema.table [WHERE …] [LIMIT n]`; `columns` are those a grouping's
-/// keys and row expressions may read ([`RemoteQuery::row_columns`]): a key under a
-/// [`RemoteColumn::binary_collation`] is grouped and selected as `key COLLATE UTF8_BINARY`.
-pub fn select(q: &RemoteQuery, columns: &[RemoteColumn]) -> Result<Statement, String> {
-    let mut st = Statement::plain("");
-    st.sql = sql_text::select_bound(&mut st, q, columns, |st, g| group_list(st, g, columns))?;
-    Ok(st)
+/// `SELECT … FROM catalog.schema.table [WHERE …] [LIMIT n]`; `columns` are those of its tables
+/// ([`RemoteQuery::typed`]): a key under a [`RemoteColumn::binary_collation`] is grouped and selected as
+/// `key COLLATE UTF8_BINARY`.
+pub fn select(q: &RemoteQuery, columns: &TypedColumns) -> Result<Statement, String> {
+    let mut d = Databricks {
+        st: Statement::plain(""),
+        doubles: Vec::new(),
+    };
+    d.st.sql = sql_text::select_bound(&mut d, q, columns, |d, g| {
+        group_list(d, g, &columns.rows, q.wide_sums)
+    })?;
+    Ok(d.st)
 }
 
 /// The select list of a grouping: the keys, then each aggregate under its name. A row
 /// expression ([`AggFn::Row`]) over `columns` never computes in Spark's integers, which wrap
 /// past their width without ANSI mode: whole columns and constants are cast to
 /// `DECIMAL(38,0)` (exact, its sums too), or every column to `DOUBLE` when a double is among its
-/// parts; a decimal column stays an exact `DECIMAL`.
-fn group_list(st: &mut Statement, g: &Grouping, columns: &[RemoteColumn]) -> Result<String, String> {
+/// parts; a decimal column stays an exact `DECIMAL`. `wide`: [`RemoteQuery::wide_sums`].
+fn group_list(
+    d: &mut Databricks,
+    g: &Grouping,
+    columns: &[RemoteColumn],
+    wide: bool,
+) -> Result<String, String> {
     // a row expression's texts are bound, the select list being the first text bound
-    let st = std::cell::RefCell::new(st);
-    let text = |t: &str| literal(&mut st.borrow_mut(), &Literal::Text(t.to_string()));
+    let d = std::cell::RefCell::new(d);
+    let text = |t: &str| d.borrow_mut().literal(&Literal::Text(t.to_string()));
+    let date = |v: &Literal| d.borrow_mut().literal(v);
     let mut items: Vec<String> = g
         .keys
         .iter()
         .map(|k| match columns.iter().find(|c| c.name == *k) {
-            Some(c) => sql_text::key_item(&**st.borrow(), c),
+            Some(c) => sql_text::key_item(&**d.borrow(), c),
             None => ident(k),
         })
         .collect();
     for a in &g.aggregates {
         let e = match &a.function {
+            // (a sum of `BIGINT` past one is an error, where M's is a number)
+            AggFn::Sum(c) if wide && columns.iter().any(|x| x.name == *c && x.ty == RemoteType::Int64) => {
+                format!("SUM(CAST({} AS DECIMAL(38,0)))", ident(c))
+            }
             AggFn::Sum(c) => format!("SUM({})", ident(c)),
             AggFn::Min(c) => format!("MIN({})", ident(c)),
             AggFn::Max(c) => format!("MAX({})", ident(c)),
@@ -185,9 +274,12 @@ fn group_list(st: &mut Statement, g: &Grouping, columns: &[RemoteColumn]) -> Res
                     ten_thousandth: "0.0001",
                     function: &|f| f,
                     text: &text,
-                    text_column: &|c: &RemoteColumn| sql_text::key(&**st.borrow(), c),
+                    text_column: &|c: &RemoteColumn| sql_text::key(&**d.borrow(), c),
+                    date: &date,
+                    date_column: &|c: &RemoteColumn| ident(&c.name),
                     nan: "",
                     wide_int: "",
+                    wide_decimal: "",
                 };
                 format!("{}({})", f.sql(), e.sql_typed(kind, columns, &w, &int)?)
             }
@@ -277,7 +369,7 @@ mod tests {
 
     /// [`select`] of a query without row expressions.
     pub(super) fn sel(q: &RemoteQuery) -> Statement {
-        select(q, &[]).unwrap()
+        select(q, &TypedColumns::default()).unwrap()
     }
 
     const Q: &str = "q`ty";
@@ -381,6 +473,121 @@ mod tests {
             sel(&q(None, vec![p], None)).sql,
             "SELECT * FROM `main`.`comptes`.`v``x` WHERE CASE WHEN (UPPER(RTRIM(`c`)) IN (:p0) OR (`c`) RLIKE '[^ -~]') \
              THEN 0 ELSE 1 END = 1"
+        );
+    }
+
+    /// `NaN` is over every number in Spark SQL and over none in M, in the conditions of the table, of a joined one,
+    /// of another's rows and of the groups.
+    #[test]
+    fn no_condition_keeps_what_is_no_number() {
+        let col = |name: &str, ty| RemoteColumn {
+            name: name.into(),
+            ty,
+            comparable: true,
+            padded_text: false,
+            binary_collation: None,
+        };
+        let over = |column: &str, op, n: i64| Pred::Compare {
+            column: column.into(),
+            op,
+            value: Literal::Int(n),
+        };
+        let mut rows = vec![col("x", RemoteType::Double), col("n", RemoteType::Int64)];
+        let other = vec![col("k", RemoteType::Int64), col("w", RemoteType::Double)];
+        let table = rows.clone();
+        rows.push(col("jw", RemoteType::Double));
+        let columns = TypedColumns {
+            table,
+            joined: vec![other.clone()],
+            rows,
+        };
+        let among = Pred::Among {
+            column: "n".into(),
+            table: "T".into(),
+            key: "k".into(),
+            columns: other,
+            filter: vec![over("w", CmpOp::Ge, 2)],
+        };
+        let filter = vec![
+            over("x", CmpOp::Gt, 5),
+            over("n", CmpOp::Gt, 5),
+            over("x", CmpOp::Lt, 9),
+            among,
+            over("x", CmpOp::Le, 0),
+            Pred::In {
+                column: "x".into(),
+                values: vec![Literal::Int(1), Literal::Int(0)],
+            },
+        ];
+        let mut query = q(None, filter, None);
+        query.joins = vec![Join {
+            table: vec!["a".into(), "b".into(), "c".into()],
+            filter: vec![over("w", CmpOp::Gt, 3)],
+            keys: vec![],
+            columns: vec![("w".into(), "jw".into())],
+        }];
+        query.group = Some(Grouping {
+            keys: vec!["n".into()],
+            aggregates: vec![bicraft_data::connect::Aggregate {
+                name: "s".into(),
+                function: AggFn::Sum("jw".into()),
+            }],
+        });
+        query.having = vec![over("s", CmpOp::Gt, 1), over("n", CmpOp::Ge, 1)];
+        let sums = |ty, wide_sums| {
+            let mut q = query.clone();
+            (q.wide_sums, q.having) = (wide_sums, Vec::new());
+            let mut c = columns.clone();
+            c.rows
+                .iter_mut()
+                .filter(|c| c.name == "jw")
+                .for_each(|c| c.ty = ty);
+            select(&q, &c).unwrap().sql
+        };
+        assert!(sums(RemoteType::Int64, true).contains("SUM(CAST(`jw` AS DECIMAL(38,0))) AS `s`"));
+        assert!(sums(RemoteType::Int64, false).contains("SUM(`jw`) AS `s`"));
+        let sql = select(&query, &columns).unwrap().sql;
+        let zero = "CASE WHEN ABS(`x`) = 0 THEN CAST(0 AS DOUBLE) ELSE `x` END";
+        for part in [
+            "WHERE (`w` > :p0 AND NOT isnan(`w`))) AS",
+            "WHERE (`x` > :p1 AND NOT isnan(`x`)) AND `n` > :p2 AND `x` < :p3 AND `n` IN",
+            "(SELECT `k` FROM T WHERE (`w` >= :p4 AND NOT isnan(`w`)))",
+            &format!("{zero} <= :p5 AND {zero} IN (:p6, :p7)"),
+            "WHERE (`s` > :p8 AND NOT isnan(`s`)) AND `n` >= :p9",
+        ] {
+            assert!(sql.contains(part), "{part}\n{sql}");
+        }
+    }
+
+    /// The key of a row that a condition keeps of another table, a number that is not whole, a moment.
+    #[test]
+    fn keys_of_another_table_fractions_and_moments() {
+        let at = |column: &str, value| Pred::Compare {
+            column: column.into(),
+            op: CmpOp::Ge,
+            value,
+        };
+        let fraction = |digits: &str, float| Literal::Fraction {
+            digits: digits.into(),
+            float,
+        };
+        let among = Pred::Among {
+            column: "k".into(),
+            table: "T".into(),
+            key: "id".into(),
+            columns: Vec::new(),
+            filter: vec![Pred::NotNull("id".into()), at("w", fraction("2.5", true))],
+        };
+        let made = sel(&q(None, vec![among], None));
+        assert!(
+            made.sql
+                .ends_with("WHERE `k` IN (SELECT `id` FROM T WHERE `id` IS NOT NULL AND `w` >= :p0)"),
+            "{}",
+            made.sql
+        );
+        assert_eq!(
+            made.parameters,
+            vec![json!({"name": "p0", "value": "2.5", "type": "DOUBLE"})]
         );
     }
 

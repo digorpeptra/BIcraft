@@ -514,6 +514,80 @@ fn undo_past_the_others_save_gives_back_rows_no_source_gives() {
     assert_eq!(first(&mut again, lines), [json!(2)]);
 }
 
+/// A table of a source that is gone, in a file whose data is large enough to stay in the file (2 MB): the units of
+/// `Stock` add up to what is given back.
+fn large_stock(dir: &Path) -> (Session, PathBuf, i64) {
+    let csv = dir.join("stock.csv");
+    let (mut text, mut units, mut x) = (String::from("Item,Units\n"), 0i64, 1u64);
+    for _ in 0..250_000 {
+        // xorshift: numbers no compression makes small
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        let (item, n) = (x >> 16, (x & 0xff_ffff) as i64);
+        units += n;
+        text.push_str(&format!("{item},{n}\n"));
+    }
+    std::fs::write(&csv, text).unwrap();
+    let (mut s, path) = shop(dir, "shop.pbix");
+    let m = format!(
+        "let Source = Csv.Document(File.Contents(\"{}\"), [Delimiter=\",\", Encoding=65001]), \
+         Up = Table.PromoteHeaders(Source), \
+         Typed = Table.TransformColumnTypes(Up, {{{{\"Item\", Int64.Type}}, {{\"Units\", Int64.Type}}}}) in Typed",
+        csv.display()
+    );
+    run(
+        &mut s,
+        "table.import",
+        json!({"name": "Stock", "m": m, "data_root": dir}),
+    );
+    save(&mut s);
+    std::fs::remove_file(&csv).unwrap();
+    assert!(files(&path)["DataModel"].len() > 2 << 20, "left in its file");
+    (open(&path), path, units)
+}
+
+/// The data of a file of 2 MB or more is left in it, and a save puts another file there: the rows it drops are still
+/// undone, saved again, and made again, whatever was saved in between.
+#[test]
+fn undo_past_a_save_gives_back_the_rows_of_a_large_file() {
+    let dir = TempDir::new("engine-undo-pbix-large");
+    let (mut s, path, units) = large_stock(dir.path());
+    let sum = "ROW(\"v\", SUM(Stock[Units]))";
+    let total = "ROW(\"v\", [Total])";
+    run(&mut s, "table.remove", json!({"name": "Stock"}));
+    save(&mut s);
+    let edit = |s: &mut Session, name: &str| {
+        let m = json!({"table": "Sales", "name": name, "expression": "COUNTROWS(Sales)"});
+        run(s, "measure.add", m);
+    };
+    // (two saves: the backup is not the file of before any more)
+    edit(&mut s, "Lines");
+    save(&mut s);
+    let undone = run(&mut s, "edit.undo", json!({"steps": 2}));
+    assert!(undone["warnings"].is_null(), "{undone}");
+    assert_eq!(first(&mut s, sum), [json!(units)]);
+    run(&mut s, "edit.redo", json!({"steps": 2}));
+    assert_eq!(first(&mut s, total), [json!(30)]);
+    run(&mut s, "edit.undo", json!({"steps": 2}));
+    save(&mut s);
+    assert_eq!(first(&mut s, sum), [json!(units)]);
+    assert_eq!(first(&mut open(&path), sum), [json!(units)]);
+    // forward, over the file that the undone state replaced
+    run(&mut s, "edit.redo", json!({"steps": 2}));
+    assert_eq!(first(&mut s, "ROW(\"v\", [Lines])"), [json!(2)]);
+    save(&mut s);
+    assert_eq!(first(&mut open(&path), total), [json!(30)]);
+    // and under another name, the first file being written by someone else
+    let other = dir.join("other.pbix");
+    run(&mut s, "file.save_as", json!({"path": other}));
+    std::fs::write(&path, b"another").unwrap();
+    run(&mut s, "edit.undo", json!({"steps": 2}));
+    assert_eq!(first(&mut s, sum), [json!(units)]);
+    save(&mut s);
+    assert_eq!(first(&mut open(&other), sum), [json!(units)]);
+}
+
 /// The rows a save dropped count in the history's memory, and go before its steps.
 #[test]
 fn rows_kept_for_undo_go_before_the_steps() {

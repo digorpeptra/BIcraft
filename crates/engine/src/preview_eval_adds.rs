@@ -4,10 +4,11 @@
 //! Role: find measure table
 
 use bicraft_dax::ast::Expr;
+use bicraft_model::NameCase;
 use bicraft_report::{FieldRef, Visual};
 
 use super::super::{Agg, agg_of_pbir};
-use super::{Ctx, Engine, Fail, Item, TabId};
+use super::{Ctx, Engine, Fail, Field, Item, TabId};
 
 /// For each of `fields`, those of a visual that groups by the columns among them, whether its total is the sum of
 /// the rows': no for all that is not known to be.
@@ -56,6 +57,55 @@ pub(in crate::preview) fn goes_back(ctx: &mut Ctx<'_>, v: &Visual) -> bool {
     })
 }
 
+/// Whether every value of `v` is blank in a cell of its groups that the click on the columns `clicked` is not of: each needs rows of
+/// tables that the clicked ones filter. `plain`: and is the aggregation of a column.
+pub(in crate::preview) fn blank_outside(
+    ctx: &mut Ctx<'_>,
+    v: &Visual,
+    clicked: &[FieldRef],
+    plain: bool,
+) -> bool {
+    let mut eng = Engine::of_visual(ctx);
+    let (mut groups, mut values, mut from) = (Vec::new(), Vec::new(), Vec::new());
+    let grouped = v.fields.iter().map(|b| (&b.field, false));
+    for (f, is_clicked) in grouped.chain(clicked.iter().map(|f| (f, true))) {
+        match f {
+            FieldRef::Column { table, column } => {
+                let found = eng.col_id(table, column).map(|c| (c, eng.col_table(c)));
+                let Some((c, Ok(t))) = found else { return false };
+                groups.push(c);
+                if is_clicked {
+                    from.push(t);
+                }
+            }
+            FieldRef::Measure { table, measure } => match eng.measure_def(Some(table), measure) {
+                Some(m) if !plain || eng.counted(f).is_some() => values.push(Field::Measure(m)),
+                _ => return false,
+            },
+            FieldRef::Aggregation {
+                table,
+                column,
+                function,
+            } => match (agg_of_pbir(function), eng.col_id(table, column)) {
+                (Some(agg), Some(c)) => values.push(Field::Agg(agg, c)),
+                _ => return false,
+            },
+            FieldRef::Other { .. } => return false,
+        }
+    }
+    let fc = super::FCtx::default();
+    let items = values.iter().filter_map(Field::item);
+    let Some(needed) = eng.rows_needed(items, &super::Env::new(), &fc, &groups) else {
+        return false;
+    };
+    // (the tables whose filters reach those rows)
+    needed.iter().all(|n| {
+        let reached = eng.reached_by(&fc, *n).ok();
+        let by = |t: &TabId| t == n || reached.as_ref().and_then(|r| r.get(*t)) == Some(&true);
+        from.iter().all(by)
+    })
+}
+
 impl Engine<'_, '_> {
     /// The expression the session's model has for `measure`, where another one is evaluated: over the groups of a source any
     /// measure they hold is a sum of a column, which its rows imported do not say.
@@ -63,7 +113,7 @@ impl Engine<'_, '_> {
         self.ctx.st.dq_model.as_ref()?;
         let model = self.ctx.s.model.as_ref()?;
         let mut of = model.tables.iter().flat_map(|t| &t.measures);
-        let m = of.find(|m| m.name.eq_ignore_ascii_case(measure))?;
+        let m = of.find(|m| m.name.same_name(measure))?;
         bicraft_dax::parse_expression(&m.expression).0
     }
 

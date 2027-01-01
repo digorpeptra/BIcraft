@@ -43,7 +43,7 @@ fn app(lang: &str, save_to: Option<&Path>, upload: Option<Vec<u8>>) -> Harness<'
     let mut shell = engine_shell(Caps::DESKTOP, session);
     if let Some(p) = save_to {
         let p = p.to_path_buf();
-        shell.pick_save = Some(Box::new(move |_, _, _, _, slot| {
+        shell.pick_save = Some(Box::new(move |_, _, _, _, _, slot| {
             *slot.borrow_mut() = Some(Some(p.clone()))
         }));
     }

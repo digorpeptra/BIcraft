@@ -74,32 +74,13 @@ pub fn copilot_files(pkg: &Package) -> Vec<(String, Vec<u8>)> {
 
 /// Decodes `%XX` escapes; text that does not decode to UTF-8 is returned unchanged.
 fn percent_decode(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while let Some(&b) = bytes.get(i) {
-        let hex = bytes
-            .get(i + 1..i + 3)
-            .and_then(|h| std::str::from_utf8(h).ok())
-            .and_then(|h| u8::from_str_radix(h, 16).ok());
-        match (b, hex) {
-            (b'%', Some(v)) => {
-                out.push(v);
-                i += 3;
-            }
-            _ => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8(out).unwrap_or_else(|_| text.to_string())
+    String::from_utf8(bicraft_env::encode::unpercent(text)).unwrap_or_else(|_| text.to_string())
 }
 
 /// The path a report part's name stands for: a package holds part names as URIs, so a file
 /// `my logo.png` is the part `my%20logo.png` ([`report::encode_part_name`]). A name whose decoded form
 /// is no path a folder can hold stays as it is.
-pub(crate) fn report_path(name: &str) -> String {
+pub fn report_path(name: &str) -> String {
     let path = percent_decode(name);
     let fits = |segment: &str| {
         !matches!(segment, "" | "." | "..")
@@ -402,7 +383,7 @@ pub const MAX_DATA_MODEL_RATIO: usize = 1000;
 /// Default [`DataModelLimits::min_allowance`]: 64 MiB.
 pub const MIN_DATA_MODEL_ALLOWANCE: usize = 64 << 20;
 
-/// Caps on decompressing a `DataModel` part (docs/dev/fuzzing.md, F3). The sizes declared by the
+/// Caps on decompressing a `DataModel` part (docs/dev/checks.md, "What the readers cap", F3). The sizes declared by the
 /// XPress9 chunk envelopes are checked against [`DataModelLimits::limit_for`] before anything
 /// is decoded, so a small part cannot make the reader allocate gigabytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

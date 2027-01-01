@@ -26,12 +26,12 @@ const MAX_COMMITS: usize = 100_000;
 /// Most data files of one version.
 const MAX_FILES: usize = 1_000_000;
 
-/// The reader features this reader honours. `deletionVectors` may be listed: a file that has a
-/// deletion vector is refused ([`Replay::finish`]).
+/// The reader features this reader honours.
 const FEATURES: &[&str] = &[
     "columnMapping",
     "deletionVectors",
     "timestampNtz",
+    "typeWidening",
     "v2Checkpoint",
     "vacuumProtocolCheck",
 ];
@@ -44,7 +44,7 @@ pub(super) fn bad<T>(message: impl std::fmt::Display) -> Res<T> {
     )
 }
 
-fn refused<T>(what: impl std::fmt::Display) -> Res<T> {
+pub(super) fn refused<T>(what: impl std::fmt::Display) -> Res<T> {
     unsupported(format!("Delta Lake tables: {what}"))
 }
 
@@ -280,11 +280,28 @@ fn is_absolute(path: &str) -> bool {
         })
 }
 
+/// Where the rows deleted of a file are written.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct Vector {
+    /// `u`: a file of the table's folder, `i`: in the log, `p`: a file anywhere.
+    pub storage: String,
+    pub at: String,
+    pub offset: Option<i64>,
+}
+
+/// The rows deleted of a data file.
+pub(super) struct Deleted {
+    pub vector: Vector,
+    /// The bytes of the vector, and how many rows it deletes.
+    pub bytes: i64,
+    pub rows: i64,
+}
+
 /// The part of a file that identifies it in the log: its path and its deletion vector's id.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct FileKey {
     path: String,
-    vector: Option<String>,
+    vector: Option<Vector>,
     absolute: bool,
 }
 
@@ -299,10 +316,10 @@ fn file_key(action: &Record, of: &str) -> Res<FileKey> {
         None => None,
         Some(Value::Record(v)) => {
             let part = |name| need_text(v, name, "deletionVector");
-            let id = format!("{}{}", part("storageType")?, part("pathOrInlineDv")?);
-            Some(match field(v, "offset") {
-                Some(offset) => format!("{id}@{}", int(offset)?),
-                None => id,
+            Some(Vector {
+                storage: part("storageType")?.into(),
+                at: part("pathOrInlineDv")?.into(),
+                offset: field(v, "offset").map(int).transpose()?,
             })
         }
         Some(_) => return bad("a `deletionVector` that is not a record"),
@@ -320,6 +337,22 @@ pub(super) struct DataFile {
     pub path: String,
     /// Its partition values, by the partition columns' physical names.
     pub partition: Rc<Record>,
+    pub deleted: Option<Deleted>,
+    /// What the log says of its values, a JSON text ([`super::delta_prune`]).
+    pub stats: Option<Rc<str>>,
+    /// Its bytes, as the log says.
+    pub size: u64,
+}
+
+/// A file of the table, as the log added it.
+struct Added {
+    /// Its place in the log.
+    place: usize,
+    partition: Rc<Record>,
+    /// What its deletion vector says of itself.
+    vector: Option<Rc<Record>>,
+    stats: Option<Rc<str>>,
+    size: u64,
 }
 
 /// The state of the table as the log is replayed.
@@ -327,8 +360,7 @@ pub(super) struct DataFile {
 struct Replay {
     protocol: Option<Rc<Record>>,
     metadata: Option<Rc<Record>>,
-    /// The table's files, each with its place in the log.
-    files: HashMap<FileKey, (usize, Rc<Record>)>,
+    files: HashMap<FileKey, Added>,
     added: usize,
     sidecars: Vec<String>,
 }
@@ -342,7 +374,25 @@ impl Replay {
             _ => Rc::clone(need_record(action, "partitionValues", "add")?),
         };
         self.added = self.added.saturating_add(1);
-        self.files.insert(key.clone(), (self.added, partition));
+        let vector = match field(action, "deletionVector") {
+            Some(Value::Record(v)) => Some(Rc::clone(v)),
+            _ => None,
+        };
+        let added = Added {
+            place: self.added,
+            partition,
+            vector,
+            stats: match field(action, "stats") {
+                Some(Value::Text(t)) => Some(Rc::clone(t)),
+                _ => None,
+            },
+            // (a guess of the work, no more)
+            size: match field(action, "size") {
+                Some(Value::Number(n)) => n.f() as u64,
+                _ => 0,
+            },
+        };
+        self.files.insert(key.clone(), added);
         if self.files.len() > MAX_FILES {
             return fatal(crate::Error::LimitExceeded(format!(
                 "a Delta table of more than {MAX_FILES} files"
@@ -448,7 +498,7 @@ fn checkpoint_column(path: &[&str]) -> bool {
                 ..
             ]
             | ["metaData", "format", "provider"]
-            | ["add", "path" | "partitionValues" | "deletionVector", ..]
+            | ["add", "path" | "partitionValues" | "deletionVector" | "size", ..]
             | ["sidecar", "path"]
     )
 }
@@ -510,6 +560,9 @@ fn items_of(items: Vec<Nested>) -> Res<Value> {
     }
 }
 
+/// The largest checkpoint whose files' statistics are read too: they are only of use to leave files out.
+const WITH_STATS: u64 = 64 << 20;
+
 /// Reads a Parquet checkpoint or sidecar into `replay`, row group by row group.
 fn parquet_actions(interp: &mut Interp, replay: &mut Replay, content: &Value) -> Res<()> {
     let caps = bicraft_parquet::Caps {
@@ -518,7 +571,10 @@ fn parquet_actions(interp: &mut Interp, replay: &mut Replay, content: &Value) ->
         max_value_total: interp.limits.max_bytes,
         ..parquet::caps(&interp.limits)
     };
-    let mut reader = match NestedReader::open(parquet::source(content)?, &caps, &checkpoint_column) {
+    let source = parquet::source(content)?;
+    let stats = bicraft_parquet::Source::size(&source) <= WITH_STATS;
+    let read = |path: &[&str]| checkpoint_column(path) || stats && path == ["add", "stats"];
+    let mut reader = match NestedReader::open(source, &caps, &read) {
         Ok(r) => r,
         Err(e) => return parquet::pq_err(e),
     };
@@ -536,6 +592,10 @@ fn parquet_actions(interp: &mut Interp, replay: &mut Replay, content: &Value) ->
 /// The table's last version: its schema and its files, in the order the log added them.
 pub(super) struct Snapshot {
     pub columns: Vec<DeltaColumn>,
+    /// Whether the columns are found in the files by their numbers.
+    pub by_id: bool,
+    /// Whether a file may hold a narrower type than the table's.
+    pub widened: bool,
     pub files: Vec<DataFile>,
 }
 
@@ -622,8 +682,8 @@ pub(super) fn snapshot(interp: &mut Interp, tree: &mut Tree) -> Res<Snapshot> {
 // ---------------------------------------------------------------------------
 // The protocol, the schema and the files.
 
-/// A column's type (*Schema Serialization Format*, primitive types).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A column's type (*Schema Serialization Format*).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum DeltaType {
     Text,
     /// A signed integer of this many bits.
@@ -638,27 +698,40 @@ pub(super) enum DeltaType {
     TimestampNtz,
     /// Always null, never in the data files.
     Void,
+    Struct(Vec<DeltaColumn>),
+    Array(Box<DeltaType>),
+    /// The types of its keys and of its values.
+    Map(Box<(DeltaType, DeltaType)>),
 }
 
-/// A column of the table.
+/// A column of the table, or a field of a struct.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct DeltaColumn {
     pub name: Rc<str>,
     /// Its name in the data files and in the partition values.
     pub physical: Rc<str>,
+    /// Its number in the data files, when the columns are found by it.
+    pub id: Option<i32>,
     pub ty: DeltaType,
     pub partition: bool,
 }
 
-fn delta_type(column: &str, ty: Option<&Value>) -> Res<DeltaType> {
-    let Some(Value::Text(name)) = ty else {
-        return match ty {
-            Some(Value::Record(_)) => refused(format!(
-                "the column `{column}` is a struct, an array or a map; only flat columns are read"
-            )),
-            _ => bad(format!("the column `{column}` has no type")),
-        };
-    };
-    Ok(match &**name {
+/// How the schema names the columns of the files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mapping {
+    None,
+    Name,
+    Id,
+}
+
+/// What the protocol asks of a reader.
+struct Asked {
+    mapping: bool,
+    widened: bool,
+}
+
+fn primitive(name: &str) -> Option<DeltaType> {
+    Some(match name {
         "string" => DeltaType::Text,
         "long" => DeltaType::Int(64),
         "integer" => DeltaType::Int(32),
@@ -673,19 +746,120 @@ fn delta_type(column: &str, ty: Option<&Value>) -> Res<DeltaType> {
         "timestamp_ntz" => DeltaType::TimestampNtz,
         "void" => DeltaType::Void,
         d if d == "decimal" || (d.starts_with("decimal(") && d.ends_with(')')) => DeltaType::Decimal,
+        _ => return None,
+    })
+}
+
+/// The type of the column `column`, or of what it holds.
+fn delta_type(column: &str, ty: Option<&Value>, asked: &Asked, mapping: Mapping) -> Res<DeltaType> {
+    let nested = match ty {
+        Some(Value::Text(name)) => match primitive(name) {
+            Some(ty) => return Ok(ty),
+            None => return refused(format!("the type `{name}` of the column `{column}`")),
+        },
+        Some(Value::Record(nested)) => nested,
+        _ => return bad(format!("the column `{column}` has no type")),
+    };
+    let of = |name: &str| delta_type(column, nested.get(name), asked, mapping);
+    Ok(match need_text(nested, "type", "type")? {
+        "struct" => DeltaType::Struct(fields(nested, asked, mapping)?),
+        "array" => DeltaType::Array(Box::new(of("elementType")?)),
+        "map" => DeltaType::Map(Box::new((of("keyType")?, of("valueType")?))),
         other => return refused(format!("the type `{other}` of the column `{column}`")),
     })
 }
 
-/// Checks that this reader may read the table; returns whether it must honour column mapping.
-fn check_protocol(protocol: &Record) -> Res<bool> {
+/// Whether a file's values of type `from` are read as the wider `to` (*Type Widening*).
+pub(super) fn widens(from: &DeltaType, to: &DeltaType) -> bool {
+    use DeltaType as T;
+    match (from, to) {
+        (T::Int(from), T::Int(to)) => from <= to,
+        (T::Int(from), T::Double) => *from <= 32,
+        (T::Int(_) | T::Decimal, T::Decimal) | (T::Float, T::Double) | (T::Date, T::TimestampNtz) => true,
+        _ => false,
+    }
+}
+
+/// Refuses a change of the field's type the protocol does not describe.
+fn check_changes(name: &str, metadata: &Record) -> Res<()> {
+    let changes = match field(metadata, "delta.typeChanges") {
+        None => return Ok(()),
+        Some(Value::List(changes)) => changes,
+        Some(_) => return bad(format!("the type changes of the column `{name}` are not a list")),
+    };
+    for change in changes.iter() {
+        let Value::Record(change) = change else {
+            return bad(format!("a type change of the column `{name}` is not a record"));
+        };
+        let (from, to) = (
+            need_text(change, "fromType", "delta.typeChanges")?,
+            need_text(change, "toType", "delta.typeChanges")?,
+        );
+        let known = primitive(from).zip(primitive(to));
+        if !known.is_some_and(|(from, to)| widens(&from, &to)) {
+            return refused(format!(
+                "the column `{name}` changed from the type `{from}` to `{to}`"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The fields of a struct, the table's schema being one.
+fn fields(of: &Record, asked: &Asked, mapping: Mapping) -> Res<Vec<DeltaColumn>> {
+    let Some(Value::List(fields)) = field(of, "fields") else {
+        return bad("a struct of its schema has no `fields`");
+    };
+    let mut out = Vec::with_capacity(fields.len());
+    for f in fields.iter() {
+        let Value::Record(f) = f else {
+            return bad("a column of its schema is not a record");
+        };
+        let name = need_text(f, "name", "field")?;
+        let metadata = || need_record(f, "metadata", "field");
+        let physical = match mapping {
+            Mapping::None => name,
+            _ => need_text(metadata()?, "delta.columnMapping.physicalName", "field")?,
+        };
+        let id = match mapping {
+            Mapping::Id => match field(metadata()?, "delta.columnMapping.id")
+                .map(int)
+                .transpose()?
+            {
+                Some(id) => match i32::try_from(id) {
+                    Ok(id) => Some(id),
+                    Err(_) => return bad(format!("the number of the column `{name}` is out of range")),
+                },
+                None => return bad(format!("the column `{name}` has no number")),
+            },
+            _ => None,
+        };
+        if asked.widened
+            && let Some(Value::Record(metadata)) = field(f, "metadata")
+        {
+            check_changes(name, metadata)?;
+        }
+        out.push(DeltaColumn {
+            name: Rc::from(name),
+            physical: Rc::from(physical),
+            id,
+            ty: delta_type(name, f.get("type"), asked, mapping)?,
+            partition: false,
+        });
+    }
+    Ok(out)
+}
+
+/// Checks that this reader may read the table; returns what it must honour.
+fn check_protocol(protocol: &Record) -> Res<Asked> {
     let version = match field(protocol, "minReaderVersion") {
         Some(v) => int(v)?,
         None => return bad("a `protocol` without its `minReaderVersion`"),
     };
+    let asked = |mapping, widened| Ok(Asked { mapping, widened });
     match version {
-        1 => Ok(false),
-        2 => Ok(true),
+        1 => asked(false, false),
+        2 => asked(true, false),
         3 => {
             let Some(features) = field(protocol, "readerFeatures") else {
                 return bad("a `protocol` of reader version 3 without its `readerFeatures`");
@@ -694,14 +868,16 @@ fn check_protocol(protocol: &Record) -> Res<bool> {
             if let Some(f) = features.iter().find(|f| !FEATURES.contains(&&***f)) {
                 return refused(format!("the reader feature `{f}`"));
             }
-            Ok(features.iter().any(|f| &**f == "columnMapping"))
+            let has = |feature: &str| features.iter().any(|f| &**f == feature);
+            asked(has("columnMapping"), has("typeWidening"))
         }
         v if v > 3 => refused(format!("the reader version {v}")),
         v => bad(format!("the reader version {v}")),
     }
 }
 
-fn columns(interp: &Interp, metadata: &Record, mapping: bool) -> Res<Vec<DeltaColumn>> {
+/// The table's columns, and whether they are found by their numbers.
+fn columns(interp: &Interp, metadata: &Record, asked: &Asked) -> Res<(Vec<DeltaColumn>, bool)> {
     if let Some(Value::Record(format)) = field(metadata, "format")
         && let Some(provider) = field(format, "provider")
         && !text(provider)?.eq_ignore_ascii_case("parquet")
@@ -709,15 +885,16 @@ fn columns(interp: &Interp, metadata: &Record, mapping: bool) -> Res<Vec<DeltaCo
         return refused(format!("data files in the format `{}`", text(provider)?));
     }
     let mode = match field(metadata, "configuration") {
-        Some(Value::Record(c)) if mapping => match field(c, "delta.columnMapping.mode") {
+        Some(Value::Record(c)) if asked.mapping => match field(c, "delta.columnMapping.mode") {
             Some(mode) => text(mode)?,
             None => "none",
         },
         _ => "none",
     };
-    let by_name = match mode {
-        "none" => false,
-        "name" => true,
+    let mapping = match mode {
+        "none" => Mapping::None,
+        "name" => Mapping::Name,
+        "id" => Mapping::Id,
         other => return refused(format!("the column mapping mode `{other}`")),
     };
     let partitions = match field(metadata, "partitionColumns") {
@@ -730,33 +907,23 @@ fn columns(interp: &Interp, metadata: &Record, mapping: bool) -> Res<Vec<DeltaCo
         Ok(_) => return bad("its `schemaString` is not a struct"),
         Err(e) => return bad(format!("its `schemaString` is not JSON: {}", e.0)),
     };
-    let Some(Value::List(fields)) = field(&schema, "fields") else {
-        return bad("its `schemaString` has no `fields`");
-    };
-    interp.limits.check_columns(fields.len()).or_else(fatal)?;
-    let mut out = Vec::with_capacity(fields.len());
-    for f in fields.iter() {
-        let Value::Record(f) = f else {
-            return bad("a column of its schema is not a record");
-        };
-        let name = need_text(f, "name", "field")?;
-        let physical = if by_name {
-            let metadata = need_record(f, "metadata", "field")?;
-            need_text(metadata, "delta.columnMapping.physicalName", "field")?
-        } else {
-            name
-        };
-        out.push(DeltaColumn {
-            name: Rc::from(name),
-            physical: Rc::from(physical),
-            ty: delta_type(name, f.get("type"))?,
-            partition: partitions.iter().any(|p| &**p == name),
-        });
+    let mut out = fields(&schema, asked, mapping)?;
+    interp.limits.check_columns(out.len()).or_else(fatal)?;
+    for c in &mut out {
+        c.partition = partitions.contains(&c.name);
+        if c.partition
+            && matches!(
+                c.ty,
+                DeltaType::Struct(_) | DeltaType::Array(_) | DeltaType::Map(_)
+            )
+        {
+            return bad(format!("its partition column `{}` is nested", c.name));
+        }
     }
     if let Some(p) = partitions.iter().find(|p| !out.iter().any(|c| c.name == **p)) {
         return bad(format!("its partition column `{p}` is not in its schema"));
     }
-    Ok(out)
+    Ok((out, mapping == Mapping::Id))
 }
 
 impl Replay {
@@ -764,27 +931,46 @@ impl Replay {
         let Some(protocol) = &self.protocol else {
             return bad("its log has no `protocol` action");
         };
-        let mapping = check_protocol(protocol)?;
+        let asked = check_protocol(protocol)?;
         let Some(metadata) = &self.metadata else {
             return bad("its log has no `metaData` action");
         };
-        let columns = columns(interp, metadata, mapping)?;
+        let (columns, by_id) = columns(interp, metadata, &asked)?;
         let mut files = Vec::with_capacity(self.files.len());
-        for (key, (place, partition)) in self.files {
-            if key.vector.is_some() {
-                return refused(format!(
-                    "rows of the file `{}` are deleted by a deletion vector",
-                    key.path
-                ));
-            }
+        for (key, added) in self.files {
             if key.absolute {
                 return refused(format!("the file `{}` named by an absolute path", key.path));
             }
-            let path = key.path;
-            files.push((place, DataFile { path, partition }));
+            let deleted = match key.vector.zip(added.vector) {
+                Some((vector, says)) => {
+                    let need = |name: &str| match field(&says, name) {
+                        Some(v) => int(v),
+                        None => bad(format!("a `deletionVector` without its `{name}`")),
+                    };
+                    Some(Deleted {
+                        vector,
+                        bytes: need("sizeInBytes")?,
+                        rows: need("cardinality")?,
+                    })
+                }
+                None => None,
+            };
+            let file = DataFile {
+                path: key.path,
+                partition: added.partition,
+                deleted,
+                stats: added.stats,
+                size: added.size,
+            };
+            files.push((added.place, file));
         }
         files.sort_by_key(|(place, _)| *place);
         let files = files.into_iter().map(|(_, f)| f).collect();
-        Ok(Snapshot { columns, files })
+        Ok(Snapshot {
+            columns,
+            by_id,
+            widened: asked.widened,
+            files,
+        })
     }
 }

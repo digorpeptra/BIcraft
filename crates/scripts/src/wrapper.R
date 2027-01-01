@@ -28,7 +28,7 @@ local({
       y[some] <- as.Date(x[some], format = "%Y-%m-%d")
     } else if (kind == "datetime" || kind == "datetimezone") {
       y <- as.POSIXct(rep(NA_character_, length(x)), tz = "UTC")
-      y[some] <- as.POSIXct(substring(x[some], 1, 23), format = "%Y-%m-%dT%H:%M:%OS", tz = "UTC")
+      y[some] <- as.POSIXct(sub("+00:00", "", x[some], fixed = TRUE), format = "%Y-%m-%dT%H:%M:%OS", tz = "UTC")
     } else {
       y <- x
       y[!some] <- NA
@@ -49,7 +49,9 @@ local({
     if (inherits(x, "Date")) {
       kind <- "date"; v <- format(x, "%Y-%m-%d")
     } else if (inherits(x, "POSIXt")) {
-      kind <- "datetime"; v <- format(as.POSIXct(x), "%Y-%m-%dT%H:%M:%OS3", tz = "UTC")
+      kind <- "datetime"
+      # half a microsecond more: R cuts the digits of a double, it does not round them
+      v <- format(as.POSIXct(x) + 5e-7, "%Y-%m-%dT%H:%M:%OS6", tz = "UTC")
     } else if (is.logical(x)) {
       kind <- "logical"; v <- ifelse(x, "1", "0")
     } else if (is.integer(x)) {

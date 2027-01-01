@@ -1,4 +1,5 @@
-//! The session's memory budget (`docs/dev/beyond-ram.md`, lot 1): what the session keeps between
+//! The session's memory budget (`docs/dev/memory-and-files.md`, "What is dropped first, and how it comes back", lot
+//! 1): what the session keeps between
 //! queries (decoded columns, storage-engine caches) is held under `BICRAFT_MEMORY_BUDGET` or the
 //! session's `dax.memory {budget}`. Without a budget (the default) nothing here does any work.
 

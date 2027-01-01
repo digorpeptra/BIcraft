@@ -321,3 +321,58 @@ fn colours_no_ink_reads_on_are_refused_with_figures_only() {
     // a hidden figure has the colour of its cell
     assert!(cells(&s, &r).iter().all(|c| !c.3.is_null() && c.3 == c.4));
 }
+
+/// Given another size, by any of the commands that give one, a heat grid has the sizes of its new room, those the
+/// command run again gives; one whose column was set by hand keeps it.
+#[test]
+fn the_sizes_follow_a_grid_given_another_size() {
+    let objects = |s: &Session, made: &Value| {
+        let p = &s.report.as_ref().unwrap().pages[0];
+        let v = p
+            .visuals
+            .iter()
+            .find(|v| json!(v.name) == made["visual"])
+            .unwrap();
+        v.visual_extra["objects"].clone()
+    };
+    let mut s = week(6, true);
+    let made = grid(&mut s, json!({"width": 640, "height": 360}));
+    let (page, visual) = (made["page"].clone(), made["visual"].clone());
+    let steps = |s: &mut Session| {
+        run(s, "edit.history", json!({}))["undo"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    let before = (objects(&s, &made), steps(&mut s));
+    let rect = json!({"visual": visual, "x": 0, "y": 0, "width": 420, "height": 560});
+    run(&mut s, "visual.move", json!({"page": page, "visuals": [rect]}));
+    let followed = objects(&s, &made);
+    assert_ne!(followed, before.0);
+    assert_eq!(steps(&mut s), before.1 + 1);
+    run(
+        &mut s,
+        "visual.heat_grid",
+        json!({"page": page, "visual": visual}),
+    );
+    assert_eq!(objects(&s, &made), followed, "what the command run again gives");
+    // (the command run again, which changed nothing, may not be a step)
+    while steps(&mut s) > before.1 {
+        run(&mut s, "edit.undo", json!({}));
+    }
+    assert_eq!(objects(&s, &made), before.0);
+
+    // moved only, or set by hand: as it was
+    let at = json!({"page": page, "visual": visual, "x": 30});
+    run(&mut s, "visual.set_position", at);
+    assert_eq!(objects(&s, &made), before.0);
+    run(
+        &mut s,
+        "visual.format",
+        json!({"page": page, "visual": visual, "objects": [{"object": "grid", "property": "rowPadding", "value": 1}]}),
+    );
+    let own = objects(&s, &made);
+    let wider = json!({"page": page, "visual": visual, "width": 800});
+    run(&mut s, "visual.set_position", wider);
+    assert_eq!(objects(&s, &made), own);
+}

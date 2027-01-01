@@ -56,6 +56,36 @@ fn run(s: &Value) -> PageImage {
     render_page(s, 0, &HashMap::<String, Vec<u8>>::new(), &fonts, &o).unwrap()
 }
 
+/// Read from right to left, the list is at the right and time runs to the left; the places the app lays its
+/// controls on say so.
+#[test]
+fn a_gantt_read_from_the_right_turns_its_list_and_its_time_line() {
+    let mut v = visual(json!({}), json!({}));
+    let middle = |img: &PageImage, text: &str| {
+        let found = img.texts.iter().find(|t| t.text.contains(text));
+        let t = found.unwrap_or_else(|| panic!("no {text}: {:?}", img.texts));
+        t.x + t.w / 2.0
+    };
+    let view = |img: &PageImage| {
+        img.hits.iter().find_map(|h| match &h.action {
+            hits::HitAction::Menu(m) if m["kind"] == "gantt_view" => Some(m["reversed"].clone()),
+            _ => None,
+        })
+    };
+    let ltr = run(&page(v.clone()));
+    v["rtl"] = json!(true);
+    let rtl = run(&page(v));
+    assert!(middle(&ltr, "Design") < middle(&ltr, "Ann"));
+    assert!(middle(&rtl, "Design") > middle(&rtl, "Ann"));
+    // the months of the time line, and the task's place in the visual
+    let (early, late) = ("Feb", "Apr");
+    assert!(middle(&ltr, early) < middle(&ltr, late));
+    assert!(middle(&rtl, early) > middle(&rtl, late));
+    let across = middle(&ltr, "Design") + middle(&rtl, "Design");
+    assert!((across - 910.0).abs() < 2.0, "{across}");
+    assert_eq!((view(&ltr), view(&rtl)), (Some(Value::Null), Some(json!(true))));
+}
+
 /// The body's layout as the renderer computes it (the body is the visual less 5 px of padding).
 fn lay(v: &Value) -> gantt::Layout {
     let fonts = FontBook::bundled_only();
@@ -190,9 +220,9 @@ fn units_bounds_and_inversion_from_the_axis_object() {
 }
 
 #[test]
-fn every_column_takes_the_default_width_and_the_panel_cuts_them() {
+fn every_column_takes_the_default_width_and_scrolls_under_the_panel() {
     // Desktop 2.160: `defaultColumnWidth` sizes the task column too and per-column widths were
-    // not applied; `columnPanel.width` cuts the list
+    // not applied; `columnPanel.width` cuts the list, which scrolls under it
     let v = visual(
         json!({"column_headers": {"default_width": 92}}),
         json!({"gantt_widths": [{"column": 5, "width": 300}, {"column": 1, "width": 20}]}),
@@ -204,8 +234,28 @@ fn every_column_takes_the_default_width_and_the_panel_cuts_them() {
         json!({}),
     ));
     assert_eq!(cut.task_w, 92.0);
-    assert!(cut.task_w + cut.detail_w[0] <= 120.0 + 0.01, "{:?}", cut.detail_w);
+    assert_eq!((cut.panel, cut.list, l.list), (120.0, Some(184.0), None));
     assert!(cut.chart_x > 120.0 && cut.chart_x < l.chart_x);
+}
+
+/// A list wider than its panel is scrolled to its last column, and no text leaves the panel.
+#[test]
+fn a_task_list_wider_than_its_panel_scrolls() {
+    let v = visual(
+        json!({"column_headers": {"default_width": 92}, "column_panel": {"width": 120}}),
+        json!({}),
+    );
+    let at = |across: f32| {
+        let view = gantt::View {
+            across,
+            ..gantt::View::default()
+        };
+        (lay_in(&v, view), texts_with(&page(v.clone()), &[("g", view)]))
+    };
+    let ((start, first), (end, last)) = (at(0.0), at(1e9));
+    assert_eq!((start.across, end.across), (0.0, 64.0));
+    assert_eq!(start.chart_x, end.chart_x, "the time line stays");
+    assert_ne!(first, last);
 }
 
 #[test]

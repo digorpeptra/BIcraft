@@ -10,53 +10,28 @@
 //!
 //! Role: connect connector
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use bicraft_ldap::{ActiveDirectoryConnector, Credential, Password, Settings};
 use serde_json::{Value, json};
 
 use crate::Session;
+use crate::credentials_kept::{Kept, KeptBy};
 use crate::params::{allow, opt_bool, opt_str, str_param};
 
-/// Most forests a session keeps credentials for.
-const MAX_FORESTS: usize = 1000;
-
 /// Credentials by forest, shared by the connectors of the session.
-#[derive(Clone, Default)]
-pub struct ActiveDirectoryCredentials(Arc<Mutex<HashMap<String, Credential>>>);
+pub type ActiveDirectoryCredentials = Kept<Forests>;
 
-impl std::fmt::Debug for ActiveDirectoryCredentials {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let n = self.0.lock().map(|m| m.len()).unwrap_or(0);
-        write!(f, "ActiveDirectoryCredentials({n} forests)")
-    }
-}
+/// What [`ActiveDirectoryCredentials`] are kept by.
+pub struct Forests;
 
-impl ActiveDirectoryCredentials {
-    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, Credential>> {
-        match self.0.lock() {
-            Ok(m) => m,
-            Err(p) => p.into_inner(),
-        }
-    }
+impl KeptBy for Forests {
+    type Held = Credential;
+    const NAME: &'static str = "ActiveDirectoryCredentials";
+    const SOURCES: &'static str = "forests";
 
-    pub fn set(&self, domain: &str, c: Credential) -> Result<(), String> {
-        let mut m = self.map();
-        let k = bicraft_ldap::key(domain);
-        if m.len() >= MAX_FORESTS && !m.contains_key(&k) {
-            return Err(format!("credentials are kept for {MAX_FORESTS} forests at most"));
-        }
-        m.insert(k, c);
-        Ok(())
-    }
-
-    pub fn clear(&self, domain: &str) -> bool {
-        self.map().remove(&bicraft_ldap::key(domain)).is_some()
-    }
-
-    pub fn get(&self, domain: &str) -> Option<Credential> {
-        self.map().get(&bicraft_ldap::key(domain)).cloned()
+    fn key(source: &str) -> String {
+        bicraft_ldap::key(source)
     }
 }
 

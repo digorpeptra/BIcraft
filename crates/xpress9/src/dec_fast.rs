@@ -607,8 +607,8 @@ pub(crate) struct Scratch {
     long: Vec<DecodeEntry>,
     /// The literals the next bits start with (see [`build_literal_table`]).
     literals: Box<Literals>,
-    /// Deferred mode: sorted, disjoint ranges of the job whose bytes are not known yet.
-    unknown: Vec<(usize, usize)>,
+    /// Deferred mode: the bytes of the job that are not known yet.
+    unknown: Unknown,
 }
 
 impl Default for Scratch {
@@ -623,7 +623,7 @@ impl Scratch {
             short: vec![0; SHORT_TABLE_SIZE],
             long: vec![0; LONG_TABLE_SIZE],
             literals: Box::new([0; LITERAL_TABLE_SIZE]),
-            unknown: Vec::new(),
+            unknown: Unknown::default(),
         }
     }
 }
@@ -689,7 +689,7 @@ pub(crate) fn decode_job(
         return Err(Error::Internal("job output too small"));
     }
     let empty = History::new(&[]);
-    scratch.unknown.clear();
+    scratch.unknown.clear(job.out_len);
     let blocks = blocks
         .get(job.blocks.clone())
         .ok_or(Error::Internal("job blocks"))?;
@@ -782,16 +782,65 @@ fn read_state(
     })
 }
 
-/// Is any byte of `start..start + len` (job positions) still unknown?
-#[inline(always)]
-fn is_unknown(unknown: &[(usize, usize)], start: usize, len: usize) -> bool {
-    match unknown.last() {
-        None => false,
-        Some(&(_, last_end)) if last_end <= start => false,
-        Some(_) => {
-            let i = unknown.partition_point(|&(_, e)| e <= start);
-            unknown.get(i).is_some_and(|&(s, _)| s < start + len)
+/// The bytes of a job that are not known yet, a bit for each: most matches of a file whose blocks read one another ask
+/// for it, and a list of the ranges took longer to search than the match to decode.
+#[derive(Default)]
+struct Unknown {
+    /// None as long as every byte is known: blocks compressed on their own take no room for it.
+    bits: Vec<u64>,
+    /// How many there are when some byte is not.
+    words: usize,
+    /// Where the last of them ends.
+    end: usize,
+}
+
+impl Unknown {
+    /// None of the `len` bytes of a job.
+    fn clear(&mut self, len: usize) {
+        self.bits.clear();
+        self.words = len / 64 + 1;
+        self.end = 0;
+    }
+
+    /// The bytes `at..end` are not known; those after are not decoded yet.
+    #[inline(always)]
+    fn add(&mut self, at: usize, end: usize) {
+        if self.bits.is_empty() {
+            self.bits.resize(self.words, 0);
         }
+        self.end = end;
+        let (mut word, last) = (at / 64, end / 64);
+        let mut mask = u64::MAX << (at % 64);
+        while word < last {
+            if let Some(w) = self.bits.get_mut(word) {
+                *w |= mask;
+            }
+            mask = u64::MAX;
+            word += 1;
+        }
+        if let Some(w) = self.bits.get_mut(last) {
+            *w |= mask & !(u64::MAX << (end % 64));
+        }
+    }
+
+    /// Whether some of the bytes `start..start + len` are not.
+    #[inline(always)]
+    fn any(&self, start: usize, len: usize) -> bool {
+        if self.end <= start {
+            return false;
+        }
+        let end = start.saturating_add(len);
+        let (mut word, last) = (start / 64, end / 64);
+        let mut mask = u64::MAX << (start % 64);
+        while word < last {
+            if self.bits.get(word).is_some_and(|w| w & mask != 0) {
+                return true;
+            }
+            mask = u64::MAX;
+            word += 1;
+        }
+        let mask = mask & !(u64::MAX << (end % 64));
+        self.bits.get(last).is_some_and(|w| w & mask != 0)
     }
 }
 
@@ -1102,7 +1151,7 @@ fn decode_symbols<const ONE: bool>(
         let known = match history {
             Some(_) => true,
             // deferred: known when the source lies in the job and none of it is unknown yet
-            None => offset <= p && !is_unknown(unknown, p - offset, length.min(offset)),
+            None => offset <= p && !unknown.any(p - offset, length.min(offset)),
         };
         if known {
             copy_match(dst, history.unwrap_or(&empty), p, offset, length, true)?;
@@ -1116,10 +1165,7 @@ fn decode_symbols<const ONE: bool>(
                 back: to_u32(offset)?,
                 len: to_u32(length)?,
             });
-            match unknown.last_mut() {
-                Some(last) if last.1 == p => last.1 = match_end,
-                _ => unknown.push((p, match_end)),
-            }
+            unknown.add(p, match_end);
         } else {
             return Err(Error::Internal("deferred decode without a pending list"));
         }
@@ -1210,7 +1256,7 @@ pub(crate) fn decode_beside(jobs: Vec<Beside<'_, '_>>) -> Result<(), Error> {
         if of.dst.len() < of.job.out_len {
             return Err(Error::Internal("job output too small"));
         }
-        of.scratch.unknown.clear();
+        of.scratch.unknown.clear(of.job.out_len);
         let blocks = of.blocks.get(of.job.blocks.clone());
         let mut left = blocks.ok_or(Error::Internal("job blocks"))?.iter();
         let Some(first) = left.next() else {
@@ -1308,5 +1354,41 @@ fn literals_beside(lanes: &mut [Lane<'_, '_>; SIDE_BY_SIDE]) {
         (lane.run.bits.next, lane.run.bits.buf, lane.run.bits.n) = (next, buf, n);
         lane.run.at += at;
         lane.run.last_ptr &= at == 0;
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+
+    /// The bytes said unknown are those noted, at the edges of the words and past the last of them too; none is left
+    /// of the job before.
+    #[test]
+    fn the_bytes_not_known_are_those_noted() {
+        let mut r = 9u64;
+        let mut draw = |n: usize| {
+            r = r
+                .wrapping_mul(0x5851_F42D_4C95_7F2D)
+                .wrapping_add(0x1405_7B7E_F767_814F);
+            (r >> 33) as usize % n
+        };
+        let mut unknown = Unknown::default();
+        for len in [1usize, 63, 64, 65, 128, 1_000, 5_000] {
+            unknown.clear(len);
+            let mut list = vec![false; len];
+            let mut at = draw(70);
+            while at < len {
+                let end = (at + 1 + draw(200)).min(len);
+                unknown.add(at, end);
+                list[at..end].fill(true);
+                at = end + draw(90);
+            }
+            for start in 0..len {
+                let n = 1 + draw([3, 64, 200][start % 3]).min(len - start - 1);
+                let any = list[start..start + n].contains(&true);
+                assert_eq!(unknown.any(start, n), any, "{start} {n} of {len}");
+            }
+        }
     }
 }

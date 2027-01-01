@@ -9,11 +9,12 @@ use std::rc::Rc;
 use bicraft_rdata::{ColumnData, Entry, Error as RError};
 
 use super::access::error_cell;
+use super::duckdb::TICKS_PER_US;
 use super::misc::binary;
 use super::parquet::{UNIX_DAY, ranged};
 use super::table::{UniqueNames, col, make};
 use super::{Builtin, arg, b, conv_err};
-use crate::m::eval::{Interp, TICKS_PER_DAY, TICKS_PER_MS};
+use crate::m::eval::{Interp, TICKS_PER_DAY};
 use crate::m::value::{Column, Facet, Kind, MType, Num, Record, Res, Value, err, fatal, unsupported};
 
 pub(crate) static FUNCS: &[Builtin] = &[b("RData.FromBinary", 1, 1, rdata_from_binary)];
@@ -39,14 +40,14 @@ fn date(days: f64) -> Res<Value> {
 }
 
 /// A `POSIXct` cell: seconds since 1970-01-01T00:00:00 UTC, as a datetimezone at +00:00 to the
-/// millisecond.
+/// microsecond, the last digit such a double holds.
 fn datetime(seconds: f64) -> Res<Value> {
     if !seconds.is_finite() || seconds.abs() > 3e11 {
         return error_cell("DataFormat.Error", format!("The R time {seconds} is not a time."));
     }
-    let ms = (seconds * 1000.0).round() as i64;
+    let us = (seconds * 1e6).round() as i64;
     ranged(Value::DateTimeZone(
-        ms * TICKS_PER_MS + UNIX_DAY * TICKS_PER_DAY,
+        us * TICKS_PER_US + UNIX_DAY * TICKS_PER_DAY,
         0,
     ))
 }

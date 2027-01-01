@@ -1,4 +1,5 @@
-//! One order for every question of place in the plan by blocks (`docs/dev/batch-evaluation.md`, "One order"): the different values
+//! One order for every question of place in the plan by blocks (`docs/dev/engine.md`, "One order for every question
+//! of place"): the different values
 //! of each cell in their order, with how many of its rows come up to each. The place of a value is a count of those before it;
 //! the value at a place is looked for among the numbers of a cell without a sort; the rows between two places are cut out of the
 //! others.
@@ -21,9 +22,10 @@ const FEW_COUNTS: Seam = seam("batch::standing::FEW_COUNTS", 1 << 16, 8);
 /// Different places of a percentile for each of which the store is asked by itself, where it does not give its groups.
 const FEW_PLACES: Seam = seam("batch::standing::FEW_PLACES", 8, 2);
 
-// The tables whose rows were ranked by the codes of their column, in a test.
+// The tables whose rows were ranked by the codes of their column, or counted between the few that asked, in a test.
 #[cfg(test)]
 thread_local! {
+    pub(in super::super) static FEW_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(in super::super) static BY_CODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -36,6 +38,9 @@ const MANY_KEYS: Seam = seam("batch::standing::MANY_KEYS", 1 << 14, 12);
 const COUNTERS: Seam = seam("batch::standing::COUNTERS", 1 << 19, 48);
 /// Rows, fewest, for each counter.
 const ROWS_PER_COUNTER: Seam = seam("batch::standing::ROWS_PER_COUNTER", 8, 2);
+
+/// Rows, fewest, for each of those that ask from which these are put in order, and not the rows.
+const ROWS_PER_ASK: Seam = seam("batch::standing::ROWS_PER_ASK", 64, 8);
 
 /// What puts rows in order: a key for each, or for each value that they repeat.
 pub(super) struct Keyed {
@@ -344,6 +349,69 @@ fn few_asked(
             held,
         }
     })
+}
+
+/// Where the keys of `asks`, far fewer than the rows of `own`, stand in the cell of each, of `count`: those of a cell are put in
+/// order, and each of its rows counted where it falls between two of them. (How many values are before is not told.) `None`: so
+/// many ask that an order of the rows costs less.
+pub(super) fn few_among(own: &Among<'_>, asks: &Among<'_>, count: usize) -> Option<Vec<Before>> {
+    if asks.n.max(count).saturating_mul(ROWS_PER_ASK.get()) > own.n {
+        return None;
+    }
+    let mut each: Vec<Vec<u64>> = vec![Vec::new(); count];
+    for i in 0..asks.n {
+        if let (Some(k), Some(of)) = (asks.keys.at(i), each.get_mut((asks.cell)(i))) {
+            of.push(k);
+        }
+    }
+    // (for each of a cell the rows before it, then those that tie with it; those after them all)
+    let mut from = Vec::with_capacity(count);
+    let mut slots = 0usize;
+    for of in &mut each {
+        of.sort_unstable();
+        of.dedup();
+        from.push(slots);
+        slots = slots.saturating_add(of.len().saturating_mul(2)).saturating_add(1);
+    }
+    let slot = |of: &[u64], k: u64| {
+        let p = of.partition_point(|a| *a < k);
+        let tied = of.get(p) == Some(&k);
+        (p.saturating_mul(2).saturating_add(usize::from(tied)), tied)
+    };
+    let at = |i: usize| {
+        let c = (own.cell)(i);
+        match (own.keys.at(i), each.get(c), from.get(c)) {
+            (Some(k), Some(of), Some(from)) => from.saturating_add(slot(of, k).0),
+            _ => usize::MAX,
+        }
+    };
+    let mut counts = group::counted_by(own.n, &at, slots);
+    // (the rows up to each, in its cell)
+    for (of, from) in each.iter().zip(&from) {
+        let to = from.saturating_add(of.len().saturating_mul(2)).saturating_add(1);
+        let mut upto = 0u32;
+        for k in counts.get_mut(*from..to)? {
+            upto = upto.saturating_add(*k);
+            *k = upto;
+        }
+    }
+    #[cfg(test)]
+    FEW_ASKED.with(|n| n.set(n.get().saturating_add(1)));
+    let one = |i: usize| {
+        let c = (asks.cell)(i);
+        let (Some(k), Some(of), Some(from)) = (asks.keys.at(i), each.get(c), from.get(c)) else {
+            return Before::default();
+        };
+        let tied = from.saturating_add(slot(of, k).0);
+        let upto = |at: usize| counts.get(at).copied().unwrap_or(0);
+        let before = upto(tied.saturating_sub(1));
+        Before {
+            rows: before,
+            values: 0,
+            held: upto(tied) > before,
+        }
+    };
+    Some((0..asks.n).map(one).collect())
 }
 
 /// For each row of `asks`, how many of the rows of the values `held` (their codes in `keys`, with the rows of each) are before its
@@ -1039,15 +1107,31 @@ impl Run<'_, '_, '_> {
             let held = match (&by_store, &t) {
                 (Some(each), _) => {
                     let of = |c: usize| each.get(c).cloned().unwrap_or_default();
-                    Standing::of_groups(groups.n, &keys, &of)
+                    Ok(Standing::of_groups(groups.n, &keys, &of))
                 }
                 (_, Some(t)) => {
                     let cells = |i: usize| if t.count == 1 { 0 } else { place(&t.cell, i) };
-                    Standing::of(&cells, &keys, n, t.count)
+                    let (own, n_asks) = (
+                        Among {
+                            cell: &cells,
+                            keys: &keys,
+                            n,
+                        },
+                        f.n,
+                    );
+                    let asking = Among {
+                        cell: &cell,
+                        keys: &asks,
+                        n: n_asks,
+                    };
+                    match few_among(&own, &asking, t.count) {
+                        Some(made) => Err(made),
+                        None => Ok(Standing::of(&cells, &keys, n, t.count)),
+                    }
                 }
                 _ => return refuse("RANK.EQ in something other than a column"),
             };
-            let made = held.asked(&cell, &asks, f.n);
+            let made = held.map_or_else(|made| made, |held| held.asked(&cell, &asks, f.n));
             for (i, b) in made.iter().enumerate().filter(|(i, b)| b.held && up(*i) == way) {
                 if let Some(slot) = found.get_mut(i) {
                     *slot = b.rows.saturating_add(1);
@@ -1176,18 +1260,18 @@ impl Run<'_, '_, '_> {
 
     /// The number at the place that each row of `f` asks for among those of its table, whose rows several of them may share: put in
     /// order once where many places are asked of one, else looked for. `None`: values that are no plain numbers, or an
-    /// expression that tells the rows of `f` apart.
+    /// expression that goes back to the filters around.
     pub(super) fn numbers_at(&mut self, l: &Ordered, with: &Column, f: &Rc<Frame>) -> Out<Option<Column>> {
         let Read::Nth(up) = l.read else { return Ok(None) };
         if let Some(made) = self.nth_by_store((l, up), with, f)? {
             return Ok(Some(made));
         }
         let needs = self.outer(l.rows, |r, n| r.needs_x(&l.body, &HashSet::new(), n));
-        if !needs.none() {
+        if needs.shown {
             return Ok(None);
         }
         let t = self.table(&l.table, f)?;
-        let (inner, t) = self.opened(t, l.rows, f, &needs)?;
+        let (inner, t) = self.opened_alike(t, l.rows, f, &needs)?;
         let (c, err) = self.scalar(&l.body, &inner)?.split();
         let Some(numbers) = Numbered::of(&c, t.rel.n) else {
             return Ok(None);
@@ -1299,6 +1383,27 @@ impl Run<'_, '_, '_> {
             (Data::Const(V::Num(k)), _) if (0.0..=1.0).contains(k) => *k,
             _ => return Ok(None),
         };
+        let nth = Nth::new(up, place);
+        self.by_store(l, f, |eng, of, at, cols, combos| {
+            eng.vector_nth(nth, of, at, cols, combos)
+        })
+    }
+
+    /// What `ask` gives of the expression `l` reads over the rows of a table of the model, in each row of `f`, all of them cells
+    /// of one pass of the store: it is given the rows, the expression, their context, the columns of the cells and their codes.
+    /// `None`: a context that one pass does not answer, or the store leaves it.
+    pub(super) fn by_store(
+        &mut self,
+        l: &Ordered,
+        f: &Rc<Frame>,
+        ask: impl FnOnce(
+            &mut Engine<'_, '_>,
+            (&Expr, &Expr),
+            (&super::super::super::Scope, &FCtx),
+            &[ColId],
+            &Combos,
+        ) -> Result<Option<Vec<V>>, Fail>,
+    ) -> Out<Option<Column>> {
         let mut src = &l.table;
         while let T::Filter(inner, ..) = src {
             src = inner;
@@ -1321,13 +1426,8 @@ impl Run<'_, '_, '_> {
             fc: &ctx.base,
             rc: &[],
             env: &self.env,
-            depth: 0,
-            mdepth: 0,
         };
-        let nth = Nth::new(up, place);
-        let made = self
-            .eng
-            .vector_nth(nth, (rows, body), (&scope, &ctx.base), &cols, &combos)?;
+        let made = ask(self.eng, (rows, body), (&scope, &ctx.base), &cols, &combos)?;
         let Some(made) = made else { return Ok(None) };
         let made = built(made.len(), |i| Ok(made.get(i).cloned().unwrap_or(V::Blank)));
         Ok(Some(match of {

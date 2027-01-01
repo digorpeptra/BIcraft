@@ -52,6 +52,7 @@ const ANSWERED: &[(&str, &str)] = &[
     ("source.load", crate::large_results::TOO_LARGE),
     ("query.preview", crate::file_access::REFUSED[0]),
     ("query.preview", crate::file_access::REFUSED[1]),
+    ("query.preview", crate::large_results::TOO_LARGE),
 ];
 
 /// A phrase cut at its parameters: the text before the first, then each with the text after it.
@@ -299,6 +300,12 @@ pub(crate) fn said(l: Lang, e: &str) -> Cow<'_, str> {
         }
         said.map_or(Cow::Borrowed(e), Cow::Owned)
     })
+}
+
+/// The engine's message `e` in place of a visual's values, in the language of tag `lang`
+/// (`bicraft_render::RenderOptions::engine_words`).
+pub(crate) fn in_visual(lang: &str, e: &str) -> String {
+    said(Lang::from_tag(lang), e).into_owned()
 }
 
 fn looked_up(l: Lang, e: &str) -> Option<String> {

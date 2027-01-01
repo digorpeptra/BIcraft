@@ -9,22 +9,28 @@
 //! values, blanks, a text that holds the separator) is not said, so such a table is refused
 //! (`docs/formats/dax-functions.md`, "Tables as text").
 
+#[cfg(test)]
+use super::Scope;
+#[cfg(test)]
+use super::arg;
+#[cfg(test)]
+use super::need;
+#[cfg(test)]
+use bicraft_dax::ast::Expr;
 use std::sync::Arc;
 
-use bicraft_dax::ast::Expr;
 use bicraft_model::DataType;
 use bicraft_vertipaq::CellValue;
 
 use super::super::Fail;
 use super::text::MAX_TEXT;
-use super::{
-    Engine, Scope, TCol, Tab, V, arg, dax_error, need, num, order_vals, text_of, truth, unsupported,
-};
+use super::{Engine, TCol, Tab, V, dax_error, num, order_vals, text_of, truth, unsupported};
 
 /// Rows written when the call does not say how many, as the pages tell.
 const DEFAULT_ROWS: f64 = 10.0;
 
 /// Functions of this module that give a text.
+#[cfg(test)]
 pub(super) fn handles_text(up: &str) -> bool {
     matches!(up, "TOCSV" | "TOJSON")
 }
@@ -37,6 +43,7 @@ fn quoted(text: &str) -> String {
 impl Engine<'_, '_> {
     /// `TOCSV(table [, max_rows [, delimiter [, include_headers]]])` and
     /// `TOJSON(table [, max_rows])`.
+    #[cfg(test)]
     pub(super) fn table_as_text(&mut self, up: &str, args: &[Option<Expr>], s: &Scope) -> Result<V, Fail> {
         let t = self.table(need(args, 0, up)?, s)?;
         let mut given = Vec::new();

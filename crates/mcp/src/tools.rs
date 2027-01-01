@@ -5,12 +5,18 @@
 use bicraft_engine::{Session, batch_refs};
 use serde_json::{Map, Value, json};
 
+/// The command whose rows are written as text at once ([`call_tool_text`]).
+const QUERY: &str = "dax.evaluate";
+
 /// The result of `tools/call`: MCP content blocks, structured content and the `isError` flag.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToolResult {
     /// Always a JSON object (MCP requires `structuredContent` to be one).
     pub structured: Value,
     pub is_error: bool,
+    /// The structured result as compact JSON, when its rows were written as text at once
+    /// ([`call_tool_text`]); `structured` is then empty.
+    compact: Option<String>,
 }
 
 impl ToolResult {
@@ -19,6 +25,7 @@ impl ToolResult {
         Self {
             structured: as_object(v),
             is_error: false,
+            compact: None,
         }
     }
 
@@ -27,6 +34,7 @@ impl ToolResult {
         Self {
             structured: json!({"error": message.into()}),
             is_error: true,
+            compact: None,
         }
     }
 
@@ -35,13 +43,34 @@ impl ToolResult {
         Self {
             structured: as_object(v),
             is_error: true,
+            compact: None,
         }
+    }
+
+    /// A successful result given as the compact JSON of an object.
+    fn told(compact: String) -> Self {
+        Self {
+            structured: Value::Object(Map::new()),
+            is_error: false,
+            compact: Some(compact),
+        }
+    }
+
+    /// This result with its structured value built, where it was text.
+    fn valued(mut self) -> Self {
+        if let Some(v) = self.compact.take().and_then(|c| serde_json::from_str(&c).ok()) {
+            self.structured = v;
+        }
+        self
     }
 
     /// The text shown to the model: the message for plain errors, else the compact JSON (the
     /// same bytes as the structured content: a large result is not written, sent and read a
     /// third time over as indentation).
     pub fn text(&self) -> String {
+        if let Some(c) = &self.compact {
+            return c.clone();
+        }
         if self.is_error
             && let Some(Value::String(m)) = self.structured.get("error")
             && self.structured.as_object().is_some_and(|o| o.len() == 1)
@@ -53,6 +82,9 @@ impl ToolResult {
 
     /// [`ToolResult::to_value`] without copying the structured result (it is moved in).
     pub fn into_value(self) -> Value {
+        if self.compact.is_some() {
+            return self.valued().into_value();
+        }
         if self.structured.get("pages").is_some() {
             return self.to_value();
         }
@@ -73,11 +105,32 @@ impl ToolResult {
     /// bytes, escaped in one pass). `None` when that is not possible (a result with image
     /// blocks): the caller builds the value.
     pub fn response_line(&self, id: &Value) -> Option<String> {
+        self.line_with(id, &Map::new(), |_| true)
+    }
+
+    /// [`ToolResult::response_line`] with the members of `more` at the end of its result. `fits`
+    /// looks at the compact JSON of the structured result first: `None` when it says no.
+    pub(crate) fn line_with(
+        &self,
+        id: &Value,
+        more: &Map<String, Value>,
+        fits: impl FnOnce(&str) -> bool,
+    ) -> Option<String> {
         if self.structured.get("pages").is_some() {
             return None;
         }
-        let compact = serde_json::to_vec(&self.structured).ok()?;
-        line_of(id, &compact, self.plain_error(), self.is_error)
+        let written;
+        let compact = match &self.compact {
+            Some(c) => c,
+            None => {
+                written = serde_json::to_string(&self.structured).ok()?;
+                &written
+            }
+        };
+        if !fits(compact) {
+            return None;
+        }
+        line_of(id, compact.as_bytes(), self.plain_error(), self.is_error, more)
     }
 
     /// The message of a plain error (`{"error": "…"}` only), shown as the text as it is.
@@ -93,6 +146,9 @@ impl ToolResult {
     }
 
     pub fn to_value(&self) -> Value {
+        if self.compact.is_some() {
+            return self.clone().valued().to_value();
+        }
         // report.render's inline PNGs become image content blocks (not base64 text)
         let mut structured = self.structured.clone();
         let images = take_images(&mut structured);
@@ -111,11 +167,17 @@ impl ToolResult {
 }
 
 /// The JSON-RPC response line of a result given as its compact JSON ([`ToolResult::response_line`]);
-/// `plain`: its text, when it is not the JSON itself.
-pub(crate) fn line_of(id: &Value, compact: &[u8], plain: Option<&str>, is_error: bool) -> Option<String> {
+/// `plain`: its text, when it is not the JSON itself; `more`: the members that end the result.
+fn line_of(
+    id: &Value,
+    compact: &[u8],
+    plain: Option<&str>,
+    is_error: bool,
+    more: &Map<String, Value>,
+) -> Option<String> {
     // (the escaped copy is a little longer: a backslash per quote)
     let room = compact.len().saturating_mul(5) / 2;
-    let mut out: Vec<u8> = Vec::with_capacity(room.saturating_add(128));
+    let mut out: Vec<u8> = Vec::with_capacity(room.saturating_add(512));
     out.extend_from_slice(br#"{"jsonrpc":"2.0","id":"#);
     serde_json::to_writer(&mut out, id).ok()?;
     out.extend_from_slice(br#","result":{"content":[{"type":"text","text":"#);
@@ -130,10 +192,17 @@ pub(crate) fn line_of(id: &Value, compact: &[u8], plain: Option<&str>, is_error:
     out.extend_from_slice(br#"}],"structuredContent":"#);
     out.extend_from_slice(compact);
     out.extend_from_slice(if is_error {
-        br#","isError":true}}"#
+        br#","isError":true"#
     } else {
-        br#","isError":false}}"#
+        br#","isError":false"#
     });
+    for (name, v) in more {
+        out.push(b',');
+        serde_json::to_writer(&mut out, name).ok()?;
+        out.push(b':');
+        serde_json::to_writer(&mut out, v).ok()?;
+    }
+    out.extend_from_slice(b"}}");
     String::from_utf8(out).ok()
 }
 
@@ -778,6 +847,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 "role": string(ROLE),
                 "field": string(FIELD),
                 "index": integer("Position within the role (default: last)"),
+                "replace": boolean("When the role has no room, take the place of the field at index (default: the last)"),
                 "force": boolean("Bind a field the model does not know"),
             }), &["page", "visual", "role", "field"]),
         }),
@@ -968,7 +1038,7 @@ fn readable_tool(name: &str) -> bool {
 /// ([`Session::reader_check`]); a refusal is a tool error like a server-denied command's, and a
 /// `batch` with one refused step runs no step at all.
 pub fn call_tool_as(session: &mut Session, name: &str, args: &Value, role: Role) -> ToolResult {
-    call_tool_role(session, name, args, role).0
+    call_tool_role(session, name, args, role).0.valued()
 }
 
 /// [`call_tool_as`], also saying whether the role refused the call (nothing ran): metrics and
@@ -980,7 +1050,7 @@ pub(crate) fn call_tool_role(
     role: Role,
 ) -> (ToolResult, bool) {
     if role == Role::Editor {
-        return (call_tool(session, name, args), false);
+        return (call_tool_text(session, name, args), false);
     }
     if let Some(r) = reader_precondition(args) {
         return (r, true);
@@ -1005,7 +1075,7 @@ pub(crate) fn call_tool_role(
     };
     match refusal {
         Some(r) => (r, true),
-        None => (call_tool(session, name, args), false),
+        None => (call_tool_text(session, name, args), false),
     }
 }
 
@@ -1083,7 +1153,17 @@ fn batch_refusal(session: &Session, args: &Map<String, Value>) -> Option<ToolRes
 
 /// Runs tool `name` with `args` on `session`. Unknown tools and bad arguments are tool errors.
 pub fn call_tool(session: &mut Session, name: &str, args: &Value) -> ToolResult {
-    if let Err(r) = precondition(session.revision, name, args) {
+    called(session, name, args, false)
+}
+
+/// [`call_tool`] for a caller that writes the result as text: the rows of the queries
+/// (`dax.evaluate`, alone or in a batch) are written as they are read, no value per cell is built.
+pub(crate) fn call_tool_text(session: &mut Session, name: &str, args: &Value) -> ToolResult {
+    called(session, name, args, true)
+}
+
+fn called(session: &mut Session, name: &str, args: &Value, as_text: bool) -> ToolResult {
+    if let Err(r) = precondition(session, name, args) {
         return r;
     }
     let empty = Map::new();
@@ -1091,12 +1171,12 @@ pub fn call_tool(session: &mut Session, name: &str, args: &Value) -> ToolResult 
     match name {
         "list_commands" => list_commands(session, args, Role::Editor),
         "run_command" => match step(args) {
-            Ok((id, params)) => run(session, &id, &params),
+            Ok((id, params)) => run(session, &id, &params, as_text),
             Err(e) => ToolResult::error(e),
         },
-        "batch" => batch(session, args),
+        "batch" => batch(session, args, as_text),
         _ => match CONVENIENCE.iter().find(|(t, _)| *t == name) {
-            Some((_, command)) => run(session, command, &Value::Object(args.clone())),
+            Some((_, command)) => run(session, command, &Value::Object(args.clone()), as_text),
             None => ToolResult::error(format!("unknown tool `{name}` (see tools/list)")),
         },
     }
@@ -1118,9 +1198,20 @@ fn list_commands(session: &Session, args: &Map<String, Value>, role: Role) -> To
     ToolResult::ok(bicraft_engine::command_listing(found, filter, detail))
 }
 
-fn run(session: &mut Session, id: &str, params: &Value) -> ToolResult {
+fn run(session: &mut Session, id: &str, params: &Value, as_text: bool) -> ToolResult {
+    if as_text && id == QUERY {
+        return told(session.execute_text(id, params));
+    }
     match session.execute(id, params) {
         Ok(v) => ToolResult::ok(v),
+        Err(e) => ToolResult::error(e),
+    }
+}
+
+/// The result of a command given as text.
+fn told(answer: Result<String, String>) -> ToolResult {
+    match answer {
+        Ok(t) => ToolResult::told(t),
         Err(e) => ToolResult::error(e),
     }
 }
@@ -1139,7 +1230,7 @@ fn step(o: &Map<String, Value>) -> Result<(String, Value), String> {
     Ok((id.to_string(), params))
 }
 
-fn batch(session: &mut Session, args: &Map<String, Value>) -> ToolResult {
+fn batch(session: &mut Session, args: &Map<String, Value>, as_text: bool) -> ToolResult {
     let Some(commands) = args.get("commands").and_then(Value::as_array) else {
         return ToolResult::error("missing array `commands`");
     };
@@ -1192,7 +1283,14 @@ fn batch(session: &mut Session, args: &Map<String, Value>) -> ToolResult {
         }));
     }
     let ids: Vec<String> = steps.iter().map(|s| s.0.clone()).collect();
-    let outcome = session.batch_with_refs(steps, &names, atomic);
+    let outcome = if as_text && ids.iter().any(|id| id == QUERY) {
+        match session.batch_text(steps, &names, atomic) {
+            Ok(results) => return ToolResult::told(format!("{{\"results\":{results}}}")),
+            Err(e) => Err(e),
+        }
+    } else {
+        session.batch_with_refs(steps, &names, atomic)
+    };
     match outcome {
         // moved in: `json!` would copy the results
         Ok(results) => ToolResult::ok(Value::Object(Map::from_iter([(
@@ -1222,9 +1320,20 @@ pub const REVISION_CONFLICT: &str = "revision_conflict";
 /// The argument of `run_command` and `batch` naming the revision the call expects.
 pub(crate) const EXPECTED_REVISION: &str = "expected_revision";
 
+/// `args` without [`EXPECTED_REVISION`].
+pub(crate) fn without_precondition(args: &Value) -> Value {
+    let mut args = args.clone();
+    if let Some(o) = args.as_object_mut() {
+        o.shift_remove(EXPECTED_REVISION);
+    }
+    args
+}
+
 /// Checks the `expected_revision` precondition of a `run_command` or `batch` call against the
-/// session's revision: `Err` (a tool error, nothing runs) when it is malformed or differs.
-pub(crate) fn precondition(revision: u64, name: &str, args: &Value) -> Result<(), ToolResult> {
+/// session's revision: `Err` (a tool error, nothing runs) when it is malformed or differs. Live values read again
+/// since then are no change of the session's.
+pub(crate) fn precondition(session: &Session, name: &str, args: &Value) -> Result<(), ToolResult> {
+    let revision = session.revision;
     let expected = match args.get(EXPECTED_REVISION) {
         None | Some(Value::Null) => return Ok(()),
         Some(v) => v,
@@ -1240,7 +1349,7 @@ pub(crate) fn precondition(revision: u64, name: &str, args: &Value) -> Result<()
              or a result's _meta)"
         )));
     };
-    if expected == revision {
+    if session.same_edits(expected) {
         return Ok(());
     }
     Err(ToolResult::error_with(json!({
@@ -1311,7 +1420,7 @@ pub(crate) fn is_conflict(result: &ToolResult) -> bool {
 
 /// The one engine command a tool call runs, with its parameters (`None`: `batch`,
 /// `list_commands`, an unknown tool or a malformed `run_command`).
-fn single_command(name: &str, args: &Value) -> Option<(String, Value)> {
+pub(crate) fn single_command(name: &str, args: &Value) -> Option<(String, Value)> {
     let empty = Map::new();
     let map = args.as_object().unwrap_or(&empty);
     match name {
@@ -1324,17 +1433,7 @@ fn single_command(name: &str, args: &Value) -> Option<(String, Value)> {
     }
 }
 
-/// [`call_tool`] of a query (`dax.evaluate`), its result as compact JSON text: no value per row is
-/// built to be written and dropped. `None`: another call, or a precondition that refuses this one.
-pub(crate) fn query_text(session: &mut Session, name: &str, args: &Value) -> Option<Result<String, String>> {
-    let (id, params) = single_command(name, args)?;
-    if id != "dax.evaluate" || precondition(session.revision, name, args).is_err() {
-        return None;
-    }
-    Some(session.execute_text(&id, &params))
-}
-
-/// The commands a reader under model roles may run (docs/dev/auth.md, "Model roles"): those that
+/// The commands a reader under model roles may run (docs/dev/auth.md, "What a held reader may ask"): those that
 /// read the data only through the roles (and the private `file.open`). Every other command could
 /// read rows, counts or the model's metadata outside them, so it is refused.
 const MODEL_ROLES_COMMANDS: &[&str] = &[
@@ -1408,7 +1507,7 @@ pub(crate) fn call_tool_shared(
     role: Role,
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> (ToolResult, bool) {
-    if let Err(r) = precondition(session.revision, name, args) {
+    if let Err(r) = precondition(session, name, args) {
         return (r, false);
     }
     if name == "list_commands" {
@@ -1431,6 +1530,9 @@ pub(crate) fn call_tool_shared(
         if let Err(e) = reader_check(session, &id, &params) {
             return (ToolResult::error(e), true);
         }
+    }
+    if id == QUERY {
+        return (told(session.execute_shared_text(&params, cancel)), false);
     }
     let r = match session.execute_shared(&id, &params, cancel) {
         Ok(v) => ToolResult::ok(v),

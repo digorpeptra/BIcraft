@@ -182,11 +182,56 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, ink: Color32, disabled: 
         return;
     }
     let origin = rect.center() - vec2(size * 0.5, size * 0.5);
+    #[cfg(test)]
+    noted::note(painter, rect, ink, disabled);
     icon_cache::paint(painter, What::Icon(icon), origin, size, ink, disabled, || {
         let pen = Pen::new(origin, size, ink, disabled);
         draw(&pen, icon);
         pen.shapes()
     });
+}
+
+/// The icons painted in the last frame, for the tests of contrast: an icon is a mesh among the others there.
+#[cfg(test)]
+pub(crate) mod noted {
+    use egui::{Color32, Context, Id, Painter, Rect};
+
+    /// Where an icon is seen, whole and in its clip, its ink, and whether it is greyed.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct Painted {
+        pub rect: Rect,
+        pub seen: Rect,
+        pub ink: Color32,
+        pub disabled: bool,
+    }
+
+    type Kept = (u64, Vec<Painted>);
+
+    fn id() -> Id {
+        Id::unique("bicraft-icons-noted")
+    }
+
+    pub(super) fn note(painter: &Painter, rect: Rect, ink: Color32, disabled: bool) {
+        let ctx = painter.ctx();
+        let pass = ctx.cumulative_pass_nr();
+        let seen = rect.intersect(painter.clip_rect());
+        ctx.data_mut(|d| {
+            let kept = d.get_temp_mut_or_default::<Kept>(id());
+            if kept.0 != pass {
+                *kept = (pass, Vec::new());
+            }
+            kept.1.push(Painted {
+                rect,
+                seen,
+                ink,
+                disabled,
+            });
+        });
+    }
+
+    pub(crate) fn last(ctx: &Context) -> Vec<Painted> {
+        ctx.data(|d| d.get_temp::<Kept>(id())).unwrap_or_default().1
+    }
 }
 
 /// A logical colour, resolved against the ink and the disabled flag.

@@ -152,6 +152,39 @@ fn a_new_measure_shows_no_mistake_then_itself_and_takes_a_format() {
     assert!(h.state().error.is_some());
 }
 
+/// A formula kept with a mistake is not told as a plain success (G1345): the same words say that it was added and that
+/// it has a mistake, for a measure, a column and the measure corrected afterwards.
+#[test]
+fn a_formula_kept_with_a_mistake_is_said_to_have_one() {
+    let mut h = app();
+    let write = |h: &mut Harness<'_, App>, text: &str| {
+        h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+        h.step();
+        h.event(egui::Event::Text(text.into()));
+        steps(h, 2);
+        h.key_press(Key::Enter);
+        steps(h, 6);
+    };
+    crate::formula::new_measure(h.state_mut(), Some("Sales".into()));
+    steps(&mut h, 3);
+    write(&mut h, "Total = SUM(Sales[Nothing])");
+    h.get_by_label("Measure added, with a mistake in the formula");
+    crate::formula::pick(
+        &h.ctx,
+        crate::formula::Kind::Measure,
+        Some("Sales"),
+        "Total",
+        true,
+    );
+    steps(&mut h, 2);
+    write(&mut h, "Total = SUM(Sales[Amount])");
+    h.get_by_label("Measure changed");
+    crate::formula::new_column(h.state_mut(), Some("Sales".into()));
+    steps(&mut h, 3);
+    write(&mut h, "Twice = Sales[Nothing] * 2");
+    h.get_by_label("Column added, with a mistake in the formula");
+}
+
 /// A CSV path given under Excel workbook, the source Get data opens on, is read as CSV; Load says
 /// which relationships it found.
 #[test]
@@ -333,7 +366,7 @@ fn typing_replaces_the_name_of_a_page_being_renamed() {
     assert_eq!(p["display_name"], Value::from("Overview"), "{p}");
 }
 
-/// Save a copy as says where the file is, as the other exports do.
+/// Save As says where the file is, as the other exports do.
 #[test]
 fn a_saved_copy_is_named() {
     let dir = crate::tempdir::TempDir::new("ui-first-report-save");

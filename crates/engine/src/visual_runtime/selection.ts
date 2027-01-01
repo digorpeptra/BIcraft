@@ -71,6 +71,16 @@ class Ids {
     }
 }
 
+/** Whether the ids selected are those of the part `id` and no others: a part that holds others (the inner circle of a ring) is selected with them. */
+function justThis(chosen: any[], id: any): boolean {
+    const own: any[] = Array.isArray(id) ? id : [id];
+    if (own.length === 0 || chosen.length === 0) {
+        return false;
+    }
+    const [there, mine] = [new Ids(chosen), new Ids(own)];
+    return own.every((x) => there.has(x)) && chosen.every((x) => mine.has(x));
+}
+
 /**
  * The rows (sorted) whose ids are among `ids`. A row may stand for several category values (a
  * histogram's bin: an array of ids); it is selected when all of them are.
@@ -202,13 +212,13 @@ export class Selection {
         }
     }
 
-    /** Selects row `row` (with `multi`, adds or removes it); selecting the only selected row clears. */
+    /** Selects row `row` (with `multi`, adds or removes it); selecting what is selected alone clears. */
     public click(row: number, multi: boolean): void {
         const id = this.id(row);
         if (!this.enabled() || id === undefined) {
             return;
         }
-        if (clickPlan(this.selected, row, multi) === "clear") {
+        if (clickPlan(this.selected, row, multi) === "clear" || (!multi && justThis(this.current(), id))) {
             this.clear();
             return;
         }

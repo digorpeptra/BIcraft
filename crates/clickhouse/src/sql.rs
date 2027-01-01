@@ -70,6 +70,10 @@ pub const SETTINGS: &[(&str, &str)] = &[
     ("output_format_json_quote_denormals", "1"),
 ];
 
+/// An error in the middle of an answer ends it as text, not as one more row of its format, which a column of texts would
+/// take for a value (a setting of ClickHouse 23.9 and later, on by default up to 25.10).
+pub const ERRORS_APART: &str = "http_write_exception_in_output_format";
+
 /// The text inside quotes, `\`, `quote` and control characters escaped with a backslash.
 fn escaped(t: &str, quote: char) -> String {
     let mut out = String::with_capacity(t.len() + 2);
@@ -115,7 +119,7 @@ fn literal(v: &Literal) -> Result<String, String> {
     Ok(match v {
         Literal::Logical(b) => if *b { "true" } else { "false" }.to_string(),
         Literal::Int(n) => n.to_string(),
-        Literal::DateTime { .. } | Literal::Time(_) | Literal::Duration(_) => {
+        Literal::DateTime { .. } | Literal::Time(_) | Literal::Duration(_) | Literal::Fraction { .. } => {
             return Err(bicraft_data::connect::NO_DATETIME_LITERAL.into());
         }
         Literal::Text(t) => text_literal(t)?,
@@ -136,9 +140,11 @@ fn literal(v: &Literal) -> Result<String, String> {
 /// - `NULLS FIRST` and `NULLS LAST` place `NaN` with the nulls (*ORDER BY Clause*, "Sorting of
 ///   Special Values"), where M puts it after every number: a sort by a column that may hold it
 ///   sorts first by whether it does. `max` passes `NaN` over, where M's `List.Max` gives it;
-/// - a `Decimal` compared with a whole number past 32 bits may fail (code 407), and a list with a
-///   constant the column's type does not hold does (code 69): such a constant is a `Decimal256`,
-///   and a list is written as equalities.
+/// - a `Decimal` compared with a whole number its type does not hold fails (code 407), and a list with such a
+///   constant does (code 69); which ones it holds goes by its scale, 21,474,836 at most in a `Decimal(9, 2)` (25.8,
+///   2027-01-01): a constant is a `Decimal256`, and so is the column beside a list;
+/// - `-0.0` is not `0.0` to a list nor to a group, and `min` may give `NaN` among numbers, where M's `List.Min` does not
+///   (25.8, 2027-01-01).
 #[derive(Default)]
 struct ClickHouse {
     /// The columns in scope that may hold `NaN` (`Float64`).
@@ -147,9 +153,23 @@ struct ClickHouse {
     decimals: Vec<String>,
 }
 
+/// The decimal `x` in the widest type, 38 of its 76 digits after the point.
+fn wide_decimal(x: &str) -> String {
+    format!("toDecimal256({x}, 38)")
+}
+
+/// The double `column` with one zero.
+fn one_zero(column: &str) -> String {
+    format!("({} + 0.)", ident(column))
+}
+
 impl ClickHouse {
     fn decimal(&self, column: &str) -> bool {
         self.decimals.iter().any(|c| c == column)
+    }
+
+    fn double(&self, column: &str) -> bool {
+        self.may_be_nan.iter().any(|c| c == column)
     }
 }
 
@@ -168,20 +188,34 @@ impl Dialect for ClickHouse {
 
     fn compared(&mut self, column: &str, v: &Literal) -> Result<String, String> {
         match v {
-            Literal::Int(n) if self.decimal(column) && i32::try_from(*n).is_err() => {
-                Ok(format!("toDecimal256({n}, 0)"))
-            }
+            Literal::Int(n) if self.decimal(column) && *n != 0 => Ok(format!("toDecimal256({n}, 0)")),
             v => literal(v),
         }
     }
 
+    /// (Equalities joined by `OR` would not do: the server makes a list of four or more.)
     fn one_of(&self, column: &str, operand: &str, constants: &[String]) -> String {
+        let list = constants.join(", ");
         if self.decimal(column) {
-            let equal: Vec<String> = constants.iter().map(|v| format!("{operand} = {v}")).collect();
-            format!("({})", equal.join(" OR "))
+            format!("{} IN ({list})", wide_decimal(operand))
+        } else if self.double(column) && constants.iter().any(|c| c == "0") {
+            // (a list tells the two zeros apart, an equality does not)
+            format!("{} IN ({list})", one_zero(column))
         } else {
-            format!("{operand} IN ({})", constants.join(", "))
+            format!("{operand} IN ({list})")
         }
+    }
+
+    fn joined_key(&self, key: String, ty: RemoteType) -> String {
+        match ty {
+            RemoteType::Double => format!("({key} + 0.)"),
+            _ => key,
+        }
+    }
+
+    /// A double with one zero: a group of `-0.0` is not that of `0.0` there (25.8, observed on 2027-01-01).
+    fn grouped_as(&self, column: &str) -> Option<String> {
+        self.double(column).then(|| one_zero(column))
     }
 
     fn scope(&mut self, columns: &[RemoteColumn]) {
@@ -196,12 +230,12 @@ impl Dialect for ClickHouse {
     /// A decimal of 76 digits, 38 of them after the point: a join of two decimals of unlike scales is an
     /// error (code 407) where a value does not fit their common type.
     fn decimal_key(&self, key: String) -> String {
-        format!("toDecimal256({key}, 38)")
+        wide_decimal(&key)
     }
 
     fn sort_key(&self, column: &str, _descending: bool, word: &str) -> String {
         let c = ident(column);
-        if self.may_be_nan.iter().any(|x| x == column) {
+        if self.double(column) {
             format!("isNaN({c}) {word}, {c} {word}")
         } else {
             format!("{c} {word}")
@@ -258,7 +292,7 @@ fn grouped(
 ) -> Result<String, String> {
     let mut items: Vec<String> = Vec::new();
     for k in &g.keys {
-        items.push(ident(&find_column(columns, k)?.name));
+        items.push(sql_text::key_item(d, find_column(columns, k)?));
     }
     for a in &g.aggregates {
         let e = match &a.function {
@@ -279,7 +313,15 @@ fn grouped(
                     format!("sum({}{WIDE})", ident(&c.name))
                 }
             }
-            AggFn::Min(c) => format!("min({})", ident(&find_column(columns, c)?.name)),
+            AggFn::Min(c) => {
+                let c = find_column(columns, c)?;
+                let x = ident(&c.name);
+                if c.ty == RemoteType::Double {
+                    format!("coalesce(min(CASE WHEN isNaN({x}) THEN NULL ELSE {x} END), min({x}))")
+                } else {
+                    format!("min({x})")
+                }
+            }
             AggFn::Max(c) => {
                 let c = find_column(columns, c)?;
                 let x = ident(&c.name);
@@ -323,8 +365,11 @@ fn grouped(
                     function: &function,
                     text: &text_literal,
                     text_column: &|c: &RemoteColumn| ident(&c.name),
+                    date: &literal,
+                    date_column: &|c: &RemoteColumn| ident(&c.name),
                     nan: "",
                     wide_int: "Int256",
+                    wide_decimal: "toDecimal256",
                 };
                 let wide = if kind == RowKind::Decimal && *f == ListFn::Sum {
                     WIDE
@@ -496,9 +541,9 @@ mod tests {
         };
         assert_eq!(
             select(&q, "t", &columns, &[]).unwrap(),
-            "SELECT `n` FROM t WHERE `m` < 7 AND `m` < toDecimal256(2147483648, 0) AND (`m` = 2 OR `m` = \
-             toDecimal256(8999999999999999, 0)) AND `n` IN (2, 8999999999999999) ORDER BY isNaN(`x`) DESC \
-             NULLS LAST, `x` DESC NULLS LAST, `m` ASC NULLS FIRST"
+            "SELECT `n` FROM t WHERE `m` < toDecimal256(7, 0) AND `m` < toDecimal256(2147483648, 0) AND \
+             toDecimal256(`m`, 38) IN (toDecimal256(2, 0), toDecimal256(8999999999999999, 0)) AND `n` IN \
+             (2, 8999999999999999) ORDER BY isNaN(`x`) DESC NULLS LAST, `x` DESC NULLS LAST, `m` ASC NULLS FIRST"
         );
         let agg = |name: &str, function: AggFn| Aggregate {
             name: name.into(),

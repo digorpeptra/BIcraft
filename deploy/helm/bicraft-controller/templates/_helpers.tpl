@@ -40,6 +40,16 @@ app.kubernetes.io/component: controller
 {{- printf "%s-auth" (include "bicraft-controller.fullname" .) -}}
 {{- end -}}
 
+{{- define "bicraft-controller.signOutsName" -}}
+{{- printf "%s-sign-outs" (include "bicraft-controller.fullname" .) -}}
+{{- end -}}
+
+{{/* Whether the gateway may be told that a session ended at its provider: only the authentication
+configuration names the clients whose logout tokens are taken (`backchannel_logout_clients`). */}}
+{{- define "bicraft-controller.keepsSignOuts" -}}
+{{- if or .Values.auth.config.existingSecret .Values.auth.config.json -}}true{{- end -}}
+{{- end -}}
+
 {{/* The Host values the gateway answers: the Service's names, the ingress and route hosts and
 auth.allowedHosts (the public URL's host is added by the controller itself). */}}
 {{- define "bicraft-controller.allowedHosts" -}}
@@ -74,16 +84,22 @@ auth.allowedHosts (the public URL's host is added by the controller itself). */}
 {{- range .Values.imagePullSecrets -}}
 {{- $secrets = append $secrets .name -}}
 {{- end -}}
-{{- $pod := dict "shutdownGraceSeconds" (int $w.pod.shutdownGraceSeconds) "maxUploadBytes" (toString $w.pod.maxUploadBytes) "allowedOrigins" $w.pod.allowedOrigins "extraArgs" $w.pod.extraArgs "extraEnv" (concat (include "bicraft-controller.proxyEnv" . | fromJson).env $w.pod.extraEnv | default list) "nodeSelector" $w.pod.nodeSelector "tolerations" $w.pod.tolerations "priorityClassName" $w.pod.priorityClassName "imagePullSecrets" $secrets "annotations" $w.pod.annotations "runAsUser" (int .Values.podSecurityContext.runAsUser) "runAsGroup" (int .Values.podSecurityContext.runAsGroup) "fsGroup" (int .Values.podSecurityContext.fsGroup) "maxViewsPerUser" (int $w.pod.maxViewsPerUser) "maxViews" (int $w.pod.maxViews) "viewIdleSeconds" (int $w.pod.viewIdleSeconds) "workspaceQuota" (toString $w.pod.workspaceQuota) "allowAutosave" $w.pod.allowAutosave "viewerLogins" $w.pod.viewerLogins "localOffset" (toString $w.pod.localOffset) "embedOrigins" $w.pod.embed.origins -}}
+{{- $pod := dict "shutdownGraceSeconds" (int $w.pod.shutdownGraceSeconds) "maxUploadBytes" (toString $w.pod.maxUploadBytes) "allowedOrigins" $w.pod.allowedOrigins "extraArgs" $w.pod.extraArgs "extraEnv" (concat (include "bicraft-controller.proxyEnv" . | fromJson).env $w.pod.extraEnv | default list) "nodeSelector" $w.pod.nodeSelector "tolerations" $w.pod.tolerations "priorityClassName" $w.pod.priorityClassName "imagePullSecrets" $secrets "annotations" $w.pod.annotations "runAsUser" (int .Values.podSecurityContext.runAsUser) "runAsGroup" (int .Values.podSecurityContext.runAsGroup) "fsGroup" (int .Values.podSecurityContext.fsGroup) "maxViewsPerUser" (int $w.pod.maxViewsPerUser) "maxViews" (int $w.pod.maxViews) "viewIdleSeconds" (int $w.pod.viewIdleSeconds) "workspaceQuota" (toString $w.pod.workspaceQuota) "allowAutosave" $w.pod.allowAutosave "viewerLogins" $w.pod.viewerLogins "localOffset" (toString $w.pod.localOffset) "language" (toString $w.pod.language) "embedOrigins" $w.pod.embed.origins -}}
 {{- with $w.pod.viewerControl.existingSecret -}}
 {{- $_ := set $pod "viewerControl" (dict "name" . "key" $w.pod.viewerControl.key) -}}
 {{- end -}}
 {{- with $w.pod.embed.existingSecret -}}
 {{- $_ := set $pod "embedSecret" (dict "name" . "key" $w.pod.embed.key) -}}
 {{- end -}}
+{{- if include "bicraft-controller.networkCa" . -}}
+{{- $_ := set $pod "networkCa" (dict "configMapName" .Values.network.ca.configMapName "secretName" .Values.network.ca.secretName "key" .Values.network.ca.key) -}}
+{{- end -}}
 {{- $recovery := dict "enabled" $w.recovery.enabled "volumeSize" (toString $w.recovery.volumeSize) "storageClass" $w.recovery.storageClass -}}
 {{- $labels := dict "app.kubernetes.io/name" "bicraft-controller" "app.kubernetes.io/instance" .Release.Name -}}
 {{- $cfg := dict "crdGroup" .Values.crd.group "namespace" .Release.Namespace "image" (include "bicraft-controller.image" .) "imagePullPolicy" .Values.image.pullPolicy "classes" $w.classes "defaultClass" $w.defaultClass "defaultIdleTimeoutSeconds" (int $w.defaultIdleTimeoutSeconds) "defaultReclaimPolicy" $w.defaultReclaimPolicy "storageClass" $w.storageClass "egressProfiles" $w.egressProfiles "dnsNamespaceSelector" .Values.networkPolicy.dns.namespaceSelector "dnsPodSelector" .Values.networkPolicy.dns.podSelector "controllerPodLabels" $labels "networkPolicy" $w.networkPolicy "gatewayTrustedCidrs" $w.gatewayTrustedCidrs "maxReadReplicas" (int $w.maxReadReplicas) "wakeTimeoutSeconds" (int $w.wakeTimeoutSeconds) "publicUrl" .Values.auth.publicUrl "pod" $pod "recovery" $recovery -}}
+{{- if .Values.metrics.enabled -}}
+{{- $_ := set $cfg "metrics" (dict "port" (int .Values.metrics.port) "podAnnotations" .Values.metrics.podAnnotations "scrapeFrom" .Values.metrics.scrapeFrom) -}}
+{{- end -}}
 {{- toJson $cfg -}}
 {{- end -}}
 
@@ -95,7 +111,7 @@ auth.allowedHosts (the public URL's host is added by the controller itself). */}
 {{- if not (or $tokens $config $a.oidc.issuers $a.trustedProxy.cidrs) -}}
 {{- fail "the gateway listens on every interface of the pod and needs authentication: set auth.apiTokens, auth.oidc.issuers, auth.trustedProxy.cidrs or auth.config (docs/server/auth.md)" -}}
 {{- end -}}
-{{- if and (not .Values.controller.admins) (not $a.grants) (not $a.readerGrants) (not $config) -}}
+{{- if and (not .Values.controller.admins) (not $a.grants) (not $a.readerGrants) (not $a.ownerGrants) (not $config) -}}
 {{- fail "set controller.admins (who creates workspaces), auth.grants or auth.readerGrants" -}}
 {{- end -}}
 {{- if and $a.requireBoundTokens (not $config) (not (and $a.oidc.issuers $a.trustedProxy.cidrs)) -}}

@@ -7,6 +7,7 @@
 
 use crate::MAX_DEPTH;
 use crate::ast::Expr;
+use bicraft_model::NameCase;
 
 /// Whether `up`, an upper-case name called with `args`, counts the rows of its home table.
 pub(crate) fn counts_home(up: &str, args: &[Option<Expr>]) -> bool {
@@ -27,7 +28,7 @@ fn name_at(e: &mut Expr, home: &str, depth: usize) {
     let d = depth.saturating_add(1);
     match e {
         Expr::Call { name, args, span, .. } => {
-            if counts_home(&name.to_ascii_uppercase(), args) {
+            if counts_home(&name.name_key(), args) {
                 *args = vec![Some(Expr::Name {
                     name: home.to_string(),
                     quoted: true,
