@@ -151,7 +151,7 @@ fn a_row_unrolls_to_its_parts_and_copies_its_query() {
         .click();
     steps(&mut h, 3);
     assert!(h.state().cmd.perf.expanded.contains(&seq));
-    h.get_all_by_label("Evaluation (BIcraft)").next().unwrap();
+    h.get_all_by_label("Evaluation").next().unwrap();
     h.get_all_by_label("Render").next().unwrap();
     h.get_all_by_label("Copy query").next().unwrap().click();
     steps(&mut h, 2);

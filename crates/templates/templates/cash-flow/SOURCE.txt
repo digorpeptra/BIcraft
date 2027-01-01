@@ -1,4 +1,4 @@
-Built-in report template `cash-flow` (docs/templates.md). Our own work, written for BIcraft in
+Built-in report template `cash-flow` (docs/dev/templates.md). Our own work, written for BIcraft in
 2026-12: synthetic data for a fictional wholesaler and invented customers, its model, measures,
 theme and report pages, as BIcraft command batches (en.json, fr.json, one engine command per line)
 that `template.new` replays. The data (invoices, payment habits, weekly cash and its forecast) comes

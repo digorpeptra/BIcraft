@@ -159,3 +159,15 @@ fn a_listing_loads_without_its_contents() {
     assert_eq!(left, ["Attributes", "Content"]);
     assert!(reads(&srv).is_empty());
 }
+
+/// A file is read whatever its name holds: its own `%` is no escape.
+#[test]
+fn a_file_with_a_percent_sign_in_its_name_is_read() {
+    let srv = fake::start_hdfs().unwrap();
+    let t = load(&format!(
+        "Table.PromoteHeaders(Csv.Document(Hdfs.Files(\"{}\"){{0}}[Content]))",
+        srv.url("/odd")
+    ))
+    .unwrap();
+    assert_eq!(rows(&t), [["North", "7"]].map(|r| r.map(str::to_string)));
+}

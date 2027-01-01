@@ -4,7 +4,7 @@
 //! What was observed on Power BI Desktop is in `docs/formats/vertipaq-system-tables.md` §5: in
 //! en-US, texts equal up to the case of ASCII letters; in other cultures, texts equivalent under
 //! the culture's collation. `bicraft-vertipaq` stores columns by it, the renderer and the app
-//! find a selected or coloured value by it (`docs/text-order.md`).
+//! find a selected or coloured value by it (`docs/dev/text-order.md`).
 
 use crate::{Collation, EquivalenceKey};
 

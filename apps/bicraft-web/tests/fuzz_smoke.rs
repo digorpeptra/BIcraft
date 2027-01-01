@@ -2,7 +2,7 @@
 //! answers of commands, files and sessions, the event stream, relayed control requests, a new
 //! embed token) must be read or refused, never a panic or a hang. The browser app, the desktop's
 //! remote mode and its control channel read them with the same functions. Mirrors the
-//! `viewer_answers` cargo-fuzz target (docs/fuzzing.md).
+//! `viewer_answers` cargo-fuzz target (docs/dev/fuzzing.md).
 
 #[path = "../../../testsupport/smoke.rs"]
 mod smoke;

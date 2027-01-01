@@ -1,4 +1,4 @@
-//! The columns of the plan by blocks (`docs/batch-evaluation.md`): values held once for each different one
+//! The columns of the plan by blocks (`docs/dev/batch-evaluation.md`): values held once for each different one
 //! while they can be, else as arrays, with marks for the rows whose value is an error; functions of them,
 //! the numbers of their groups and the places of their order.
 //!
@@ -680,6 +680,11 @@ impl Column {
             Data::Units(v, b) => Data::Units(Arc::new(gathered(v, rows)), blanks(b)),
             Data::Wholes(v, b) => Data::Wholes(Arc::new(gathered(v, rows)), blanks(b)),
             Data::Flags(v) => Data::Flags(Arc::new(gathered(v, rows))),
+            // (one text for all the cells, such as the names of `ALL(Product[Name])`, is held once: G1114)
+            Data::Vals(v) if v.len() < rows.len() && v.iter().any(|v| matches!(v, V::Text(_))) => {
+                let own = Column::of(self.data.clone());
+                Data::Coded(Dict::Own(Arc::new(own), v.len(), false), Arc::new(rows.to_vec()))
+            }
             Data::Vals(v) => Data::Vals(Arc::new(collected(rows.len(), |i| {
                 let r = rows.get(i).and_then(|r| v.get(*r as usize));
                 r.cloned().unwrap_or(V::Blank)
@@ -978,6 +983,28 @@ pub(super) struct Groups {
 /// was looked for among those met before.
 fn part_of(hash: u64) -> usize {
     (hash >> 48) as usize % PARTS.get()
+}
+
+/// Bytes that [`numbers`] takes meanwhile for the `n` rows of `c`: none where they are told by codes there are.
+pub(super) fn numbering_bytes(c: &Column, n: usize) -> usize {
+    match &c.data {
+        Data::Coded(Dict::Own(v, len, false), _) => numbering_bytes(v, *len),
+        Data::Const(_) | Data::Coded(..) | Data::Flags(_) => 0,
+        Data::Nums(..) | Data::Wholes(..) | Data::Units(..) | Data::Vals(_) | Data::Texts(_) => {
+            grouped_bytes(n, c.may_hold_texts())
+        }
+    }
+}
+
+/// Bytes that [`grouped`] takes meanwhile for `n` rows whose keys are values, `texts` among them: the keys dealt out, in lists that
+/// double as they grow, and the tables they are met in.
+pub(super) fn grouped_bytes(n: usize, texts: bool) -> usize {
+    // (a key is read where it was dealt; a table has room for up to twice what it holds)
+    const MET: usize = 2 * (size_of::<(usize, u32)>() + 1);
+    const PLACES: usize = 24;
+    let dealt = size_of::<(u32, Option<Key>)>() / 2 * 3;
+    let text = if texts { 32 } else { 0 };
+    n.saturating_mul(dealt + MET + PLACES + text)
 }
 
 /// The groups of `n` rows by the key each has.
@@ -1314,6 +1341,10 @@ fn numbered_by(n: usize, parts: &[(Arc<Vec<u32>>, u64)], card: u64) -> Groups {
     let room = u64::try_from(room_for(n)).unwrap_or(u64::MAX);
     match usize::try_from(card) {
         Ok(size) if card <= room => counted_out(n, size, key),
+        _ if n > TASK.get() => match bicraft_scan::told_apart(n, key) {
+            Some((of, first)) => Groups { of, first },
+            None => grouped::<_, Mixed>(n, key),
+        },
         _ => grouped::<_, Mixed>(n, key),
     }
 }

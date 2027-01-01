@@ -1,10 +1,10 @@
 {
   "language": "",
   "name": "",
-  "about": "The words the interface uses, one per term and language. `also`: other English forms of the term. `apart`: the phrases, in English, where the word is not this term. `names`: names a term may be part of. docs/translating.md, \"Terms\".",
+  "about": "The words the interface uses, one per term and language. `also`: other English forms of the term. `apart`: the phrases, in English, where the word is not this term. `names`: names a term may be part of. docs/dev/translating.md, \"Terms\".",
   "names": ["Power Query", "Azure Table Storage", "Data warehouse", "Power BI report server", "Data Source", "Interactive Query", "refresh token", "Basic credential"],
   "terms": [
-    {"en": "measure", "note": "a DAX calculation of the model", "apart": ["Also measure where the query spends its time: BIcraft's column-store requests and the rest of its evaluation", "Measure how long each visual takes", "Reports on the Google Analytics 4 properties an OAuth access token can read (analytics.readonly), through Google's Analytics Data API. Connect without a property to list the accounts' properties; type a property's id to list its dimensions and measures; add their API names (comma-separated) to load one report. Universal Analytics properties are not supported. The token is kept in memory for this session only, never in the file."], "to": "", "source": ""},
+    {"en": "measure", "note": "a DAX calculation of the model", "apart": ["Also measure where the query spends its time: the column-store requests and the rest of the evaluation", "Measure how long each visual takes", "Reports on the Google Analytics 4 properties an OAuth access token can read (analytics.readonly), through Google's Analytics Data API. Connect without a property to list the accounts' properties; type a property's id to list its dimensions and measures; add their API names (comma-separated) to load one report. Universal Analytics properties are not supported. The token is kept in memory for this session only, never in the file."], "to": "", "source": ""},
     {"en": "calculated column", "note": "", "to": "", "source": ""},
     {"en": "calculated table", "note": "", "to": "", "source": ""},
     {"en": "table", "note": "of the model", "to": "", "source": ""},

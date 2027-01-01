@@ -1,4 +1,4 @@
-//! Expressions of texts and dates in the plan by blocks (`docs/batch-evaluation.md`): the whole expression is
+//! Expressions of texts and dates in the plan by blocks (`docs/dev/batch-evaluation.md`): the whole expression is
 //! computed value by value, from the values where they are. A piece of a text is a place in the bytes of the
 //! dictionary, compared, joined and numbered there; no text is made of it. What is computed is chosen by what there
 //! is: each different value where these are few beside the rows, each different set of values where a sample of the
@@ -936,6 +936,9 @@ impl Run<'_, '_, '_> {
         let few = by_code && product(&parts) <= n;
         if few || (n > SAMPLE.get().saturating_mul(4) && come_again(&leaves, n)) {
             for c in leaves.iter().filter(|c| !matches!(c.data, Data::Coded(..))) {
+                let bytes = super::cols::numbering_bytes(c, n);
+                let _meanwhile =
+                    self.meanwhile(&move || format!("the different values of {n} rows"), bytes)?;
                 // (an amount is not the number it equals, nor a zero the negative one: what is made of it is another value)
                 parts.extend(match &c.data {
                     Data::Vals(_) => {

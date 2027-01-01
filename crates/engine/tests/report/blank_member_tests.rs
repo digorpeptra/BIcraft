@@ -167,7 +167,7 @@ fn rows_unmatched_through_an_inactive_relationship_give_a_blank_member() {
 }
 
 /// A role on the days takes their blank member away; one on the tasks leaves it, since the stored keys
-/// count (docs/dax-oracle.md, "Row-level security").
+/// count (docs/dev/dax-oracle.md, "Row-level security").
 #[test]
 fn a_role_keeps_or_hides_the_blank_member_of_an_inactive_relationship() {
     let dir = TempDir::new("blank-member-roles");

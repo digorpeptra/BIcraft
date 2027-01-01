@@ -3,7 +3,7 @@
 //! own file and in a mark the copies made in Power BI Desktop keep, what it comes to once that
 //! language is known, and the warning a save gives while Desktop shows such a visual from left to
 //! right. Not set, a page reads from left to right whatever its language, as Desktop shows it. The
-//! design is in `docs/right-to-left.md`.
+//! design is in `docs/dev/right-to-left.md`.
 //!
 //! Role: edit report layout
 

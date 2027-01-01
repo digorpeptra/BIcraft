@@ -2,7 +2,7 @@
 //! table visual's columns, the levels of a hierarchy, the queries of the editor.
 //! Role: merge sort-order
 //!
-//! Shared by the merges of the two formats (`bicraft-tmdl`, `bicraft-diff`; `docs/diff.md`,
+//! Shared by the merges of the two formats (`bicraft-tmdl`, `bicraft-diff`; `docs/dev/diff.md`,
 //! "Merging branches"), which name the items by numbers of their own.
 
 use std::collections::{HashMap, HashSet};

@@ -38,7 +38,8 @@ const TABLES: &str = "CREATE TABLE l (id INTEGER NOT NULL PRIMARY KEY, k INTEGER
 
 type Db = Arc<Mutex<rusqlite::Connection>>;
 
-struct Server(Db);
+/// The database, and whether its texts are compared without their case (and exactly under `BINARY`).
+struct Server(Db, bool);
 
 impl Connector for Server {
     fn name(&self) -> &'static str {
@@ -48,11 +49,11 @@ impl Connector for Server {
         function == "Fake.Database"
     }
     fn open(&self, _: &str, _: &[Arg]) -> Result<Box<dyn Source>, ConnectError> {
-        Ok(Box::new(Tables(Arc::clone(&self.0))))
+        Ok(Box::new(Tables(Arc::clone(&self.0), self.1)))
     }
 }
 
-struct Tables(Db);
+struct Tables(Db, bool);
 
 fn failed(e: impl ToString) -> ConnectError {
     ConnectError::new(ConnectErrorKind::DataSource, e.to_string())
@@ -83,7 +84,14 @@ impl Tables {
             joined.push((d.path(&j.table), self.columns(&j.table).map_err(|e| e.message)?));
         }
         let grouped = |d: &mut Sqlite, g: &Grouping, from: &str, all: &[RemoteColumn]| {
-            let mut items: Vec<String> = g.keys.iter().map(|k| d.ident(k)).collect();
+            let mut items: Vec<String> = g
+                .keys
+                .iter()
+                .map(|k| match all.iter().find(|c| c.name == *k) {
+                    Some(c) => sql_text::key_item(d, c),
+                    None => d.ident(k),
+                })
+                .collect();
             items.extend(
                 g.aggregates
                     .iter()
@@ -120,7 +128,11 @@ impl Source for Tables {
             [t] if t == "l" => vec![
                 column("id", RemoteType::Int64),
                 column("k", RemoteType::Int64),
-                column("t", RemoteType::Text),
+                RemoteColumn {
+                    comparable: !self.1,
+                    binary_collation: self.1.then_some("BINARY"),
+                    ..column("t", RemoteType::Text)
+                },
             ],
             _ => ["rid", "rk", "x"].map(|c| column(c, RemoteType::Int64)).to_vec(),
         })
@@ -186,10 +198,19 @@ impl Source for Tables {
 }
 
 fn options() -> SourceOptions {
+    options_with(false)
+}
+
+fn options_with(no_case: bool) -> SourceOptions {
     let db = rusqlite::Connection::open_in_memory().unwrap();
-    db.execute_batch(TABLES).unwrap();
+    let texts = if no_case {
+        "t TEXT COLLATE NOCASE)"
+    } else {
+        "t TEXT)"
+    };
+    db.execute_batch(&TABLES.replace("t TEXT)", texts)).unwrap();
     let mut connectors = Connectors::new();
-    connectors.push(Arc::new(Server(Arc::new(Mutex::new(db)))));
+    connectors.push(Arc::new(Server(Arc::new(Mutex::new(db)), no_case)));
     SourceOptions {
         connectors,
         ..SourceOptions::default()
@@ -279,6 +300,31 @@ fn merges_of_every_kind_fold_as_their_window_writes_them() {
             false,
             true,
             &o,
+        );
+    }
+}
+
+/// Texts a source compares without their case are counted apart under its exact collation, for a caller that stores them as a model
+/// does only.
+#[test]
+fn distinct_rows_with_texts_of_another_collation_are_counted_apart() {
+    let mut o = options_with(true);
+    let steps = [
+        "Table.SelectColumns(@, {\"k\", \"t\"})",
+        "Table.Group(@, {\"k\"}, {{\"n\", each Table.RowCount(Table.Distinct(_))}})",
+    ];
+    let by_text = [
+        "Table.SelectColumns(@, {\"t\", \"id\"})",
+        "Table.Group(@, {\"t\"}, {{\"n\", each Table.RowCount(Table.Distinct(_))}})",
+    ];
+    for steps in [&steps, &by_text] {
+        o.stored_text = false;
+        assert_ne!(probe(&query(steps, ""), &o).unwrap().folding, Folding::Folded);
+        o.stored_text = true;
+        assert_eq!(probe(&query(steps, ""), &o).unwrap().folding, Folding::Folded);
+        assert_eq!(
+            answer(steps, "", false, &o).1,
+            answer(steps, "Table.Buffer", false, &o).1
         );
     }
 }

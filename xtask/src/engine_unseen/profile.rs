@@ -1,5 +1,5 @@
 //! What the queries of the unseen-data bench may read in a file somebody else made: its tables,
-//! relationships and columns, asked of BIcraft itself with DAX (docs/benchmarks.md, "Data nobody
+//! relationships and columns, asked of BIcraft itself with DAX (docs/dev/benches.md, "Data nobody
 //! tuned for", step `file`).
 //!
 //! Role: describe model (test)
