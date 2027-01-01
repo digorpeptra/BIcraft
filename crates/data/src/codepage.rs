@@ -42,7 +42,7 @@ pub fn of_culture(name: &str) -> i64 {
         "el" => 1253,
         "tr" => 1254,
         "he" => 1255,
-        "ar" | "fa" | "ur" => 1256,
+        "ar" | "fa" | "ur" | "ps" => 1256,
         "lt" | "lv" | "et" => 1257,
         "vi" => 1258,
         "th" => 874,
@@ -90,6 +90,21 @@ pub fn sniff(head: &[u8], culture: &str) -> i64 {
         return 932;
     }
     own
+}
+
+/// [`sniff`] of a whole file: a character that its last bytes start and do not end is of another page than
+/// UTF-8.
+pub fn sniff_whole(bytes: &[u8], culture: &str) -> i64 {
+    let page = sniff(bytes, culture);
+    // the last bytes, which a line end keeps from being those of a cut sample
+    match std::str::from_utf8(bytes) {
+        Err(e) if page == 65001 && e.error_len().is_none() => {
+            let mut closed = bytes.to_vec();
+            closed.push(b'\n');
+            sniff(&closed, culture)
+        }
+        _ => page,
+    }
 }
 
 /// Text in code page `page`; `None`: not one of these.

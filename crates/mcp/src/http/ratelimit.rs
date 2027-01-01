@@ -1,4 +1,4 @@
-//! Rate limits of `bicraft-cli serve` (docs/auth.md, "Rate limits"): a token bucket per
+//! Rate limits of `bicraft-cli serve` (docs/dev/auth.md, "Rate limits"): a token bucket per
 //! authenticated identity (`--rate-limit`), and one per client address that only failed
 //! authentications spend (`--auth-failure-limit`), checked before any credential is read.
 //!

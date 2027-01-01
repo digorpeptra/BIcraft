@@ -1,4 +1,4 @@
-//! Linux: the libraries the window needs, looked for before it opens (docs/desktop.md, "The
+//! Linux: the libraries the window needs, looked for before it opens (docs/dev/interface.md, "Linux and the
 //! AppImage", G260).
 //!
 //! Role: check ui (cli)

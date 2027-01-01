@@ -937,7 +937,8 @@ impl Emitter {
     /// TMDL has no escape inside a fence, so a body with a line that is just ``` (it would end
     /// the fence early) is written indented instead. Our reader keeps leading and inner
     /// whitespace there but drops whitespace and empty lines at the very end: the one loss
-    /// accepted so the output always reads back (docs/fuzzing.md, F1). They are not written, so
+    /// accepted so the output always reads back (docs/dev/checks.md, "What the readers cap", F1). They are not
+    /// written, so
     /// that what is read back is written with the same bytes.
     fn expression(&mut self, level: usize, head: &str, text: &str, base: usize) {
         if text.is_empty() {

@@ -8,7 +8,7 @@
 //! short list of named character references). Input is hostile: the node count is capped,
 //! elements nest at most [`Limits::max_depth`] deep (deeper ones are kept flat), a table's grid
 //! and a selector's matching work are bounded, and nothing recurses on the input's nesting
-//! beyond the depth cap. See docs/formats/data-sources.md, *Web pages*.
+//! beyond the depth cap. See docs/formats/data-sources.md, the row *Web pages*.
 
 use std::fmt;
 use std::rc::Rc;

@@ -285,7 +285,7 @@ fn a_parquet_file_streams_by_row_group() {
         chunks.push(t);
         Ok(())
     };
-    match load_m_chunked(&doc, &opts, &mut sink).unwrap() {
+    match fast_chunked(&doc, &opts, &mut sink).unwrap() {
         Chunked::Streamed { columns, rows } => {
             assert_eq!(rows, ROWS);
             assert_eq!(columns.columns().len(), 5);
@@ -408,7 +408,7 @@ fn a_parquet_file_with_a_type_step_streams_with_the_evaluator_values() {
         chunks.push(t);
         Ok(())
     };
-    let streamed = load_m_chunked(&q, &opts, &mut sink).unwrap();
+    let streamed = fast_chunked(&q, &opts, &mut sink).unwrap();
     assert!(
         matches!(streamed, Chunked::Streamed { rows: ROWS, .. }),
         "loaded whole"
@@ -477,7 +477,7 @@ fn a_parallel_parquet_load_keeps_the_rows_in_order() {
         chunks.push(t);
         Ok(())
     };
-    match load_m_chunked(&q, &opts, &mut sink).unwrap() {
+    match fast_chunked(&q, &opts, &mut sink).unwrap() {
         Chunked::Streamed { rows, .. } => assert_eq!(rows, BIG_ROWS),
         Chunked::Whole(_) => panic!("loaded whole"),
     }
@@ -553,7 +553,7 @@ fn a_failing_row_group_stops_a_parallel_parquet_load() {
     };
     let q = format!("Parquet.Document(File.Contents(\"{path}\"))");
     let mut sink = |_: TableData| -> Result<(), Error> { Ok(()) };
-    let err = load_m_chunked(&q, &opts, &mut sink).map(|_| ()).unwrap_err();
+    let err = fast_chunked(&q, &opts, &mut sink).map(|_| ()).unwrap_err();
     assert!(matches!(err, Error::LimitExceeded(_)), "{err:?}");
 }
 
@@ -599,7 +599,7 @@ fn packed_parquet_chunks_hold_the_rows_of_the_cell_chunks() {
             Ok(())
         };
         assert!(matches!(
-            load_m_chunked(q, &opts, &mut sink).unwrap(),
+            fast_chunked(q, &opts, &mut sink).unwrap(),
             Chunked::Streamed { .. }
         ));
         let mut packed: Vec<crate::Chunk> = Vec::new();
@@ -608,7 +608,7 @@ fn packed_parquet_chunks_hold_the_rows_of_the_cell_chunks() {
             Ok(())
         };
         assert!(matches!(
-            load_m_chunks(q, &opts, &mut sink).unwrap(),
+            fast_chunks(q, &opts, &mut sink).unwrap(),
             Chunked::Streamed { .. }
         ));
         assert_eq!(packed.len(), cells.len(), "{q}");
@@ -791,7 +791,7 @@ fn a_parquet_load_for_later_gives_the_same_rows_in_few_bytes() {
             all.push(chunk.into_table()?);
             Ok(())
         };
-        let read = load_m_chunks(&q, &opts, &mut sink).unwrap();
+        let read = fast_chunks(&q, &opts, &mut sink).unwrap();
         assert!(matches!(read, Chunked::Streamed { rows, .. } if rows == count));
         (all, kept.into_iter().collect::<Vec<_>>())
     };
@@ -971,9 +971,49 @@ fn type_steps_over_a_parquet_file_give_the_evaluators_values() {
         fast.extend(c.into_table()?.column("Whole").unwrap().values.clone());
         Ok(())
     };
-    load_m_chunks(&q, &opts, &mut keep).unwrap();
+    fast_chunks(&q, &opts, &mut keep).unwrap();
     let slow = load_m_with(&format!("Table.Buffer({q})"), &opts).unwrap();
     let slow = &slow.column("Whole").unwrap().values;
     assert!(&fast == slow);
     assert_eq!(slow.last(), Some(&CellValue::Null));
+}
+
+/// Files read side by side give their rows, and tell what was read, in the order of the list; an error in one of them is
+/// the evaluator's.
+#[test]
+fn many_small_files_are_combined_in_their_order() {
+    let dir = TempDir::new("many-small");
+    let mut names = Vec::new();
+    for i in 0..40 {
+        let name = dir.join(format!("{:02}.csv", (i * 7) % 40));
+        // (one of them is not small)
+        let rows = if i == 11 { 900 } else { i % 5 };
+        let text: String = (0..rows).map(|row| format!("{}\n", i * 1000 + row)).collect();
+        std::fs::write(&name, format!("N\n{text}")).unwrap();
+        names.push(name);
+    }
+    let table = |p: &std::path::PathBuf| {
+        let p = p.to_string_lossy().replace('\\', "/");
+        format!("Table.PromoteHeaders(Csv.Document(File.Contents(\"{p}\")))")
+    };
+    let tables: Vec<String> = names.iter().map(table).collect();
+    let q = format!(
+        "Table.TransformColumnTypes(Table.Combine({{{}}}), {{{{\"N\", Int64.Type}}}})",
+        tables.join(", ")
+    );
+    let trace = crate::stamp::Trace::new();
+    let mut opts = small_caps(&dir);
+    opts.trace = Some(trace.clone());
+    let mut got = Vec::new();
+    let mut sink = |chunk: crate::Chunk| -> Result<(), Error> {
+        got.extend(chunk.into_columns().remove(0).values.into_cells());
+        Ok(())
+    };
+    let read = fast_chunks(&q, &opts, &mut sink).unwrap();
+    assert!(matches!(read, Chunked::Streamed { rows: 979, .. }), "{read:?}");
+    let rows = |i: i64| if i == 11 { 900 } else { i % 5 };
+    let expected = (0..40).flat_map(|i| (0..rows(i)).map(move |row| CellValue::Int(i * 1000 + row)));
+    assert_eq!(got, expected.collect::<Vec<_>>());
+    let told: Vec<_> = trace.sources().into_iter().map(|(_, path, _)| path).collect();
+    assert_eq!(told, names);
 }

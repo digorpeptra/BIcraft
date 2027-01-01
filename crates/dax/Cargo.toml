@@ -12,14 +12,12 @@ keywords = ["power-bi", "dax", "parser", "tabular"]
 categories = ["parser-implementations"]
 
 [dependencies]
+bicraft-env.workspace = true
 bicraft-locale.workspace = true
 bicraft-model.workspace = true
 bicraft-visuals.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-
-[dev-dependencies]
-bicraft-env.workspace = true
 
 [lints]
 workspace = true

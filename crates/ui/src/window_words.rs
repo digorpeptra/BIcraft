@@ -1,5 +1,5 @@
-//! The full app's window in words, for a screen reader's own keys in the browser (docs/webui.md,
-//! "Screen readers"): eframe drops the accessibility tree egui builds there, so the browser shell
+//! The full app's window in words, for a screen reader's own keys in the browser (docs/dev/interface.md,
+//! "Screen readers in the browser"): eframe drops the accessibility tree egui builds there, so the browser shell
 //! keeps a visually hidden copy of it beside the canvas, made here. A heading for each section
 //! of the window in the order Ctrl+F6 visits them (`crate::keyboard`), and under it what the
 //! section shows: texts, lists, tables, and controls that do what a click on the drawn ones does.

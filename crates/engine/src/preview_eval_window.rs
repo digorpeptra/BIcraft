@@ -853,7 +853,7 @@ impl Engine<'_, '_> {
             });
             if !alone {
                 return dax_error(format!(
-                    "{f}() MATCHBY columns do not identify the rows of the relation"
+                    "{f}() MATCHBY columns do not identify the rows of the relation: add those that tell them apart"
                 ));
             }
         }

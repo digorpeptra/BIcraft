@@ -201,6 +201,11 @@ fn enabled_follows_the_session() {
     let reader = Context { reader: true, ..cx };
     assert!(enabled("measure.add", reader).unwrap_err().contains("read-only"));
     assert!(enabled("model.summary", reader).is_ok());
+    // what a server serves to its editors alone
+    for id in EDITORS {
+        assert!(enabled(id, reader).unwrap_err().contains("editors"), "{id}");
+        assert!(enabled(id, cx).is_ok(), "{id}");
+    }
     // an older snapshot: the needs it shows
     let old = json!({"source": {"kind": "project"}, "model": {"tables": []}, "report": null});
     let cx = Context {

@@ -13,13 +13,59 @@ const fn prop(name: &'static str, display: &'static str, kind: PropKind, key: &'
     }
 }
 
+/// The wells of the measures that give thresholds, on X and on Y.
+pub(super) const THRESHOLD_ROLES: [&str; 2] = ["xThresholds", "yThresholds"];
+
+/// What a threshold stands at (`bands.ts` `KINDS`).
+const AT: PropKind = PropKind::Enum(&[
+    ("none", "None"),
+    ("value", "Given value"),
+    ("average", "Average of the points"),
+    ("median", "Median of the points"),
+    ("percentile", "Percentile of the points"),
+]);
+
+/// An axis's thresholds: what each stands at and its value or percentile, then which way is good.
+macro_rules! thresholds {
+    ($good:literal, $at:literal, $value:literal, $($n:literal)*) => {
+        &[
+            $(
+                prop(concat!("at", $n), concat!("Threshold ", $n), AT, concat!($at, $n)),
+                prop(
+                    concat!("value", $n),
+                    concat!("Threshold ", $n, ": value or percentile"),
+                    PropKind::Numeric,
+                    concat!($value, $n),
+                ),
+            )*
+            prop("lowGood", "Low values are good", PropKind::Bool, $good),
+        ]
+    };
+}
+
+/// Each zone's own name, colour and opacity.
+macro_rules! zones {
+    ($($n:literal)*) => {
+        &[$(
+            prop(concat!("name", $n), concat!("Zone ", $n, ": name"), PropKind::Text, concat!("zoneName", $n)),
+            prop(concat!("color", $n), concat!("Zone ", $n, ": color"), PropKind::Fill, concat!("zoneColor", $n)),
+            prop(
+                concat!("opacity", $n),
+                concat!("Zone ", $n, ": opacity (%)"),
+                PropKind::Numeric,
+                concat!("zoneOpacity", $n),
+            ),
+        )*]
+    };
+}
+
 pub(crate) const DEF: Def = Def {
     kind: "scatter",
     guid: "bicraftScatterPlus4E8A2C6F0B3D5A7C9E1F",
     name: "bicraftScatterPlus",
     display_name: "BIcraft Scatter+",
-    version: "2.0.0.0",
-    description: "A scatter chart that draws every point up to 10,000, switches to a density view when dense, with marginal distributions, a trend line, quadrants and point labels (BIcraft, docs/formats/chart-pack.md)",
+    version: "2.5.0.0",
+    description: "A scatter chart that draws its points one by one up to 10,000 and a heat map of more, with marginal distributions, a trend line, quadrants, zones coloured by thresholds and point labels (BIcraft, docs/formats/chart-pack.md)",
     roles: &[
         Role {
             name: "details",
@@ -51,6 +97,18 @@ pub(crate) const DEF: Def = Def {
             display: "Size",
             required: false,
         },
+        Role {
+            name: THRESHOLD_ROLES[0],
+            kind: "Measure",
+            display: "X thresholds",
+            required: false,
+        },
+        Role {
+            name: THRESHOLD_ROLES[1],
+            kind: "Measure",
+            display: "Y thresholds",
+            required: false,
+        },
         super::TOOLTIPS,
     ],
     objects: &[
@@ -69,17 +127,17 @@ pub(crate) const DEF: Def = Def {
         },
         Object {
             name: "density",
-            display: "Density",
+            display: "Drawing",
             props: &[
                 prop(
                     "mode",
-                    "Mode",
-                    PropKind::Enum(&[("auto", "Automatic"), ("on", "On"), ("off", "Off")]),
+                    "Drawing",
+                    PropKind::Enum(&[("auto", "Automatic"), ("off", "Points"), ("on", "Heat map")]),
                     "density",
                 ),
                 prop(
                     "threshold",
-                    "Points before density",
+                    "Points before the heat map",
                     PropKind::Numeric,
                     "densityThreshold",
                 ),
@@ -141,6 +199,64 @@ pub(crate) const DEF: Def = Def {
                     "labelBottomRight",
                 ),
             ],
+        },
+        Object {
+            name: "zones",
+            display: "Threshold zones",
+            props: &[
+                prop("show", "Show", PropKind::Bool, "zones"),
+                prop(
+                    "colors",
+                    "Zone colors",
+                    PropKind::Enum(&[
+                        ("scale", "From bad to good"),
+                        ("tone", "From pale to strong"),
+                        ("one", "One zone stands out"),
+                    ]),
+                    "zoneColors",
+                ),
+                prop("color", "Color", PropKind::Fill, "zoneColor"),
+                prop("pick", "Zone that stands out", PropKind::Numeric, "zonePick"),
+                prop("opacity", "Opacity (%)", PropKind::Numeric, "zoneOpacity"),
+                prop(
+                    "names",
+                    "Zone names",
+                    PropKind::Enum(&[
+                        ("inside", "In the zones"),
+                        ("legend", "In a legend"),
+                        ("none", "None"),
+                    ]),
+                    "zoneNames",
+                ),
+                prop(
+                    "count",
+                    "Points of each zone",
+                    PropKind::Enum(&[("share", "Share"), ("count", "Count"), ("none", "None")]),
+                    "zoneCount",
+                ),
+                prop(
+                    "points",
+                    "Points take the color of their zone",
+                    PropKind::Bool,
+                    "zonePoints",
+                ),
+                prop("lineColor", "Line color", PropKind::Fill, "zoneLine"),
+            ],
+        },
+        Object {
+            name: "zonesX",
+            display: "X thresholds",
+            props: thresholds!("xLowGood", "xAt", "xValue", 1 2 3 4),
+        },
+        Object {
+            name: "zonesY",
+            display: "Y thresholds",
+            props: thresholds!("yLowGood", "yAt", "yValue", 1 2 3 4),
+        },
+        Object {
+            name: "zoneList",
+            display: "Each zone",
+            props: zones!(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25),
         },
         Object {
             name: "labels",
@@ -226,6 +342,6 @@ fn categorical() -> Value {
             "select": [{"bind": {"to": "details"}}, {"bind": {"to": "legend"}}],
             "dataReductionAlgorithm": {"top": {"count": bicraft_render::chart_pack::scatter::MAX_ROWS}}
         },
-        "values": {"select": [{"bind": {"to": "x"}}, {"bind": {"to": "y"}}, {"bind": {"to": "size"}}, {"bind": {"to": "tooltips"}}]}
+        "values": {"select": [{"bind": {"to": "x"}}, {"bind": {"to": "y"}}, {"bind": {"to": "size"}}, {"bind": {"to": "xThresholds"}}, {"bind": {"to": "yThresholds"}}, {"bind": {"to": "tooltips"}}]}
     })
 }

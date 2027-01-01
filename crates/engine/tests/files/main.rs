@@ -1,8 +1,8 @@
 //! The engine's file tests that need only its public API: saving, converting, diffing, new
 //! packages, the PBIP data cache, opening in Desktop, auto-recovery, and the files of
 //! `tests/` that compare whole files (the corpus, the layout oracle, real reports). An integration test links
-//! the library already built instead of compiling it again under `cfg(test)` (docs/ci.md, "Where
-//! engine tests go"). Each file keeps the module path it had inside the crate, so the test names
+//! the library already built instead of compiling it again under `cfg(test)` (docs/dev/checks.md, "Where engine
+//! tests go"). Each file keeps the module path it had inside the crate, so the test names
 //! do not change.
 //! `#[path = "."]` on an inline module keeps its files next to `main.rs` (a path through the
 //! module's missing directory, `module/../file.rs`, does not resolve on Linux).
@@ -36,11 +36,14 @@ mod diagram_tests;
 mod disk_tests;
 mod edits_with_data_tests;
 mod hostile_names_tests;
+mod lost_saves_tests;
 mod older_versions_tests;
 mod save_tests;
 mod saves_refused_tests;
 mod take_changes_tests;
+mod two_programs_tests;
 mod undo_saved_tests;
+mod while_saving_tests;
 
 #[path = "../corpus.rs"]
 mod corpus;

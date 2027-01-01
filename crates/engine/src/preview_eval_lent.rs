@@ -12,10 +12,10 @@ use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use super::{FKind, Filter, Numbered, Store, entry_bytes};
+use super::{FKind, Filter, Numbered, Shared, SharedKey, Store, entry_bytes};
 
 /// How many things of each kind a store keeps, and their bytes: another one after it kept or dropped any.
-pub(super) type Shape = [usize; 24];
+pub(super) type Shape = [usize; 28];
 
 /// What the main state lends now.
 #[derive(Default)]
@@ -52,10 +52,8 @@ impl Lent {
     /// The store an evaluation beside the main state starts from, counting what it adds in `res`.
     pub(in crate::preview) fn borrow(&self, res: bicraft_mem::Reservation) -> Option<Store> {
         let lent = self.lock().as_ref().map(|(s, _)| Arc::clone(s))?;
-        let mut own = lent.sharing();
-        own.lent = own.approx_bytes();
+        let mut own = lent.lent_beside(res);
         own.began = Some(own.shape());
-        own.res = res;
         Some(own)
     }
 }
@@ -110,11 +108,15 @@ impl Store {
             self.folds.len(),
             self.ranks.len(),
             self.equal.len(),
+            self.fans.len(),
+            self.iterated.told(),
+            self.known_rows,
+            self.choices.values().filter(|c| c.clicked()).count(),
         ]
     }
 
-    /// A store that holds what this one keeps for the next queries, but for what only tells how they are
-    /// asked, counted nowhere.
+    /// A store that holds what this one keeps for the next queries, counted nowhere. Of what tells how they are asked
+    /// it has the slicers and the filters met: a page is read by several as by one.
     fn sharing(&self) -> Store {
         Store {
             key: self.key,
@@ -144,9 +146,38 @@ impl Store {
             folds: self.folds.clone(),
             ranks: self.ranks.clone(),
             equal: self.equal.clone(),
+            fans: self.fans.sharing(),
+            iterated: self.iterated.sharing(),
+            shared: self.known_sets().collect(),
+            known_rows: self.known_rows,
+            asked: self.asked.clone(),
+            slicers: self.slicers.clone(),
+            choices: self.choices.clone(),
             cap: self.cap,
             ..Store::default()
         }
+    }
+
+    /// A store that starts from what this one keeps, and counts in `res` what it adds.
+    pub(in crate::preview) fn lent_beside(&self, res: bicraft_mem::Reservation) -> Store {
+        let mut own = self.sharing();
+        own.lent = own.approx_bytes();
+        own.res = res;
+        own
+    }
+
+    /// The rows that filters are known to keep, the last ones read first.
+    fn known_sets(&self) -> impl Iterator<Item = (SharedKey, Shared)> + '_ {
+        self.shared.iter().filter_map(|(key, held)| match held {
+            Shared::Known(k) => Some((key.clone(), Shared::Known(Arc::clone(k)))),
+            Shared::Noted(_) => None,
+        })
+    }
+
+    /// Tests: how many sets of rows it lends.
+    #[cfg(test)]
+    pub(in crate::preview) fn rows_known(&self) -> usize {
+        self.known_sets().count()
     }
 
     /// An empty store for the same model and data, that counts what it keeps in `res`.
@@ -168,6 +199,15 @@ impl Store {
     pub(in crate::preview) fn take_from(&mut self, other: Store) {
         if self.key != other.key || self.private || other.private {
             return;
+        }
+        for (column, met) in other.choices {
+            self.choices.entry(column).or_default().beside(&met);
+        }
+        for (column, met) in other.slicers {
+            let mine = self.slicers.entry(column).or_insert(met);
+            if *mine != met {
+                *mine = None;
+            }
         }
         // (what is numbered by combinations of its own is of use beside those very numbers alone)
         let most = self.cap() / 4;
@@ -191,6 +231,29 @@ impl Store {
             return;
         }
         fill(&mut self.counted, other.counted);
+        self.fans.take_from(other.fans, most);
+        let most_iterated = self.most_iterated();
+        self.iterated.take_from(other.iterated, most_iterated);
+        for (key, held) in other.shared {
+            // (those that an evaluation noted for the next one are known now)
+            let held = match &held {
+                Shared::Noted(found) => found
+                    .set()
+                    .map(|set| Shared::Known(Arc::new(super::KnownRows::new(set)))),
+                Shared::Known(_) => Some(held),
+            };
+            if let Some(held) = held
+                && !self
+                    .shared
+                    .iter()
+                    .any(|(k, h)| *k == key && matches!(h, Shared::Known(_)))
+            {
+                self.shared.retain(|(k, _)| *k != key);
+                self.shared.insert(0, (key, held));
+                self.known_rows = self.known_rows.saturating_add(1);
+            }
+        }
+        self.shared.truncate(super::MAX_SHARED_ROWS);
         self.refused.extend(other.refused);
         fill(&mut self.luts, other.luts);
         fill(&mut self.reach, other.reach);

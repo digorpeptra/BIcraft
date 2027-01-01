@@ -13,11 +13,11 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use crate::Error;
 use crate::dec_fast::{
-    BlockRef, History, Job, Pending, Plan, PlanState, Scratch, Source, Unit, decode_job, plan, plan_from,
-    replay,
+    BlockRef, History, Job, Pending, Plan, PlanState, Scratch, SessionParams, Source, Unit, decode_job, plan,
+    plan_from, replay,
 };
 
-/// Most threads a decode uses (0 = automatic picks `min(available parallelism, this)`).
+/// Most threads a decode uses (0 = automatic picks `min(bicraft_env::threads::processors, this)`).
 pub const MAX_DECODE_THREADS: usize = 32;
 
 /// Smallest job worth a thread of its own.
@@ -27,9 +27,7 @@ const MAX_JOB: usize = 4 << 20;
 
 pub(crate) fn thread_count(requested: usize) -> usize {
     if requested == 0 {
-        std::thread::available_parallelism()
-            .map_or(1, std::num::NonZero::get)
-            .min(MAX_DECODE_THREADS)
+        bicraft_env::threads::processors().min(MAX_DECODE_THREADS)
     } else {
         requested.min(MAX_DECODE_THREADS)
     }
@@ -336,6 +334,37 @@ pub(crate) fn verify_after(payload: &[u8], data: &[u8], history: usize, max_wind
         Some(())
     };
     decoded().is_some()
+}
+
+/// The `len` bytes that `payload` decodes to, the blocks of one chunk that reads none before it, whatever their numbers.
+pub(crate) fn decoded_alone(payload: &[u8], len: usize) -> Option<Vec<u8>> {
+    let header = crate::BlockHeader::parse(payload).ok()?;
+    let block = BlockRef {
+        bytes: payload,
+        header,
+    };
+    let job = Job {
+        blocks: 0..1,
+        out_start: 0,
+        out_len: len,
+        session_start: 0,
+        params: SessionParams::of(&header),
+    };
+    if header.block_size() != payload.len() || header.original_size as usize != len {
+        return None;
+    }
+    let mut buffer = zeroed(len.checked_add(16)?)?;
+    let history = History::new(&[]);
+    decode_job(
+        &[block],
+        &job,
+        Source::Known(&history),
+        &mut buffer,
+        &mut Scratch::new(),
+    )
+    .ok()?;
+    buffer.truncate(len);
+    Some(buffer)
 }
 
 /// Decodes one job with `expected` as its history and compares it with `expected`.

@@ -865,40 +865,43 @@ fn scatter_draws_every_point_up_to_the_cap_and_notes_the_rest() {
     let points = out.hits.iter().filter(|h| h.get("group").is_some()).count();
     assert_eq!(points, 1500, "every point drawn, none sampled");
     assert!(!texts(&out).iter().any(|t| t.starts_with("First")));
-    let many = layout(
-        "scatter",
-        &scatter_input(12_000, json!({"density": "off"})),
-        600.0,
-        400.0,
-    );
-    let points = many.hits.iter().filter(|h| h.get("group").is_some()).count();
-    assert_eq!(points, scatter::MAX_POINTS);
-    assert!(
-        texts(&many).iter().any(|t| t == "First 10,000 of 12,000 points"),
-        "{:?}",
-        texts(&many)
-    );
+    // asked for one by one where they are too many: drawn, with a warning
+    for (n, drawn, said) in [
+        (12_000, 12_000, "12,000 points: slow to draw and hard to read"),
+        (102_000, scatter::MAX_POINTS, "First 100,000 of 102,000 points"),
+    ] {
+        let many = layout(
+            "scatter",
+            &scatter_input(n, json!({"density": "off"})),
+            900.0,
+            400.0,
+        );
+        // (each is the pointer's, or under one that is)
+        let points = many.hits.iter().filter(|h| h.get("group").is_some()).count();
+        assert_eq!(points + many.under.len(), drawn);
+        assert!(points > drawn / 10, "{points}");
+        assert!(
+            texts(&many).iter().any(|t| t.starts_with(said)),
+            "{:?}",
+            texts(&many)
+        );
+    }
 }
 
 #[test]
 fn scatter_switches_to_density_cells_above_the_threshold() {
-    let below = layout("scatter", &scatter_input(1500, json!({})), 600.0, 400.0);
+    let below = layout("scatter", &scatter_input(10_000, json!({})), 600.0, 400.0);
     assert!(below.hits.iter().all(|h| h.get("cell").is_none()));
-    let above = layout("scatter", &scatter_input(2500, json!({})), 600.0, 400.0);
+    let above = layout("scatter", &scatter_input(10_001, json!({})), 600.0, 400.0);
     let cells: Vec<&Value> = above.hits.iter().filter(|h| h.get("cell").is_some()).collect();
     assert!(!cells.is_empty());
-    assert!(
-        above.hits.iter().all(|h| h.get("group").is_none()),
-        "no single points"
-    );
     let n: u64 = cells.iter().map(|h| h["n"].as_u64().unwrap()).sum();
-    assert_eq!(n, 2500, "every point counted in one cell");
-    assert!(
-        cells
-            .iter()
-            .all(|h| h["rows"].as_array().unwrap().len() <= scatter::MAX_CELL_ROWS)
-    );
-    assert!(texts(&above).iter().any(|t| t.contains("density view")));
+    // (a point far from the others is a point)
+    let alone = above.hits.iter().filter(|h| h.get("group").is_some()).count();
+    assert_eq!(n + alone as u64, 10_001, "every point counted in one cell");
+    let rows: usize = cells.iter().map(|h| h["rows"].as_array().unwrap().len()).sum();
+    assert_eq!(rows as u64, n, "a click on a cell selects every point of it");
+    assert!(texts(&above).iter().any(|t| t == "Heat map of 10,001 points"));
     // forced off: points again; a lower threshold: cells
     let off = layout(
         "scatter",
@@ -1258,5 +1261,63 @@ fn a_value_two_columns_spell_apart_is_one_node() {
         join_spellings(&mut input, "org", same);
         assert_eq!(input["rows"][1][1], json!(one), "{culture}");
         assert_eq!(input["rows"][2][1], json!(other), "{culture}");
+    }
+}
+
+/// A text's left and right ends and its height's middle and half, as the layout measures it.
+fn extent(p: &Prim) -> Option<(String, [f64; 4])> {
+    let Prim::Text {
+        x,
+        y,
+        text: s,
+        size,
+        anchor,
+        ..
+    } = p
+    else {
+        return None;
+    };
+    let w = crate::spec::est(s, *size);
+    let x0 = match *anchor {
+        "end" => x - w,
+        "middle" => x - w / 2.0,
+        _ => *x,
+    };
+    Some((s.clone(), [x0, y - size * 0.45, x0 + w, y + size * 0.45]))
+}
+
+/// G1087: in a small visual, the note of a density view is under the values of the axis, and the names of a
+/// Venn's rows do not touch, nor is the number of sets left out without its separators.
+#[test]
+fn small_scatters_and_venns_write_nothing_over_something_else() {
+    let apart = |a: &[f64; 4], b: &[f64; 4]| a[2] <= b[0] || b[2] <= a[0] || a[3] <= b[1] || b[3] <= a[1];
+    for (w, h) in [(240.0, 160.0), (300.0, 200.0), (200.0, 150.0)] {
+        let out = layout("scatter", &scatter_input(9_000, json!({})), w, h);
+        let all: Vec<_> = out.prims.iter().filter_map(extent).collect();
+        for (note, at) in all.iter().filter(|(s, _)| s.contains("points")) {
+            for (s, other) in all.iter().filter(|(s, _)| s != note) {
+                assert!(apart(at, other), "{w}x{h}: `{note}` over `{s}`");
+            }
+        }
+        let rows: Vec<Value> = (0..3_000)
+            .map(|i| json!([format!("i{i}"), format!("Set {i}")]))
+            .collect();
+        let out = layout("venn", &json!({"rows": rows}), w, h);
+        let all: Vec<_> = out.prims.iter().filter_map(extent).collect();
+        let names: Vec<_> = all
+            .iter()
+            .filter(|(s, _)| s.starts_with("Set") || s.starts_with("Se"))
+            .collect();
+        assert!(!names.is_empty(), "{w}x{h}: {all:?}");
+        for (i, (a, at)) in names.iter().enumerate() {
+            for (b, other) in names.iter().skip(i + 1) {
+                assert!(apart(at, other), "{w}x{h}: `{a}` over `{b}`");
+            }
+        }
+        assert!(
+            texts(&out).iter().any(|t| t.contains("2,992 more sets")),
+            "{:?}",
+            texts(&out)
+        );
     }
 }

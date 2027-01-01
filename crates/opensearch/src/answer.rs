@@ -15,7 +15,9 @@
 //!
 //! Role: read response
 
-use bicraft_data::connect::{ConnectError, ConnectErrorKind, RemoteColumn, RemoteType, RemoteValue};
+use bicraft_data::connect::{
+    ConnectError, ConnectErrorKind, RemoteColumn, RemoteType, RemoteValue, ticks_below,
+};
 use serde_json::Value;
 
 use crate::Dialect;
@@ -332,10 +334,12 @@ pub fn value(ty: RemoteType, os_type: &str, v: &Value) -> Result<RemoteValue, St
                 day,
                 millis,
             }
+            .finer(ticks_below(v.as_str().unwrap_or_default()))
         }
         RemoteType::Time => RemoteValue::Time {
             millis: v.as_str().and_then(time).ok_or_else(bad)?,
-        },
+        }
+        .finer(ticks_below(v.as_str().unwrap_or_default())),
         _ => {
             return Err(format!(
                 "the type `{}` is not read by BIcraft (remove the column before loading)",

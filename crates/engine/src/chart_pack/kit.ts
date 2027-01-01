@@ -8,15 +8,20 @@
 
 import { compact, GRID_STYLES, TextOpts, dashes, dateText, dressed, fmtAuto, fmtFixed, localNum, paneText, parseIso, percentText, r2, shownOr, styledLine, textOpts, unitText } from "./spec";
 import { Cut, MAX_ROWS, laidOver, sayCuts, sayEmpty, unplaced, unread, whyEmpty, withRows } from "./runtime/cuts";
-import { LEGEND_GAP, Look, clipTo, lookFlat, mix, widthUnits, minimal, swatch } from "./runtime/style";
+import { LEGEND_GAP, Look, clipTo, gridOf, lookFlat, mix, widthUnits, minimal, swatch } from "./runtime/style";
+import { rowColorIn } from "./runtime/fills";
+import { ACCENT_RULE, Row, rowsDrawn, standOut } from "./runtime/identity";
+import { owned } from "./runtime/marks";
 import { Kept, mirror, shift, turned } from "./runtime/direction";
 import { dateLabel, formatNumber } from "./runtime/format";
 import { Ink } from "./runtime/contrast";
 import { PLACES, aside, placed, sideLegend, sideWidth } from "./runtime/side_legend";
 import { settle } from "./runtime/readable";
+import { Table, keepsNames, put, tableOf, tagged, tagsOf, untagged } from "./runtime/value_icons";
 import { legendIn } from "./runtime/room";
 import { langOf as langOfTag, word } from "./runtime/strings";
 import { Key, LegendView, keyOf, legendFirst, legendRowOf, legendTitleBefore, mirrorLegend, pushKey, reach, settleRow } from "./runtime/legend";
+import { Described, Pass, Zones, arrange, insideOf, mirrorZones, noticeOf, passOf } from "./runtime/zones";
 
 export { GRID_STYLES, compact, dashes, dateText, dressed, fmtAuto, fmtFixed, localNum, paneText, parseIso, percentText, r2, shownOr, styledLine, textOpts, unitText };
 
@@ -58,8 +63,17 @@ export interface Out {
     legend?: LegendView;
     /** The primitives from `from` on stand `by` pixels further right (a legend at the left). */
     moved?: { from: number; by: number };
+    /** What a map's marks have besides their first primitive, for the one that stands out. */
+    rows?: (l: Row[]) => Row[];
+    /** What part of the world a map shows, which its reader moves (./map `View`). */
+    view?: any;
     /** What the layout leaves out past its limits. */
     cuts?: Cut[];
+    /** The plot area of a visual with axes (x, y, w, h). */
+    chart?: number[];
+    /** Its legend, for a layout run for it, and where its zones stand, when one is set (./runtime/zones). */
+    key?: Described;
+    zones?: Zones;
     /** What is said of it on the line under the drawing, `h` the visual's height; `bare`: a visual without a drawing says nothing. */
     said?: { cuts: Cut[]; h: number; bare: boolean };
 }
@@ -70,20 +84,103 @@ export interface Out {
  * lower; an empty drawing says why it is, unless `bare` (a slicer without an item is a slicer)
  * (chart_pack.rs `layout`).
  */
-export function said<T extends Out>(input: any, h: number, max: number, lay: (h: number) => T, bare?: boolean): T {
+export function said<T extends Out>(input: any, w: number, h: number, max: number, lay: (input: any, w: number, h: number) => T, bare?: boolean): T {
+    const k = lookOfInput(input);
+    const zone = noticeOf(k, w, h);
     const rows = unread(input, max);
     // Scatter+ names the points it draws, of how many, in its own note
-    const own = max < MAX_ROWS && rows !== null && rows.length > 1;
+    const own = max !== MAX_ROWS && rows !== null && rows.length > 1;
     // (the line is not worth the data it would take the room of)
-    const l = laidOver(lay, h, (o: T) => withRows(o.cuts, own ? null : rows), (o: T) => o.hits);
+    const over = (given: any) => laidOver((room) => zoned(given, k, w, h, room, lay), h, (o: T) => withRows(o.cuts, own ? null : rows), (o: T) => o.hits, zone);
+    let l = over(input);
+    const icons = iconsIn(input, k);
+    if (icons) {
+        const x = over(Object.assign({}, input, { $icons: tagsOf(icons) }));
+        settleBeside(l.out);
+        settleBeside(x.out);
+        // a name goes before its icon does
+        l = keepsNames(icons, x.out.prims, l.out.prims) ? x : l;
+    }
     l.out.said = { cuts: l.cuts, h, bare: !!bare };
     return l.out;
+}
+
+/** The icons of the values of `input`, when look `k` has some: each row's names are its texts, its figure its one number (chart_pack.rs `icons_of`). */
+function iconsIn(input: any, k: Look): Table | null {
+    const text = (v: any) => typeof v === "string";
+    const rows = () => {
+        if (input && Array.isArray(input.body)) {
+            // a matrix's lines, with their labels
+            return input.body.slice(0, MAX_ROWS).filter((r: any) => r && r.total !== true && text(r.label)).map((r: any) => ({ names: [r.label], figure: null, target: null }));
+        }
+        return rowsOf(input, MAX_ROWS).map((r) => {
+            // (of several numbers, which one would it be?)
+            const numbers = r.map(cellNum).filter((n) => n !== null);
+            return { names: r.filter(text).map(cellText), figure: numbers.length === 1 ? (numbers[0] as number) : null, target: null };
+        });
+    };
+    return tableOf(k, rows, (s) => parseIso(s) !== null);
+}
+
+/** The layout `lay` of a `w`×`h` visual whose notice leaves `room` of its height, each part in its zone when one is set (./runtime/zones). */
+function zoned<T extends Out>(input: any, k: Look, w: number, h: number, room: number, lay: (input: any, w: number, h: number) => T): T {
+    if (!insideOf(k)) {
+        return lay(input, w, room);
+    }
+    const pass = (p: Pass, bw: number, bh: number) => {
+        const out = lay(Object.assign({}, input, { theme: Object.assign({}, input.theme, { pass: p }) }), bw, bh);
+        settleBeside(out);
+        return out;
+    };
+    return arrange(k, turnedInput(input), legendFirst(input.legendFirst), w, h, room, pass, moveRest);
+}
+
+/** Moves what stands beside a legend at the left over. */
+function settleBeside(out: Out): void {
+    if (out.moved) {
+        shift(out.prims, out.moved.from, out.moved.by);
+        if (out.chart) {
+            out.chart = [out.chart[0] + out.moved.by].concat(out.chart.slice(1));
+        }
+        out.moved = undefined;
+    }
+}
+
+/** Moves the scroll bars, the map's place and what is kept as it is by (`dx`, `dy`), with the primitives. */
+function moveRest(out: any, dx: number, dy: number): void {
+    const by = (b: number[]) => [r2(b[0] + dx), r2(b[1] + dy), b[2], b[3]];
+    const bar = (s: any) => Object.assign({}, s, { area: by(s.area), bar: by(s.bar) });
+    if (Array.isArray(out.scroll)) {
+        out.scroll = out.scroll.map(bar);
+    } else if (out.scroll) {
+        out.scroll = bar(out.scroll);
+    }
+    if (out.view) {
+        out.view = Object.assign({}, out.view, { area: by(out.view.area) });
+    }
+    if (out.kept) {
+        out.kept = out.kept.map((k: Kept) => Object.assign({}, k, { cx: k.cx + dx }));
+    }
 }
 
 /** Makes the drawing readable (`settle`), then draws the line of `said`, or why there is no drawing, once the drawing is in place. */
 export function drawSaid(input: any, out: Out, w: number): void {
     const k = lookOfInput(input);
-    settle(out.prims, k, out.said ? out.said.h : Infinity);
+    const icons = iconsIn(input, k);
+    let drawn: Row[] = [];
+    if (k.id || icons) {
+        const cells = rowsOf(input, MAX_ROWS);
+        const rows = rowsDrawn(out.hits, (r) => ({ names: (cells[r] || []).map(cellText), rule: rowColorIn(input.fills, ACCENT_RULE, r) }));
+        drawn = out.rows ? out.rows(rows) : rows;
+        standOut(out.prims, k, drawn);
+    }
+    settle(out.prims, k, w, out.said ? out.said.h : Infinity);
+    if (icons) {
+        out.kept = out.kept || [];
+        put(out.prims, k, icons, w, out.said ? out.said.h : Infinity, drawn, out.kept);
+        out.hits = untagged(out.hits);
+        out.legend = untagged(out.legend);
+    }
     if (!out.said) {
         return;
     }
@@ -99,9 +196,9 @@ export function drawSaid(input: any, out: Out, w: number): void {
         // (a table's scroll bars are a list, a gauge has one)
         const bars = (out as any).scroll;
         (out as any).scroll = Array.isArray(bars) ? [] : null;
-        out.hollow = out.solid = out.legend = undefined;
+        out.hollow = out.solid = out.legend = out.view = out.zones = undefined;
     } else if (cuts.length > 0) {
-        sayCuts(cuts, out.prims, k, langOf(input), w, h);
+        sayCuts(cuts, out.prims, k, langOf(input), w, h, noticeOf(k, w, h));
     }
     if (!bare || none) {
         sayEmpty(why, out.prims, k, langOf(input), w, h, items);
@@ -141,12 +238,17 @@ export function turnedInput(input: any): boolean {
 
 /** A finished layout in the reading direction of its input, `w` pixels wide. */
 export function turn(input: any, out: Out, w: number): Out {
-    if (out.moved) {
-        shift(out.prims, out.moved.from, out.moved.by);
-    }
+    settleBeside(out);
     drawSaid(input, out, w);
     const rtl = turnedInput(input);
-    return { prims: rtl ? mirror(out.prims, w, out.kept) : out.prims, hits: out.hits, hollow: out.hollow, solid: out.solid, legend: rtl && out.legend ? mirrorLegend(out.legend, w) : out.legend };
+    if (rtl && out.zones) {
+        out.zones = mirrorZones(out.zones, w);
+    }
+    if (rtl && out.view) {
+        const a = out.view.area;
+        out.view = Object.assign({}, out.view, { area: [r2(w - a[0] - a[2]), a[1], a[2], a[3]] });
+    }
+    return { prims: rtl ? mirror(out.prims, w, out.kept) : out.prims, hits: out.hits, hollow: out.hollow, solid: out.solid, legend: rtl && out.legend ? mirrorLegend(out.legend, w) : out.legend, view: out.view, zones: out.zones };
 }
 
 export const PAD = 8;
@@ -202,7 +304,7 @@ export function cellText(v: any): string {
 }
 
 /** Whether the input names the field of cell `k` (its `names`, or `categoryName` for the first cell when the names are those of a role of several fields). */
-function named(input: any, k: number): boolean {
+export function named(input: any, k: number): boolean {
     const some = (v: any) => typeof v === "string" && v !== "";
     if (input && input.categoryName !== undefined) {
         return k === 0 && some(input.categoryName);
@@ -224,6 +326,9 @@ export function cellLabel(input: any, k: number, v: any): string {
         if (l !== null) {
             return l;
         }
+    }
+    if (typeof v === "string") {
+        return tagged(input ? input.$icons : null, v, cellText(v));
     }
     // a number with the culture's marks (`1,5` in French)
     return typeof v === "number" ? localNum(cellText(v), langOf(input)) : cellText(v);
@@ -411,6 +516,8 @@ export function civilFromDays(z: number): number[] {
  */
 export function legend(out: Out, input: any, k: Look, title: string, names: string[], colors: string[], x0: number, y: number, right: number, t: TextOpts, ink: Ink["kind"], from?: number, key?: Key, inks?: number[]): void {
     const shape = key || keyOf(ink);
+    // (a layout run for its legend alone: the row's own place)
+    describe(out, k, optEnum(optionsOf(input), "legendPosition", PLACES, "Top") === "Bottom" ? "Bottom" : "Top", title, names, colors, t, shape, (i) => ({ kind: ink, n: inks ? inks[i] : i + (from || 0) }));
     const start = out.prims.length;
     const size = t.set.size;
     const extra = legendExtra(k, t);
@@ -437,7 +544,8 @@ export function titleBefore(out: Prim[], k: Look, title: string, x0: number, cy:
 
 /** The legend's place in the input's options (`legendPosition`, else `def`), before the layout is turned, in a `w`×`h` visual ("": it has no room, `legendIn`). */
 export function legendPlace(input: any, def: string, w: number, h: number): string {
-    return legendIn(placed(optEnum(optionsOf(input), "legendPosition", PLACES, def), turnedInput(input)), w, h);
+    // (a chart run alone: its legend stands in its own zone)
+    return passOf(input && input.theme) === "chart" ? "" : legendIn(placed(optEnum(optionsOf(input), "legendPosition", PLACES, def), turnedInput(input)), w, h);
 }
 
 /** The legend's title: the text set (`legendTitle`), else field `field`'s name; "" while its switch (`legendTitleShow`) is off. */
@@ -453,12 +561,23 @@ export function legendTitle(input: any, field: number): string {
 /** Draws the legend at the left or right (`place`) of a visual `w` by `h` and moves over what is drawn after it; the width it takes (0: at the top or bottom, or no room). */
 export function legendAside(out: Out, k: Look, place: string, title: string, names: string[], colors: string[], w: number, h: number, t: TextOpts, ink: Ink["kind"], from?: number, key?: Key, inks?: number[]): number {
     const shape = key || keyOf(ink);
+    if (aside(place)) {
+        describe(out, k, place, title, names, colors, t, shape, (i) => ({ kind: ink, n: inks ? inks[i] : i + (from || 0) }));
+    }
     const wide = aside(place) ? sideWidth(title, names, shape, t.set.size, w) : 0;
     if (wide > 0) {
         sideLegend(out.prims, k, place, wide, title, names, colors, shape, t.set.size, k.label, w, h, (p) => dressed(p, t), (i) => ({ kind: ink, n: inks ? inks[i] : i + (from || 0) }));
         beside(out, place, wide);
     }
     return wide;
+}
+
+/** Notes the legend `title` over `names`, at `place`, for a layout run for it. */
+export function describe(out: Out, k: Look, place: string, title: string, names: string[], colors: string[], t: TextOpts, key: Key, ink: (i: number) => Ink): void {
+    if (k.pass === "key" && !out.key) {
+        const items = names.map((name, i) => ({ name, color: colors[i], ink: ink(i).kind, n: ink(i).n }));
+        out.key = { title, items, key, size: t.set.size, ink: k.label, dress: (p) => dressed(p, t), place };
+    }
 }
 
 /** What is drawn from now on stands beside a column `wide` pixels wide at `place`. */
@@ -487,15 +606,17 @@ export function pctLabel(v: number, d: number, lang: string): string {
 
 /**
  * A gridline from (x1, y1) to (x2, y2) as the options draw it (`gridShow`, `gridColor`,
- * `gridWidth`, `gridStyle`: solid, dashed or dotted), else as the look does (solid, 1 px).
+ * `gridWidth`, `gridStyle`: solid, dashed or dotted), else as the look does (solid, 1 px, or as its
+ * identity says).
  */
 export function gridLine(out: Prim[], o: any, k: Look, x1: number, y1: number, x2: number, y2: number): void {
-    if (!optBool(o, "gridShow", true)) {
+    const g = gridOf(k);
+    if (!optBool(o, "gridShow", g.show)) {
         return;
     }
     const c = optColor(o, "gridColor", k.grid);
-    const w = optNum(o, "gridWidth", 0.5, 10, 1);
-    styledLine(out, [x1, y1], [x2, y2], c, w, optEnum(o, "gridStyle", GRID_STYLES, "solid"));
+    const w = optNum(o, "gridWidth", 0.5, 10, g.width);
+    styledLine(out, [x1, y1], [x2, y2], c, w, optEnum(o, "gridStyle", GRID_STYLES, g.style));
 }
 
 /** The ink of an axis or zero line (`axisColor`, else the look's). */
@@ -556,6 +677,7 @@ export function outlined(p: Prim, o: any, k: Look): Prim {
     if (optBool(o, "outlineShow", false) && (p.t === "rect" || p.t === "circle")) {
         p.stroke = optColor(o, "outlineColor", k.label);
         p.sw = r2(optNum(o, "outlineWidth", 0.5, 10, 1));
+        owned(p);
     }
     return p;
 }

@@ -1,4 +1,4 @@
-//! The reading direction of BIcraft's own visuals (docs/community-visuals.md "Reading
+//! The reading direction of BIcraft's own visuals (docs/dev/community-visuals.md "Reading
 //! direction"): their Style card's `direction` (left to right, right to left, or as the
 //! language is written) and the one mirror that turns a finished layout from right to left. Its
 //! primitives move to the other side of the visual, texts change the side they are anchored at
@@ -51,6 +51,19 @@ pub fn turned(direction: Option<&str>, locale: &str) -> bool {
     }
 }
 
+/// Whether snapshot visual `v` is drawn from right to left: by the direction given to it or its page, else
+/// by the Style card of one of BIcraft's own, whose `auto` follows `locale` (the snapshot's language).
+pub fn drawn_turned(v: &Value, locale: &str) -> bool {
+    let direction = [
+        "/spec/style/direction",
+        "/chart_pack/options/styleDirection",
+        "/bicraft_visual/options/style/direction",
+    ]
+    .iter()
+    .find_map(|p| v.pointer(p)?.as_str());
+    crate::reads_rtl(v) || turned(direction, locale)
+}
+
 /// Sets the `key` of the Style options `style` to right to left: a page or visual given that
 /// direction in BIcraft (`page.set_direction`) turns the visual whatever its card says.
 pub(crate) fn set(style: &mut Value, key: &str) {
@@ -98,7 +111,23 @@ pub(crate) fn mirror(prims: &mut [Prim], w: f64, kept: &[Kept]) {
                     flip(x);
                 }
             }
+            Prim::Bands { bands, clip } => {
+                let rings = bands.iter_mut().flat_map(|b| b.1.iter_mut()).chain(clip);
+                rings.flatten().for_each(|p| flip(&mut p.0));
+            }
             Prim::Circle { cx, .. } => flip(cx),
+            // (its drawing is not reversed)
+            Prim::Icon { x, side, cut, .. } => {
+                *x += *side;
+                flip(x);
+                if let Some((from, _)) = cut {
+                    *from = match *from {
+                        "l" => "r",
+                        "r" => "l",
+                        other => other,
+                    };
+                }
+            }
             Prim::Text {
                 x, anchor, rotate, ..
             } => {

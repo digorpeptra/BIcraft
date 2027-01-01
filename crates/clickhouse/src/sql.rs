@@ -115,7 +115,7 @@ fn literal(v: &Literal) -> Result<String, String> {
     Ok(match v {
         Literal::Logical(b) => if *b { "true" } else { "false" }.to_string(),
         Literal::Int(n) => n.to_string(),
-        Literal::DateTime { .. } | Literal::Time(_) | Literal::Duration(_) => {
+        Literal::DateTime { .. } | Literal::Time(_) | Literal::Duration(_) | Literal::Fraction { .. } => {
             return Err(bicraft_data::connect::NO_DATETIME_LITERAL.into());
         }
         Literal::Text(t) => text_literal(t)?,
@@ -191,6 +191,12 @@ impl Dialect for ClickHouse {
         };
         self.may_be_nan = of(RemoteType::Double);
         self.decimals = of(RemoteType::Decimal);
+    }
+
+    /// A decimal of 76 digits, 38 of them after the point: a join of two decimals of unlike scales is an
+    /// error (code 407) where a value does not fit their common type.
+    fn decimal_key(&self, key: String) -> String {
+        format!("toDecimal256({key}, 38)")
     }
 
     fn sort_key(&self, column: &str, _descending: bool, word: &str) -> String {
@@ -317,6 +323,8 @@ fn grouped(
                     function: &function,
                     text: &text_literal,
                     text_column: &|c: &RemoteColumn| ident(&c.name),
+                    nan: "",
+                    wide_int: "Int256",
                 };
                 let wide = if kind == RowKind::Decimal && *f == ListFn::Sum {
                     WIDE
@@ -372,7 +380,7 @@ pub fn is_view(engine: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bicraft_data::connect::{Aggregate, Join, JoinKey, SortKey};
+    use bicraft_data::connect::{Aggregate, Join, JoinKey, RowCond, SortKey};
 
     fn col(name: &str, ty: RemoteType) -> RemoteColumn {
         RemoteColumn {
@@ -533,6 +541,77 @@ mod tests {
             sql.contains(" OR abs(max(abs(CAST(`n` AS Nullable(Float64)) * "),
             "{sql}"
         );
+    }
+
+    /// A condition's product of two 64-bit numbers is compared whole, not wrapped; a comparison
+    /// that computes nothing is left as it is.
+    #[test]
+    fn a_condition_compares_the_products_64_bits_do_not_hold() {
+        let columns = [col("a", RemoteType::Int64), col("b", RemoteType::Int64)];
+        let c = |n: &str| RowExpr::Coalesce(Box::new(RowExpr::Column(n.into())), Box::new(RowExpr::Int(0)));
+        let product = RowExpr::Mul(Box::new(c("a")), Box::new(c("b")));
+        let sent = |cond: RowCond| {
+            let q = RemoteQuery {
+                group: Some(Grouping {
+                    keys: vec![],
+                    aggregates: vec![Aggregate {
+                        name: "s".into(),
+                        function: AggFn::Row(
+                            ListFn::Sum,
+                            RowExpr::Where(Box::new(cond), Box::new(RowExpr::Int(1))),
+                        ),
+                    }],
+                }),
+                ..Default::default()
+            };
+            select(&q, "t", &columns, &[]).unwrap()
+        };
+        let past = sent(RowCond::Compare(product.clone(), CmpOp::Gt, RowExpr::Int(5)));
+        let wide = "coalesce(CAST(`a` AS Nullable(Int256)), CAST(0 AS Int256)) * coalesce(CAST(`b` AS Nullable(Int256)), \
+                    CAST(0 AS Int256))";
+        assert!(past.contains(&format!("{wide} > CAST(5 AS Int256)")), "{past}");
+        let listed = sent(RowCond::In(product, vec![5, -6]));
+        assert!(
+            listed.contains(&format!(
+                "({wide} = CAST(5 AS Int256) OR {wide} = CAST(-6 AS Int256))"
+            )),
+            "{listed}"
+        );
+        let plain = sent(RowCond::Compare(c("a"), CmpOp::Gt, RowExpr::Int(5)));
+        assert!(!plain.contains("Int256"), "{plain}");
+    }
+
+    /// Decimals of unlike scales are joined in one type; whole numbers as they are.
+    #[test]
+    fn decimal_keys_are_joined_in_one_type() {
+        let joined = |ty: RemoteType| {
+            let key = JoinKey {
+                left: "AMOUNT".into(),
+                right: "R".into(),
+                alias: "k".into(),
+                collation: None,
+                upper: None,
+            };
+            let q = RemoteQuery {
+                joins: vec![Join {
+                    table: vec!["r".into()],
+                    filter: vec![],
+                    keys: vec![key],
+                    columns: vec![],
+                }],
+                ..Default::default()
+            };
+            let left = [col("AMOUNT", ty)];
+            select(&q, "t", &left, &[("r".into(), vec![col("R", ty)])]).unwrap()
+        };
+        let sql = joined(RemoteType::Decimal);
+        assert!(
+            sql.contains("SELECT toDecimal256(`R`, 38) AS `k` FROM r"),
+            "{sql}"
+        );
+        assert!(sql.contains("ON toDecimal256(`AMOUNT`, 38) = `k`"), "{sql}");
+        let sql = joined(RemoteType::Int64);
+        assert!(sql.contains("ON `AMOUNT` = `k`"), "{sql}");
     }
 
     #[test]

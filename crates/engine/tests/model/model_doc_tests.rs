@@ -340,6 +340,17 @@ fn the_workbook_reads_back_with_a_sheet_per_kind() {
     let rows = p.to_string();
     assert!(rows.contains("SUM(Sales[Amount])"), "{rows}");
     assert!(rows.contains("Total"), "{rows}");
+    // each column as wide as what it holds: the measures' names are shorter than their DAX
+    let book = bicraft_opc::Package::open(&out).unwrap();
+    let sheet = book.get("xl/worksheets/sheet4.xml").unwrap().bytes().unwrap();
+    let sheet = String::from_utf8(sheet.to_vec()).unwrap();
+    let widths: Vec<f64> = sheet
+        .split(" width=\"")
+        .skip(1)
+        .map(|w| w.split('"').next().unwrap().parse().unwrap())
+        .collect();
+    assert!(widths[2] > widths[1], "{widths:?}");
+    assert!(sheet.find("<cols>") < sheet.find("<sheetData>"));
 }
 
 #[test]

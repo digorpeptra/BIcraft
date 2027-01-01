@@ -537,6 +537,32 @@ fn a_columns_only_export_writes_the_rows_the_visual_shows() {
     assert_eq!(read_csv(&out)[1..].to_vec(), want);
 }
 
+/// A measure that gives a text in one row and a date in another: the text that writes a date is exported as it is, the date as a
+/// date (G611).
+#[test]
+fn a_text_that_writes_a_date_beside_dates_is_exported_as_a_text() {
+    let mut s = shop();
+    let one = "SWITCH(SELECTEDVALUE(Sales[Product]), \"Bike\", \"2024-02-29\", \"Car\", DATE(2025, 1, 31), \"later\")";
+    add_measure(&mut s, "Sales", "When", one);
+    let fields =
+        json!([{"role": "Values", "field": "Sales[Product]"}, {"role": "Values", "field": "[When]"}]);
+    let v = add_visual(&mut s, "tableEx", fields);
+    let mut export = |name: &str| {
+        let out = tmp(name);
+        let p = json!({"visual": v, "out": out.display().to_string()});
+        run(&mut s, "visual.export_data", p);
+        out
+    };
+    let of =
+        |rows: Vec<Vec<String>>, product: &str| rows.iter().find(|r| r[0] == product).unwrap()[1].clone();
+    let csv = export("when.csv");
+    assert_eq!(of(read_csv(&csv), "Bike"), "2024-02-29");
+    assert_eq!(of(read_csv(&csv), "Car"), "2025-01-31 00:00:00");
+    let book = export("when.xlsx");
+    assert_eq!(of(read_xlsx(&book), "Bike"), "2024-02-29");
+    assert_ne!(of(read_xlsx(&book), "Car"), "2025-01-31");
+}
+
 /// Adds measure `name` = `dax` to table `table`.
 fn add_measure(s: &mut Session, table: &str, name: &str, dax: &str) {
     run(
@@ -792,6 +818,7 @@ fn cells_are_quoted_dated_and_lettered() {
     let text = Col {
         name: "a".into(),
         text: true,
+        dated: Default::default(),
         format: None,
     };
     let en = bicraft_locale::Locale::en_us();
@@ -3846,4 +3873,165 @@ fn a_csv_export_sorts_text_as_desktop_does() {
         .map(|l| l.as_str().unwrap())
         .collect();
     assert_eq!(ours, desktop);
+}
+
+/// The underlying data of a line by day of `calendar_shop`, the first `rows` of them, with `measures` alone beside its first
+/// one: the file, and the cells of which a row was made.
+fn first_underlying(measures: &[&str], rows: usize, cap: Option<usize>) -> (Vec<Vec<String>>, usize) {
+    let mut s = calendar_shop();
+    for m in ["Amt", "YTD", "PY", "OfT1", "Over50", "Size"] {
+        if !measures.contains(&m) {
+            run(&mut s, "measure.set", json!({"name": m, "hidden": true}));
+        }
+    }
+    run(
+        &mut s,
+        "report.settings",
+        json!({"export_data": "AllowSummarizedAndUnderlying"}),
+    );
+    let fields = json!([
+        {"role": "Category", "field": "Cal[Date]"},
+        {"role": "Y", "field": format!("[{}]", measures[0])}
+    ]);
+    let v = add_visual(&mut s, "lineChart", fields);
+    let out = tmp("first-underlying.csv");
+    let p = json!({"visual": v, "kind": "underlying", "out": out.display().to_string()});
+    super::set_rows(Some(rows));
+    crate::preview::set_export_caps(cap, None);
+    crate::preview::rows_made();
+    let mut r = Err(String::new());
+    crate::preview::by_blocks(|| r = s.execute("visual.export_data", &p));
+    crate::preview::set_export_caps(None, None);
+    super::set_rows(None);
+    let made = crate::preview::rows_made();
+    r.unwrap_or_else(|e| panic!("{measures:?}: {e}"));
+    (read_csv(&out), made)
+}
+
+/// Each day is crossed with each sale, and `Size` has a value everywhere: 1.4 million rows, of which 100 are written.
+#[test]
+fn an_export_makes_the_rows_it_writes_and_no_others() {
+    let (rows, made) = first_underlying(&["Amt", "Size"], 100, None);
+    assert_eq!(rows.len(), 101);
+    assert!(made <= 1_000, "{made} rows made for 100");
+}
+
+/// The sales of a day a year before are among those of two days, not of every day; so are those of a condition on a
+/// column that is exported too.
+#[test]
+fn an_export_of_other_days_or_values_looks_at_the_rows_that_may_have_one() {
+    for measures in [["Amt", "PY"], ["Amt", "OfT1"]] {
+        let (rows, made) = first_underlying(&measures, 200, Some(1_000));
+        assert_eq!(rows.len(), 201, "{measures:?}");
+        assert!(made <= 2_000, "{measures:?}: {made} cells for 200 rows");
+    }
+}
+
+/// Listing the combinations of a large table takes longer than a visual shown may: an export has its own time for it.
+#[test]
+fn an_export_lists_its_combinations_in_its_own_time() {
+    let _cap = TimeCap::set(std::time::Duration::ZERO);
+    for measures in [["Amt", "Size"], ["Amt", "OfT1"]] {
+        let (rows, _) = first_underlying(&measures, 100, None);
+        assert_eq!(rows.len(), 101, "{measures:?}");
+    }
+}
+
+/// A file of many rows takes seconds to write: it is left when who asked for it is gone.
+#[test]
+fn a_file_being_written_stops_when_its_caller_left() {
+    let looked = std::cell::Cell::new(0);
+    // (they leave while the rows are written)
+    let left = || looked.replace(looked.get() + 1) > 2;
+    let loc = bicraft_locale::Locale::en_us();
+    let cols = [super::Col::text("N")];
+    let rows = vec![json!(["a"]); 10 * super::ROWS_AT_ONCE];
+    assert_eq!(
+        super::csv(&cols, &rows, loc, &|_, _| None, &left),
+        Err(crate::CANCELLED.to_string())
+    );
+    looked.set(0);
+    let sheet = super::Sheet {
+        note: None,
+        head: &[],
+        cols: &cols,
+        rows: &rows,
+        merges: &[],
+        truncated: false,
+        rtl: false,
+        loc,
+        own: &|_, _| None,
+        stopped: &left,
+    };
+    assert_eq!(super::xlsx(&sheet).err().as_deref(), Some(crate::CANCELLED));
+}
+
+/// Moments that differ by a fraction of a second, or by their time on one day: each is written with its fraction in the data and
+/// in the files, and a click on one filters by that one (G532).
+#[test]
+fn a_moment_keeps_its_fraction_of_a_second() {
+    let mut s = shop();
+    let runs = "#table({\"At\", \"Ms\"}, {{#datetime(2024, 1, 31, 23, 59, 59.5), 1}, {#datetime(2024, 1, 31, 23, 59, 59.25), 2}, \
+                {#datetime(2024, 1, 31, 8, 0, 0), 4}, {#datetime(2024, 1, 31, 8, 0, 0.123), 8}, {#datetime(2024, 1, 31, 0, 0, 0), 16}})";
+    let table = json!({"name": "Runs", "partition": {"source_type": "m", "expression": runs}});
+    run(&mut s, "table.add", table);
+    for (name, ty) in [("At", "dateTime"), ("Ms", "int64")] {
+        run(
+            &mut s,
+            "column.add",
+            json!({"table": "Runs", "name": name, "data_type": ty}),
+        );
+    }
+    add_measure(&mut s, "Runs", "Sum", "SUM(Runs[Ms])");
+    let fields = json!([{"role": "Values", "field": "Runs[At]"}, {"role": "Values", "field": "[Sum]"}]);
+    let v = add_visual(&mut s, "tableEx", fields);
+    let slicer = add_visual(&mut s, "slicer", json!([{"role": "Values", "field": "Runs[At]"}]));
+    let card = add_visual(&mut s, "card", json!([{"role": "Values", "field": "[Sum]"}]));
+
+    let want = [
+        ("2024-01-31", 16),
+        ("2024-01-31T08:00:00", 4),
+        ("2024-01-31T08:00:00.123", 8),
+        ("2024-01-31T23:59:59.250", 2),
+        ("2024-01-31T23:59:59.500", 1),
+    ];
+    let mut rows: Vec<Value> = shown(&s, &v)["rows"].as_array().unwrap().clone();
+    rows.sort_by_key(|r| r[0].as_str().unwrap().to_string());
+    assert_eq!(json!(rows), json!(want));
+
+    let file = |s: &mut Session, name: &str| {
+        let out = tmp(name);
+        run(
+            s,
+            "visual.export_data",
+            json!({"visual": v, "out": out.display().to_string()}),
+        );
+        out
+    };
+    let csv = read_csv(&file(&mut s, "moments.csv"));
+    let of = |sum: &str| csv.iter().find(|r| r[1] == sum).unwrap()[0].clone();
+    assert_eq!(of("1"), "2024-01-31 23:59:59.500");
+    assert_eq!(of("4"), "2024-01-31 08:00:00");
+    let book = read_xlsx(&file(&mut s, "moments.xlsx"));
+    let of = |sum: &str| {
+        book.iter().find(|r| r[1] == sum).unwrap()[0]
+            .parse::<f64>()
+            .unwrap()
+    };
+    let apart = (of("1") - of("2")) * 86_400.0;
+    assert!((apart - 0.25).abs() < 1e-3, "{apart}");
+
+    for (at, sum) in want {
+        let toggle = json!({"action": "slicer_toggle", "page": "Main", "visual": slicer, "value": at});
+        run(&mut s, "view.interact", toggle);
+        assert_eq!(shown(&s, &card)["rows"], json!([[sum]]), "{at}");
+    }
+    let clear = json!({"action": "slicer_clear", "page": "Main", "visual": slicer});
+    run(&mut s, "view.interact", clear);
+    // the records behind a point are read by a DAX literal of the moment
+    for (at, sum) in want {
+        let point = json!({"page": "Main", "visual": v, "point": [{"c": 0, "v": at}]});
+        let r = run(&mut s, "visual.records", point);
+        assert_eq!(r["row_count"], 1, "{at} {sum}: {r}");
+    }
 }

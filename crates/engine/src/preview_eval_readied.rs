@@ -174,8 +174,12 @@ impl Engine<'_, '_> {
         }
         let threads = bicraft_scan::configured_threads();
         let next = std::sync::atomic::AtomicUsize::new(0);
+        // (what is not made once the caller left is made when somebody reads it)
+        let stop = self.ctx.s.stop_at(None);
         let work = || {
-            while let Some(c) = waiting.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+            while !stop.is_told()
+                && let Some(c) = waiting.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+            {
                 // (what cannot be made is said when it is read)
                 let _ = c.data();
             }
@@ -275,7 +279,7 @@ impl Ctx<'_> {
     /// Reads the columns `named` that the file has and nobody read, several at once, with the indexes it has of the
     /// relationships between those of `related` and the values of those of `sought`. One that cannot be read here is when
     /// it is asked for, which says why.
-    pub(super) fn read_together(
+    pub(in crate::preview) fn read_together(
         &mut self,
         named: &[Named],
         (related, sought): (&[(Named, Named)], &[Named]),
@@ -332,6 +336,8 @@ impl Ctx<'_> {
             lots.push((lot, claims));
         }
         let is = |a: &Named, b: &Named| a.0.eq_ignore_ascii_case(&b.0) && a.1.eq_ignore_ascii_case(&b.1);
+        // (the time this takes is not counted, but the caller may leave: what is not read then is read when it is asked for)
+        let stop = self.s.stop_at(None);
         // the columns of a lot made side by side, once its blocks are decompressed
         let make = |lot: &[(String, String)]| -> BTreeMap<usize, Arc<ColData>> {
             let next = AtomicUsize::new(0);
@@ -341,7 +347,7 @@ impl Ctx<'_> {
                 let mut read = Vec::new();
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(key @ (t, c)) = lot.get(i) else {
+                    let Some(key @ (t, c)) = lot.get(i).filter(|_| !stop.is_told()) else {
                         return read;
                     };
                     if let Ok(data) = store.column_with(t, c, most, true) {
@@ -373,8 +379,12 @@ impl Ctx<'_> {
             let ahead = |lot: &[(String, String)]| store.lot_ahead(lot);
             let decode = {
                 let keys = keys.clone();
+                let stop = &stop;
                 move || {
                     for lot in keys {
+                        if stop.is_told() {
+                            return;
+                        }
                         if ready.send(ahead(lot)).is_err() {
                             return;
                         }
@@ -395,7 +405,7 @@ impl Ctx<'_> {
             }
             let thread = std::thread::Builder::new().name("bicraft-ahead".into());
             let beside = keys.len() > 1 && thread.spawn_scoped(s, decode).is_ok();
-            let made = keys.iter().map(|lot| {
+            let made = keys.iter().take_while(|_| !stop.is_told()).map(|lot| {
                 // (no thread to be had, or it stopped: here)
                 let held = beside.then(|| decoded.recv().ok()).flatten();
                 let _held = held.unwrap_or_else(|| store.lot_ahead(lot));

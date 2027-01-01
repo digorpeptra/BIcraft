@@ -1,6 +1,6 @@
 //! The secondary value axis of line and clustered column combo charts against the ticks Power BI
-//! Desktop 2.161.851.0 drew (`tests/desktop/combo_secondary_g196.json`, docs/render.md
-//! "Secondary value axis", gap G196): each recorded line range at each visual height, before
+//! Desktop 2.161.851.0 drew (`tests/desktop/combo_secondary_g196.json`, docs/dev/render.md
+//! "The secondary value axis", gap G196): each recorded line range at each visual height, before
 //! and after a column chart's click highlights part of the line values.
 
 use std::collections::HashMap;

@@ -119,7 +119,7 @@ fn what_is_documented_is_answered_so_in_every_way() {
     ask("questions.json");
 }
 
-/// What Power BI Desktop 2.161.851.0 answered on 2026-12-28 and 2026-12-29 to the questions of docs/desktop-session.md on filters, windows,
+/// What Power BI Desktop 2.161.851.0 answered on 2026-12-28 and 2026-12-29 to the questions of docs/dev/desktop-session.md on filters, windows,
 /// blank members and roles.
 #[test]
 fn what_desktop_answered_is_answered_so_in_every_way() {

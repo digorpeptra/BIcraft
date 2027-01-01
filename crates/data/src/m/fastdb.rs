@@ -42,6 +42,7 @@ use super::ast::Expr;
 use super::convert::CultureInfo;
 use super::decimal::Dec;
 use super::eval::{Interp, MAX_DAY, MIN_DAY};
+use super::fastcell::Direct;
 use super::fastcsv::{CountSink, Steps};
 use super::fastload::{Conv, Shaped, Shaping, Step, chunk, fail, table};
 use super::fastparquet::cents;
@@ -113,7 +114,6 @@ pub(super) fn try_load_into(
                         blocks,
                         info: t,
                         opts,
-                        refused: std::sync::OnceLock::new(),
                     })
                 });
             }
@@ -385,6 +385,7 @@ fn kind_of((values, c): (Values, &Col)) -> Option<DataType> {
 struct Build<'c> {
     col: &'c Col,
     conv: Conv,
+    direct: Direct<'c>,
     culture: &'c CultureInfo,
     nulls: bool,
     /// The rows while every one loaded straight.
@@ -423,6 +424,7 @@ impl<'c> Build<'c> {
         };
         Build {
             col,
+            direct: Direct::new(&col.conv(), culture),
             conv: col.conv(),
             culture,
             nulls,
@@ -510,6 +512,9 @@ impl<'c> Build<'c> {
 
     /// One value through the M value and the load's conversion, as the evaluator loads it.
     fn general(&mut self, m: Value) -> Option<CellValue> {
+        if let Some(cell) = self.direct.value(&m) {
+            return Some(cell);
+        }
         let mut erred = false;
         let cell = self.conv.load(m, self.culture, self.nulls, &mut erred)?;
         if erred {
@@ -623,9 +628,6 @@ struct Computed<'a> {
     blocks: Blocks<'a>,
     info: &'a bicraft_sqlite::TableInfo,
     opts: &'a SourceOptions,
-    /// The columns not computed in the first block that has rows: the evaluator leaves a column out
-    /// for one row of the table, so the blocks must agree.
-    refused: std::sync::OnceLock<Vec<usize>>,
 }
 
 impl Table for Computed<'_> {
@@ -642,10 +644,7 @@ impl Table for Computed<'_> {
             })
             .ok()?;
         let mut interp = Interp::new(self.opts, Vec::new());
-        let (rel, refused) = odbc::computed_rows(&mut interp, self.info, rows).ok()?;
-        if !rel.rows.is_empty() && *self.refused.get_or_init(|| refused.clone()) != refused {
-            return None;
-        }
+        let rel = odbc::computed_rows(&mut interp, self.info, rows).ok()?;
         let mut builds: Vec<Build<'_>> = cols.iter().map(|c| Build::new(c, culture, nulls)).collect();
         for row in &rel.rows {
             for b in &mut builds {

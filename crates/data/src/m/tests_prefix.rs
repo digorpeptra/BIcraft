@@ -500,3 +500,45 @@ fn the_first_rows_of_expanded_files_read_the_first_files_only() {
         same_first_rows(&query(60, small, clean), n, &SourceOptions::default());
     }
 }
+
+/// The first groups of rows that follow one another are read from the first rows; the others need every row.
+#[test]
+fn the_first_local_groups_are_read_from_the_first_rows() {
+    let dir = TempDir::new("prefix-groups");
+    let path = csv_file(&dir);
+    let opts = options(&dir);
+    let source = format!(
+        "Table.PromoteHeaders(Csv.Document(File.Contents(\"{path}\"), [Delimiter = \",\", Columns = 4, Encoding = 65001, QuoteStyle = QuoteStyle.Csv]))"
+    );
+    let grouped = |key: &str, kind: &str| {
+        format!(
+            "Table.Group(Table.AddColumn({source}, \"K\", {key}), {{\"K\"}}, {{{{\"N\", each Table.RowCount(_), Int64.Type}}, {{\"Last\", each List.Last([Id])}}}}, {kind})"
+        )
+    };
+    for key in [
+        "each Number.IntegerDivide(Number.From([Id]), 10)",
+        // a group longer than the rows tried first, and one group for all of them
+        "each Number.From([Id]) > 15000",
+        "each 1",
+        "each [Group]",
+    ] {
+        for kind in ["GroupKind.Local", "GroupKind.Global"] {
+            for n in [0, 1, 2, 5, 100, 30_000] {
+                same_first_rows(&grouped(key, kind), n, &opts);
+            }
+        }
+    }
+    // far fewer steps than the rows there are
+    let mut few = SourceOptions::default();
+    few.limits.max_steps = 300_000;
+    let first = |kind: &str| {
+        load_m_with(
+            &format!(
+                "Table.FirstN(Table.Group(Table.FromColumns({{List.Transform(List.Numbers(0, 400000), each Number.IntegerDivide(_, 10))}}, {{\"K\"}}), {{\"K\"}}, {{{{\"N\", each Table.RowCount(_)}}}}, {kind}), 5)"
+            ),
+            &few,
+        )
+    };
+    assert_eq!(first("GroupKind.Local").unwrap().row_count(), 5);
+    assert!(first("GroupKind.Global").is_err());
+}

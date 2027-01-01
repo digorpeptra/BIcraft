@@ -1,5 +1,5 @@
 //! The test file of `project.test` (`bicraft.tests.yaml` / `.yml` / `.json`, version 1;
-//! `docs/ci-tests.md`): its schema, checked strictly. Unknown keys, wrong types and duplicate
+//! `docs/dev/ci-tests.md`): its schema, checked strictly. Unknown keys, wrong types and duplicate
 //! test ids are errors that name where they are (`dax[2].tolerance`), so a typo never silently
 //! disables a gate.
 

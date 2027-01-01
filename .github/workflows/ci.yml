@@ -1,4 +1,4 @@
-# CI: the gate of a local `cargo xtask ci` (docs/ci.md), split into jobs that run side by side:
+# CI: the gate of a local `cargo xtask ci` (docs/dev/checks.md), split into jobs that run side by side:
 #
 # - lint (Linux): fmt --check, conflicts, layers, docs, assets, profiles, clippy -D warnings, the
 #   fuzz-target check (`cargo xtask ci lint`);
@@ -9,6 +9,10 @@
 # - msrv (Linux): the same parts on the `rust-version` of the root Cargo.toml;
 # - deny (Linux): licences, sources, advisories and duplicates of the dependencies (deny.toml,
 #   `cargo xtask deny` locally); a new advisory fails it without any change here.
+#
+# Windows, macOS and the MSRV run for a version (its pull request comes from `publish/...`), for a push to
+# main and by hand; any other pull request has Linux alone, the same tests in about 20 minutes. What it
+# brings is met by the other systems before the version that holds it is published (docs/dev/checks.md, "Quick runs and full runs").
 #
 # The planning documents are checked apart, by .github/workflows/plan-check.yml
 # (`cargo xtask plan-check`), so a docs failure never hides a code result.
@@ -33,6 +37,11 @@ on:
     branches: [main, master]
   pull_request:
   workflow_dispatch:
+    inputs:
+      quick:
+        description: "Linux on the pinned Rust only (about 20 minutes); a version needs the whole"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -111,7 +120,7 @@ jobs:
       - name: cargo deny check
         run: cargo deny --all-features --locked check
 
-  # The tests, in parts that run side by side on machines of their own (tests.yml, docs/ci.md "The tests in
+  # The tests, in parts that run side by side on machines of their own (tests.yml, docs/dev/checks.md "The tests in
   # parts"). `main` is protected by the names of the checks: each system keeps the one it had, which
   # is green only when every part passed. A part that failed, was cancelled or did not run makes it red:
   # it runs always, since a check that is skipped counts as passed.
@@ -137,6 +146,7 @@ jobs:
 
   test-windows-parts:
     name: test (windows-latest) parts
+    if: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.quick) || startsWith(github.head_ref, 'publish/') }}
     uses: ./.github/workflows/tests.yml
     with:
       os: windows-latest
@@ -144,7 +154,7 @@ jobs:
   test-windows:
     name: test (windows-latest)
     needs: test-windows-parts
-    if: always()
+    if: ${{ always() && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.quick) || startsWith(github.head_ref, 'publish/')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -157,6 +167,7 @@ jobs:
 
   test-macos-parts:
     name: test (macos-latest) parts
+    if: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.quick) || startsWith(github.head_ref, 'publish/') }}
     uses: ./.github/workflows/tests.yml
     with:
       os: macos-latest
@@ -164,7 +175,7 @@ jobs:
   test-macos:
     name: test (macos-latest)
     needs: test-macos-parts
-    if: always()
+    if: ${{ always() && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.quick) || startsWith(github.head_ref, 'publish/')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -214,6 +225,7 @@ jobs:
   # the examples: the MSRV build check. The heavy tests run nightly, as in the test jobs.
   msrv-parts:
     name: MSRV (ubuntu-latest) parts
+    if: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.quick) || startsWith(github.head_ref, 'publish/') }}
     uses: ./.github/workflows/tests.yml
     with:
       os: ubuntu-latest
@@ -222,7 +234,7 @@ jobs:
   msrv:
     name: MSRV (ubuntu-latest)
     needs: msrv-parts
-    if: always()
+    if: ${{ always() && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.quick) || startsWith(github.head_ref, 'publish/')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

@@ -4,7 +4,7 @@
 //!
 //! The expected values are computed by hand from the semantics Microsoft Learn documents
 //! ("Visual calculations overview" and the function pages), except `calculations_match_the_engine`,
-//! which reads the engine's recorded answers (docs/dax-oracle.md).
+//! which reads the engine's recorded answers (docs/dev/dax-oracle.md).
 
 use serde_json::{Value, json};
 
@@ -678,6 +678,57 @@ fn table_values(d: &Value, name: &str) -> (Vec<(String, Value)>, Value) {
         .cloned()
         .unwrap_or(Value::Null);
     (cells(&d["rows"], 1, at), total)
+}
+
+#[test]
+fn rankx_ranks_the_cells_of_a_window() {
+    let mut s = shop();
+    let t = table(&mut s);
+    // Ball 50, Bike 150, Car 300 along the rows; the window from the second row leaves Ball out
+    for (name, expr) in [
+        ("Down", "RANKX(WINDOW(1, ABS, -1, ABS, ROWS), [Sum of Amount])"),
+        (
+            "Up",
+            "RANKX(WINDOW(1, ABS, -1, ABS, ROWS), [Sum of Amount], , ASC, DENSE)",
+        ),
+        (
+            "Of a value",
+            "RANKX(WINDOW(1, ABS, -1, ABS, ROWS), [Sum of Amount], 200)",
+        ),
+        (
+            "Big",
+            "RANKX(WINDOW(1, ABS, -1, ABS, ROWS), IF([Sum of Amount] > 100, 1, 0), , ASC, SKIP)",
+        ),
+        (
+            "Big dense",
+            "RANKX(WINDOW(1, ABS, -1, ABS, ROWS), IF([Sum of Amount] > 100, 1, 0), , DESC, DENSE)",
+        ),
+        (
+            "From second",
+            "RANKX(WINDOW(2, ABS, -1, ABS, ROWS), [Sum of Amount])",
+        ),
+    ] {
+        calc(&mut s, &t, name, expr);
+    }
+    let d = data(&s, &t);
+    for (name, w) in [
+        ("Down", [3.0, 2.0, 1.0]),
+        ("Up", [1.0, 2.0, 3.0]),
+        ("Of a value", [2.0, 2.0, 2.0]),
+        ("Big", [1.0, 2.0, 2.0]),
+        ("Big dense", [2.0, 1.0, 1.0]),
+        ("From second", [3.0, 2.0, 1.0]),
+    ] {
+        let reason = d["columns"][col(&d, name)].get("reason");
+        assert!(reason.is_none_or(Value::is_null), "{name}: {reason:?}");
+        let (rows, _) = table_values(&d, name);
+        let want = [
+            ("Ball", w.first().copied()),
+            ("Bike", w.get(1).copied()),
+            ("Car", w.get(2).copied()),
+        ];
+        assert_cells(&rows, &want, name);
+    }
 }
 
 #[test]
@@ -1364,7 +1415,7 @@ fn a_preview_evaluates_the_calculation_without_changing_the_report() {
 
 /// The engine's values for the calculations of tables, matrices and charts with a legend and
 /// small multiples (`tests/visual_calculations`, Power BI Desktop 2.160.1151.0 and 2.160.1233.0,
-/// docs/dax-oracle.md "Visual calculations"): every cell the visual shows (rows, subtotals,
+/// docs/dev/dax-oracle.md "Visual calculations"): every cell the visual shows (rows, subtotals,
 /// total) agrees with the engine's row of the same members, and a calculation the engine refuses
 /// has no value and a reason. The engine also returns its densified cells (member combinations
 /// without data) and the levels a collapsed matrix or a chart does not show; the visual has no
@@ -1894,4 +1945,65 @@ pub(super) fn evaluated(m: &mut super::Matrix, calcs: &[super::Calc]) -> (super:
         limits: &limits,
     };
     super::calculated::with_evaluator(&mut ctx, |e| super::evaluate(m, calcs, e))
+}
+
+/// The running sum and the average of decimal numbers are those of a measure over the same rows, to the last bit: rounded once,
+/// not at each cell; over a window as over the first rows.
+#[test]
+fn sums_of_cells_are_rounded_once() {
+    let mut s = Session::new();
+    let n = 1_400;
+    let of = |i: i64| (i * 7_919 % 1_000) as f64 / 10.0 + if i % 97 == 0 { 1.0e9 } else { 0.0 };
+    let rows: Vec<String> = (1..=n).map(|i| format!("{{{i}, {:?}}}", of(i))).collect();
+    let m = format!(
+        "#table(type table [k = Int64.Type, d = number], {{{}}})",
+        rows.join(", ")
+    );
+    for (id, p) in [
+        ("model.new", json!({"name": "Sums"})),
+        ("table.import", json!({"name": "T", "m": m})),
+        ("report.new", json!({})),
+        ("page.add", json!({"display_name": "Main"})),
+    ] {
+        run(&mut s, id, p);
+    }
+    let v = add_visual(
+        &mut s,
+        "tableEx",
+        json!([{"role": "Values", "field": "T[k]"}, {"role": "Values", "field": "Sum(T[d])"}]),
+    );
+    calc(&mut s, &v, "Run", "RUNNINGSUM([Sum of d])");
+    calc(&mut s, &v, "Mean", "MOVINGAVERAGE([Sum of d], 1200)");
+    let q = "EVALUATE ADDCOLUMNS(T, \"r\", SUMX(FILTER(ALL(T), T[k] <= EARLIER(T[k])), T[d]), \
+         \"a\", AVERAGEX(FILTER(ALL(T), T[k] <= EARLIER(T[k]) && T[k] > EARLIER(T[k]) - 1200), T[d])) ORDER BY T[k]";
+    let want = run(&mut s, "dax.evaluate", json!({"query": q, "max_rows": 2_000}));
+    let page = s.report.as_ref().unwrap().pages[1].name.clone();
+    let mut window = |offset: i64| {
+        let p = json!({"page": page, "visual": v, "offset": offset, "limit": 1_000});
+        run(&mut s, "visual.rows", p)["data"].clone()
+    };
+    let (got, rest) = (window(0), window(1_000));
+    let held = [&got, &rest].map(|w| w["rows"].as_array().unwrap().len() as i64);
+    assert_eq!(held.iter().sum::<i64>(), n);
+    let (run_at, mean_at) = (col(&got, "Run"), col(&got, "Mean"));
+    let mut wrong = Vec::new();
+    for (g, w) in got["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(rest["rows"].as_array().unwrap())
+        .zip(want["results"][0]["rows"].as_array().unwrap())
+    {
+        for (at, name) in [(run_at, "[r]"), (mean_at, "[a]")] {
+            if g[at].as_f64() != w[name].as_f64() {
+                wrong.push(format!("{} {name}: {} for {}", g[0], g[at], w[name]));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {n}: {:?}",
+        wrong.len(),
+        &wrong[..wrong.len().min(5)]
+    );
 }

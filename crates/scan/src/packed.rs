@@ -645,7 +645,8 @@ pub struct Packed {
     /// segment's start (a zone map, computed in the same pass as the statistics; empty for
     /// segments read on demand).
     zones: Vec<Vec<(u32, u32)>>,
-    /// Segments read on demand (`docs/beyond-ram.md`, lot 3): `segs` then hold only each
+    /// Segments read on demand (`docs/dev/memory-and-files.md`, "Segments on demand"): `segs` then hold only
+    /// each
     /// segment's rows and id range, the data comes from here.
     lazy: Option<Arc<Lazy>>,
     value_ids: ValueIds,
@@ -804,7 +805,8 @@ impl Packed {
         }
     }
 
-    /// A column whose segments are read on demand from `lazy` (`docs/beyond-ram.md`, lot 3):
+    /// A column whose segments are read on demand from `lazy` (`docs/dev/memory-and-files.md`, "Segments on demand",
+    /// lot 3):
     /// `segs` give each segment's rows and id range (their data is not read: an empty
     /// placeholder), `stats` each segment's [`Packed::segment_stats`], computed when the column
     /// was read. `None` when the lengths disagree.
@@ -1597,6 +1599,21 @@ impl Packed {
     /// (one step per run) and blocks of the others.
     pub fn counts(&self, card: usize) -> Vec<u64> {
         self.counts_parallel(card, 1)
+    }
+
+    /// [`Packed::counts`], `goes_on` asked before each piece of the column: work nobody waits for stops there for what
+    /// somebody does. `None`: it said no.
+    pub fn counts_while(&self, card: usize, goes_on: &mut dyn FnMut() -> bool) -> Option<Vec<u64>> {
+        self.number();
+        let mut out = Counted::new(card, self.places());
+        let mut buf = vec![0u32; super::BLOCK];
+        for p in &self.pieces() {
+            if !goes_on() {
+                return None;
+            }
+            self.count_piece(p, &mut buf, &mut out);
+        }
+        Some(out.total(self.lut()))
     }
 
     /// The column in pieces of about a morsel's work: the rows of a segment, or its runs.

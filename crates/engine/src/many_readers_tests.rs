@@ -1,4 +1,4 @@
-//! Many readers of one report at once (`docs/web-deployment.md`, "Concurrency on one workspace"): whatever runs beside
+//! Many readers of one report at once (`docs/dev/web-deployment.md`, "Concurrency on one workspace"): whatever runs beside
 //! it, a question has the answer it has asked alone, of one state of the data and of its reader's rows.
 //!
 //! `BICRAFT_READERS_SECONDS=3600 cargo test -p bicraft-engine --lib many_readers -- --nocapture` goes on for an hour,

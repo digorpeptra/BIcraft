@@ -1,13 +1,13 @@
-//! The UI control channel in a real browser (docs/webui.md, "Control channel in the browser"):
+//! The UI control channel in a real browser (docs/dev/interface.md, "Control channel in the browser"):
 //! a headless browser loads the browser app from `bicraft-cli view --control` and from
 //! `bicraft-cli serve --viewer-control`, and `bicraft-cli ui` drives the page through the server's relay:
 //! open a file, run a command, switch the page and the ribbon tab, the palette and a form, and a
 //! screenshot of the canvas as the GPU drew it. Others press keys in the page, and one frames a report in a page of another
-//! origin (docs/embedding.md) and renews its token there.
+//! origin (docs/dev/embedding.md) and renews its token there.
 //!
 //! Ignored by default: it needs a `bicraft-cli` built with the browser app embedded
 //! (`cargo xtask webui`, then `BICRAFT_WEBUI_DIR` at build time) and a browser: Chromium, Firefox or
-//! WebKit, each test once in each (docs/ci.md, "The browser tests"). No GPU, and no display but for
+//! WebKit, each test once in each (docs/dev/checks.md, "The browser tests"). No GPU, and no display but for
 //! WebKit. Run it with
 //!
 //! ```text
@@ -52,6 +52,12 @@ mod embedding;
 mod figures;
 #[path = "browser_control/gestures.rs"]
 mod gestures;
+#[path = "browser_control/logins.rs"]
+mod logins;
+#[path = "browser_control/phone_opens.rs"]
+mod phone_opens;
+#[path = "browser_control/tabs.rs"]
+mod tabs;
 #[path = "browser_control/webdriver.rs"]
 mod webdriver;
 
@@ -87,9 +93,14 @@ in_each_browser!(chromium Chromium, firefox Firefox, webkit WebKit; {
     text_goes_through_the_clipboard_both_ways,
     two_editors_for_a_day,
     a_page_open_for_days,
+    documents_nobody_looks_at,
     the_page_by_gesture,
     a_frames_figures_are_the_engines_under_each_role,
-    the_first_click_counts;
+    the_first_click_counts,
+    a_phone_reads_the_page_before_the_app_is_there,
+    a_page_left_open_says_that_its_login_ended,
+    a_page_left_open_behind_a_sign_in_proxy_says_that_the_session_ended,
+    an_owner_makes_and_ends_an_embed_token_in_a_browser;
     the_guides_page_embeds_a_report,
     a_site_that_is_not_allowed_shows_nothing,
     two_replicas_show_each_reader_its_rows,
@@ -928,6 +939,11 @@ fn bicraft_serve_in_a_browser(which: Which) {
     agent.shot("serve-6-model.png");
 }
 
+/// Documents behind, and a page nobody sees ([`tabs`]).
+fn documents_nobody_looks_at(which: Which) {
+    tabs::documents_nobody_looks_at(which);
+}
+
 /// One page left open for days ([`day`]).
 fn a_page_open_for_days(which: Which) {
     day::a_page_open_for_days(which);
@@ -943,8 +959,25 @@ fn a_frames_figures_are_the_engines_under_each_role(which: Which) {
     figures::a_frames_figures_are_the_engines_under_each_role(which);
 }
 
+fn a_phone_reads_the_page_before_the_app_is_there(which: Which) {
+    phone_opens::a_phone_reads_the_page_before_the_app_is_there(which);
+}
+
 fn the_first_click_counts(which: Which) {
     clicks::the_first_click_counts(which);
+}
+
+/// A page left open as its reader's sign-in ends, and the owner's screen ([`logins`]).
+fn a_page_left_open_says_that_its_login_ended(which: Which) {
+    logins::a_page_left_open_says_that_its_login_ended(which);
+}
+
+fn a_page_left_open_behind_a_sign_in_proxy_says_that_the_session_ended(which: Which) {
+    logins::a_page_left_open_behind_a_sign_in_proxy_says_that_the_session_ended(which);
+}
+
+fn an_owner_makes_and_ends_an_embed_token_in_a_browser(which: Which) {
+    logins::an_owner_makes_and_ends_an_embed_token_in_a_browser(which);
 }
 
 /// Two people edit one report at once for a day while five read it ([`editors`]).

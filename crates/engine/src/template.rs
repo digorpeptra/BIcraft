@@ -1,4 +1,4 @@
-//! The built-in report templates (`bicraft_templates`, docs/templates.md): `template.list` lists
+//! The built-in report templates (`bicraft_templates`, docs/dev/templates.md): `template.list` lists
 //! them with their pages and thumbnails; `template.new` replaces the session's model and report
 //! with one of them in one step (all or nothing), unsaved, its history starting afresh as after
 //! `model.new`.
@@ -8,7 +8,7 @@
 //! every date of that data forward until it ends in the last complete month before today
 //! ([`shift_months`]), in the steps the template asks for ([`bicraft_templates::Dates`],
 //! [`Plan`]): whole months (each date keeps its day, clipped to the target month's length),
-//! whole weeks (each date keeps its weekday), or whole years with the rows of the months to come
+//! whole weeks (each date keeps its weekday), not at all (a report of examples), or whole years with the rows of the months to come
 //! left out (each month stays itself). Date tables are rebuilt over the moved range, and
 //! the columns derived from a date (year, quarter, month and weekday names and numbers, week
 //! numbers, month and week starts) are computed again, in the template's language. The measures
@@ -119,7 +119,10 @@ pub(crate) fn template_new(s: &mut Session, p: &Value) -> Result<Value, String> 
         None => crate::preview::filters::clock(s).floor() as i64,
     };
     let anchor = parse_date(&t.as_of).ok_or("the template has no as-of date")?;
-    let months = shift_months(anchor, today);
+    let months = match t.dates {
+        Dates::Fixed => 0,
+        _ => shift_months(anchor, today),
+    };
     let plan = Plan::new(&t, anchor, months)?;
     let quarters = plan.quarters(&t);
     // the quarters renamed in the data: the report's colours name them too
@@ -164,6 +167,8 @@ pub(crate) fn template_new(s: &mut Session, p: &Value) -> Result<Value, String> 
         steps.push((cmd, params));
     }
     let count = steps.len();
+    let added = steps.iter().filter(|(cmd, _)| cmd == "visual.add");
+    crate::builtin_visuals::make_ready(added.filter_map(|(_, p)| p.get("visual_type")?.as_str()));
     let results = s
         .batch_atomic_with(steps, resolve_added)
         .map_err(|(i, e, _)| format!("template `{id}` step {i}: {e}"))?;
@@ -226,7 +231,7 @@ fn embed_images(id: &str, cmd: &str, o: &mut Map<String, Value>) -> Result<(), S
     Ok(())
 }
 
-/// A `visual` written `@step:N` (in a step's params, in the objects of a list in them, as
+/// A `visual`, or the `source` and `target` of a rule of `page.interactions`, written `@step:N` (in a step's params, in the objects of a list in them, as
 /// `visual.mobile {visuals}`, or as a text of that list, as `visual.tab_order {visuals}`) is the
 /// visual step `N` added: its name is drawn when it is added.
 fn resolve_added(params: &mut Value, done: &[Value]) -> Result<(), String> {
@@ -234,7 +239,7 @@ fn resolve_added(params: &mut Value, done: &[Value]) -> Result<(), String> {
         return Ok(());
     };
     for (k, v) in o.iter_mut() {
-        if k == "visual" {
+        if matches!(k.as_str(), "visual" | "source" | "target") {
             resolve_name(v, done)?;
         } else if let Value::Array(a) = v {
             for x in a.iter_mut() {
@@ -413,7 +418,7 @@ impl Plan {
             last,
         };
         match &t.dates {
-            Dates::Months => {}
+            Dates::Months | Dates::Fixed => {}
             Dates::Weeks if months == 0 => {}
             Dates::Weeks => {
                 plan.main = Move::Days(last.saturating_sub(anchor).div_euclid(7).saturating_mul(7))
