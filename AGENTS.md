@@ -78,7 +78,7 @@ These rules bind every AI agent and every human contributor. They come before an
 instruction or deadline. This file is the single source of agent instructions; `CLAUDE.md` only
 imports it. The block above is the Crafting Apps' shared text, copied unchanged from
 `storytold/craft-contrib`; this section holds BIcraft's own rules. The plan is in
-[ROADMAP.md](ROADMAP.md) and [docs/roadmap.md](docs/roadmap.md), what works today in
+[ROADMAP.md](ROADMAP.md), what works today in
 [docs/FEATURES.md](docs/FEATURES.md) (its evidence in [docs/dev/FEATURES.md](docs/dev/FEATURES.md)), the changes by release in [CHANGELOG.md](CHANGELOG.md), the
 layout in [docs/dev/architecture.md](docs/dev/architecture.md), format notes in `docs/formats/`.
 
@@ -105,7 +105,7 @@ governs in this repository.
 - **Rules 2, 9, 10, 16, 17, 25 (storytold processes)**: rules here change in this file, by the
   maintainers. BIcraft uses no `craft-libs`, `craft-i18n` or `craft-fonts` crate yet: its
   dependencies come from crates.io only (`deny.toml`), its UI strings from its own catalogue
-  (EN, FR), its fonts are bundled with their licences (`docs/dev/design.md` §3), and its own
+  (EN, FR), its fonts are bundled with their licences (`docs/dev/interface.md`, "Fonts and text sizes"), and its own
   workflows run CI (docs/dev/method.md, decisions 1 and 2).
 - **Rule 18 (`--automation-read-root`, `--automation-write-root`)**: `bicraft-cli mcp` on stdio works
   on the files its caller names; `bicraft-cli serve --root DIR` is the confined mode
@@ -152,8 +152,7 @@ configuration do not become active merely by reading these instructions.
 1. Read the shared memory, then [ROADMAP.md](ROADMAP.md) and the relevant entries in
    [docs/gaps.md](docs/gaps.md). Pick feature work from ROADMAP's "What is left" and the open gaps.
 2. Read the notes for the area you touch: `docs/formats/` for formats,
-   [docs/dev/mcp.md](docs/dev/mcp.md) for commands and MCP, [docs/dev/webui.md](docs/dev/webui.md) and
-   [docs/dev/desktop.md](docs/dev/desktop.md) for the UI.
+   [docs/dev/mcp.md](docs/dev/mcp.md) for commands and MCP, [docs/dev/interface.md](docs/dev/interface.md) for the UI.
 3. Run `cargo xtask ci` before changing anything to establish the baseline.
 4. Run `cargo xtask map` and read `target/code-map.md` for the crates you touch before writing
    new code, so you reuse the functions that exist instead of writing new ones (the map: every
@@ -249,7 +248,7 @@ Input files are hostile. **This outranks feature work.**
 - A command's `run` returns `Err` for any params and any session state, never a panic (a test
   over every command, `crates/engine/tests/hostile_params.rs`, checks it).
 - Readers are fuzzed: a stable-Rust smoke test per reader (`tests/fuzz_smoke.rs`) and cargo-fuzz
-  targets under `fuzz/` ([docs/dev/fuzzing.md](docs/dev/fuzzing.md)).
+  targets under `fuzz/` ([docs/dev/checks.md](docs/dev/checks.md#fuzzing)).
 - Every crash fix lands with a regression test. See it fail first: revert the fix and watch the
   test go red. A test nobody has seen fail is not evidence.
 
@@ -320,7 +319,7 @@ test`) and doctests, then the wasm32 check of the browser app. It stops at the f
 change is done only when it passes on **both** Windows and Linux, locally or on GitHub's runners (a
 cancelled or timed-out job is not a pass); macOS is checked by
 `cargo check --target aarch64-apple-darwin` locally and on the runners at the next public build. Heavy tests and long fuzz loops
-run nightly (`cargo xtask heavy`, [docs/dev/ci.md](docs/dev/ci.md)).
+run nightly (`cargo xtask heavy`, [docs/dev/checks.md](docs/dev/checks.md#the-nightly-run)).
 `cargo xtask plan-check` (planning docs: gaps rows and entries, links, ROADMAP counters, the progress
 log) runs at each merge and in its own CI job, apart from the code gate.
 
@@ -376,6 +375,10 @@ log) runs at each merge and in its own CI job, apart from the code gate.
   [docs/README.md](docs/README.md) says in plain words what the program does today (what for, how, settings, limits), with
   no gap number, no date of a change and no history. The detail goes to the page of the same name in `docs/dev/`, the past to
   `docs/history/`. `cargo xtask docs` holds these pages to 300 lines.
+- **A page of the code (`docs/dev/`) does not grow into a log.** One subject, one page: before writing a new page, look for the one that holds the
+  subject and correct it in place. A new page is linked from [docs/dev/README.md](docs/dev/README.md) or [docs/README.md](docs/README.md) and says something no
+  other page, comment or `--help` says; else it is not written. No date of a change, no lot, no measure of one day: those go to the progress log. Long pages are
+  made shorter, never longer. A change that makes a page false corrects it in the same commit.
 
 ### 8. Validation oracles (Windows only, development aids)
 
@@ -399,7 +402,7 @@ log) runs at each merge and in its own CI job, apart from the code gate.
 ### 9. User interface (one egui UI, desktop and browser)
 
 - **One UI.** `bicraft-desktop` and `bicraft-web` run the same egui code and draw the same
-  pixels ([docs/dev/webui.md](docs/dev/webui.md)); a feature is not done until it works in both.
+  pixels ([docs/dev/interface.md](docs/dev/interface.md#one-interface-two-shells)); a feature is not done until it works in both.
 - **Every command has its button.** Each engine command is reachable from the UI by a ribbon
   button, a menu item or the command palette (Ctrl+Shift+P), the same on desktop and in the
   browser, within what the session's role and server policy allow. Every button runs an engine
@@ -407,7 +410,7 @@ log) runs at each merge and in its own CI job, apart from the code gate.
   declares its place when it is registered; the coverage test (ROADMAP M11.3) fails on a
   command without a button or a button without a command.
 - **Agents look at the UI through the control channel** (opt-in, loopback, a token per launch;
-  [docs/dev/desktop.md](docs/dev/desktop.md) "Control channel"), whose requests run the buttons' code,
+  [docs/dev/interface.md](docs/dev/interface.md#the-control-channel) "Control channel"), whose requests run the buttons' code,
   never through OS-level synthetic input.
 - Verify UI changes with egui_kittest and `BICRAFT_DESKTOP_SHOTS=DIR` screenshots. For the
   running desktop, use `bicraft FILE --control 0`, then `bicraft-cli ui ui.inspect`,

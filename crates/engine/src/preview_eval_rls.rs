@@ -34,7 +34,6 @@
 //! scan of the column's codes each.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bicraft_dax::ast::Expr;
@@ -44,30 +43,14 @@ use bicraft_scan::RowSet;
 
 use super::super::store::ColData;
 use super::super::{Ctx, Fail};
-use super::factrows::{conjuncts, first_rows_of_combos};
-use super::storage::blocks::rows_of_combos;
+use super::factrows::conjuncts;
 use super::storage::pure_function;
-use super::{ColId, Engine, Env, FCtx, NONE, RowB, Scope, TCol, Tab, TabId, V, truth};
+use super::{ColId, Engine, Env, FCtx, NONE, TabId, truth};
 
 /// Longest time spent on the row filters of one View as.
 pub(in crate::preview) const MAX_TOTAL: Duration = Duration::from_secs(120);
 /// Rounds of propagation through relationships before giving up (each round narrows a table).
 const MAX_ROUNDS: usize = 256;
-/// Combinations of values a condition is evaluated for before it is tried by blocks of rows.
-#[cfg(not(test))]
-const FEW_VALUES: usize = 1 << 16;
-#[cfg(test)]
-const FEW_VALUES: usize = 16;
-/// Most combinations of the values of several columns a condition is evaluated for.
-#[cfg(not(test))]
-const MAX_COMBOS: usize = 1 << 22;
-#[cfg(test)]
-const MAX_COMBOS: usize = 1 << 12;
-/// Rows filtered at a time by the general evaluator.
-#[cfg(not(test))]
-const ROWS_AT_ONCE: usize = 1 << 20;
-#[cfg(test)]
-const ROWS_AT_ONCE: usize = 100;
 
 /// [`Fail::told`] without the words before a missing value: the refusal it goes in says them.
 fn fail_text(f: Fail) -> String {
@@ -159,11 +142,13 @@ fn own_rows(m: &mut [bool], own: Option<usize>) {
 /// 2.160: a role on the facts leaves a dimension's blank row); a restricted one when some role
 /// keeps it and the stored data has it.
 ///
-/// `own`: how many rows of a table are its own, where others stand after them ([`source::Cuts::own`]).
+/// `own`: how many rows of a table are its own, where others stand after them ([`source::Cuts::own`]); `found`: the filters
+/// that are not evaluated as they are written ([`source::Cuts::found`]).
 pub(in crate::preview) fn secured_rows(
     ctx: &mut Ctx<'_>,
     roles: &[&Role],
     own: &HashMap<String, usize>,
+    found: &source::Found,
 ) -> Result<Secured, String> {
     let mut eng = Engine::new(ctx);
     let start = Instant::now();
@@ -184,7 +169,7 @@ pub(in crate::preview) fn secured_rows(
     // role restricting it keeps its blank row for the unmatched keys
     let multi = roles.len() > 1;
     let mut union_reach = vec![false; tables];
-    for role in roles {
+    for (place, role) in roles.iter().enumerate() {
         let perm = role.model_permission.as_deref().unwrap_or("read");
         let mut masks: Vec<Option<Vec<bool>>> = vec![None; tables];
         // per table: whether its virtual blank row is kept (it takes the rows of the tables it
@@ -207,8 +192,14 @@ pub(in crate::preview) fn secured_rows(
                         role.name, tp.table
                     )
                 })?;
-                let (mut m, blank) = row_filter(&mut eng, t, text, start)
-                    .map_err(|e| format!("role `{}`, table `{}`: {e}", role.name, tp.table))?;
+                let (mut m, blank) = row_filter(
+                    &mut eng,
+                    t,
+                    text,
+                    found.get(&(place, tp.table.to_lowercase())),
+                    start,
+                )
+                .map_err(|e| format!("role `{}`, table `{}`: {e}", role.name, tp.table))?;
                 own_rows(&mut m, ends.get(t).copied().flatten());
                 // each table's filter spreads through the relationships on its own, never back
                 // into its table (Desktop 2.160: a one-to-one partner that keeps no row does not
@@ -283,7 +274,11 @@ pub(in crate::preview) fn secured_rows(
         };
         out.insert(info.lower.clone(), RowSet::of_mask(&m));
     }
-    Ok((out, blank_rows, hidden_blank))
+    // (rows judged by codes that could not be held are not those the roles keep)
+    match super::super::store::unpack_refused() {
+        Some(why) => Err(why),
+        None => Ok((out, blank_rows, hidden_blank)),
+    }
 }
 
 /// `masks[t]` narrowed to `m`.
@@ -309,38 +304,43 @@ fn row_filter(
     eng: &mut Engine<'_, '_>,
     t: usize,
     text: &str,
+    found: Option<&Expr>,
     start: Instant,
 ) -> Result<(Vec<bool>, bool), String> {
+    if let Some(expr) = found {
+        let out = kept_rows(eng, t, expr, start)?;
+        return Ok((out, blank_stays(eng, t, expr, start)?));
+    }
     let (expr, diags) = bicraft_dax::parse_expression(text);
     if let Some(d) = diags.iter().find(|d| d.severity == bicraft_dax::Severity::Error) {
         return Err(format!("the filter does not parse: {}", d.message));
     }
     let expr = expr.ok_or("the filter does not parse")?;
     let out = kept_rows(eng, t, &expr, start)?;
-    let blank = blank_kept(eng, t, &expr).unwrap_or(false);
+    let blank = blank_stays(eng, t, &expr, start)?;
     Ok((out, blank))
+}
+
+/// Whether the filter `expr` keeps the virtual blank row of table `t`: not where it fails on it. What stopped for want of memory or of
+/// time did not fail: the rows under the blank row would be hidden without a word.
+fn blank_stays(eng: &mut Engine<'_, '_>, t: TabId, expr: &Expr, start: Instant) -> Result<bool, String> {
+    let why = match blank_told(eng, t, expr) {
+        Ok(kept) => return Ok(kept),
+        Err(f) => fail_text(f),
+    };
+    if super::super::rls::short_of_memory(&why) {
+        return Err(why);
+    }
+    stopped(eng, start).map(|()| false)
 }
 
 /// Whether the filter `expr` keeps the virtual blank row of table `t`; `None`: it fails on it.
 fn blank_kept(eng: &mut Engine<'_, '_>, t: TabId, expr: &Expr) -> Option<bool> {
-    if let Some(blank) = eng.blank_row_by_plan(t, expr) {
-        return blank.and_then(|v| truth(&v)).ok();
-    }
-    let fc = FCtx::default();
-    let env = Env::new();
-    let cols: Vec<TCol> = eng.value_cols(t).into_iter().map(TCol::of).collect();
-    let rc = [RowB::Tuple {
-        vals: vec![V::Blank; cols.len()],
-        cols: std::sync::Arc::new(cols),
-    }];
-    let scope = Scope {
-        fc: &fc,
-        rc: &rc,
-        env: &env,
-        depth: 0,
-        mdepth: 0,
-    };
-    eng.scalar(expr, &scope).ok().and_then(|v| truth(&v).ok())
+    blank_told(eng, t, expr).ok()
+}
+
+fn blank_told(eng: &mut Engine<'_, '_>, t: TabId, expr: &Expr) -> Result<bool, Fail> {
+    eng.blank_row_by_plan(t, expr).and_then(|v| truth(&v))
 }
 
 /// Why a filter stopped, when it did for want of time or because its caller left.
@@ -358,12 +358,9 @@ fn stopped(eng: &Engine<'_, '_>, start: Instant) -> Result<(), String> {
     Ok(())
 }
 
-/// The rows of table `t` the filter `expr` keeps, by the plan, where it reads the values of one column alone: judged in
-/// the first row of each value, then given to the rows that have it. `None`: it reads more, or the plan is off.
+/// The rows of table `t` the filter `expr` keeps, where it reads the values of one column alone: judged in
+/// the first row of each value, then given to the rows that have it. `None`: it reads more.
 fn kept_by_value(eng: &mut Engine<'_, '_>, t: TabId, expr: &Expr) -> Result<Option<Vec<bool>>, String> {
-    if !super::batch::on() {
-        return Ok(None);
-    }
     let mut reads = Vec::new();
     if !row_reads(eng, t, expr, &mut reads, 0).map_err(fail_text)? {
         return Ok(None);
@@ -382,10 +379,7 @@ fn kept_by_value(eng: &mut Engine<'_, '_>, t: TabId, expr: &Expr) -> Result<Opti
         .zip(first.iter().copied())
         .filter(|(_, row)| *row != NONE);
     let (codes, rows): (Vec<usize>, Vec<u32>) = met.unzip();
-    let Some(made) = eng.rows_by_plan(t, expr, Some(&rows)) else {
-        return Ok(None);
-    };
-    let made = made.map_err(fail_text)?;
+    let made = eng.rows_by_plan(t, expr, Some(&rows)).map_err(fail_text)?;
     let mut allowed = vec![false; d.values.len()];
     // (the error told is that of the first row that fails, as when each is judged)
     let mut failing: Option<(u32, Fail)> = None;
@@ -406,134 +400,20 @@ fn kept_by_value(eng: &mut Engine<'_, '_>, t: TabId, expr: &Expr) -> Result<Opti
     }
 }
 
-/// The rows of table `t` the filter `expr` keeps: those every condition `&&` joins in it keeps,
-/// the first first, each evaluated for the rows the ones before it keep.
+/// The rows of table `t` the filter `expr` keeps.
 fn kept_rows(eng: &mut Engine<'_, '_>, t: TabId, expr: &Expr, start: Instant) -> Result<Vec<bool>, String> {
     #[cfg(test)]
     if tests::row_by_row() {
         return tests::kept_rows(eng, t, expr);
     }
-    let n = eng.rows(t).map_err(fail_text)?;
     if let Some(kept) = kept_by_value(eng, t, expr)? {
         stopped(eng, start)?;
         return Ok(kept);
     }
-    if let Some(made) = eng.rows_by_plan(t, expr, None) {
-        stopped(eng, start)?;
-        let truths = made.map_err(fail_text)?.each(truth);
-        return truths.map_err(|(row, f)| format!("row {}: {}", row.saturating_add(1), fail_text(f)));
-    }
-    let mut kept = vec![true; n];
-    let mut conds = Vec::new();
-    conjuncts(expr, &mut conds);
-    for cond in conds.into_iter().rev() {
-        // (it may fail for a row this filter never reaches: the general path tells)
-        let done = condition(eng, t, cond, &kept).unwrap_or_default();
-        stopped(eng, start)?;
-        match done {
-            Some(m) => {
-                for (k, m) in kept.iter_mut().zip(m) {
-                    *k &= m;
-                }
-            }
-            None => row_by_row(eng, t, cond, &mut kept, start)?,
-        }
-    }
-    Ok(kept)
-}
-
-/// The rows of table `t` for which `cond` holds, evaluated once per combination of the values it
-/// reads, by blocks of rows, or as a filter over a fact table (`kept`: the rows wanted); `None`: only the general path can.
-fn condition(
-    eng: &mut Engine<'_, '_>,
-    t: TabId,
-    cond: &Expr,
-    kept: &[bool],
-) -> Result<Option<Vec<bool>>, Fail> {
-    let (fc, env) = (FCtx::default(), Env::new());
-    let s = Scope {
-        fc: &fc,
-        rc: &[],
-        env: &env,
-        depth: 0,
-        mdepth: 0,
-    };
-    let mut reads = Vec::new();
-    let by_value = row_reads(eng, t, cond, &mut reads, 0)?;
-    let datas = reads.iter().map(|c| eng.col(*c)).collect::<Result<Vec<_>, _>>()?;
-    let combos = datas.iter().fold(1usize, |n, d| n.saturating_mul(d.values.len()));
-    if by_value && combos <= FEW_VALUES {
-        return of_values(eng, t, cond, &s, &datas, kept.len());
-    }
-    if let Some(p) = eng.block_program(cond, t, &s)?
-        && let Some(m) = eng.rows_by_blocks(t, &p, Some(kept))?
-    {
-        return Ok(Some(m));
-    }
-    if by_value && (datas.len() < 2 || combos <= MAX_COMBOS) {
-        return of_values(eng, t, cond, &s, &datas, kept.len());
-    }
-    // (the last is the blank row's)
-    let rows = eng.fact_rows_where(t, cond, &s)?;
-    Ok(rows.map(|m| m.split_last().map_or_else(Vec::new, |(_, own)| own.to_vec())))
-}
-
-/// The rows, of the `n` of table `t`, whose values in the columns `datas` make `cond` hold: it is
-/// evaluated in a row of each combination of them.
-fn of_values(
-    eng: &mut Engine<'_, '_>,
-    t: TabId,
-    cond: &Expr,
-    s: &Scope<'_>,
-    datas: &[Arc<ColData>],
-    n: usize,
-) -> Result<Option<Vec<bool>>, Fail> {
-    if n == 0 {
-        return Ok(Some(Vec::new()));
-    }
-    // the rows of `rows` it holds for
-    let mut holds = |rows: Vec<u32>| match eng.filter_tab(&Tab::rows_of(t, rows), cond, s) {
-        Ok(Tab::Rows { rows, .. }) => Ok(Some(rows)),
-        Ok(Tab::Tuples { .. }) => Ok(None),
-        Err(e) => Err(e),
-    };
-    match datas {
-        [] => Ok(holds(vec![0])?.map(|k| vec![!k.is_empty(); n])),
-        [d] => {
-            let Some(first) = d.rows_of_codes() else {
-                return Ok(None);
-            };
-            let Some(rows) = holds(first.iter().copied().filter(|r| *r != NONE).collect())? else {
-                return Ok(None);
-            };
-            let mut allowed = vec![false; d.values.len()];
-            for r in rows.iter() {
-                if let Some(a) = d.codes.get(*r as usize).and_then(|c| allowed.get_mut(c as usize)) {
-                    *a = true;
-                }
-            }
-            Ok(Some(rows_of_codes(d, &allowed)))
-        }
-        _ => {
-            let Some(combos) = first_rows_of_combos(n, datas) else {
-                return Ok(None);
-            };
-            let Some(rows) = holds(combos.iter().map(|(r, _)| *r).collect())? else {
-                return Ok(None);
-            };
-            let rows: HashSet<u32> = rows.iter().copied().collect();
-            let combos: Vec<Vec<u32>> = combos
-                .into_iter()
-                .filter(|(r, _)| rows.contains(r))
-                .map(|(_, codes)| codes)
-                .collect();
-            Ok(rows_of_combos(n, datas, &combos).map(|mut m| {
-                // (one more slot, the blank row's)
-                m.truncate(n);
-                m
-            }))
-        }
-    }
+    let made = eng.rows_by_plan(t, expr, None);
+    stopped(eng, start)?;
+    let truths = made.map_err(fail_text)?.each(truth);
+    truths.map_err(|(row, f)| format!("row {}: {}", row.saturating_add(1), fail_text(f)))
 }
 
 /// The rows whose code in `d` is `allowed`, by one parallel scan.
@@ -691,70 +571,6 @@ const READS_BY_VALUE: [&str; 32] = [
     "USERPRINCIPALNAME",
     "VALUES",
 ];
-
-/// `kept` narrowed to the rows for which `cond` holds, by the general evaluator, some rows at a
-/// time.
-fn row_by_row(
-    eng: &mut Engine<'_, '_>,
-    t: TabId,
-    cond: &Expr,
-    kept: &mut [bool],
-    start: Instant,
-) -> Result<(), String> {
-    let (fc, env) = (FCtx::default(), Env::new());
-    for (k, part) in kept.chunks_mut(ROWS_AT_ONCE).enumerate() {
-        stopped(eng, start)?;
-        let first = k.saturating_mul(ROWS_AT_ONCE);
-        let rows = |part: &[bool]| -> Result<Vec<u32>, String> {
-            part.iter()
-                .enumerate()
-                .filter(|(_, k)| **k)
-                .map(|(i, _)| u32::try_from(first.saturating_add(i)).map_err(|_| "too many rows".to_string()))
-                .collect()
-        };
-        let asked = rows(part)?;
-        if asked.is_empty() {
-            continue;
-        }
-        let s = Scope {
-            fc: &fc,
-            rc: &[],
-            env: &env,
-            depth: 0,
-            mdepth: 0,
-        };
-        let held = match eng.filter_tab(&Tab::rows_of(t, asked), cond, &s) {
-            Ok(Tab::Rows { rows, .. }) => rows,
-            other => {
-                stopped(eng, start)?;
-                // one row after the other: which one fails
-                for (i, k) in part.iter_mut().enumerate().filter(|(_, k)| **k) {
-                    if i % 1024 == 0 {
-                        stopped(eng, start)?;
-                    }
-                    let row = first.saturating_add(i);
-                    let rc = [RowB::Row {
-                        table: t,
-                        row: u32::try_from(row).map_err(|_| "too many rows".to_string())?,
-                    }];
-                    *k = eng
-                        .scalar(cond, &Scope { rc: &rc, ..s })
-                        .and_then(|v| truth(&v))
-                        .map_err(|f| format!("row {}: {}", row.saturating_add(1), fail_text(f)))?;
-                }
-                drop(other);
-                continue;
-            }
-        };
-        part.fill(false);
-        for r in held.iter() {
-            if let Some(k) = (*r as usize).checked_sub(first).and_then(|i| part.get_mut(i)) {
-                *k = true;
-            }
-        }
-    }
-    Ok(())
-}
 
 /// Per table, whether a role keeps its virtual blank row: `shown` (listed by `VALUES`, `ALL`, the
 /// table) and `reach` (the rows of other tables whose key matches none of its rows go with it).

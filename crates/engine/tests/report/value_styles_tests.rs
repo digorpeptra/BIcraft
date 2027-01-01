@@ -1146,3 +1146,121 @@ fn a_renamed_column_keeps_its_generated_measures() {
     assert_eq!(count(&s, "background"), 1);
     assert!(generated(&s).iter().all(|g| g.2 == "Zone"), "{:?}", generated(&s));
 }
+
+/// Codes whose letters a language may take for one, among `more` plain ones.
+fn letters(s: &mut Session, more: usize) {
+    run(s, "table.import", json!({"name": "Codes", "m": letters_m(more)}));
+    run(
+        s,
+        "measure.add",
+        json!({"table": "Codes", "name": "Code total", "expression": "SUM(Codes[Amount])"}),
+    );
+}
+
+fn letters_m(more: usize) -> String {
+    format!(
+        "let Source = #table(type table [Code = text, Amount = Int64.Type], \
+            {{{{\"Ω1\", 1}}, {{\"ω2\", 2}}, {{\"École\", 3}}, {{\"éCOLE sup\", 4}}, {{\"STRASSE\", 5}}, {{\"straße 2\", 6}}, {{\"ıı\", 7}}, {{\"West\", 8}}}} \
+            & List.Transform({{1..{more}}}, each {{\"C\" & Text.From(_), _}})) in Source"
+    )
+}
+
+/// A rule that ignores the case gives a chart's value the colour the generated measure gives it: both take two
+/// letters for one as DAX's `=` does (G420).
+#[test]
+fn a_rule_that_ignores_the_case_colours_as_its_measure_does() {
+    let mut s = session();
+    letters(&mut s, 600);
+    let fields =
+        json!([{"role": "Category", "field": "Codes[Code]"}, {"role": "Y", "field": "[Code total]"}]);
+    add(&mut s, "clusteredColumnChart", fields);
+    let mut seen = std::collections::HashSet::new();
+    for when in [
+        json!({"equals": ["ω1", "Ω2", "éCOLE", "strasse", "II"], "ignore_case": true}),
+        json!({"starts_with": "ω", "ignore_case": true}),
+        json!({"starts_with": "ÉC", "ignore_case": true}),
+        json!({"starts_with": "stras", "ignore_case": true}),
+        json!({"contains": "ω", "ignore_case": true}),
+        json!({"contains": "COLE", "ignore_case": true}),
+        json!({"contains": "SS", "ignore_case": true}),
+    ] {
+        let out = run(
+            &mut s,
+            "column.set_value_styles",
+            json!({"table": "Codes", "column": "Code", "styles": {
+                "rules": [{"when": when, "style": {"color": "#AA0000"}}], "fallback": {"color": "#0000AA"}}}),
+        );
+        let made = out["measures"].as_array().unwrap().iter();
+        let made = made
+            .filter(|m| m["attribute"] == "color")
+            .find_map(|m| m["measure"].as_str());
+        let made = made
+            .unwrap_or_else(|| panic!("no colour measure: {out}"))
+            .to_string();
+        let said = run(
+            &mut s,
+            "column.value_styles",
+            json!({"table": "Codes", "column": "Code", "limit": 2000}),
+        );
+        for v in said["values"].as_array().unwrap() {
+            let code = v["value"].as_str().unwrap();
+            if code.starts_with('C') {
+                continue;
+            }
+            let q = run(
+                &mut s,
+                "dax.evaluate",
+                json!({"query": format!("EVALUATE ROW(\"a\", CALCULATE([{made}], Codes[Code] = \"{code}\"))")}),
+            );
+            let measured = q["results"][0]["rows"].to_string().contains("#AA0000");
+            assert_eq!(v["color"] == "#AA0000", measured, "{when}, {code}: {v} {q}");
+            seen.insert(measured);
+        }
+    }
+    assert_eq!(
+        seen.len(),
+        2,
+        "both a value that meets a rule and one that does not"
+    );
+}
+
+/// A colour BIcraft gave the value `West` through the entry the report spells `WEST` is its own: past the most
+/// values coloured one by one it goes, with the others (G420).
+#[test]
+fn a_colour_written_under_another_spelling_goes_with_the_others() {
+    let mut s = session();
+    letters(&mut s, 3);
+    let fields =
+        json!([{"role": "Category", "field": "Codes[Code]"}, {"role": "Y", "field": "[Code total]"}]);
+    let chart = add(&mut s, "clusteredColumnChart", fields);
+    let p = page(&s);
+    run(
+        &mut s,
+        "visual.series",
+        json!({"page": p, "visual": chart, "colors": {"Codes[Code]=WEST": "#123456"}}),
+    );
+    run(
+        &mut s,
+        "column.set_value_styles",
+        json!({"table": "Codes", "column": "Code", "styles": {"rules": [{"when": {"equals": "West"}, "style": {"color": "#AA0000"}}]}}),
+    );
+    run(&mut s, "model.apply_value_styles", json!({"override": true}));
+    let c = value_colors(&mut s, &chart);
+    assert_eq!(c.get("WEST").map(String::as_str), Some("#AA0000"), "{c:?}");
+    // one the author gives since
+    run(
+        &mut s,
+        "visual.series",
+        json!({"page": p, "visual": chart, "colors": {"Codes[Code]=ω2": "#654321"}}),
+    );
+    // the table has many more values now
+    run(
+        &mut s,
+        "query.apply",
+        json!({"queries": [{"name": "Codes", "expression": letters_m(600)}]}),
+    );
+    run(&mut s, "model.apply_value_styles", json!({}));
+    let c = value_colors(&mut s, &chart);
+    assert_eq!(c.get("WEST"), None, "{c:?}");
+    assert_eq!(c.get("ω2").map(String::as_str), Some("#654321"), "{c:?}");
+}

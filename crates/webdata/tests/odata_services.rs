@@ -500,6 +500,127 @@ fn a_slash_in_a_functions_argument_is_escaped() {
     );
 }
 
+/// The overloads of a function, each an entry of its own or one function for all, which calls the one that takes
+/// what it was given.
+#[test]
+fn overloads_are_one_function_when_asked() {
+    let functions = "<Function Name=\"Sum\"><Parameter Name=\"a\" Type=\"Edm.Int32\"/><ReturnType Type=\"Edm.Int32\"/></Function>\
+         <Function Name=\"Sum\"><Parameter Name=\"b\" Type=\"Edm.Int32\"/><Parameter Name=\"a\" Type=\"Edm.Int32\"/>\
+         <ReturnType Type=\"Edm.Int32\"/></Function>\
+         <EntityContainer Name=\"C\"><FunctionImport Name=\"Sum\" Function=\"P.Sum\"/>";
+    let metadata = METADATA.replace("<EntityContainer Name=\"C\">", functions);
+    let srv = service(move |r, _| match r.path() {
+        "/s/$metadata" => Some(Reply::new(200, "application/xml", metadata.clone())),
+        p if p.starts_with("/s/Sum(") => Some(Reply::json("{\"value\":3}")),
+        _ => None,
+    });
+    let listed = |options: &str| {
+        let feed = format!("OData.Feed(\"@/s/\", null, [{options}])");
+        let rows = format!("Table.SelectRows({feed}, each [Name] = \"Sum\")");
+        text(&srv, &format!("Text.Combine({rows}[Signature], \"; \")")).unwrap()
+    };
+    let apart = "function (a as nullable number) as number; function (b as nullable number, a as nullable number) as number";
+    assert_eq!(listed(""), apart);
+    assert_eq!(listed("FunctionOverloads = true"), apart);
+    assert_eq!(
+        listed("FunctionOverloads = false"),
+        "function (a as nullable number, optional b as nullable number) as number"
+    );
+    let call = |args: &str| {
+        let feed = "OData.Feed(\"@/s/\", null, [FunctionOverloads = false])";
+        let m = format!("Text.From({feed}{{[Name=\"Sum\"]}}[Data]({args}))");
+        text(&srv, &m).map(|_| srv.seen().last().unwrap().target.clone())
+    };
+    assert_eq!(call("1").unwrap(), "/s/Sum(a=1)");
+    assert_eq!(call("1, 2").unwrap(), "/s/Sum(b=2,a=1)");
+}
+
+/// A record and a list go to a function in JSON, by an alias in the query.
+#[test]
+fn records_and_lists_are_given_to_functions() {
+    let functions = "<Function Name=\"Near\"><Parameter Name=\"spot\" Type=\"P.Spot\"/>\
+         <Parameter Name=\"days\" Type=\"Collection(Edm.Date)\"/><ReturnType Type=\"Edm.Int32\"/></Function>\
+         <EntityContainer Name=\"C\"><FunctionImport Name=\"Near\" Function=\"P.Near\"/>";
+    let metadata = METADATA.replace("<EntityContainer Name=\"C\">", functions);
+    let srv = service(move |r, _| match r.path() {
+        "/s/$metadata" => Some(Reply::new(200, "application/xml", metadata.clone())),
+        p if p.starts_with("/s/Near(") => Some(Reply::json("{\"value\":3}")),
+        _ => None,
+    });
+    let near = "OData.Feed(\"@/s/\"){[Name=\"Near\"]}[Data]";
+    let args = "[City = \"L'Aquila & co\", Zip = null], {#date(2026, 1, 5)}";
+    assert_eq!(text(&srv, &format!("Text.From({near}({args}))")).unwrap(), "3");
+    let seen = srv.seen();
+    let r = seen.last().unwrap();
+    assert_eq!(r.path(), "/s/Near(spot=@spot,days=@days)");
+    assert_eq!(
+        r.query("@spot").as_deref(),
+        Some("{\"City\":\"L'Aquila & co\",\"Zip\":null}")
+    );
+    assert_eq!(r.query("@days").as_deref(), Some("[\"2026-01-05\"]"));
+}
+
+/// A v3 service's functions bound to an entity or to a set are called on them; its overloads are one function
+/// unless told apart, and what has effects is not called.
+#[test]
+fn the_bound_functions_of_v3_are_called_on_what_they_are_bound_to() {
+    let metadata = r#"<edmx:Edmx Version="1.0" xmlns:edmx="http://schemas.microsoft.com/ado/2007/06/edmx"><edmx:DataServices>
+<Schema Namespace="S" xmlns="http://schemas.microsoft.com/ado/2009/11/edm">
+ <EntityType Name="Shop"><Key><PropertyRef Name="Id"/></Key><Property Name="Id" Type="Edm.Int32" Nullable="false"/></EntityType>
+ <EntityContainer Name="All"><EntitySet Name="Shops" EntityType="S.Shop"/>
+  <FunctionImport Name="Till" IsBindable="true" IsSideEffecting="false" ReturnType="Edm.Int32">
+   <Parameter Name="shop" Type="S.Shop"/><Parameter Name="day" Type="Edm.String"/></FunctionImport>
+  <FunctionImport Name="Best" IsBindable="true" IsSideEffecting="false" ReturnType="Edm.Int32">
+   <Parameter Name="shops" Type="Collection(S.Shop)"/></FunctionImport>
+  <FunctionImport Name="Close" IsBindable="true"><Parameter Name="shop" Type="S.Shop"/></FunctionImport>
+ </EntityContainer></Schema></edmx:DataServices></edmx:Edmx>"#;
+    let srv = fake::start(Arc::new(move |r: &Request, _: &str| match r.path() {
+        "/s/" => Reply::json(
+            "{\"odata.metadata\":\"$metadata\",\"value\":[{\"name\":\"Shops\",\"url\":\"Shops\"}]}",
+        ),
+        "/s/$metadata" => Reply::new(200, "application/xml", metadata.to_string()),
+        _ => Reply::json("{\"odata.metadata\":\"$metadata#Edm.Int32\",\"value\":3}"),
+    }))
+    .unwrap();
+    let call = |name: &str, args: &str| {
+        let m = format!("Text.From(OData.Feed(\"@/s/\"){{[Name=\"{name}\"]}}[Data]({args}))");
+        text(&srv, &m).map(|v| (v, srv.seen().last().unwrap().target.clone()))
+    };
+    assert_eq!(
+        call("Shops/All.Till", "7, \"mon\"").unwrap(),
+        ("3".into(), "/s/Shops(7)/All.Till()?day='mon'".into())
+    );
+    assert_eq!(
+        call("Shops/All.Best", "").unwrap(),
+        ("3".into(), "/s/Shops/All.Best()".into())
+    );
+    let e = call("Shops/All.Close", "7").unwrap_err();
+    assert!(e.to_string().contains("an action changes"), "{e}");
+}
+
+/// The service is told that it may leave the nulls out, and what it leaves out is null.
+#[test]
+fn a_service_may_leave_the_nulls_out() {
+    let srv = service(|r, _| {
+        (r.path() == "/s/People").then(|| {
+            let omits = r
+                .header("prefer")
+                .is_some_and(|p| p.contains("omit-values=nulls"));
+            let age = if omits { "" } else { ",\"Age\":4" };
+            Reply::json(format!(
+                "{{\"@odata.context\":\"$metadata#People\",\"value\":[{{\"Id\":\"a\"{age}}}]}}"
+            ))
+        })
+    });
+    let age = |options: &str| {
+        let feed = format!("OData.Feed(\"@/s/\", null, [{options}])");
+        let m = format!("Text.From({feed}{{[Name=\"People\"]}}[Data]{{0}}[Age] ?? \"none\")");
+        text(&srv, &m).unwrap()
+    };
+    assert_eq!(age(""), "4");
+    assert_eq!(age("OmitValues = ODataOmitValues.Nulls"), "none");
+}
+
 /// What is not a count is no answer, however long: the rows are read.
 #[test]
 fn a_long_answer_instead_of_a_count_is_not_a_count() {

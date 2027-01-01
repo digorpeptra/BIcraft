@@ -3,8 +3,9 @@
 //! within the level, member and value labels, the connector lines from each level's parent (the
 //! selected path in the accent colour), the scroll arrows of a level longer than the bars that
 //! fit, and the "+" of the last level. Geometry and colours: Power BI Desktop observed as a black
-//! box (the decomposition tree oracle, docs/dev/render.md; 2.161.732.0's geometry since 2026-12-17,
-//! first measured on 2.159); data: `data.decomp` of the snapshot (docs/dev/view-snapshot.md).
+//! box (the decomposition tree oracle, docs/dev/render.md, "Decomposition tree"; 2.161.732.0's geometry since
+//! 2026-12-17,
+//! first measured on 2.159); data: `data.decomp` of the snapshot (docs/dev/interface.md, "Decomposition tree data").
 
 use serde_json::{Value, json};
 use tiny_skia::PathBuilder;
@@ -15,6 +16,8 @@ use crate::data::{Ctx, Dataset, arr, clampf, fin, get, sk};
 use crate::fonts::Font;
 use crate::hits::{self, HitAction, HitShape, Point};
 use crate::nothing::{self, Why};
+use crate::told::{Said, Values, cut};
+use crate::visual_words::{fill, word};
 
 /// Bar width (report px; Desktop's 134 CSS px at its 103 % zoom).
 const BAR_W: f32 = 130.0;
@@ -427,6 +430,59 @@ fn bulb(cv: &mut Canvas, x: f32, y: f32, c: Rgb) {
 }
 
 /// Draws the tree (without `data.decomp`, the root alone).
+/// What a tree shows: its root's value, the members its path goes through, and every member of each level as a table.
+pub(crate) fn told(v: &Value, l: &str, ctx: &Ctx<'_>) -> Option<Said> {
+    let d = get(get(v, "data"), "decomp");
+    let ds = crate::data::dataset(v, ctx);
+    let analyze = get(d, "analyze").as_u64().and_then(|a| usize::try_from(a).ok())?;
+    let measure = ds.cols.get(analyze)?;
+    let written = |x: &Value, row: usize| match fin(x) {
+        Some(_) => crate::fmt::fmt_cell(x, ds.cf(row, analyze).as_ref(), &ctx.loc, false),
+        None => ctx.blank(),
+    };
+    let mut says = vec![fill(l, "{0}: {1}", &[&measure.name, &written(get(d, "root"), 0)])];
+    let mut rows = Vec::new();
+    // (`data.rows`: the root, then each level's members in order)
+    let mut at = 1usize;
+    for level in arr(get(d, "levels")).iter().take(MAX_LEVELS) {
+        let c = get(level, "column")
+            .as_u64()
+            .and_then(|c| usize::try_from(c).ok());
+        let col = c.and_then(|c| ds.cols.get(c));
+        let field = col.map(|c| c.name.clone()).unwrap_or_default();
+        let selected = get(level, "selected")
+            .as_u64()
+            .and_then(|s| usize::try_from(s).ok());
+        let nodes = arr(get(level, "nodes"));
+        for (i, n) in nodes.iter().take(MAX_NODES).enumerate() {
+            let part = |k: usize| arr(n).get(k).unwrap_or(&Value::Null);
+            let member = crate::fmt::fmt_cell(part(0), col.map(|c| c.cf()).as_ref(), &ctx.loc, false);
+            let member = if member.trim().is_empty() {
+                ctx.blank()
+            } else {
+                member
+            };
+            let value = written(part(1), at.saturating_add(i));
+            if selected == Some(i) {
+                says.push(fill(l, "{0}: {1}", &[&field, &format!("{member} ({value})")]));
+            }
+            rows.push(vec![field.clone(), member, value]);
+        }
+        let total = get(level, "total").as_u64().and_then(|t| usize::try_from(t).ok());
+        if let Some(c) = cut(ctx, 0, nodes.len(), total.unwrap_or(0), false) {
+            says.push(fill(l, "{0}: {1}", &[&field, &c]));
+        }
+        at = at.saturating_add(nodes.len());
+    }
+    let head = |t: &'static str| word(l, t).to_string();
+    let values = Values {
+        columns: vec![head("Field"), head("Category"), measure.name.clone()],
+        rows,
+        ..Values::default()
+    };
+    Some((says, values))
+}
+
 pub fn decomp_body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_>) {
     let fallback;
     let mut d = get(get(v, "data"), "decomp");
@@ -865,8 +921,11 @@ fn expand_items(ctx: &Ctx<'_>, v: &Value, d: &Value, li: usize, index: usize, fr
     };
     let mut items = Vec::new();
     if opt(d, "analysis", "aiEnabled").as_bool() != Some(false) {
-        items.push(json!({"label": ctx.t("decomp_high", "High value"), "ai": "high", "action": base(json!({"ai": "high"}))}));
-        items.push(json!({"label": ctx.t("decomp_low", "Low value"), "ai": "low", "action": base(json!({"ai": "low"}))}));
+        items.push(
+            json!({"label": ctx.own("decomp_high"), "ai": "high", "action": base(json!({"ai": "high"}))}),
+        );
+        items
+            .push(json!({"label": ctx.own("decomp_low"), "ai": "low", "action": base(json!({"ai": "low"}))}));
     }
     for c in free.iter().take(64) {
         let name = sk(

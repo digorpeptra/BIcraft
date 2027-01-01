@@ -1,4 +1,4 @@
-//! The model's metadata as a caller under roles may see it (`docs/dev/auth.md`, "Model roles"): the
+//! The model's metadata as a caller under roles may see it (`docs/dev/auth.md`, "Names they are not told"): the
 //! viewer snapshot's model and report parts under a server's model roles, and the DAX `INFO`
 //! functions under those roles or View as.
 //!

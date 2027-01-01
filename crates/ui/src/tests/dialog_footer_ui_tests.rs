@@ -1,4 +1,5 @@
-//! Every dialog of the app ends in the same footer (docs/dev/design.md §7): its buttons in sight under
+//! Every dialog of the app ends in the same footer (docs/dev/interface.md, "Widgets and dialogs"): its buttons in
+//! sight under
 //! the body, at the right, the primary button then Cancel (a manager's plain Close), in every
 //! language, in a large and a small window.
 //! Role: check dialog footer (ui)
@@ -339,6 +340,7 @@ pub(super) fn dialogs() -> Vec<Dlg> {
                     cube_source: Value::Null,
                     cubes: Default::default(),
                     focus_first: false,
+                    expand_records: false,
                 });
             },
             Some(|l| l.t("Load", "Charger").into()),
@@ -431,6 +433,7 @@ pub(super) fn dialogs() -> Vec<Dlg> {
                 a.cmd.rich.image = Some(crate::rich::ImageForm {
                     sel,
                     scaling: "normal".into(),
+                    button: None,
                 });
             },
             Some(|l| l.t("Apply scaling", "Appliquer la mise à l'échelle").into()),

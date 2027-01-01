@@ -369,6 +369,31 @@ fn duplicates_unpivots_and_replaced_values_fold() {
     }
 }
 
+/// SQL Server and MySQL refuse a derived table with two names alike but for their case, which M tells apart.
+#[test]
+fn names_alike_but_for_their_case_are_not_sent_as_one_table() {
+    let o = options();
+    check(
+        &[
+            "Table.Unpivot(@, {\"id\", \"k\"}, \"T\", \"Value\")",
+            "Table.SelectColumns(@, {\"T\", \"Value\"})",
+        ],
+        false,
+        false,
+        &o,
+    );
+    check(
+        &[
+            "Table.Group(@, {\"k\"}, {{\"K\", each Table.RowCount(_), Int64.Type}})",
+            "Table.SelectRows(@, each [K] > 1)",
+            "Table.RenameColumns(@, {{\"K\", \"n\"}})",
+        ],
+        false,
+        false,
+        &o,
+    );
+}
+
 #[test]
 fn rows_are_cut_by_their_place_only_where_the_sort_leaves_no_tie() {
     let o = options();

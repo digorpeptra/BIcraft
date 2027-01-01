@@ -41,6 +41,7 @@ use bicraft_data::connect::{
     Arg, ConnectError, ConnectErrorKind, ForeignKey, NativeQuery, NavEntry, RemoteColumn, RemoteQuery,
     RemoteRows, Source,
 };
+use bicraft_data::told::Told;
 use rustls::ClientConfig;
 use serde_json::Value;
 
@@ -115,10 +116,15 @@ impl ItemKind {
 
     /// The navigation column holding the item's id.
     pub fn id_field(self) -> &'static str {
+        self.id_fields().first().copied().unwrap_or_default()
+    }
+
+    /// The same, as the fields of a list of items.
+    fn id_fields(self) -> &'static [&'static str] {
         match self {
-            Self::Warehouse => "warehouseId",
-            Self::Lakehouse => "lakehouseId",
-            Self::SqlDatabase => "sqlDatabaseId",
+            Self::Warehouse => &["warehouseId"],
+            Self::Lakehouse => &["lakehouseId"],
+            Self::SqlDatabase => &["sqlDatabaseId"],
         }
     }
 
@@ -283,19 +289,6 @@ pub fn api_error(status: u16, body: &[u8]) -> ConnectError {
     ConnectError::new(kind, format!("{PRODUCT}: {what}{hint}"))
 }
 
-/// `text` as a URL query component.
-pub(crate) fn encode(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for b in text.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(char::from(b));
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-
 pub(crate) fn net(message: impl Into<String>) -> ConnectError {
     ConnectError::new(ConnectErrorKind::Network, message.into())
 }
@@ -361,6 +354,8 @@ pub(crate) struct Client {
     credentials: CredentialProvider,
     token: Mutex<Option<Password>>,
     timeout: Duration,
+    /// What the API said to the other sources of the question.
+    told: Option<Told>,
 }
 
 impl Client {
@@ -397,7 +392,14 @@ impl Client {
             credentials,
             token: Mutex::new(None),
             timeout: settings.command_timeout,
+            told: None,
         })
+    }
+
+    /// The client asking for a listing only when `told` does not say.
+    pub(crate) fn with_told(mut self, told: Option<Told>) -> Self {
+        self.told = told;
+        self
     }
 
     fn token(&self) -> Result<Password, ConnectError> {
@@ -422,8 +424,18 @@ impl Client {
         Ok(token)
     }
 
-    /// Every entry of the listing at `path` (under the base URL), page after page.
+    /// Every entry of the listing at `path` (under the base URL): what another source of the same question was answered with
+    /// the same token, else what the API says.
     pub(crate) fn list(&self, path: &str) -> Result<Vec<Value>, ConnectError> {
+        let Some(told) = &self.told else {
+            return self.ask_list(path);
+        };
+        let key = told.key(&(self.api.product, &self.base, self.token()?.text()));
+        told.ask(key, path, || self.ask_list(path))
+    }
+
+    /// The same, asked of the API page after page.
+    fn ask_list(&self, path: &str) -> Result<Vec<Value>, ConnectError> {
         let product = self.api.product;
         let token = self.token()?;
         let deadline = Instant::now() + self.timeout;
@@ -440,7 +452,11 @@ impl Client {
             }
             let url = match (&continuation, self.api.next) {
                 (Some(c), Next::Continuation) => {
-                    format!("{}{path}?continuationToken={}", self.base, encode(c))
+                    format!(
+                        "{}{path}?continuationToken={}",
+                        self.base,
+                        bicraft_env::encode::url_part(c)
+                    )
                 }
                 // the next page's link goes nowhere but the API's own base: the token follows it
                 (Some(link), Next::Link) => {
@@ -583,7 +599,7 @@ pub(crate) fn entra_source(
     e: EntraEndpoint,
     settings: &Settings,
     credentials: &CredentialProvider,
-    (tls, pool): (&Arc<ClientConfig>, &Pool),
+    (tls, pool, told): (&Arc<ClientConfig>, &Pool, &Option<Told>),
     (product, sign_in): (&'static str, String),
 ) -> SqlSource {
     let base = Arc::clone(credentials);
@@ -611,9 +627,10 @@ pub(crate) fn entra_source(
         conn: None,
         pool: pool.clone(),
         key: None,
-        told: None,
+        told: told.clone(),
         listings: HashMap::new(),
         tables: HashMap::new(),
+        keys: HashMap::new(),
     }
 }
 
@@ -753,11 +770,13 @@ impl SqlServerConnector {
                 &settings.fabric_api,
                 &settings,
                 Arc::clone(&self.credentials),
-            )?,
+            )?
+            .with_told(self.told.clone()),
             settings,
             credentials: Arc::clone(&self.credentials),
             tls: self.tls()?,
             pool: self.pool.clone(),
+            told: self.told.clone(),
             workspaces: None,
             items: HashMap::new(),
             inner: HashMap::new(),
@@ -778,6 +797,7 @@ struct FabricSource {
     credentials: CredentialProvider,
     tls: Arc<ClientConfig>,
     pool: Pool,
+    told: Option<Told>,
     workspaces: Option<Vec<Workspace>>,
     /// Items by workspace id.
     items: HashMap<String, Vec<Item>>,
@@ -896,7 +916,7 @@ impl FabricSource {
                 },
                 &self.settings,
                 &self.credentials,
-                (&self.tls, &self.pool),
+                (&self.tls, &self.pool, &self.told),
                 (FABRIC.product, FABRIC.domain.to_string()),
             );
             self.inner.insert(key.clone(), source);
@@ -996,6 +1016,16 @@ impl Source for FabricSource {
                 let (s, rest) = self.split(path)?;
                 s.list(rest)
             }
+        }
+    }
+
+    fn fields(&self, path: &[String]) -> &'static [&'static str] {
+        let inside = path.get(self.depth()..);
+        match (path, inside, self.hierarchical) {
+            (_, Some([]), false) | (_, Some([_]), true) => &["Schema", "Item"],
+            ([], None, _) => &["workspaceId"],
+            ([_], None, _) => self.kind.id_fields(),
+            _ => &[],
         }
     }
 
@@ -1110,7 +1140,7 @@ mod tests {
         assert_eq!(e.kind, ConnectErrorKind::Credentials);
         assert!(e.message.contains("TokenExpired: Access token has expired"));
         assert_eq!(api_error(500, b"<html>").kind, ConnectErrorKind::DataSource);
-        assert_eq!(encode("a b/c"), "a%20b%2Fc");
+        assert_eq!(bicraft_env::encode::url_part("a b/c"), "a%20b%2Fc");
     }
 
     #[test]

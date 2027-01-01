@@ -5,9 +5,10 @@
 // TypeScript twin of crates/render/src/chart_pack/bands.rs.
 "use strict";
 
-import { Out, Prim, cellNum, dashes, dressed, est, fit, fmtFixed, lerpColor, localNum, optBool, optColor, optEnum, optNum, optText, otherInk, pctLabel, r2, rect, text } from "./kit";
+import { Out, Prim, cellNum, cellText, dashes, dressed, est, fit, fmtFixed, lerpColor, localNum, optBool, optColor, optEnum, optNum, optText, otherInk, pctLabel, r2, rect, text } from "./kit";
 import { Clear } from "./runtime/clear";
-import { inked } from "./runtime/contrast";
+import { inkOf, inked } from "./runtime/contrast";
+import { LegendView } from "./runtime/legend";
 import { nameIn } from "./runtime/room";
 import { Look, color, contrast, mix, onColor, seen, textW } from "./runtime/style";
 import { TextOpts } from "./spec";
@@ -91,6 +92,33 @@ export function thresholds(input: any, o: any, axis: string, rows: number[], val
     return { at, left };
 }
 
+/** What measures say of the zones, each of the zone of its place in the well: a name, a colour (`#RRGGBB`); "" where it says nothing. `left`: those left out, a text that is not the same for every point or that is no colour. */
+export interface Told {
+    names: string[];
+    colors: string[];
+    left: number;
+}
+
+/** What the measures of the input's `limits` say of the zones, over the drawn points (their `rows`). */
+export function toldOf(input: any, rows: number[]): Told {
+    let left = 0;
+    const read = (key: string, ok: (s: string) => boolean): string[] => {
+        const lists: any[] = input && input.limits && Array.isArray(input.limits[key]) ? input.limits[key] : [];
+        return lists.slice(0, MAX_ZONES).map((list) => {
+            const texts = new Set(rows.map((r) => cellText(Array.isArray(list) ? list[r] : null).trim()).filter((s) => s !== ""));
+            const one: string = texts.values().next().value || "";
+            if (one === "" || (texts.size === 1 && ok(one))) {
+                return one;
+            }
+            left++;
+            return "";
+        });
+    };
+    const names = read("names", () => true);
+    const colors = read("colors", (s) => /^#[0-9A-Fa-f]{6}$/.test(s));
+    return { names, colors, left };
+}
+
 /** A colour of the scale from bad (0) to good (1). */
 function scaled(t: number): string {
     return t < 0.5 ? lerpColor(SCALE[0], SCALE[1], 2 * t) : lerpColor(SCALE[1], SCALE[2], 2 * t - 1);
@@ -109,12 +137,15 @@ export class Bands {
     private readonly figure: string;
     private readonly line: string;
     private total = 0;
+    /** The axes that go from their high values to the low. */
+    private readonly backX: boolean;
+    private readonly backY: boolean;
     /** The colour under the zones. */
     private readonly ground: string;
     private readonly edges = new Map<string, string>();
 
-    /** The zones between `xs` and `ys` over the points `at`; `corners` the names of the four quadrants (bottom left, bottom right, top left, top right), for zones without one. */
-    constructor(o: any, k: Look, private readonly lang: string, public readonly xs: number[], public readonly ys: number[], at: { row: number; x: number; y: number }[], corners: string[] | null) {
+    /** The zones between `xs` and `ys` over the points `at`; `corners` the names of the four quadrants (bottom left, bottom right, top left, top right), for zones without one; what a measure says (`told`) goes before what is set. */
+    constructor(o: any, k: Look, private readonly lang: string, public readonly xs: number[], public readonly ys: number[], at: { row: number; x: number; y: number }[], corners: string[] | null, told: Told | null = null) {
         const nx = xs.length;
         const ny = ys.length;
         const across = nx + 1;
@@ -139,14 +170,17 @@ export class Bands {
         }
         const opacity = optNum(o, "zoneOpacity", 0, 100, 20);
         const four = nx === 1 && ny === 1 ? corners : null;
+        this.backX = optBool(o, "xReversed", false);
+        this.backY = optBool(o, "yReversed", false);
         for (let i = 0; i < count; i++) {
             const n = i + 1;
             const t = score(i) / Math.max(nx + ny, 1);
             const own = how === "tone" ? mix(k.surface, base, 0.25 + 0.75 * t) : how === "one" ? (i === best ? base : otherInk(k)) : seen(k, scaled(t));
-            const given = optText(o, `zoneName${n}`, 60).trim();
-            const name = given === "" && four !== null ? four[i] : given;
+            // (a corner of the plot names what is there, whichever way the axes go)
+            const given = (told !== null && Array.from(told.names[i] || "").slice(0, 60).join("")) || optText(o, `zoneName${n}`, 60).trim();
+            const name = given === "" && four !== null ? four[i ^ (this.backX ? 1 : 0) ^ (this.backY ? 2 : 0)] : given;
             this.zones.push({
-                color: optColor(o, `zoneColor${n}`, own),
+                color: (told !== null && (told.colors[i] || "").toUpperCase()) || optColor(o, `zoneColor${n}`, own),
                 opacity: r2(optNum(o, `zoneOpacity${n}`, 0, 100, opacity) / 100),
                 named: name !== "",
                 label: name !== "" ? name : this.whole(n),
@@ -205,8 +239,8 @@ export class Bands {
             const hi = Math.max(from, to);
             return [from].concat(l.map((t) => Math.min(Math.max(at(across, t), lo), hi)), [to]);
         };
-        const xs = edges(this.xs, true, x0, x1);
-        const ys = edges(this.ys, false, y1, y0);
+        const xs = this.backX ? edges(this.xs, true, x1, x0) : edges(this.xs, true, x0, x1);
+        const ys = this.backY ? edges(this.ys, false, y0, y1) : edges(this.ys, false, y1, y0);
         const out: number[][] = [];
         for (let j = 1; j < ys.length; j++) {
             for (let i = 1; i < xs.length; i++) {
@@ -247,46 +281,125 @@ export class Bands {
         return this.figure === "share" ? pctLabel((z.rows.length / Math.max(this.total, 1)) * 100, 0, this.lang) : this.figure === "count" ? this.whole(z.rows.length) : "";
     }
 
-    /** The zones' names in rows from (`x0`, `y`) to `right`, in a visual `h` high: the height they take, and the primitives of each zone's. */
-    public rows(p: Prim[], k: Look, x0: number, y: number, right: number, h: number, t: TextOpts): { high: number; parts: number[][] } {
+    /** Whether the names are in a legend. */
+    public listed(): boolean {
+        return this.names === "legend";
+    }
+
+    /** Zone `i` in the legend: its number, its name and its points. */
+    public entry(i: number): string {
+        const z = this.zones[i];
+        const count = this.count(z);
+        const name = z.named ? `${this.whole(i + 1)}. ${z.label}` : this.whole(i + 1);
+        return count === "" ? name : `${name} · ${count}`;
+    }
+
+    /** The zones in a legend at the left or right, each in `width` pixels: its name is cut before its count is. */
+    public entries(size: number, width: number): string[] {
+        return this.zones.map((z, i) => {
+            const whole = this.entry(i);
+            const after = ` · ${this.count(z)}`;
+            return z.named && this.count(z) !== "" && est(whole, size) > width ? nameIn(whole.slice(0, -after.length), size, width - est(after, size)) + after : whole;
+        });
+    }
+
+    /** The swatch of zone `z`, from `x`, its middle at `cy`. */
+    private key(k: Look, z: Zone, x: number, cy: number): Prim {
+        const key = rect(x, cy - 5, 10, 10, this.points ? z.color : mix(this.ground, z.color, z.opacity), 1);
+        key.stroke = k.text;
+        key.sw = 1;
+        return inked(key, "empty");
+    }
+
+    /** Gives the zones of a column just drawn from primitive `from` on their own swatches; the primitives of each zone's. */
+    public inColumn(p: Prim[], k: Look, from: number, first: number): number[][] {
+        const parts: number[][] = this.zones.map(() => []);
+        let n = first;
+        for (let i = from; i < p.length; i++) {
+            const ink = p[i].t === "rect" ? inkOf(p[i]) : undefined;
+            if (ink && ink.kind === "empty" && n < parts.length) {
+                parts[n] = i + 1 < p.length && p[i + 1].t === "text" ? [i, i + 1] : [i];
+                p[i] = this.key(k, this.zones[n], p[i].x, p[i].y + 5);
+                n++;
+            }
+        }
+        return parts;
+    }
+
+    /** The zones' names in rows from (`x0`, `y`) to `right`, in a visual `h` high: the height they take, the primitives of each zone's, and, where they do not all fit, what the reader scrolls: the first shown is `want` (null: another legend scrolls). */
+    public rows(p: Prim[], k: Look, x0: number, y: number, right: number, h: number, t: TextOpts, want: number | null): { high: number; parts: number[][]; view: LegendView | null } {
         const parts: number[][] = this.zones.map(() => []);
         const size = t.set.size;
         const high = ROW + Math.max(size - k.name, 0);
         // (the plot keeps the larger part)
         const most = Math.min(Math.max(Math.floor((h - 140) / 2 / high), 0), ROWS);
         if (this.names !== "legend" || most < 1) {
-            return { high: 0, parts };
+            return { high: 0, parts, view: null };
         }
-        let x = x0;
-        let row = 0;
         // (a name leaves room for the count of those after it)
         const widest = Math.min(right - x0 - KEY - GAP - est("+99", size), 220);
-        for (let i = 0; i < this.zones.length; i++) {
-            const z = this.zones[i];
-            const count = this.count(z);
-            const name = z.named ? `${this.whole(i + 1)}. ${z.label}` : this.whole(i + 1);
-            const s = fit(count === "" ? name : `${name} · ${count}`, size, widest);
-            const wide = KEY + est(s, size);
-            if (x > x0 && x + wide > right && row + 1 < most) {
-                x = x0;
-                row++;
+        const n = this.zones.length;
+        const texts = this.zones.map((_, i) => fit(this.entry(i), size, widest));
+        // the names from `from` on, each with its place and its row, and where the count of the others goes
+        const lay = (from: number) => {
+            let x = x0;
+            let row = 0;
+            const l: { i: number; x: number; row: number }[] = [];
+            for (let i = from; i < n; i++) {
+                const wide = KEY + est(texts[i], size);
+                if (x > x0 && x + wide > right && row + 1 < most) {
+                    x = x0;
+                    row++;
+                }
+                const after = i + 1 === n && from === 0 ? 0 : GAP + est(`+${n - l.length}`, size);
+                if (row + 1 >= most && x > x0 && x + wide + after > right) {
+                    return { l, mark: { x, row } };
+                }
+                l.push({ i, x, row });
+                x += wide + GAP;
             }
-            const cy = y + high * (row + 0.5);
-            const rest = `+${this.zones.length - i}`;
-            const after = i + 1 === this.zones.length ? 0 : GAP + est(rest, size);
-            if (row + 1 >= most && x > x0 && x + wide + after > right) {
-                p.push(dressed(text(x, cy, rest, size, k.label, "start"), t));
-                break;
+            return { l, mark: from > 0 ? { x, row } : null };
+        };
+        let laid = lay(0);
+        let view: LegendView | null = null;
+        if (laid.mark !== null && want !== null) {
+            let last = 1;
+            while (last < n && lay(last).l.slice(-1)[0].i + 1 !== n) {
+                last++;
             }
-            const key = rect(x, cy - 5, 10, 10, this.points ? z.color : mix(this.ground, z.color, z.opacity), 1);
-            key.stroke = k.text;
-            key.sw = 1;
-            parts[i].push(p.length, p.length + 1);
-            p.push(inked(key, "empty"));
-            p.push(dressed(text(x + KEY, cy, s, size, k.label, "start"), t));
-            x += wide + GAP;
+            const first = Math.min(want, last);
+            laid = first > 0 ? lay(first) : laid;
+            const mark = laid.mark || { x: x0, row: 0 };
+            const shown = laid.l.length;
+            const strip = right - x0;
+            const long = Math.min(Math.max((strip * shown) / n, 12), strip);
+            view = {
+                first,
+                last,
+                shown,
+                count: n,
+                step: r2(texts.reduce((a, s) => a + (KEY + est(s, size) + GAP), 0) / n),
+                area: [x0, y, strip, high * most + 4].map(r2),
+                bar: [x0, y + high * most, strip, 4].map(r2),
+                thumb: [r2(((strip - long) * first) / last), r2(long)],
+                ink: k.text,
+                mark: [mark.x, y + high * mark.row, est(`+${n - shown}`, size), high].map(r2),
+                rest: this.zones.map((_, i) => this.entry(i)).filter((_, i) => i < first || i >= first + shown),
+                reversed: false,
+            };
         }
-        return { high: high * (row + 1) + 4, parts };
+        const cy = (row: number) => y + high * (row + 0.5);
+        for (const e of laid.l) {
+            parts[e.i].push(p.length, p.length + 1);
+            p.push(this.key(k, this.zones[e.i], e.x, cy(e.row)));
+            p.push(dressed(text(e.x + KEY, cy(e.row), texts[e.i], size, k.label, "start"), t));
+        }
+        if (laid.mark !== null) {
+            p.push(dressed(text(laid.mark.x, cy(laid.mark.row), `+${n - laid.l.length}`, size, k.label, "start"), t));
+        }
+        // (scrolled, the plot stays where it is)
+        const rows = view !== null ? most - 1 : Math.max(...laid.l.map((e) => e.row), laid.mark === null ? 0 : laid.mark.row);
+        return { high: high * (rows + 1) + 4, parts, view };
     }
 
     /** The names in their zones (`boxes`), each in the corner away from the middle or at the nearest place of its zone that nothing (`clear`) is under, else on a plate; adds them to `parts`. Returns their boxes. */
@@ -313,8 +426,8 @@ export class Bands {
             if (s === "") {
                 return;
             }
-            const ends = across > 1 && (i % across) + 1 === across;
-            const low = this.ys.length > 0 && i < across;
+            const ends = across > 1 && i % across === (this.backX ? 0 : across - 1);
+            const low = this.ys.length > 0 && (this.backY ? i + across >= this.zones.length : i < across);
             const at = place(b, ends, low, s, k.tick, clear);
             if (!at.found && small) {
                 return;

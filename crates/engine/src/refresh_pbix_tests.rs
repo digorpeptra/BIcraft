@@ -985,13 +985,16 @@ fn the_rows_a_refresh_by_ranges_holds_are_counted() {
         .data
         .len();
     let e = editor(&path);
-    let one: usize = ["Day", "Amount"]
-        .iter()
-        .map(|c| e.column_coded("Days", c).unwrap().heap_bytes())
-        .sum();
+    // the rows as they are stored, and those kept of them beside
+    let (mut stored, mut kept) = (0, 0);
+    for c in ["Day", "Amount"] {
+        let rows = e.column_coded("Days", c).unwrap();
+        stored += rows.heap_bytes();
+        kept += rows.range(0, 100_000).unwrap().heap_bytes();
+    }
     let pool: &'static bicraft_mem::Pool = Box::leak(Box::new(bicraft_mem::Pool::new()));
     // room for the rows once, not for both
-    let limit = part * 2 + one + one / 2;
+    let limit = part * 2 + stored + kept / 2;
     pool.set_limit(Some(limit));
     s.preview.set_memory_pool(pool);
     let refused = s.execute("model.refresh", &on("2027-01-02")).unwrap_err();
@@ -1270,4 +1273,35 @@ fn large_files_wait_on_the_disk_and_each_step_is_told() {
         assert!(peak < more, "{peak} beside {more}");
     }
     assert_eq!(std::fs::read_dir(&waits).unwrap().count(), 0);
+}
+
+/// What a PBIX says the rows of a table were read by follows it through a rename: with another query since, it was named as older
+/// than its model, and no more once it had another name (G1331).
+#[test]
+fn a_renamed_table_still_says_its_rows_are_older() {
+    let dir = TempDir::new("pbix-refresh-renamed");
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Shop"}));
+    let m = "#table(type table [N = Int64.Type], {{1}, {2}})";
+    run(&mut s, "table.import", json!({"name": "Log", "m": m}));
+    run(&mut s, "file.save_as", json!({"path": dir.join("shop.pbix")}));
+    run(&mut s, "model.refresh", json!({}));
+    let older = |s: &Session| -> Vec<String> {
+        let of = crate::newest_rows::older(s).into_iter();
+        of.map(|o| o.table).collect()
+    };
+    assert!(older(&s).is_empty());
+    // (as another program, or an earlier version, leaves it)
+    let t = &mut s.model.as_mut().unwrap().tables[0];
+    t.partitions[0].expression = Some(m.replace("{2}", "{3}"));
+    (s.dirty, s.revision) = (true, s.revision + 1);
+    assert_eq!(older(&s), ["Log"]);
+    run(
+        &mut s,
+        "table.rename",
+        json!({"name": "Log", "new_name": "Journal"}),
+    );
+    assert_eq!(older(&s), ["Journal"]);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(older(&s), ["Log"]);
 }

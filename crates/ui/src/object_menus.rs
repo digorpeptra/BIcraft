@@ -268,6 +268,49 @@ pub fn model_menu(
     show(ui, &items, |id| state_in(states, id), l)
 }
 
+/// A table's Select columns and Select measures, those it has: the objects of the one clicked, for the
+/// properties they share.
+pub fn select_items(ui: &mut egui::Ui, model: &Value, table: &str, l: Lang) -> Option<Vec<Sel>> {
+    let t = named(model.get("tables"), table)?;
+    let names = |k: &str| -> Vec<String> {
+        crate::diagram::objects(t, k)
+            .filter_map(|(_, x)| x.get("name").and_then(Value::as_str))
+            .map(str::to_string)
+            .collect()
+    };
+    let mut picked = None;
+    let mut any = false;
+    for (k, text) in [
+        ("columns", l.t("Select columns", "Sélectionner les colonnes")),
+        ("measures", l.t("Select measures", "Sélectionner les mesures")),
+    ] {
+        let names = names(k);
+        if names.is_empty() {
+            continue;
+        }
+        any = true;
+        if ui.button(text).clicked() {
+            let table = table.to_string();
+            let sel = |name: String| match k {
+                "columns" => Sel::Column {
+                    table: table.clone(),
+                    name,
+                },
+                _ => Sel::Measure {
+                    table: table.clone(),
+                    name,
+                },
+            };
+            picked = Some(names.into_iter().map(sel).collect());
+            ui.close();
+        }
+    }
+    if any {
+        ui.separator();
+    }
+    picked
+}
+
 /// Whether [`run`] takes item (`id`, `params`) rather than the registry's default way (a model
 /// menu's pick goes through it, `App::explorer_form`).
 pub fn owns(id: &str, params: &Value) -> bool {

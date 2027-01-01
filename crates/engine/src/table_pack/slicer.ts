@@ -5,7 +5,7 @@
 "use strict";
 
 import { MAX_ROWS } from "./runtime/cuts";
-import { PAD, cellText, circle, dressed, est, fit, line, lookOfInput, optBool, optColor, optEnum, optNum, optionsOf, r2, rect, respelled, rowsOf, text } from "./kit";
+import { PAD, cellText, circle, dressed, est, fit, line, lookOfInput, optBool, optColor, optEnum, optNum, optText, optionsOf, r2, rect, respelled, rowsOf, text } from "./kit";
 import { bare } from "./runtime/icon_list";
 import { marked } from "./runtime/marks";
 import { Kept } from "./runtime/direction";
@@ -117,7 +117,7 @@ export function layoutSlicer(input: any, w: number, h: number): Drawn {
     const lit = bold(k) && !buttons;
     const all = itemsOf(input);
     const named = (input && Array.isArray(input.selected) ? input.selected : []).slice(0, MAX_ITEMS).map(itemKey);
-    const chosen = new Set<string>(respelled(named, all.map((i) => i.key)));
+    const chosen = new Set<string>(respelled(named, all.map((i) => i.key), optText(o, "modelLanguage", 35)));
     const inverted = !!input && input.inverted === true;
     const isOn = (i: Item) => chosen.size > 0 && chosen.has(i.key) !== inverted;
     let y = Math.max(heading(out, k, o, "start", w), PAD);

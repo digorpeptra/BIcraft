@@ -1,11 +1,12 @@
 //! `EXCEPT` and `INTERSECT` of one column's values, by dictionary codes
-//! (`docs/dev/storage-engine.md`, "Sets of customers"): the first table is the values of a model
+//! (`docs/dev/engine.md`, "Measures computed for all the cells"): the first table is the values of a model
 //! column held as their codes ([`super::tuples::Tuples`]), the second one marks the codes it
 //! holds, and the rows kept are read from the marks. No value is built, hashed or compared.
 //! Role: compare table value
 
 use super::super::Fail;
-use super::{Engine, Tab};
+use super::Engine;
+use super::Tab;
 
 impl Engine<'_, '_> {
     /// The positions of `t1` that `INTERSECT(t1, t2)` (`keep`) or `EXCEPT(t1, t2)` returns;

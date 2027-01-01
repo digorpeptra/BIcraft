@@ -681,6 +681,43 @@ fn counts_give_each_influencer_its_share_and_can_sort_them() {
     assert!(counts.windows(2).all(|w| w[0] >= w[1]), "{counts:?}");
 }
 
+/// The reader sorts the influencers by their effect or by their rows, whatever the report says, in this view only.
+#[test]
+fn the_reader_sorts_the_influencers() {
+    let counted = json!([{"object": "keyDrivers", "property": "allowKeyDriversCounting", "value": true},
+                         {"object": "keyDrivers", "property": "selectedSort", "value": "count"}]);
+    let mut s = session("Sum(T[Score])", &["T[Region]", "T[Age]"], Some(counted));
+    let of = |k: &Value| -> Vec<Value> {
+        let list = k["estimate"]["influencers"].as_array().unwrap();
+        list.iter().map(|i| i["rank"].clone()).collect()
+    };
+    let by_count = estimate(&mut s);
+    assert_eq!(by_count["sort"], "count");
+    let page = s.report.as_ref().unwrap().pages[0].clone();
+    let visual = page.visuals[0].name.clone();
+    let act = |s: &mut Session, more: Value| {
+        let mut p = json!({"page": page.name, "visual": visual});
+        p.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        s.execute("view.interact", &p)
+    };
+    act(&mut s, json!({"action": "key_influencers_select", "index": 1})).unwrap();
+    act(&mut s, json!({"action": "key_influencers_sort", "by": "impact"})).unwrap();
+    let by_impact = estimate(&mut s);
+    let ranks = of(&by_impact);
+    assert_eq!(by_impact["sort"], "impact");
+    assert!(
+        by_impact["selected"].is_null(),
+        "another influencer has that place"
+    );
+    assert!(ranks.is_sorted_by_key(|r| r.as_u64()), "{ranks:?}");
+    assert_ne!(ranks, of(&by_count));
+    act(&mut s, json!({"action": "key_influencers_sort", "by": null})).unwrap();
+    assert_eq!(of(&estimate(&mut s)), of(&by_count));
+    assert!(act(&mut s, json!({"action": "key_influencers_sort", "by": "name"})).is_err());
+}
+
 /// An estimate made without a filter that could not be read says so, as the figures of any visual do.
 #[test]
 fn an_estimate_without_one_of_its_filters_says_so() {

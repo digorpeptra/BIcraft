@@ -1,5 +1,5 @@
 //! A column that a question defines (`DEFINE COLUMN`), numbered by the values of the one column its expression reads, or
-//! by the rows of the several it reads (`docs/dev/batch-evaluation.md`, "Keys made in the question"): what `GROUPBY` of the
+//! by the rows of the several it reads (`docs/dev/engine.md`, "Keys made in the question"): what `GROUPBY` of the
 //! same expression does to tell its groups. No row has a value of its own made, only the number of one.
 //!
 //! Role: group dax-expression column (fast-path)

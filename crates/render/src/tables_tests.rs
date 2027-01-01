@@ -1749,6 +1749,31 @@ fn a_fluent2_band_counts_the_visuals_filters_and_sorts() {
     assert_eq!(ab["table"], json!(["filter", "sort"]));
     let head = at(&runs, "Region");
 
+    // each button has its area: a click on its words opens the sort menu, or the Filters pane, of this visual (G146)
+    let s = json!({
+        "version": 1,
+        "model": {"culture": "en-US", "tables": []},
+        "report": {"theme": theme, "pages": [{"name": "p1", "display_name": "Page 1", "width": 1200,
+                   "height": 600, "visuals": [visual("tableEx", json!({"show": false}), json!([]), json!([]))]}]}
+    });
+    let o = RenderOptions {
+        system_fonts: false,
+        hits: true,
+        ..RenderOptions::default()
+    };
+    let bytes = HashMap::<String, Vec<u8>>::new();
+    let p = render_page(&s, 0, &bytes, &FontBook::bundled_only(), &o).unwrap();
+    for (run, kind) in [(&filter, "filters"), (&sorted, "sort")] {
+        let (x, y) = (run.x + run.w / 2.0, run.y + run.h / 2.0);
+        let hit = crate::hits::hit_at(&p.hits, x, y).expect("an area");
+        match &hit.action {
+            crate::hits::HitAction::Popup(p) => {
+                assert_eq!((&p["kind"], &p["visual"]), (&json!(kind), &json!("t")));
+            }
+            other => panic!("{kind}: {other:?}"),
+        }
+    }
+
     // a matrix: the band with the Filter button alone
     let mut mv = visual("pivotTable", json!({"show": false}), json!([]), json!([]));
     mv["data"]["columns"][0]["role"] = json!("Rows");

@@ -99,6 +99,7 @@ pub(super) fn sort(ctx: &mut Ctx<'_>, v: &Visual, g: &mut Grid, filters: &[Item]
                 filters,
                 extra: &[],
                 conditions: false,
+                counted: 0,
             },
         )?;
         Sorter::new(ctx, &whole, &members.is_group, &members.groups).sort(&mut members.rows);

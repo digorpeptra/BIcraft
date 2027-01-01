@@ -11,6 +11,7 @@
 //! regard to case and with `\` and `/` alike, POSIX paths exactly; a root matches whole folder
 //! names only (`C:\data` is not a prefix of `C:\database`).
 
+use bicraft_model::NameCase;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -956,12 +957,28 @@ pub(crate) fn refuse_pbix_with_data(s: &Session) -> Result<(), String> {
         return Err(
             "this PBIX stores the rows its queries loaded; rewriting their sources would leave data \
              that no longer matches the queries. Save it as a PBIP project (file.save_as {path: \
-             \"out/Name.pbip\"}), rewrite the sources there and refresh it in Power BI Desktop (or \
-             pass dry_run: true to preview)"
+             \"out/Name.pbip\"}), rewrite the sources there and load the rows with \
+             model.refresh {allow_connectors: [the kind of source]} or Power BI Desktop (or pass \
+             dry_run: true to preview)"
                 .into(),
         );
     }
     Ok(())
+}
+
+/// Whether `plan` rewrites a query that a table of stored rows reads: DirectQuery tables have none.
+fn moves_rows(now: &SemanticModel, plan: &Plan) -> Result<bool, String> {
+    let mut to = now.clone();
+    plan.apply_to(&mut to)?;
+    let query = to.expressions.iter().zip(&now.expressions).any(|(e, was)| {
+        e.expression != was.expression && !crate::partition::loaded_users(&to, &e.name).is_empty()
+    });
+    let table = to
+        .tables
+        .iter()
+        .zip(&now.tables)
+        .any(|(t, was)| t.partitions != was.partitions && !crate::storage_mode::is_direct_query(&to, t));
+    Ok(query || table)
 }
 
 /// Commits `plan` on a PBIX whose `DataModel` holds the rows: the tables it touches are loaded from their files where
@@ -1039,7 +1056,7 @@ pub(crate) fn commit(
     if dry_run || plan.is_empty() {
         return Ok(result);
     }
-    if crate::partition::pbix_with_data(s) {
+    if crate::partition::pbix_with_data(s) && moves_rows(crate::commands::model(s)?, &plan)? {
         let v = reload_pbix(s, &plan)?;
         if let Some(o) = result.as_object_mut() {
             o.insert("reloaded".into(), v);
@@ -1106,7 +1123,7 @@ fn check_param_target(m: &SemanticModel, sc: &Scan, name: &str) -> Result<bool, 
             "`{name}` is a query of the model, not a parameter (IsParameterQuery): choose another name"
         ));
     }
-    if m.tables.iter().any(|t| t.name.eq_ignore_ascii_case(name)) {
+    if m.tables.iter().any(|t| t.name.same_name(name)) {
         return Err(format!(
             "`{name}` is a table of the model: choose another parameter name"
         ));

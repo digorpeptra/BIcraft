@@ -408,7 +408,7 @@ fn the_runtime_behaves_under_node() {
                 "Add fields to Category and Values to draw this visual.",
                 "Ajoutez des champs dans Catégorie et Valeurs pour dessiner ce visuel.",
                 "A, B and C",
-                ["fr", "zh", "en", "en", "en"],
+                ["fr-ca", "zh", "en", "en", "en"],
                 "A、BとC"
             ]),
         ),
@@ -556,40 +556,10 @@ fn date_labels_match_the_renderer() {
             }
         }
     }
-    let node = std::process::Command::new("node").arg("--version").output();
-    if !node.is_ok_and(|o| o.status.success()) {
-        eprintln!(
-            "note: node is not on the PATH; the TypeScript date labels are not compared (development check)"
-        );
+    let Some(ts) = asked_of_the_runtime("visual-runtime-dates", "R.dateLabel(x[0], x[1], x[2])", &cases)
+    else {
         return;
-    }
-    let dir = TempDir::new("visual-runtime-dates");
-    let script = dir.join("dates.js");
-    std::fs::write(
-        &script,
-        format!(
-            "var R = {}\nvar fs = require('fs');\nvar c = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));\n\
-             fs.writeFileSync(process.argv[3], JSON.stringify(c.map(function (x) {{ return R.dateLabel(x[0], x[1], x[2]); }})));\n",
-            helpers_script().unwrap()
-        ),
-    )
-    .unwrap();
-    let cases_path = dir.join("cases.json");
-    std::fs::write(&cases_path, Value::Array(cases.clone()).to_string()).unwrap();
-    let out_path = dir.join("out.json");
-    let o = std::process::Command::new("node")
-        .arg(&script)
-        .arg(&cases_path)
-        .arg(&out_path)
-        .output()
-        .unwrap();
-    assert!(
-        o.status.success(),
-        "node failed: {}",
-        String::from_utf8_lossy(&o.stderr)
-    );
-    let ts: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(&out_path).unwrap()).unwrap();
-    assert_eq!(ts.len(), rust.len());
+    };
     let errors: Vec<String> = cases
         .iter()
         .zip(ts.iter().zip(&rust))
@@ -602,4 +572,230 @@ fn date_labels_match_the_renderer() {
         errors.len(),
         errors.join("\n")
     );
+}
+
+/// The numbers of BIcraft's visuals: the runtime's TypeScript (`formatNumber`) writes every number of a
+/// corpus with every format string as the renderer's Rust does (`bicraft_render::number_label`): large and
+/// small ones, signs and sections, scaling, exponents, literals, and a number under a date format.
+#[test]
+fn numbers_match_the_renderer() {
+    let label = bicraft_render::number_label;
+    assert_eq!(label(1e21, "0", "en-US"), format!("1{}", "0".repeat(21)));
+    assert_eq!(label(1.5, "yyyy", "en-US"), "1899");
+    assert_eq!(label(-0.001, "#,0.00;(#,0.00)", "en-US"), "0.00");
+    let values = [
+        0.0,
+        1.0,
+        -1.0,
+        0.5,
+        -0.5,
+        0.004,
+        -0.004,
+        1.005,
+        2.675,
+        9.995,
+        0.1234,
+        1.5,
+        12.0,
+        999.995,
+        1234.5,
+        -1234.5,
+        12345.678,
+        1234567.891,
+        45000.25,
+        1e9,
+        1.5e12,
+        999_999_999_999_999.0,
+        1e15,
+        1.25e15,
+        9_007_199_254_740_993.0,
+        1e18,
+        1.5e20,
+        1e21,
+        -1e21,
+        1.5e24,
+        1e-5,
+        1e-7,
+        1.5e-10,
+        1e300,
+        1.0 / 3.0,
+        -2.0 / 3.0,
+        9.9999,
+        99999.5,
+        123_456_789.123,
+    ];
+    let formats = [
+        "0",
+        "#",
+        "0.00",
+        "#,0",
+        "#,0.00",
+        "#,##0.###",
+        "0.#",
+        "#.##",
+        "0%",
+        "0.0%",
+        "0.0 %",
+        "#,0.00%",
+        "$#,0;($#,0)",
+        "$#,0.00;-$#,0.00;\"zero\"",
+        "#,0.00;(#,0.00)",
+        "#,0;;",
+        "+0;-0;0",
+        "0;-0;-",
+        "#,0,",
+        "#,0,,",
+        "#,0.0,\"K\"",
+        "#,0,,.00\"M\"",
+        "#,0.00,,\"M\"",
+        "0.00E+00",
+        "0.0E-0",
+        "##0.0E+0",
+        "0E+0",
+        "0.00e+00",
+        "# ##0",
+        "00000",
+        "00-00-00",
+        "000\\-000",
+        "0 \"units\"",
+        "\"n° \"0",
+        "\"text\"",
+        "#,0.00 €",
+        "€ #,0.00",
+        "0.0 x 0",
+        "0 E",
+        "yyyy",
+        "dd/mm/yyyy",
+        "h:nn",
+        "d mmmm",
+        "M 0",
+        "General",
+        "General Number",
+        "G",
+        "g",
+        "Fixed",
+        "Standard",
+        "Percent",
+        "Scientific",
+        "Currency",
+        "0.000000000000000",
+        "0.0000000000000000000",
+        "0;0;0;0",
+        "\"open",
+        "#,0.00_)",
+        "0‰",
+        "-0",
+        "- #,0",
+        "True/False",
+        "Yes/No",
+        "On/Off",
+    ];
+    let mut cases = Vec::new();
+    let mut rust = Vec::new();
+    for loc in ["en-US", "fr-FR", "de-DE", "es-ES", "ar-SA"] {
+        for f in formats {
+            for v in values {
+                cases.push(json!([v, f, loc]));
+                rust.push(json!(label(v, f, loc)));
+            }
+        }
+    }
+    // and under formats made of any pieces in any order
+    let pieces = [
+        "0", "#", "0", "#", ",", ".", "%", "E+0", "E-00", "e+", "\"", "\"x\"", "\\", "\\#", ";", ";", " ",
+        "$", "(", ")", "-", "+", "x", "K", "M", "d", "yyyy", "h", "n", "t", "am/pm", "‰", "€", "q", "a/p",
+        "/", ":", "E", "w", "c", "ttttt", "00", "#,0", "0.00", "s",
+    ];
+    let mut seed = 7u64;
+    let mut dice = |n: usize| {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) as usize % n
+    };
+    for _ in 0..6000 {
+        let f: String = (0..=dice(7)).map(|_| pieces[dice(pieces.len())]).collect();
+        let (v, loc) = (values[dice(values.len())], ["en-US", "fr", "ja"][dice(3)]);
+        // (without a format each visual has its own way)
+        if !f.trim().is_empty() {
+            rust.push(json!(label(v, &f, loc)));
+            cases.push(json!([v, f, loc]));
+        }
+    }
+    let Some(ts) = asked_of_the_runtime(
+        "visual-runtime-numbers",
+        "R.formatNumber(x[0], x[1], x[2])",
+        &cases,
+    ) else {
+        return;
+    };
+    let errors: Vec<String> = cases
+        .iter()
+        .zip(ts.iter().zip(&rust))
+        .filter(|(_, (t, r))| t != r)
+        .map(|(c, (t, r))| format!("{c}: ts {t} != rust {r}"))
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "{} differ:\n{}",
+        errors.len(),
+        errors.join("\n")
+    );
+}
+
+/// What `call` of the runtime's helpers (`R`) gives for each case (`x`); `None` without Node.
+fn asked_of_the_runtime(name: &str, call: &str, cases: &[Value]) -> Option<Vec<Value>> {
+    let node = std::process::Command::new("node").arg("--version").output();
+    if !node.is_ok_and(|o| o.status.success()) {
+        eprintln!("note: node is not on the PATH; the TypeScript is not compared (development check)");
+        return None;
+    }
+    let dir = TempDir::new(name);
+    let script = dir.join("cases.js");
+    std::fs::write(
+        &script,
+        format!(
+            "var R = {}\nvar fs = require('fs');\nvar c = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));\n\
+             fs.writeFileSync(process.argv[3], JSON.stringify(c.map(function (x) {{ return {call}; }})));\n",
+            helpers_script().unwrap()
+        ),
+    )
+    .unwrap();
+    let cases_path = dir.join("cases.json");
+    std::fs::write(&cases_path, Value::Array(cases.to_vec()).to_string()).unwrap();
+    let out_path = dir.join("out.json");
+    let o = std::process::Command::new("node")
+        .arg(&script)
+        .arg(&cases_path)
+        .arg(&out_path)
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "node failed: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let out: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(&out_path).unwrap()).unwrap();
+    assert_eq!(out.len(), cases.len());
+    Some(out)
+}
+
+/// A browser puts the sign of a number after its digits in a text read from the right, unless an invisible
+/// mark comes before it: the texts of a visual that is turned hold one, as the renderer keeps it at the left.
+#[test]
+fn a_sign_stays_at_the_left_of_a_number_read_from_the_right() {
+    let cases = [
+        ("-1.50 ج.م.", "\u{200e}-1.50 ج.م."),
+        ("مبيعات -5", "مبيعات \u{200e}-5"),
+        ("(-₪5) אבג", "(\u{200e}-₪5) אבג"),
+        // a range and a dash are no signs
+        ("אבג 3-5", "אבג 3-5"),
+        ("אבג - 5", "אבג - 5"),
+    ];
+    let asked: Vec<Value> = cases.iter().map(|c| json!(c.0)).collect();
+    if let Some(got) = asked_of_the_runtime("visual-runtime-signs", "R.signsKept(x)", &asked) {
+        for ((s, want), got) in cases.iter().zip(got) {
+            assert_eq!(got, *want, "{s}");
+        }
+    }
 }

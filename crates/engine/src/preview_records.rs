@@ -30,19 +30,20 @@
 //! `NOT` (its parts cannot be separated), is tested per underlying row ([`row_measure_arg`]):
 //! `FILTER(SUMMARIZE(<the records' table>, <the reached grouping columns>, <those columns>),
 //! <condition>)`, the columns read from the row and the measure computed for the row's point
-//! (`CALCULATE(<measure>, REMOVEFILTERS(<those columns>), <their own filters>)`), when the
-//! records' table reaches those columns (itself, or through `RELATED`).
+//! (`CALCULATE(<measure>, REMOVEFILTERS(<those columns>), <their own filters>)`). Of the columns that the
+//! records' table does not reach, the point is kept when some of their values meet the condition; those the visual is grouped
+//! by have one value, that of the point clicked.
 //!
 //! A condition over several tables some of which `RELATED` cannot reach, under `||` or `NOT`, is
 //! applied as the evaluator applies it ([`projection_args`], `preview_eval_cross.rs`): each
 //! table filtered by the condition's part over the columns it reaches.
 //!
-//! What still cannot be applied (a measure condition reading a column the records' table cannot
-//! reach) is named in `not_applied`, the condition written out after the reason.
+//! What cannot be applied is named in `not_applied`, the condition written out after the reason.
 
 use bicraft_daxlang::{column_ref, quote_table, text_literal};
+use bicraft_model::NameCase;
 use bicraft_model::SemanticModel;
-use bicraft_report::{Page, Report, Visual};
+use bicraft_report::{FieldRef, Page, Report, Visual};
 
 use super::filters::{CmpOp, Cond, Item, Operand, TextOp, TopN, Val, collect};
 
@@ -58,6 +59,9 @@ pub(crate) struct RecordScope<'a> {
     /// The visual's grouping columns, `(table, column)`.
     pub groups: &'a [(String, String)],
     pub model: &'a SemanticModel,
+    /// What the point clicked says of each of these columns, as a filter argument: a condition on a measure is then that
+    /// point's, where the column does not filter the records' rows. Empty: the whole visual.
+    pub clicked: &'a [((String, String), String)],
 }
 
 /// The DAX filter arguments of a visual's filters.
@@ -81,24 +85,7 @@ fn literal(v: &Val) -> Option<String> {
         Val::Num(_) => return None,
         Val::Text(t) => text_literal(t),
         Val::Bool(b) => if *b { "TRUE()" } else { "FALSE()" }.to_string(),
-        Val::Date(d) => {
-            if !d.is_finite() || d.abs() > 3_000_000.0 {
-                return None;
-            }
-            let days = d.floor();
-            let secs = ((d - days) * 86_400.0).round() as i64;
-            let (y, m, dd) = bicraft_locale::calendar::civil_from_serial(days as i64);
-            if secs == 0 {
-                format!("DATE({y}, {m}, {dd})")
-            } else {
-                format!(
-                    "(DATE({y}, {m}, {dd}) + TIME({}, {}, {}))",
-                    secs / 3600,
-                    secs / 60 % 60,
-                    secs % 60
-                )
-            }
-        }
+        Val::Date(d) => return super::filters::date_dax(*d),
     })
 }
 
@@ -228,9 +215,9 @@ pub(crate) fn reaches(model: &SemanticModel, from: &str, to: &str) -> bool {
                 |r: &&bicraft_model::Relationship| r.is_active && !crate::storage_mode::is_limited(model, r);
             for r in model.relationships.iter().filter(regular) {
                 // the many (from) side reads the one (to) side; a one-to-one both ways
-                let step = if r.from_table.eq_ignore_ascii_case(t) && !is(&r.to_cardinality, "many") {
+                let step = if r.from_table.same_name(t) && !is(&r.to_cardinality, "many") {
                     Some(r.to_table.as_str())
-                } else if r.to_table.eq_ignore_ascii_case(t)
+                } else if r.to_table.same_name(t)
                     && is(&r.from_cardinality, "one")
                     && !is(&r.to_cardinality, "many")
                 {
@@ -241,7 +228,7 @@ pub(crate) fn reaches(model: &SemanticModel, from: &str, to: &str) -> bool {
                 if let Some(n) = step
                     && !seen.iter().any(|x| x.eq_ignore_ascii_case(n))
                 {
-                    if n.eq_ignore_ascii_case(to) {
+                    if n.same_name(to) {
                         return true;
                     }
                     seen.push(n);
@@ -268,9 +255,9 @@ fn filters(model: &SemanticModel, from: &str, to: &str) -> bool {
         for r in model.relationships.iter().filter(|r| r.is_active) {
             let both = is(&r.cross_filtering_behavior, "bothDirections")
                 || is(&r.from_cardinality, "one") && !is(&r.to_cardinality, "many");
-            let next = if r.to_table.eq_ignore_ascii_case(t) {
+            let next = if r.to_table.same_name(t) {
                 r.from_table.as_str()
-            } else if both && r.from_table.eq_ignore_ascii_case(t) {
+            } else if both && r.from_table.same_name(t) {
                 r.to_table.as_str()
             } else {
                 continue;
@@ -386,9 +373,16 @@ fn members(rows: &[Vec<Val>]) -> Option<String> {
     Some(rows.iter().map(row).collect::<Option<Vec<_>>>()?.join(", "))
 }
 
+/// The list of values `c` as a filter table; `None`: another condition, or too long a list.
+pub(super) fn listed(c: &Cond) -> Option<String> {
+    let Cond::In { exprs, rows } = c else { return None };
+    let columns: Vec<String> = exprs.iter().map(plain).collect::<Result<_, _>>().ok()?;
+    Some(format!("TREATAS({{{}}}, {})", members(rows)?, columns.join(", ")))
+}
+
 /// Whether table `t` is read live from its source.
 pub(crate) fn is_live(model: &SemanticModel, t: &str) -> bool {
-    let table = model.tables.iter().find(|x| x.name.eq_ignore_ascii_case(t));
+    let table = model.tables.iter().find(|x| x.name.same_name(t));
     table.is_some_and(|x| crate::storage_mode::is_direct_query(model, x))
 }
 
@@ -587,6 +581,11 @@ fn on_measure(c: &Cond) -> bool {
     c.operands().iter().any(|o| col(o).is_none())
 }
 
+/// Whether a filter on the columns of table `t` filters the rows of `fact`: it is that table, or one whose filters reach it.
+pub(crate) fn filters_rows(model: &SemanticModel, t: &str, fact: &str) -> bool {
+    t.eq_ignore_ascii_case(fact) || reaches(model, fact, t) || filters(model, t, fact)
+}
+
 /// A measure filter of the records: a filter argument over the visual's points, or, on a visual
 /// without grouping columns (a card), a condition the visual's one value must meet.
 enum MeasureFilter {
@@ -642,7 +641,15 @@ fn point_parts(sc: &RecordScope<'_>) -> (Option<String>, Option<String>) {
         _ => Some(format!("CROSSJOIN({})", parts.join(", "))),
     };
     let near_part = crossed(near_part.into_iter().chain(values(&filtering)).collect());
-    (near_part, crossed(values(&others)))
+    // (of the point clicked, the one value it has of each)
+    let held = |(t, _): &&(String, String)| others.iter().any(|o| o.eq_ignore_ascii_case(t));
+    let clicked = sc.clicked.iter().filter(|(c, _)| held(&c));
+    let clicked: Vec<&str> = clicked.map(|(_, arg)| arg.as_str()).collect();
+    let far = crossed(values(&others)).map(|far| match clicked.is_empty() {
+        true => far,
+        false => format!("CALCULATETABLE({far}, {})", clicked.join(", ")),
+    });
+    (near_part, far)
 }
 
 /// Which points the conditions on measures are on, where it is not each of the visual's
@@ -719,13 +726,7 @@ fn measure_arg(
             [one] => (*one).to_string(),
             all => format!("CROSSJOIN({})", all.join(", ")),
         };
-        let of_rows = point_parts(&RecordScope { groups: lines, ..*sc });
-        if of_rows.0.is_none() {
-            return Err(
-                "a measure condition on the rows of a matrix that the records' table does not reach".into(),
-            );
-        }
-        (near, far) = of_rows;
+        (near, far) = point_parts(&RecordScope { groups: lines, ..*sc });
         if let Some(valued) = &kept.valued {
             // (of the row's cells alone: the values are worked out in its row too)
             test = format!("CALCULATE({test}, KEEPFILTERS(FILTER({points}, {valued})))");
@@ -756,8 +757,7 @@ fn measure_arg(
 }
 
 /// A measure condition that also reads columns the visual does not group by (see the module
-/// docs): the rows of the records' table whose combination of the reached grouping columns and
-/// those columns meets it, the measure computed for the point (those columns' filters removed,
+/// docs): the points of a visual that would group by them too, where the condition holds, the measure computed for the point (those columns' filters removed,
 /// then their own filters `col_args` put back), under the column conditions `conds`. `None`
 /// when the condition reads no such column.
 fn row_measure_arg(
@@ -781,28 +781,10 @@ fn row_measure_arg(
     if ungrouped.is_empty() {
         return None;
     }
-    let near = |t: &str| t.eq_ignore_ascii_case(sc.fact) || reaches(sc.model, sc.fact, t);
-    if let Some((t, n)) = ungrouped.iter().find(|(t, _)| !near(t)) {
-        return Some(Err(format!(
-            "a measure condition that also reads {}, which the visual does not group by and the records' table `{}` cannot reach through RELATED",
-            column_ref(t, n),
-            sc.fact
-        )));
-    }
-    if point_parts(sc).1.is_some() {
-        return Some(Err(format!(
-            "a measure condition that also reads a column the visual does not group by, on a visual grouped by columns the records' table `{}` cannot reach through RELATED",
-            sc.fact
-        )));
-    }
+    // the points and the values of those columns, as a visual that groups by them too would have them
+    let all: Vec<(String, String)> = sc.groups.iter().chain(&ungrouped).cloned().collect();
+    let (near, far) = point_parts(&RecordScope { groups: &all, ..*sc });
     let refs: Vec<String> = ungrouped.iter().map(|(t, n)| column_ref(t, n)).collect();
-    let mut cols: Vec<String> = sc
-        .groups
-        .iter()
-        .filter(|(t, _)| near(t))
-        .map(|(t, n)| column_ref(t, n))
-        .collect();
-    cols.extend(refs.iter().cloned());
     // the measure of the row's point: the row's ungrouped values removed, the filters on them
     // (and on no grouping column) put back, as the visual computes the point
     let mut modifiers = vec![format!("REMOVEFILTERS({})", refs.join(", "))];
@@ -822,20 +804,23 @@ fn row_measure_arg(
             )),
         }
     };
-    let test = match expr_with(c, 0, &map) {
+    let mut test = match expr_with(c, 0, &map) {
         Ok(t) => t,
         Err(e) => return Some(Err(e)),
     };
-    let keep = format!(
-        "FILTER(SUMMARIZE({}, {}), {test})",
-        quote_table(sc.fact),
-        cols.join(", ")
-    );
-    Some(Ok(MeasureFilter::Arg(if conds.is_empty() {
-        keep
-    } else {
-        format!("CALCULATETABLE({keep}, {})", conds.join(", "))
-    })))
+    // (kept when some value of the columns that do not filter the records' rows meets it)
+    if let Some(far) = far {
+        test = format!("NOT(ISEMPTY(FILTER({far}, {test})))");
+    }
+    Some(Ok(match (near, conds.is_empty()) {
+        (Some(near), true) => MeasureFilter::Arg(format!("FILTER({near}, {test})")),
+        (Some(near), false) => MeasureFilter::Arg(format!(
+            "CALCULATETABLE(FILTER({near}, {test}), {})",
+            conds.join(", ")
+        )),
+        (None, true) => MeasureFilter::Check(test),
+        (None, false) => MeasureFilter::Check(format!("CALCULATE({test}, {})", conds.join(", "))),
+    }))
 }
 
 /// A column condition's filter argument and the columns it filters (empty: a condition over
@@ -872,8 +857,8 @@ fn describe(c: &Cond) -> String {
 /// Longest condition text in a `not_applied` reason, in characters.
 const MAX_DESCRIBED: usize = 300;
 
-/// What a top N filter ranks by.
-fn by_expr(o: &Operand) -> Result<String, String> {
+/// The value of a measure or of an aggregation: what a top N filter ranks by.
+pub(super) fn by_expr(o: &Operand) -> Result<String, String> {
     Ok(match o {
         Operand::Measure { name, .. } => format!("[{}]", name.replace(']', "]]")),
         Operand::Agg {
@@ -1026,6 +1011,64 @@ pub(crate) fn record_filters(
     out
 }
 
+/// How many rows of a table an underlying export of `v` is made of: those that its filters leave of the one table whose
+/// columns are written beside the visual's. `Err(true)`: they could not be counted; `Err(false)`: it writes no table's rows.
+pub(crate) fn rows_exported(
+    s: &crate::Session,
+    report: &Report,
+    page: &Page,
+    v: &Visual,
+) -> Result<u64, bool> {
+    let model = s.model.as_ref().ok_or(false)?;
+    let mut homes: Vec<&bicraft_model::Table> = Vec::new();
+    for b in &v.fields {
+        let (FieldRef::Aggregation { table, .. } | FieldRef::Measure { table, .. }) = &b.field else {
+            continue;
+        };
+        let home = model.tables.iter().find(|t| t.name.same_name(table));
+        let written = |t: &&bicraft_model::Table| t.columns.iter().any(super::is_exported);
+        homes.extend(
+            home.filter(written)
+                .filter(|t| !homes.iter().any(|h| h.name == t.name)),
+        );
+    }
+    let home = match homes.as_slice() {
+        [] => return Err(false),
+        [one] => &one.name,
+        _ => return Err(true),
+    };
+    let mut flat = v.clone();
+    flat.fields = super::export_fields(s, v, true);
+    let column = |b: &bicraft_report::FieldBinding| match &b.field {
+        FieldRef::Column { table, column } => Some((table.clone(), column.clone())),
+        _ => None,
+    };
+    let groups: Vec<(String, String)> = flat.fields.iter().filter_map(column).collect();
+    let near = |(t, _): &(String, String)| t.eq_ignore_ascii_case(home) || reaches(model, home, t);
+    if !groups.iter().all(near) {
+        return Err(true);
+    }
+    let scope = RecordScope {
+        fact: home,
+        groups: &groups,
+        model,
+        clicked: &[],
+    };
+    let of = record_filters(report, page, &flat, super::filters::clock(s), &scope);
+    if !of.not_applied.is_empty() || !of.checks.is_empty() {
+        return Err(true);
+    }
+    let mut args = vec![format!("COUNTROWS({})", quote_table(home))];
+    args.extend(of.args);
+    let query = format!("EVALUATE ROW(\"n\", CALCULATE({}) + 0)", args.join(", "));
+    let made = super::dax_evaluate(s, &serde_json::json!({"query": query, "max_rows": 1}));
+    let made = made.map_err(|_| true)?;
+    let row = made
+        .pointer("/results/0/rows/0")
+        .and_then(serde_json::Value::as_object);
+    row.and_then(|r| r.values().next()?.as_u64()).ok_or(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1048,6 +1091,7 @@ mod tests {
             fact: "Sales",
             groups: &groups,
             model: &model,
+            clicked: &[],
         };
         let total = Cond::Cmp {
             op: CmpOp::Gt,
@@ -1104,6 +1148,25 @@ mod tests {
         assert_eq!(
             split_conjunctions(&[Item::Cond(one.clone())], &sc),
             vec![Item::Cond(one)]
+        );
+    }
+
+    /// A condition that is not applied is written out, its measures by their names (G49).
+    #[test]
+    fn a_condition_is_written_out() {
+        let total = Operand::Measure {
+            table: "Sales".into(),
+            name: "Total]s".into(),
+        };
+        let cmp = |left: Operand, op: CmpOp, right: Val| Box::new(Cond::Cmp { op, left, right });
+        let either = Cond::Or(
+            cmp(total, CmpOp::Gt, Val::Num(75.0)),
+            cmp(c("Region", "Name"), CmpOp::Eq, Val::Text("North".into())),
+        );
+        let text = describe(&either);
+        assert!(
+            text.contains("[Total]]s] > 75") && text.contains("'Region'[Name] = \"North\""),
+            "{text}"
         );
     }
 

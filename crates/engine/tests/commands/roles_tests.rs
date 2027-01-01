@@ -142,7 +142,7 @@ const MUTATING: &[&str] = &[
     "file.set_cache_abf", "file.take_changes", "file.save", "file.save_as", "file.convert", "file.redact", "file.open_in_desktop", "objects.import",
     // the Performance analyzer: the shared session's recording, editors only
     "query.start_diagnostics", "query.stop_diagnostics", "query.diagnostics",
-    "perf.results", "perf.start", "perf.refresh", "perf.stop", "perf.clear", "perf.render", "perf.export",
+    "perf.results", "perf.start", "perf.refresh", "perf.stop", "perf.clear", "perf.render", "perf.export", "perf.measures",
     "project.new", "model.new", "template.new", "model.set", "model.set_annotation", "table.set_annotation",
     "column.set_annotation", "measure.set_annotation", "column.remove_variation", "model.remove_unused",
     "model.export_vpax", "table.add", "table.import", "table.add_refresh_info", "parameter.what_if", "parameter.fields", "table.set_data", "table.remove",
@@ -154,29 +154,29 @@ const MUTATING: &[&str] = &[
     "hierarchy.add", "hierarchy.remove", "hierarchy.set", "calculation_group.add",
     "calculation_group.set", "calculation_group.remove", "calculation_item.add",
     "calculation_item.set", "calculation_item.remove", "relationship.add",
-    "relationship.remove", "relationship.set", "relationship.autodetect", "diagram.move", "diagram.add", "diagram.rename", "diagram.remove", "diagram.remove_tables", "diagram.set", "role.add", "role.set_filter", "role.remove", "role.rename", "role.set", "role.set_permission", "perspective.add", "perspective.set", "perspective.remove", "model.set_properties",
+    "relationship.remove", "relationship.set", "relationship.autodetect", "diagram.move", "diagram.add", "diagram.rename", "diagram.remove", "diagram.remove_tables", "diagram.set", "role.add", "role.set_filter", "role.remove", "role.rename", "role.duplicate", "role.set", "role.set_permission", "perspective.add", "perspective.set", "perspective.remove", "model.set_properties",
     "report.new", "view.set_language", "view.set_culture", "view.set_as_of", "view.interact",
-    "culture.add", "culture.remove", "translation.set", "translations.import", "column.set_value_styles", "model.apply_value_styles", "report.repair", "report_measure.add",
+    "culture.add", "culture.remove", "culture.rename", "translation.set", "translations.import", "column.set_value_styles", "model.apply_value_styles", "report.repair", "report_measure.add",
     "report_measure.set", "report_measure.remove", "report.apply", "page.add", "page.remove",
-    "page.rename", "page.move", "page.set_active", "page.set_landing", "page.set_display_option", "page.set_direction", "report.turn_for_desktop", "visual.add", "visual.set_position",
+    "page.rename", "page.move", "page.set_active", "page.set_landing", "page.set_display_option", "page.set_direction", "report.live_refresh", "report.turn_for_desktop", "visual.add", "visual.set_position",
     "visual.place", "page.arrange", "visual.bind", "visual.unbind", "visual.move_field",
     "visual.set_aggregation", "visual.set_type", "visual.remove",
     "visual.set_title", "visual.set_sort", "visual.filter", "visual.clear_filters",
-    "page.filter", "page.clear_filters", "report.filter", "report.clear_filters", "filter.order",
+    "page.filter", "page.clear_filters", "report.filter", "report.clear_filters", "filter.order", "filter.move",
     "visual.rename_field", "visual.show_value_as", "visual.show_items_no_data", "visual.calculation.add", "visual.calculation.set",
     "visual.calculation.remove", "visual.bind_hierarchy",
-    "textbox.add", "textbox.set", "image.add", "image.set", "shape_map.set_map", "visual.import_custom", "visual.remove_custom", "visual.scaffold", "visual.build", "visual.pack", "visual.export_bicraft_visual", "visual.set_spec", "visual.set_bicraft_visual", "visual.set_data_format", "visual.add_sparkline", "visual.edit_sparkline", "button.add", "shape.add", "icon.add", "icon.set", "visual.set_action", "page.format", "page.format_filter_pane",
+    "textbox.add", "textbox.set", "image.add", "image.set", "shape_map.set_map", "visual.import_custom", "visual.remove_custom", "report.update_visuals", "visual.scaffold", "visual.build", "visual.pack", "visual.export_bicraft_visual", "visual.set_spec", "visual.set_bicraft_visual", "visual.set_data_format", "visual.add_sparkline", "visual.edit_sparkline", "button.add", "shape.add", "icon.add", "icon.set", "visual.set_action", "page.format", "page.format_filter_pane",
     "visual.format", "visual.axis", "visual.analytics", "visual.small_multiples",
-    "visual.tooltip_page", "page.set_type", "page.interactions", "report.settings", "report.pause_visuals", "report.refresh_visuals", "visual.refresh", "report.query_reduction", "report.add_apply_all_slicers", "visual.order", "visual.drill_filter", "view.keep_drill", "visual.expand", "visual.toggle_node", "visual.set_events", "visual.add_event",
+    "visual.tooltip_page", "page.set_type", "page.interactions", "report.settings", "report.pause_visuals", "report.refresh_visuals", "visual.refresh", "report.query_reduction", "report.add_apply_all_slicers", "visual.order", "visual.drill_filter", "view.keep_drill", "visual.expand", "visual.toggle_node", "visual.set_events", "visual.add_event", "visual.edit_event", "visual.remove_event",
     "visual.cut", "visual.paste", "visual.replace_fields", "visual.copy_format", "visual.duplicate", "visual.move", "visual.align", "visual.group", "visual.ungroup",
     "visual.mobile", "visual.mobile_format", "visual.mobile_auto", "visual.mobile_remove_all", "visual.series", "visual.conditional", "visual.heat_grid", "theme.set", "theme.import",
     "zones.same", "zones.align", "visual.icons",
     "identity.apply", "identity.save", "identity.delete", "identity.import", "identity.export",
-    "theme.export", "theme.remove", "theme.set_colors", "theme.set_text_classes", "theme.customize",
+    "theme.export", "theme.remove", "theme.set_colors", "theme.set_text_classes", "theme.customize", "theme.from_visual",
     "report.print", "query.export", "query.export_template", "source.export_pbids",
     "theme.set_visual_style", "dax.clear_cache", "model.refresh", "edit.undo", "edit.redo",
     "recovery.apply", "recovery.discard",
-    "visual.set_hidden", "visual.rename_group", "visual.tab_order", "visual.group_points", "visual.include", "visual.exclude", "visual.add_analysis",
+    "visual.set_hidden", "visual.rename_group", "visual.tab_order", "visual.group_dates", "visual.group_points", "visual.include", "visual.exclude", "visual.add_analysis",
     "bookmark.capture", "bookmark.update", "bookmark.set", "bookmark.remove",
     "bookmark.group", "bookmark.ungroup", "bookmark.rename_group", "bookmark.apply",
     "slicer.set_sync",
@@ -320,7 +320,8 @@ fn project_test_path_is_only_read() {
     s.reader_check("project.test", &params).unwrap();
     let revision = s.revision;
     let v = s.execute("project.test", &params).unwrap();
-    assert_eq!(v["summary"]["tests"], 3);
+    // the model's DAX, its queries, its relationships and the objects it names
+    assert_eq!(v["summary"]["tests"], 4);
     assert_eq!(s.revision, revision);
     assert!(s.source.is_none() && s.model.is_none());
     assert_eq!(snapshot(dir.path()), before);

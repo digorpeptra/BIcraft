@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use crate::actions;
 use crate::bim;
 use crate::features::{self, Doc, Functions, Lang, Named};
+use crate::function_params;
 use crate::functions;
 use crate::outline;
 use crate::position::{self, Pos, range};
@@ -82,23 +83,7 @@ pub fn uri_path(uri: &str) -> Option<PathBuf> {
     if !rest.starts_with('/') {
         return None;
     }
-    let b = rest.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0usize;
-    while let Some(&c) = b.get(i) {
-        let hex = |k: usize| b.get(k).and_then(|h| (*h as char).to_digit(16));
-        match (c, hex(i.saturating_add(1)), hex(i.saturating_add(2))) {
-            (b'%', Some(h), Some(l)) => {
-                out.push(u8::try_from(h.saturating_mul(16).saturating_add(l)).ok()?);
-                i = i.saturating_add(3);
-            }
-            _ => {
-                out.push(c);
-                i = i.saturating_add(1);
-            }
-        }
-    }
-    let path = String::from_utf8(out).ok()?;
+    let path = String::from_utf8(bicraft_env::encode::unpercent(rest)).ok()?;
     if path.contains('\0') {
         return None;
     }
@@ -119,13 +104,9 @@ pub fn path_uri(path: &Path) -> String {
     if !s.starts_with('/') {
         out.push('/');
     }
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || b"/-._~:".contains(&b) {
-            out.push(char::from(b));
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
+    out.push_str(&bicraft_env::encode::percent(&s, |b| {
+        b"/:".contains(&b) || bicraft_env::encode::unreserved(b)
+    }));
     out
 }
 
@@ -309,6 +290,9 @@ impl Server {
                 let (uri, pos) = self.at(params)?;
                 Ok(self
                     .with_doc(&uri, |d, _, f, p, home| {
+                        if let Some(parameter) = function_params::parameter_at(d, pos) {
+                            return Some(parameter.declaration(&uri)?.location());
+                        }
                         if let Some(name) = features::query_function_at(d, pos) {
                             let at = |b: usize| position::position(d.text, b);
                             let found = functions::declared_in_query(d.text, &name).into_iter().next()?;
@@ -346,7 +330,9 @@ impl Server {
                 let open = self.open_dax(&uri);
                 Ok(self
                     .with_doc(&uri, |d, _, f, p, home| {
-                        let found = if let Some(name) = features::query_function_at(d, pos) {
+                        let found = if let Some(parameter) = function_params::parameter_at(d, pos) {
+                            parameter.references(&uri, declaration)
+                        } else if let Some(name) = features::query_function_at(d, pos) {
                             functions::query_references(&uri, d.text, &name, declaration)
                         } else {
                             let p = p?;
@@ -369,6 +355,9 @@ impl Server {
                     .to_string();
                 let open = self.open_dax(&uri);
                 let answer = self.with_doc(&uri, |d, _, f, p, home| {
+                    if let Some(parameter) = function_params::parameter_at(d, pos) {
+                        return parameter.rename(&uri, &new_name, p.and_then(|p| p.session.model.as_ref()));
+                    }
                     if let Some(name) = features::query_function_at(d, pos) {
                         return functions::rename_in_query(&uri, d.text, &name, &new_name);
                     }

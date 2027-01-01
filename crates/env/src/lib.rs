@@ -23,6 +23,7 @@ pub mod aside;
 pub mod authority;
 pub mod changes;
 pub mod deadline;
+pub mod encode;
 pub mod files;
 pub mod names;
 pub mod pause;
@@ -31,6 +32,7 @@ pub mod proxy;
 pub mod quota;
 pub mod scratch;
 pub mod seams;
+pub mod system_proxy;
 pub mod threads;
 pub mod timings;
 
@@ -135,10 +137,9 @@ impl Placement {
     pub fn note(&self) -> Option<String> {
         match self {
             Placement::PerUser => None,
-            Placement::Portable { root } => Some(format!(
-                "portable mode: settings, state and cache in {}",
-                root.display()
-            )),
+            Placement::Portable { root } => {
+                Some(format!("portable mode: settings and state in {}", root.display()))
+            }
             Placement::PortableUnwritable { root } => Some(format!(
                 "portable mode is off: {} cannot be created or written; using this user's folders",
                 root.display()

@@ -91,6 +91,17 @@ pub(super) fn no_category(out: &mut Out, k: &Look, input: &Value, w: f64, h: f64
     say(out, k, input, NO_CATEGORY, w, h)
 }
 
+/// The value's text `p` of row `row` in the colour a measure gives that row, or the one set for the
+/// values (`valueColor`), over its text's own.
+pub(crate) fn valued(input: &Value, o: &Value, row: usize, mut p: Prim) -> Prim {
+    if let Prim::Text { fill, .. } = &mut p {
+        let row = i64::try_from(row).unwrap_or(-1);
+        *fill = super::fill_at(input, "cards.valueColor", row)
+            .unwrap_or_else(|| opt_color(o, "valueColor", fill));
+    }
+    p
+}
+
 /// The texts of the card the rows take: its values', its names' and its labels'.
 pub(super) struct Texts<'a> {
     pub values: &'a TextOpts,
@@ -367,10 +378,8 @@ pub(super) fn layout(
         }
         let value = room::name(&r.value, vs, wv);
         if !value.is_empty() {
-            out.prims.push(dressed(
-                text_w(x_value, y, value, vs, &k.label, "end", 0.0, 700),
-                t.values,
-            ));
+            let p = dressed(text_w(x_value, y, value, vs, &k.label, "end", 0.0, 700), t.values);
+            out.prims.push(valued(input, o, r.row, p));
         }
         if wg > 0.0 && !r.gap.is_empty() {
             out.prims

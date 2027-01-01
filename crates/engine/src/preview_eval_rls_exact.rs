@@ -15,17 +15,19 @@
 //!
 //! Role: filter rows (direct-query)
 
+use bicraft_model::NameCase;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use bicraft_model::{Column, Role, SemanticModel, Table};
+use bicraft_scan::RowSet;
 use bicraft_vertipaq::CellValue;
 
 use super::super::super::super::store::{literal_key, model_table};
 use super::super::super::{Engine, TabId};
 use super::{
-    Kind, MAX_KEYS, MAX_LISTED, Planner, SecRel, Spread, Wide, Writer, alone, blank_kept, dq, list,
-    live_tables, named, together, whole_all, whole_of,
+    Kept, Kind, MAX_LISTED, Planner, SecRel, Spread, Wide, Writer, alone, blank_kept, blank_stays, dq, list,
+    live_tables, most_keys, named, together, whole_all, whole_of,
 };
 
 /// Why the rows are read: a filter that no condition of the source's says whole.
@@ -34,8 +36,8 @@ const PART: &str = "a filter of the roles is not a condition the source tells ex
 const WAYS: &str = "the filters of the roles reach a table two ways, or by a relationship that is one-to-one, that several \
                     of them cross on keys held twice, or that carries no security";
 /// Why: rows the source does not hold.
-const TABLES: &str = "the roles restrict a table that is not read from a source, has calculated columns, or is read \
-                      by a filter elsewhere than in its own row";
+const TABLES: &str = "the roles restrict a table read from a source that has calculated columns, or that a filter reads \
+                      elsewhere than in its own row";
 /// Why: the roles, or the tables, are not known.
 const UNKNOWN: &str = "the filters of the roles could not be worked out from the sources";
 
@@ -46,6 +48,11 @@ pub(in crate::preview) struct Exact {
     pub conds: HashMap<String, Option<String>>,
     /// Those of them that show their blank row, where the data has one.
     pub blank: HashSet<String>,
+    /// By lower-cased name, the tables every role restricts whose rows are stored here, and those the roles keep.
+    pub here: HashMap<String, RowSet>,
+    /// The aggregation tables, lower-cased, that hold sums of the rows the roles keep and of no other: each filter that reaches the
+    /// table they summarize reaches them by the keys of the same table.
+    pub alike: HashSet<String>,
     /// Several roles, one of which keeps a blank row: which rows go with it is not the relationships' alone.
     pub several: bool,
 }
@@ -78,16 +85,22 @@ pub(in crate::preview) fn of(
         }
     }
     let wanted = p.keys_wanted(&mut eng);
+    let alike = alike(&mut eng, &p);
     let mut w = Whole {
         p,
         wanted,
         conds: HashMap::new(),
         back: HashMap::new(),
-        out: Exact::default(),
+        out: Exact {
+            alike,
+            ..Exact::default()
+        },
     };
     w.run(&mut eng, asked)?;
     // (a column that was thought of no use was asked for, or the caller left)
-    match eng.ctx.st.dq_short || eng.ctx.s.is_cancelled() {
+    // (nor is what was worked out of codes that could not be held)
+    let refused = super::super::super::super::store::unpack_refused().is_some();
+    match refused || eng.ctx.st.dq_short || eng.ctx.s.is_cancelled() {
         true => Err(UNKNOWN),
         false => Ok(w.out),
     }
@@ -144,10 +157,11 @@ fn restricted<'m>(
         if roles.len() < p.roles {
             continue;
         }
-        if !p.live.iter().any(|(x, _)| *x == t)
-            || p.whole.contains(&t)
-            || table.columns.iter().any(|c| c.expression.is_some())
-        {
+        let live = p.live.iter().any(|(x, _)| *x == t);
+        if !live && !stored_whole(eng, table) {
+            return Err(TABLES);
+        }
+        if live && (p.whole.contains(&t) || table.columns.iter().any(|c| c.expression.is_some())) {
             return Err(TABLES);
         }
         for r in &eng.model.relationships {
@@ -174,6 +188,60 @@ fn restricted<'m>(
         out.push((t, table));
     }
     Ok(out)
+}
+
+/// Whether every row of `t` is stored here: an imported table, or one that is read from its source too (Dual).
+fn stored_whole(eng: &Engine<'_, '_>, t: &Table) -> bool {
+    matches!(crate::storage_mode::table_mode(eng.model, t), "import" | "dual")
+}
+
+/// The aggregation tables of the model whose rows sum the rows the roles keep ([`Exact::alike`]).
+fn alike(eng: &mut Engine<'_, '_>, p: &Planner<'_>) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for t in &eng.model.tables {
+        let maps = t.columns.iter().filter_map(|c| {
+            let map = c
+                .extra
+                .get("alternateOf")
+                .and_then(crate::user_aggs::mapping_of)?;
+            Some((c.name.as_str(), map))
+        });
+        let maps: Vec<_> = maps.collect();
+        let Some(own) = eng.table_id(&t.name).filter(|_| !maps.is_empty()) else {
+            continue;
+        };
+        let details: Option<HashSet<TabId>> = maps.iter().map(|(_, m)| eng.table_id(&m.base_table)).collect();
+        let same = |eng: &mut Engine<'_, '_>, f: &Spread, detail: TabId| {
+            let reaches = |t: TabId| f.origin == t || f.from.contains_key(&t);
+            if !reaches(own) && !reaches(detail) {
+                return Some(true);
+            }
+            // by the keys of one table, that of the aggregation table being the group of the detail's
+            let (a, b) = (f.from.get(&own)?, f.from.get(&detail)?);
+            let (x, y) = (p.rels.get(a.0)?, p.rels.get(b.0)?);
+            let name = |c: usize| eng.cols.get(c).map(|c| c.name.clone());
+            let (key, of) = (name(x.from)?, name(y.from)?);
+            let grouped = maps.iter().any(|(c, m)| {
+                c.eq_ignore_ascii_case(&key)
+                    && m.summarization == "groupBy"
+                    && eng.table_id(&m.base_table) == Some(detail)
+                    && m.base_column
+                        .as_deref()
+                        .is_some_and(|c| c.eq_ignore_ascii_case(&of))
+            });
+            if !(a.1 && b.1 && a.2 == b.2 && x.to == y.to && grouped) {
+                return None;
+            }
+            // (the rows without a match go with a blank row in one and with none in the other, unless the filter drops it)
+            Some(x.to_one == y.to_one || blank_kept(eng, f.origin, &f.settled) == Some(false))
+        };
+        let details = details.unwrap_or_default();
+        let every = (p.spreads.iter()).all(|f| details.iter().all(|d| same(eng, f, *d) == Some(true)));
+        if !details.is_empty() && every {
+            out.insert(t.name.to_lowercase());
+        }
+    }
+    out
 }
 
 /// Whether the filter `f` reaches each table one way only.
@@ -229,6 +297,9 @@ impl<'m> Whole<'m> {
     /// Writes what the roles keep of `t`.
     fn write(&mut self, eng: &mut Engine<'_, '_>, t: TabId, table: &'m Table) -> Option<()> {
         let s = eng.ctx.s;
+        if !self.p.live.iter().any(|(x, _)| *x == t) {
+            return self.write_stored(eng, t, table);
+        }
         // (a filter that goes back takes the keys its source groups)
         let filters = self
             .p
@@ -264,16 +335,47 @@ impl<'m> Whole<'m> {
         {
             return None;
         }
+        self.note_blank(eng, t, table)?;
+        self.out.conds.insert(table.name.to_lowercase(), cond);
+        Some(())
+    }
+
+    /// Notes whether the blank row of `t` is shown; `None`: not known for want of memory or of time.
+    fn note_blank(&mut self, eng: &mut Engine<'_, '_>, t: TabId, table: &Table) -> Option<()> {
+        for f in &self.p.spreads {
+            blank_stays(eng, f.origin, &f.settled, self.p.start).ok()?;
+        }
         let shown: Vec<bool> = (0..self.p.spreads.len())
             .filter_map(|i| self.shows_blank(eng, i, t))
             .collect();
-        let lower = table.name.to_lowercase();
         if self.p.roles > 1 {
             self.out.several |= shown.contains(&true);
         } else if !shown.contains(&false) {
-            self.out.blank.insert(lower.clone());
+            self.out.blank.insert(table.name.to_lowercase());
         }
-        self.out.conds.insert(lower, cond);
+        Some(())
+    }
+
+    /// What the roles keep of `t`, whose rows are stored here: these rows, and where it is read from its source too their
+    /// condition.
+    fn write_stored(&mut self, eng: &mut Engine<'_, '_>, t: TabId, table: &'m Table) -> Option<()> {
+        let s = eng.ctx.s;
+        let kept = self.kept(eng, t)?;
+        let lower = table.name.to_lowercase();
+        if crate::storage_mode::table_mode(eng.model, table) != "import"
+            && crate::direct_query::runnable(s, table).is_ok()
+        {
+            let cond = match self.conditions(eng, t, table, true)? {
+                (cond, false) => cond,
+                (_, true) => Some(self.by_keys(eng, t, table, &kept)?),
+            };
+            if (cond.as_deref()).is_some_and(|c| !dq::takes_exactly(s, eng.model, table, c)) {
+                return None;
+            }
+            self.out.conds.insert(lower.clone(), cond);
+        }
+        self.note_blank(eng, t, table)?;
+        self.out.here.insert(lower, RowSet::of_mask(&kept));
         Some(())
     }
 
@@ -296,23 +398,10 @@ impl<'m> Whole<'m> {
                 let Some(f) = self.p.spreads.get(i).filter(|f| f.role == role) else {
                     continue;
                 };
-                writer.wider = false;
-                let part = if f.origin == t {
-                    let mut conds = Vec::new();
-                    super::super::conjuncts(&f.expr, &mut conds);
-                    writer.filter.clone_from(&f.text);
-                    let all = conds.into_iter().rev().map(|c| writer.wide(eng, c, true, 0));
-                    together(all.collect(), true)
-                } else if let Some((rel, down, src)) = f.from.get(&t).copied() {
-                    if down {
-                        let of = self.p.kept_of(eng, i, src)?;
-                        writer.related(eng, self.p.rels.get(rel)?, true, &of)
-                    } else {
-                        self.backwards(eng, &mut writer, i, (rel, src), t)?
-                    }
-                } else {
+                if f.origin != t && !f.from.contains_key(&t) {
                     continue;
-                };
+                }
+                let part = self.part(eng, &mut writer, i, t)?;
                 if !writer.wider {
                     self.conds.insert((i, t), part.clone());
                 }
@@ -326,6 +415,118 @@ impl<'m> Whole<'m> {
             Wide::Never => (Some(writer.never()), wider),
             Wide::If(m) => (Some(m), wider),
         })
+    }
+
+    /// What the filter `i` asks of the rows of `t`, which it reaches; `writer` says whether it may keep others.
+    fn part(
+        &mut self,
+        eng: &mut Engine<'_, '_>,
+        writer: &mut Writer<'_>,
+        i: usize,
+        t: TabId,
+    ) -> Option<Wide> {
+        writer.wider = false;
+        let f = self.p.spreads.get(i)?;
+        if f.origin == t {
+            let mut conds = Vec::new();
+            super::super::conjuncts(&f.expr, &mut conds);
+            writer.filter.clone_from(&f.text);
+            let all = conds.into_iter().rev().map(|c| writer.wide(eng, c, true, 0));
+            return Some(together(all.collect(), true));
+        }
+        let (rel, down, src) = f.from.get(&t).copied()?;
+        if !down {
+            return self.backwards(eng, writer, i, (rel, src), t);
+        }
+        let of = self.p.kept_of(eng, i, src)?;
+        let keys = writer.related(eng, self.p.rels.get(rel)?, true, &of);
+        // (more keys than a statement names: the source looks them up in the other table)
+        if writer.wider
+            && let Some(rows) = self.within(eng, writer, i, (rel, src), &of)
+        {
+            writer.wider = false;
+            return Some(rows);
+        }
+        Some(keys)
+    }
+
+    /// The condition of the filter `i` on `src`, written whole.
+    fn whole(&mut self, eng: &mut Engine<'_, '_>, i: usize, src: TabId) -> Option<Wide> {
+        if let Some(known) = self.conds.get(&(i, src)) {
+            return Some(known.clone());
+        }
+        // (known already where the source is asked for it)
+        if !self.p.live.iter().any(|(t, _)| *t == src) {
+            return None;
+        }
+        let table = model_table(eng.model, &eng.tabs.get(src)?.name)?;
+        let types = dq::schema(eng.ctx.s, eng.model, table)?;
+        let mut writer = Writer::of(table, src, &types);
+        writer.exact = true;
+        // (each table is reached once: the way back to the filter ends)
+        let part = self.part(eng, &mut writer, i, src).filter(|_| !writer.wider)?;
+        self.conds.insert((i, src), part.clone());
+        Some(part)
+    }
+
+    /// The rows of the table of `writer` that go with those the filter `i` keeps of the one side `src`, `kept`, by the keys
+    /// the source finds there itself.
+    fn within(
+        &mut self,
+        eng: &mut Engine<'_, '_>,
+        writer: &Writer<'_>,
+        i: usize,
+        (rel, src): (usize, TabId),
+        (mask, _, reach): &Kept,
+    ) -> Option<Wide> {
+        let cond = self.whole(eng, i, src)?;
+        let (from, to, to_one) = {
+            let r = self.p.rels.get(rel)?;
+            (r.from, r.to, r.to_one)
+        };
+        let lone = *reach && to_one;
+        let model = eng.model;
+        let table = model_table(model, &eng.tabs.get(src)?.name)?;
+        let types = dq::schema(eng.ctx.s, model, table)?;
+        let column = |of: &'_ Table, c: usize| {
+            let name = &eng.cols.get(c)?.name;
+            of.columns.iter().find(|c| c.name.same_name(name)).cloned()
+        };
+        let whole = |f: &super::Field| matches!(f.kind, Kind::Number { exact: true } | Kind::Day);
+        let own = writer.field_of(&column(writer.table, from)?).filter(whole)?;
+        let key = Writer::of(table, src, &types)
+            .field_of(&column(table, to)?)
+            .filter(whole)?;
+        // the keys kept, or where the rows without a match are kept too, those left out
+        let asked = match (lone, cond) {
+            (false, Wide::Never) => return Some(Wide::Never),
+            (true, Wide::Every) => return Some(Wide::Every),
+            (false, Wide::Every) | (true, Wide::Never) => String::new(),
+            (false, Wide::If(m)) => format!(" and {m}"),
+            (true, Wide::If(m)) => format!(" and ({m} <> true)"),
+        };
+        if lone {
+            // (a key of two rows, of which one is kept, is kept)
+            let mut others: Vec<bool> = mask.iter().map(|k| !k).collect();
+            super::own_rows(&mut others, self.p.own.get(&src).copied());
+            let d = eng.col(to).ok()?;
+            let held = super::super::codes_held(&d, Some(mask)).ok()?;
+            let left = super::super::codes_held(&d, Some(&others)).ok()?;
+            if held.iter().zip(&left).skip(1).any(|(a, b)| *a && *b) {
+                return None;
+            }
+        }
+        let query = crate::direct_query::source_query(table)?;
+        let list = format!(
+            "List.Contains(Table.Column(Table.SelectRows((\n{query}\n), each {} <> null{asked}), {}), {})",
+            key.m,
+            dq::m_text(&key.source),
+            own.m
+        );
+        Some(Wide::If(match lone {
+            true => format!("(({list}) <> true)"),
+            false => format!("({list})"),
+        }))
     }
 
     /// The rows of the one side `t` that go with those the filter `i` keeps of the many side `src`.
@@ -366,18 +567,14 @@ impl<'m> Whole<'m> {
         if own.iter().any(|v| matches!(v, CellValue::Null)) {
             return None;
         }
-        let c = writer
-            .table
-            .columns
-            .iter()
-            .find(|c| c.name.eq_ignore_ascii_case(&one))?;
+        let c = writer.table.columns.iter().find(|c| c.name.same_name(&one))?;
         let f = writer.field_of(c)?;
         let keys: Vec<CellValue> = held
             .iter()
             .filter(|v| !matches!(v, CellValue::Null))
             .cloned()
             .collect();
-        if keys.len() > MAX_KEYS || !matches!(f.kind, Kind::Number { exact: true } | Kind::Day) {
+        if keys.len() > most_keys() || !matches!(f.kind, Kind::Number { exact: true } | Kind::Day) {
             return None;
         }
         let keys = whole_all(&keys)?;
@@ -481,7 +678,7 @@ impl<'m> Whole<'m> {
             .collect();
         for c in ends {
             let name = eng.cols.get(c)?.name.clone();
-            let Some(key) = table.columns.iter().find(|x| x.name.eq_ignore_ascii_case(&name)) else {
+            let Some(key) = table.columns.iter().find(|x| x.name.same_name(&name)) else {
                 continue;
             };
             let Some(f) = writer
@@ -501,7 +698,7 @@ impl<'m> Whole<'m> {
                 .filter(|(_, h)| **h)
                 .map(|(v, _)| v.into_owned())
                 .collect();
-            if shared || held.first() == Some(&true) || keys.len() > MAX_KEYS {
+            if shared || held.first() == Some(&true) || keys.len() > most_keys() {
                 continue;
             }
             let Some(keys) = whole_all(&keys) else { continue };

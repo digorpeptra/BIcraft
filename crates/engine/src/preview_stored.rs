@@ -17,6 +17,7 @@
 //!
 //! Role: map table column (import-mode)
 
+use bicraft_model::NameCase;
 use std::collections::HashSet;
 
 use bicraft_model::{Column, SemanticModel, Table};
@@ -134,7 +135,7 @@ impl View {
         for t in &now.tables {
             let table = lower(&t.name);
             if v.defined.contains(&table) {
-                if saved.tables.iter().any(|o| o.name.eq_ignore_ascii_case(&t.name)) {
+                if saved.tables.iter().any(|o| o.name.same_name(&t.name)) {
                     v.other_tables.push(table);
                 }
                 continue;
@@ -156,7 +157,7 @@ impl View {
                             v.columns.push((table.clone(), lower(&x.name), lower(&c.name)));
                         }
                         Some(_) => {}
-                        None if o.columns.iter().any(|x| x.name.eq_ignore_ascii_case(&c.name)) => {
+                        None if o.columns.iter().any(|x| x.name.same_name(&c.name)) => {
                             v.other_columns.push((table.clone(), lower(&c.name)));
                         }
                         None => {}
@@ -183,7 +184,7 @@ impl View {
                         if c.expression.is_none() {
                             v.incomplete.insert(table.clone());
                         }
-                        if o.columns.iter().any(|x| x.name.eq_ignore_ascii_case(&c.name)) {
+                        if o.columns.iter().any(|x| x.name.same_name(&c.name)) {
                             v.other_columns.push((table.clone(), lower(&c.name)));
                         }
                     }

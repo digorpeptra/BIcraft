@@ -1,5 +1,5 @@
 //! `cargo xtask work-counts`: what some sixty questions cost the DAX evaluator, against the reviewed
-//! counts (docs/dev/ci.md, "The engine's work, counted").
+//! counts (docs/dev/checks.md, "The engine's work, counted").
 //!
 //! - without option: the test of the ordinary suite, `work_counts` of `bicraft-engine-tests`;
 //! - `--accept`: writes what the questions cost now in `counts.txt`, for a reviewer to read;
@@ -66,7 +66,12 @@ pub fn counted_instructions(accept: bool) -> Result<String, String> {
     c.arg(format!("--toggle-collect={COUNTED}"));
     c.arg(format!("--dump-after={COUNTED}"));
     c.arg(format!("--callgrind-out-file={}", dir.join("out").display()));
-    c.arg(test).env("BICRAFT_WORK_COUNTS", "instructions");
+    // (alone: the other tests of that program have limits of time, which valgrind's pace goes past, and would be counted too)
+    c.arg(test).args([
+        "--exact",
+        "no_question_costs_a_tenth_more_than_the_reviewed_counts",
+    ]);
+    c.env("BICRAFT_WORK_COUNTS", "instructions");
     c.current_dir(crate::root().join("crates/engine-tests"));
     crate::run(c, "valgrind --tool=callgrind work_counts")?;
 
@@ -174,7 +179,7 @@ fn dumped(dir: &Path, n: usize) -> Result<Vec<u64>, String> {
 fn written(by: &str, names: &[String], now: &[u64]) -> String {
     let mut out = format!(
         "# The processor's instructions for each question of counts.txt, by cargo xtask work-counts\n\
-         # --instructions --accept (docs/dev/ci.md, \"The engine's work, counted\").\nby {by}\n\n"
+         # --instructions --accept (docs/dev/checks.md, \"The engine's work, counted\").\nby {by}\n\n"
     );
     for (name, n) in names.iter().zip(now) {
         out.push_str(&format!("{name}: {n}\n"));

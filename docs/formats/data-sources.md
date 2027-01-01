@@ -127,6 +127,10 @@ replaces these characters in the columns that need it (`Table.ReplaceValue(…, 
 a type only when these steps give every text looked at the value it writes; else it stays text: one later text whose spaces are not
 between thousands (`01 23 45`) is enough. The invariant culture takes no separator between thousands.
 
+**Other forms** (2026-12-31). Times alone (`10:30`, `1:45 PM`, and the culture's own `1:45 p. m.`) are detected as `type time` by Get data, Detect data type and
+Enter data; `2026年1月5日` is a date in the cultures of Chinese and Japanese, `2026년 1월 5일` in Korean. `table.import {csv}` reads besides digits of full
+width and a minus at the end (`12-`); its times alone stay text. An amount in the currency of another country stays text on purpose: it is not the same amount.
+
 **`table.import {csv}` without `culture`** (2026-12-31): the file is read in the invariant culture and in the model's; the model's is
 kept when it types every column the other does, unless commas cut the fields of a file whose reader writes decimal commas.
 A column that is text for its marks alone is told too (`marks`). `encoding` gives the code page, else it is found as below.
@@ -174,7 +178,7 @@ the values of a JSON document.
 **At a refresh (G632).** `model.refresh` answers in its `warnings`, for each table read again, the columns with values that did not read
 as their type and how many: the load leaves them blank, in every kind of source. The first load says the same (`table.import {m}`,
 `source.load`), and both name, whichever row it is in, a column of which a text was read past a separator that is not between
-thousands (`1,5`, 15 in en-US). A table that had rows and whose source answers with its header alone is told, with the rows it had (2026-12-31). A table whose source did not
+thousands (`1,5`, 15 in en-US), and since 2027-01-01 one where digits after a zero (`00123`) were read as a number, with one of them as it is written. A table that had rows and whose source answers with its header alone is told, with the rows it had (2026-12-31). A table whose source did not
 change keeps its rows and says nothing.
 
 **Lines and columns (2026-12-31).** Lines may end with a carriage return alone. After a first line `sep=;`, `Columns` gives the number of
@@ -586,7 +590,7 @@ compared with Desktop.
 Arguments and forms the reference pages (same URL scheme) describe, which BIcraft ignored or refused.
 The tests (`crates/data/src/m/tests_criteria.rs`, `tests_table_args.rs`, `tests_text_args.rs`) are our own cases, one per
 rule. None was compared with Desktop; the readings BIcraft chose where a page is silent are listed
-in [G108](../gaps-open.md#g108-m-library-left-delta-lake-tables-2026-12-23).
+in [G108](../gaps-open.md#g108-m-queries-to-run-in-desktops-engine-and-delta-lake).
 
 | Area | Behaviour |
 |---|---|
@@ -613,7 +617,7 @@ Each function's reference page (same URL scheme) gives the answer; the tests are
 
 | Area | Behaviour |
 |---|---|
-| Digits of a time | Seven, in literals, arithmetic, `FromText` (ISO 8601, a culture's date, a month's name, a `Format`), `ToText`, JSON, `Expression.Constant` and the readers of DuckDB, file times and folders; digits after the seventh are dropped. The ends of a day and an hour are `….9999999`. A number read as a date, time or duration is rounded to the millisecond; a datetime read as a number keeps milliseconds. The Parquet, Arrow, RData and Access readers and the connectors still give milliseconds |
+| Digits of a time | Seven, in literals, arithmetic, `FromText` (ISO 8601, a culture's date, a month's name, a `Format`), `ToText`, JSON, `Expression.Constant` and the readers of DuckDB, file times and folders; digits after the seventh are dropped. The ends of a day and an hour are `….9999999`. A number read as a date, time or duration is rounded to the millisecond; a datetime read as a number keeps milliseconds. The readers of Parquet and Arrow files and every connector give the digits their source has, up to these seven (since 2026-12-31); an R file and an R script give a microsecond, the last digit of their doubles; an Access date, a number of days, is read to the millisecond |
 | `ar-SA` | With a `Format`, `Date.FromText`, `Date.ToText` and the other date and time functions use the Hijri calendar: .NET's documented `HijriCalendar` (a cycle of 30 years, the leap years <https://learn.microsoft.com/en-us/dotnet/api/system.globalization.hijricalendar> lists), from 18 July 622, which gives both examples of the pages (`1400` is 1979-11-20, 2000-01-01 is in `1420`). `MMM` and `MMMM` print the Arabic month names of CLDR. A date before the calendar is an error; `o`, `s` and `u` stay Gregorian, and so does a text without a `Format`. `crates/data/src/m/hijri.rs` |
 | A `datetimezone` as another type | `Date.From`, `Time.From`, `DateTime.From`, `Number.From` and a column's type change give the local equivalent, at the caller's offset (`clock_local_offset_minutes`); without one, the clock as written (`Number.From`: at UTC). `DateTime.Date`, `DateTimeZone.RemoveZone` and a load into a model keep the clock as written (the load as Desktop does) |
 | Last digits | `12.3%` is read as the double nearest 0.123; `Number.Log(x, 10)` is the base 10 logarithm; `Duration.TotalDays`, `TotalHours`, `TotalMinutes` and `TotalSeconds` multiply the ticks by the unit's reciprocal |
@@ -686,6 +690,7 @@ The paths by blocks and for whole files leave these forms of `Csv.Document` to t
   included: where the documentation of a custom function is
   (<https://learn.microsoft.com/en-us/power-query/handling-documentation>). The parameters of a function type may be any type, in
   parentheses, as that page writes them (`message as (type text meta [..])`): a syntax error until then.
+  `Type.ForRecord` and `Type.ForFunction` keep that of the types they are given (2026-12-31).
 - **How it is held** (`crates/data/src/m/described.rs`). A value with metadata is a wrapper around the
   plain value, with the metadata of its items beside it, so a list, record or table never holds a
   wrapped value: functions, blocks of columns and loads read plain values, and a value without
@@ -740,20 +745,39 @@ the log added the files.
 - A column the file lacks is null; one of another type is an error, and so are two columns that would read
   one column of the file. Names match by case first,
   then without it (the protocol keeps them unique whatever their case).
-- Column mapping by name is followed when the protocol asks for it (reader version 2, or 3 with
-  the feature `columnMapping`): files and partition values by the physical names.
+- Column mapping is followed when the protocol asks for it (reader version 2, or 3 with
+  the feature `columnMapping`): by name, files and partition values by the physical names; by id, the
+  files' columns and the fields inside them by the number (`field_id`) their writer gave them, the partition values by the
+  physical names. A file without numbers in a table mapped by id is an error.
+- `struct` gives a record with the schema's fields, `array` a list, `map` a list of records `[key, value]`, all typed
+  any: a model load leaves these columns out, as it does those of a Parquet file. A field the file lacks is null.
+- The rows a deletion vector names are left out, whether it is in the log or in a file of the folder. The vector's
+  size, checksum and count of rows are compared, and a row past the file's last is an error. The magic number read is the one the
+  protocol describes (1681511377); its inline example has the one before, which is refused.
+- With the feature `typeWidening`, a file written before a column changed is read as the type of today: a whole number as a
+  wider one, a double or a decimal, `float` as `double`, `date` as `timestamp_ntz`, a decimal as a larger one. A change
+  in `delta.typeChanges` that is not one of these is refused.
 
-**Refused by name**, rather than answered with rows that may be wrong: a file with a deletion
-vector (a table that only supports them is read), reader versions over 3, reader features other
-than `columnMapping`, `deletionVectors`, `timestampNtz`, `v2Checkpoint` and
-`vacuumProtocolCheck` (so type widening, variants and catalog-managed tables), column mapping by
-id, struct, array, map and variant columns, data files in another format than Parquet, absolute
-paths, a partition timestamp without a time zone (it is in the one of the system that wrote
+**Refused by name**, rather than answered with rows that may be wrong: reader versions over 3, reader features other
+than `columnMapping`, `deletionVectors`, `timestampNtz`, `typeWidening`, `v2Checkpoint` and
+`vacuumProtocolCheck` (so variants and catalog-managed tables), variant columns, data files in another format than
+Parquet, absolute paths (of a file or of a deletion vector), a partition timestamp without a time zone (it is in the one of the system that wrote
 it, which the table does not name), and a binary partition value with bytes over 127.
 **Errors** (`DataFormat.Error`): a line that is not JSON, a commit without an action or that adds and
 removes the same file, a path that leaves the folder, a version out of range, a file or a partition
 value that does not fit its type. A file the log names that is not in the folder is a
 `DataSource.Error`. No path of the log is opened on the disk: files are only taken from the listing.
+
+**What is read.** Not more than the query needs, in this order of preference:
+- A load whose steps only choose, order, rename and type columns goes data file by data file through the fast path of Parquet files
+  (`crates/data/src/m/fastdelta.rs`), small files several at a time; not with rows deleted, a column of 8 or 16 bits, or a file of other types.
+- Other steps get the rows a piece at a time (*Tables read in pieces*), the columns no step reads left out.
+- `Table.SelectRows` leaves out the data files that no row it keeps is in (`lib/delta_prune.rs`): the part of the condition that reads partition
+  columns alone is evaluated with the values of the log, whatever functions it calls; a column compared with a value (`=`, `<`, `<=`, `>`, `>=`,
+  `= null`, `<> null`, under `and` and `or`) is compared with the file's `minValues`, `maxValues` and `nullCount`. Numbers and moments only: texts are cut at a length the log does
+  not say, and moments at the millisecond, which is allowed for. A file is kept when the condition could raise an error on its rows, and the filter still
+  runs on every row read. The statistics of a checkpoint of more than 64 MiB are not read.
+- `Table.FirstN` reads the first files alone.
 
 **Caps.** 100,000 commits after the checkpoint and `Limits::max_bytes` of them in all, 1,000,000
 files, 32 M checkpoint values; the rows, cells and text of all the files together under the caps
@@ -763,12 +787,13 @@ of one Parquet read.
 lists it, for `sources.list`, the external connectors' list and the privacy firewall, whose levels
 follow the folder's data into the table.
 
-Code: `crates/data/src/m/lib/delta_log.rs` (the log), `delta.rs` (the rows), nested Parquet columns
-for the checkpoints ([parquet.md](parquet.md), *Nested columns*). Tests:
+Code: `crates/data/src/m/lib/delta_log.rs` (the log), `delta_rows.rs` (the rows of a data file), `delta_vector.rs` (deletion
+vectors), `delta.rs` (the function), nested Parquet columns ([parquet.md](parquet.md), *Nested columns*). Tests:
 `crates/data/src/m/tests_delta.rs`, on tables the tests write. Also read by hand, 2026-12-23, and
 equal in rows, sums, nulls and partition values to that package's own reading: three tables
 written by the Python package `deltalake` 1.7.0 (partitioned by text, date and timestamp, deletes, a
-compaction, its checkpoints, `timestamp_ntz`), not kept in the repository. Not compared with Power
+compaction, its checkpoints, `timestamp_ntz`), not kept in the repository; and, 2026-12-31, two million rows of a table of `deltalake` 1.8.0
+with a deletion vector serialized by the Python package `pyroaring` 1.2.0, equal by checksum to the rows left. Not compared with Power
 BI Desktop.
 
 ### The shared environment (`#shared`, `#sections`, `Expression.Evaluate`, G108, 2026-12-14)
@@ -1000,7 +1025,7 @@ whose first rows do not load keeps its query and gives the reason (`error`).
 ### Shapes of real files (G578, 2026-12-24)
 
 What public data files have and our synthetic ones had not, seen by importing them with `source.navigate` and
-`source.load` ([the sources](../gaps-open.md#g578-real-public-files-what-is-left-2026-12-24)). The rules are
+`source.load` ([the sources](../history/gaps-done.md#g578-real-public-files-what-is-left-2026-12-24-closed-2027-01-01)). The rules are
 BIcraft's own, not compared with Desktop's Navigator; each has a synthetic file in
 `crates/data/src/m/tests_real_shapes.rs`.
 
@@ -1110,10 +1135,23 @@ the function's tie to its sample as black-box observed for Create function
 and adds to `Sales`: the hidden files filtered out, `Table.AddColumn(…, "Transform File", each #"Transform File"([Content]))`,
 `Name` renamed `Source.Name`, the other columns removed, `Table.RemoveRowsWithErrors` when files with errors are skipped,
 `Table.ExpandTableColumn(…, Table.ColumnNames(#"Transform File"(#"Sample File")))`, and a type step from the first 200
-rows put together. Its columns are the example's. A file left without a row gives one row of blanks, as an expand does in M.
+rows put together. Its columns are the example's: the answer's `warnings` name the columns that only other files have (`left_out`) and those a file
+lacks (`blank`), from the columns of at most 200 files and 32 MiB (10 files when the folder is a URL), `not_compared` counting the rest;
+`all_columns` expands the others too, `Table.ColumnNames(…) & {"Discount"}`, renamed when two names differ by their case alone.
+An archive gives what it holds, its file taken as the only one (`List.Single` over the entries that are no folder and no
+`__MACOSX/` one) when the example holds one, whatever its name. A SQLite or DuckDB file is read where it is: `Sample File` is its path, `Parameter1`
+a text, and the connection string is written around it; a folder at a URL is refused. A file left without a row gives one row of blanks, as an expand does in M.
 A refresh reads the files several at a time and holds none longer than its rows take to go through the steps (*Tables read in pieces*).
 
-The splits are `Table.SplitColumn` with `Splitter.SplitTextByPositions({0, 6, 14})` (a column for each position) or
+The splits are `Table.SplitColumn(prev, column, splitter, names)`. By delimiter ([Split columns by delimiter](https://learn.microsoft.com/en-us/power-query/split-columns-delimiter)):
+`Splitter.SplitTextByDelimiter(d, QuoteStyle.Csv)`, once `Splitter.SplitTextByEachDelimiter({d}, QuoteStyle.Csv, fromEnd)`. By number of characters:
+`SplitTextByRepeatedLengths(n)`, from the end `(n, true)`, once `SplitTextByPositions({0, n}, fromEnd)`. Into rows, for any of them:
+`Table.ExpandListColumn(Table.TransformColumns(prev, {{column, splitter, let itemType = (type nullable text) meta [Serialized.Text = true] in type {itemType}}}), column)`.
+The gear reads each back.
+
+Change type with a culture (*Using locale*) is `Table.TransformColumnTypes(prev, {{column, type}}, "de-DE")`, named *Changed Type with Locale*.
+
+The last two are `Table.SplitColumn` with `Splitter.SplitTextByPositions({0, 6, 14})` (a column for each position) or
 `Splitter.SplitTextByCharacterTransition({"a".."z"}, {"A".."Z"})`; what is no digit is `(c) => not List.Contains({"0".."9"}, c)`.
 A test written as a function is asked once for each character, not for each row: 1,200,000 texts of a file split in 3.6 s
 instead of 26 (4 cores, 2026-12-28); a test written as a list, 0.8 s.
@@ -1387,6 +1425,9 @@ detection) evaluates its table for its first rows only (`crates/data/src/m/eval/
   when it is evaluated whole: the same requests are allowed and refused, with the same message
   (`tests_firewall.rs` compares both). Never used for folding probes and query diagnostics.
 
+A grouping of rows that follow one another (`GroupKind.Local`) is read from the first rows since 2026-12-31: its first groups are whole once another
+has started. Any other grouping, and a pivot, need every row: the last one of the table may belong to the first group.
+
 Tables that an added column makes, one a row, then expanded (Combine files; 2026-12-28): the first row's table is made and expanded,
 then sixteen rows' and so on until the rows asked for are there. The first 101 rows of 12 files of 100,000 rows
 take 0.14 s instead of 1.6 (4 cores); the whole, at the load, 1.8 s. Not when a connector is allowed.
@@ -1534,10 +1575,11 @@ Since 2026-12-29 (G1074, G725, G248) a query of large files is evaluated holding
 their table; the values, types, order and error are those of the whole evaluation. The fast paths (*Fast CSV loading*) come first when a query has their shape.
 
 - **What is read in pieces.** `Csv.Document(File.Contents(…))` in regions of 16 MiB cut at a record, the next one read while the steps run; `Parquet.Document` by row groups of up to 1,048,576 rows, the columns
-  no step reads left out; the files of a folder (`Folder.Files` or a list, then *Combine files*), several at a time on the threads, given in the table's order; the tables of `Table.Combine` one after the other. At most 192 MiB of files are
+  no step reads left out; the files of a folder (`Folder.Files` or a list, then *Combine files*), several at a time on the threads, given in the table's order; the tables of `Table.Combine` in their order, files under 4 MB several at a time. At most 192 MiB of files are
   read ahead. Files of less than 32 MiB together are left to the evaluator, which holds them and is as fast.
-- **Steps on a piece**: those that give each row what they give it alone (add, type, transform, rename, remove, choose, reorder, duplicate, replace, filter, split, merge columns, unpivot, expand…), `AddIndexColumn`, `Skip` and `FillDown`, which carry a
-  number or a row from one piece to the next.
+- **Steps on a piece**: those that give each row what they give it alone (add, type, transform, rename, remove, choose, reorder, duplicate, replace, filter, split, merge columns, unpivot, expand…), `AddIndexColumn`, `Skip`, `FillDown` and `PromoteHeaders`, which carry a
+  number, a row or the names from one piece to the next.
+- **`Table.ColumnNames` of a step**, in the arguments of another, is read from its first rows; any other use of a step's name there has it evaluated whole.
 - **Steps that hold less than their table.**
   - `Table.Group` by columns with sums, averages, counts, distinct counts, least and greatest values holds a total a group. With another aggregation (a median, a function) it holds the columns read, nothing else.
   - `Table.Distinct` holds the keys met, and the rows given leave as they come.
@@ -1632,6 +1674,8 @@ A refresh is not concerned: it evaluates each query once.
 
 ### Step tables kept between previews
 
+An error's detail may hold the table a key was looked for in (since 2026-12-31): it is kept once for all the errors of a step.
+
 Since 2026-12-21 (G221, `crates/data/src/m/eval/reuse.rs`), `query.preview` and `query.profile`
 keep, for the next previews of the session, the table of each step their evaluation held
 whole, so a preview after an edit of step k starts from step k−1's table instead of the source
@@ -1684,7 +1728,7 @@ checks its time budget and stops with "the M evaluation was cancelled"; `query.p
 answers "cancelled by the client", with no rows, and keeps nothing. Each `query.preview` has its
 own flag: the Power Query editor raises it when another step is shown while that preview is read,
 in the desktop app on a local file and, since 2026-12-22, on a BIcraft server and in the browser
-(docs/dev/desktop.md).
+(docs/dev/interface.md).
 
 A command that is cancelled, or whose time on a server is over, waits for no source either (`bicraft_env::deadline`):
 a read of a socket looks every 100 ms, a connection being made and a name being looked up are left to a thread of
@@ -1696,9 +1740,12 @@ their own. A server that would go on with the query is told, within a second (G1
 | MySQL, MariaDB | `KILL CONNECTION <connection>` on another connection (`KILL QUERY` passes over a statement not begun yet) ([MySQL, `KILL`](https://dev.mysql.com/doc/refman/8.4/en/kill.html)) |
 | SQL Server, Azure SQL, Fabric | an attention packet on the same connection ([MS-TDS] 2.2.1.7) |
 | Databricks | `POST …/cancel` of the statement; one cancelled before the API gave its id, as soon as the id comes, by a thread left to wait for it |
-| Snowflake | `POST …/cancel` of the statement, once the API gave its handle |
+| Snowflake | `POST …/cancel` of the statement; one cancelled before the API gave its handle, as Databricks' |
 | BigQuery, Amazon Athena | `jobs.cancel`, `StopQueryExecution` |
 | Starburst (Trino) | `DELETE` of the next page |
+| ClickHouse | `KILL QUERY` by the statement's own `query_id`, a few times while the server does not know it yet ([ClickHouse, *KILL Statements*](https://clickhouse.com/docs/sql-reference/statements/kill)); seen on 26.12.13, which went on with a statement whose client had hung up |
+| Exasol | `abortQuery` on the same connection ([Exasol, WebSocket API](https://github.com/exasol/websocket-api/blob/master/docs/commands/abortQueryV1.md)) |
+| Azure Data Explorer, Fabric KQL databases | `.cancel query` by the request's own id ([Microsoft Learn, *.cancel query command*](https://learn.microsoft.com/en-us/kusto/management/cancel-query-command)) |
 | Spark, Impala, Hive over HTTP | `CancelOperation` |
 | the others | the connection closes |
 
@@ -1978,7 +2025,7 @@ them as text, types included. None was compared with Desktop. Corrected:
 | Tables | `Table.InsertRows` refuses a row without one of the columns, `Table.ReplaceErrorValues` two replacements for a column, `Table.FromRecords` `MissingField.Ignore`; a time column changes to `datetime`; `Table.Schema` names `DateTime.Type` and `DateTimeZone.Type` (it wrote `Datetime.Type`) |
 | Others | `Record.AddField` with `delayed` true calls the function for the field's value (the page names the parameter only: our reading); `Text.Trim` and its two sisters refuse a text of several characters (<https://community.fabric.microsoft.com/t5/Power-Query/Error-with-Text-Trim/m-p/3084881>); `Text.Format` an index past the list |
 
-What the pages leave open is in [G586](../gaps-open.md#g586-power-query-functions-at-their-edges-what-is-left-2026-12-24).
+What the pages leave open is in [G586](../history/gaps-done.md#g586-power-query-functions-at-their-edges-what-is-left-2026-12-24-closed-2027-01-01).
 
 ### Result mapping
 
@@ -2229,11 +2276,11 @@ fetched:
 | `Table.FirstN(t, n)` | `LIMIT n` | `n` a whole number (not a condition) |
 | `Table.SelectRows(t, each …)` | the filter | no limit before it; the function has one parameter and its body is a conjunction (`and`) of comparisons and lists below |
 | `Table.Sort(t, keys)` | the sort (`RemoteQuery::sort`; a later sort's keys first) | only for a source whose `folds_sort` is true (SQL Server, PostgreSQL, MySQL, OData), no limit before it, every key a visible column the source compares as M does, and not text |
-| `Table.Group(t, keys, {{name, each F}, …})` | the grouping (`RemoteQuery::group`: `SELECT keys, aggregates … GROUP BY keys`; without keys `HAVING COUNT(*) > 0`, so no row for no rows, as M) | only for a source whose `folds_group` is true (Snowflake, Databricks, SQL Server, PostgreSQL, MySQL; added 2026-12-01), no sort or limit before it, `GroupKind.Global` and no comparer; every key a visible column the source compares as M does (text of a binary collation, logical, numbers, date); each aggregate `{name, each F}` or, since 2026-12-24 (G613), `{name, each F, type}` with a type of its values' kind (a number type, `type date`, `type any`; a whole-number or currency one not on a sum of decimals or doubles) where `F` is the library's `List.Sum([c])` (numbers), `List.Min([c])` / `List.Max([c])` (numbers, dates; comparable), `List.NonNullCount([c])` or `Table.RowCount(_)`, or, for PostgreSQL and MySQL (`folds_products`, 2026-12-03 for products, 2026-12-08 for the rest) and Snowflake, SQL Server and Databricks (2026-12-08), one of the four list functions of `Table.TransformRows(_, each e)` where `e` is a row expression of at most 32 parts (`AggFn::Row`, `RowExpr`): fields, number constants, `-x`, `a * b`, `a ?? b`, `List.Sum({a, b, …})`, `if c then e else null`, `if c then a else b` (2026-12-09; branches of one kind, or whole with double) and `a / (if b = 0 then null else b)` or `a / n` by a constant other than 0 (2026-12-09; whole numbers and doubles only, a double), `c` an `and`, `or` or `not` (`or`, `not` 2026-12-09) of comparisons whose sides are never null (constants, `x ?? constant`), of `List.Contains({whole numbers}, x)` and (2026-12-12) of `List.Contains({texts}, [c])` of a text column the source groups and compares as M does (as a key: a binary collation, or `BIN` / `BIN2`, MySQL `utf8mb4_bin` or an explicit binary collation under DirectQuery's stored texts), written `c IN (…)` with the texts as a filter's (`RowCond::Texts`); numbers that are whole with doubles, or whole with decimals (a decimal with a double, two decimals multiplied, a decimal in a division and a decimal branch beside another kind are not taken). The SQL keeps M's meaning: `List.Sum({a, b})` is `CASE WHEN a IS NULL AND b IS NULL THEN NULL ELSE COALESCE(a, 0) + COALESCE(b, 0) END`, `??` is `COALESCE`, `if` is `CASE WHEN c THEN e [ELSE f] END` (M's comparisons of values never null agree with SQL's, and `List.Contains` of a null is false as SQL's `IN` is not true; under a `not` it is `x IS NOT NULL AND x IN (…)`, so the `NOT` of a null's list is true as in M), a division `(1.0 * a / NULLIF(b, 0))` with the source's double 1.0 first (no source divides whole numbers or decimals; the `NULLIF` left out for a constant divisor); PostgreSQL casts whole columns and constants to `bigint` (its `integer` overflows at 2^31), the columns of a condition too (2026-12-08), or every column to `double precision` when the value has a double, MySQL to `SIGNED` and starts a product of doubles from `1e0`; Snowflake computes in its exact `NUMBER` and casts every column to `DOUBLE` when the value has a double; SQL Server casts whole columns and constants to `bigint` (its `int` overflows at 2^31), the columns of a condition too, or every column to `float`, and counts with `COUNT_BIG`; Databricks casts whole columns and constants to `DECIMAL(38,0)` (Spark's integers wrap past their width without ANSI mode), the columns of a condition too, or every column to `DOUBLE`; a double constant is `CAST(5e-1 AS DOUBLE)` (`float` for SQL Server); decimals stay exact ([model-objects.md](model-objects.md) "Iterators sent to the source" says what each source computes). Unlike M, which computes in double precision, a value of whole numbers is the source's exact 64-bit one (a row past it fails the query) and one with a decimal the source's exact decimal. After it, `Table.SelectRows`, `Table.Sort` and `Table.FirstN` over the groups' columns fold on PostgreSQL, MySQL and MariaDB (`Source::folds_having`, 2026-12-23): `SELECT … FROM (SELECT … GROUP BY …) AS bicraft_groups WHERE … ORDER BY … LIMIT n`; nothing else does, nor anything on the other sources. A type changes no value in M: it is put on the answer's column and not sent, so the SQL is the same with and without. An aggregate without one has none: a load takes the one their values have, and a sum is a double, as `List.Sum`'s (2026-12-23, G482; the source's types before, and still for DirectQuery's stored texts). A sum of whole numbers past 64 bits is a number too on PostgreSQL, MySQL, SQL Server, ClickHouse and Trino (`RemoteQuery::wide_sums`), whose row expressions of whole numbers are then computed as doubles. A sum of fractions has the source's order of additions; the groups come in the source's order. SQL Server sums `tinyint`/`smallint`/`int` as `bigint` and counts with `COUNT_BIG` |
+| `Table.Group(t, keys, {{name, each F}, …})` | the grouping (`RemoteQuery::group`: `SELECT keys, aggregates … GROUP BY keys`; without keys `HAVING COUNT(*) > 0`, so no row for no rows, as M) | only for a source whose `folds_group` is true (Snowflake, Databricks, SQL Server, PostgreSQL, MySQL; added 2026-12-01), no sort or limit before it, `GroupKind.Global` and no comparer; every key a visible column the source compares as M does (text of a binary collation, logical, numbers, date; for DirectQuery since 2026-12-31 a moment too); each aggregate `{name, each F}` or, since 2026-12-24 (G613), `{name, each F, type}` with a type of its values' kind (a number type, `type date`, `type any`; a whole-number or currency one not on a sum of decimals or doubles) where `F` is the library's `List.Sum([c])` (numbers), `List.Min([c])` / `List.Max([c])` (numbers, dates; comparable), `List.NonNullCount([c])` or `Table.RowCount(_)`, or, for PostgreSQL and MySQL (`folds_products`, 2026-12-03 for products, 2026-12-08 for the rest) and Snowflake, SQL Server and Databricks (2026-12-08), one of the four list functions of `Table.TransformRows(_, each e)` where `e` is a row expression of at most 32 parts and, since 2026-12-31, 1,000 values listed (`AggFn::Row`, `RowExpr`): fields, number constants, `-x`, `a * b`, `a ?? b`, `List.Sum({a, b, …})`, `if c then e else null`, `if c then a else b` (2026-12-09; branches of one kind, whole with double or, since 2026-12-31, whole with decimal) and `a / (if b = 0 then null else b)` or `a / n` by a constant other than 0 (2026-12-09; whole numbers and doubles only, a double), `c` an `and`, `or` or `not` (`or`, `not` 2026-12-09) of comparisons whose sides are never null (constants, `x ?? constant`), of `List.Contains({whole numbers}, x)` and (2026-12-12) of `List.Contains({texts}, [c])` of a text column the source groups and compares as M does (as a key: a binary collation, or `BIN` / `BIN2`, MySQL `utf8mb4_bin` or an explicit binary collation under DirectQuery's stored texts), written `c IN (…)` with the texts as a filter's (`RowCond::Texts`); since 2026-12-31 also `[d] <> null and [d] >= #date(y, m, d)` of a date column the source is sent such a filter of (`RowCond::DateCmp`), `Record.FieldOrDefault([a = 1, …], [c] ?? "", n)` as a `CASE` of lists (`RowExpr::Rank`), `([a] ?? "") = ([b] ?? "")` of two text columns under a binary collation (`RowCond::SameTexts`), and `Int64.From([c])` of a decimal column without decimals (`RowExpr::Whole`, `Source::whole_decimals`: Snowflake's `NUMBER(38, 0)`, SQL Server's `decimal(38, 0)`); numbers that are whole with doubles, or whole with decimals (a decimal with a double, two decimals multiplied, a decimal in a division and a decimal branch beside a double are not taken). The SQL keeps M's meaning: `List.Sum({a, b})` is `CASE WHEN a IS NULL AND b IS NULL THEN NULL ELSE COALESCE(a, 0) + COALESCE(b, 0) END`, `??` is `COALESCE`, `if` is `CASE WHEN c THEN e [ELSE f] END` (M's comparisons of values never null agree with SQL's, and `List.Contains` of a null is false as SQL's `IN` is not true; under a `not` it is `x IS NOT NULL AND x IN (…)`, so the `NOT` of a null's list is true as in M), a division `(1.0 * a / NULLIF(b, 0))` with the source's double 1.0 first (no source divides whole numbers or decimals; the `NULLIF` left out for a constant divisor); PostgreSQL casts whole columns and constants to `bigint` (its `integer` overflows at 2^31), the columns of a condition too (2026-12-08), or every column to `double precision` when the value has a double, MySQL to `SIGNED` and starts a product of doubles from `1e0`; Snowflake computes in its exact `NUMBER` and casts every column to `DOUBLE` when the value has a double; SQL Server casts whole columns and constants to `bigint` (its `int` overflows at 2^31), the columns of a condition too, or every column to `float`, and counts with `COUNT_BIG`; Databricks casts whole columns and constants to `DECIMAL(38,0)` (Spark's integers wrap past their width without ANSI mode), the columns of a condition too, or every column to `DOUBLE`; a double constant is `CAST(5e-1 AS DOUBLE)` (`float` for SQL Server); decimals stay exact ([model-objects.md](model-objects.md) "Iterators sent to the source" says what each source computes). Unlike M, which computes in double precision, a value of whole numbers is the source's exact 64-bit one (a row past it fails the query) and one with a decimal the source's exact decimal. After it, `Table.SelectRows`, `Table.Sort` and `Table.FirstN` over the groups' columns fold on PostgreSQL, MySQL and MariaDB (`Source::folds_having`, 2026-12-23) and, since 2026-12-31, on SQL Server, ClickHouse, Trino, Db2, BigQuery, Snowflake, Databricks and Amazon Redshift: `SELECT … FROM (SELECT … GROUP BY …) AS bicraft_groups WHERE … ORDER BY … LIMIT n`; nothing else does, nor anything on the other sources (SAP HANA, Exasol, Hive, Impala, Vertica). A type changes no value in M: it is put on the answer's column and not sent, so the SQL is the same with and without. An aggregate without one has none: a load takes the one their values have, and a sum is a double, as `List.Sum`'s (2026-12-23, G482; the source's types before, and still for DirectQuery's stored texts). A sum of whole numbers past 64 bits is a number too on PostgreSQL, MySQL, SQL Server, ClickHouse and Trino (`RemoteQuery::wide_sums`), whose row expressions of whole numbers are then computed as doubles. A sum of fractions has the source's order of additions; the groups come in the source's order. SQL Server sums `tinyint`/`smallint`/`int` as `bigint` and counts with `COUNT_BIG` |
 | `Table.NestedJoin(l, lkeys, r, rkeys, name, JoinKind.LeftOuter)` then `Table.ExpandTableColumn(…, name, columns, newNames)` | a left join (`RemoteQuery::joins`: `LEFT JOIN (SELECT rkey AS alias, column AS newName … FROM r WHERE …) AS bicraft_joinN ON lkey = alias`), whose rows list the table's kept columns, then each join's columns once (with no column list, every column of the table: SQL Server, PostgreSQL and MySQL name them, Snowflake and Databricks write `bicraft_table.*` over `FROM table AS bicraft_table`, since a bare `*` would also list the joins' keys and columns; 2026-12-10) | only for a source whose `folds_join` is true (Snowflake, Databricks, SQL Server, PostgreSQL, MySQL; added 2026-12-01); `r` a remote table of the same connection (the same connector function with the same arguments) only selected and filtered, its filter holding `[key] <> null` for each right key (M's join matches two nulls, SQL's does not); no sort or limit on either side; each key pair a group key (above) of the same type or both numbers; since 2026-12-18, for DirectQuery evaluation (`stored_text`), also two text keys each compared exactly up to trailing spaces, as their own (padded) collation does or under the explicit binary collation one of them has, written on both sides (`ON k COLLATE c = alias COLLATE c`, `JoinKey::collation`; two different ones do not fold), whose matches the caller checks ([model-objects.md](model-objects.md), *Text keys*). Also since 2026-12-18, for DirectQuery evaluation and on PostgreSQL, MySQL, SQL Server, Snowflake and Databricks (`folds_upper_key`), a key pair each computed by `Table.AddColumn(t, name, each Text.Upper([k]))` or `each Text.Upper(Text.TrimEnd([k], " "))` (no type) over such a text column, both alike: the `ON` compares `UPPER(RTRIM(k))` of both sides (`JoinKey::upper`; under the key's explicit binary collation where it has one; PostgreSQL `UPPER(… COLLATE "C")`, whose case mapping changes ASCII letters only). The sources agree with M's `Text.Upper` on ASCII letters only, so the caller checks the keys' values (ASCII). The added column reaches no query but the `ON`: a grouping drops it, and a table read with it (no grouping) gets it computed here, in its place; while a table has one, only `Table.AddColumn`, joins, filters and a grouping fold. After the join only filters and a grouping fold. A nested join that is not expanded, or any other kind, runs locally (the right table fetched on its own) |
 | `Table.Combine({t1, t2, …})` | one `UNION ALL` (`RemoteQuery::union`: `FROM (SELECT columns FROM t1 WHERE … UNION ALL SELECT … FROM t2 …) AS bicraft_union`; the rows of every branch, duplicates kept; 2026-12-17, G10) | only for a source whose `folds_union` is true (Snowflake, Databricks, SQL Server, PostgreSQL, MySQL, each over tables and not over its own SQL query; not Redshift, Vertica or Data Virtuality); at least two tables, each remote on the same connection, only selected and filtered, with the same visible columns in the same order. After it, a selection narrows every branch (a column the union is sorted by stays in them, 2026-12-23) and a filter before any join goes into every branch; the other steps above (sort, limit, join, grouping) fold over the union as over one table, the union being their `FROM`. Any other combine runs locally |
 
-**Over the rows of a query (G660, 2026-12-24).** PostgreSQL, MySQL and MariaDB also read the rows of a
+**Over the rows of a query (G660, 2026-12-24, SQL Server since 2026-12-31).** PostgreSQL, MySQL, MariaDB and SQL Server also read the rows of a
 folded query as a table (`Source::folds_rows`, `RemoteQuery::rows`: `FROM (SELECT …) AS bicraft_rows`).
 A step above that cannot join the query so far (a filter after a limit, a column selection or a sort after
 a join, a grouping of the first rows) is then written around it, up to 12 queries one inside the other;
@@ -2242,34 +2289,36 @@ when a visible column is structured, binary or of no type, nor over groups with 
 
 | M | Folds into | When |
 |---|---|---|
-| `Table.NestedJoin` of keys that may hold nulls | a plain `=` when the catalog (`Source::table_keys`: `NOT NULL` columns of a table) or a filter says one side holds none; else an equality two nulls satisfy: MySQL `a <=> b`, PostgreSQL `COALESCE(a, x) = COALESCE(b, x) AND (a IS NULL) = (b IS NULL)`, by which it hashes or merges the rows where `IS NOT DISTINCT FROM` compares every pair | keys the source groups and compares as M does; a zero date of MySQL is a null key |
+| `Table.NestedJoin` of keys that may hold nulls | a plain `=` when the catalog (`Source::table_keys`: `NOT NULL` columns of a table) or a filter says one side holds none; else an equality two nulls satisfy: MySQL `a <=> b`, PostgreSQL `COALESCE(a, x) = COALESCE(b, x) AND (a IS NULL) = (b IS NULL)`, by which it hashes or merges the rows where `IS NOT DISTINCT FROM` compares every pair; SQL Server `(a = b OR (a IS NULL AND b IS NULL))`, whose plan is a hash join of the two (seen on 2022) | keys the source groups and compares as M does; a zero date of MySQL is a null key |
 | `JoinKind.Inner`, `JoinKind.RightOuter`, `JoinKind.FullOuter`, then the expansion | `INNER`, `RIGHT`, `FULL JOIN` | MySQL has no `FULL JOIN`: read there. What was filtered or joined before a right or full join is a query inside it, since its conditions must not drop the rows of the other table |
 | `JoinKind.LeftAnti`, `JoinKind.LeftSemi`, `JoinKind.Inner` or `LeftOuter`, then `Table.RemoveColumns` of the nested column | `WHERE NOT EXISTS (…)`, `WHERE EXISTS (…)`, or no join at all (left outer) | as above |
 | `Table.Distinct(t)`, or by every column | `GROUP BY` every column | every column is one the source groups as M does (as a key of `Table.Group`) |
 | `Table.Group` whose aggregates are each `Table.RowCount(Table.Distinct(_))` | `COUNT(*)` over the distinct rows | as `Table.Distinct` |
 | `Table.Group` with `List.Median([c])` | `percentile_cont(0.5)` | PostgreSQL, `c` of whole numbers of at most 32 bits: the mean of two of them is exact in a double |
 | `Table.Group` with `List.Average([c])` | `AVG` in double precision (2026-12-31) | `c` of numbers; decided by the maintainers on 2026-12-31. Its last digit is the source's: the evaluator adds how far each value is from the first one, whatever row that is: of 1, 0, 0 it gives 0.33333333333333337, and `SUM / COUNT` gives 0.3333333333333333. So it does not fold under a currency or whole-number type, which a load would round to |
-| `Table.Skip`, `Table.Range`, `Table.LastN`, `Table.RemoveLastN` with counts | `LIMIT … OFFSET …`; the last rows are the first ones of the reverse sort, sorted again | after a sort whose keys hold a unique key without nulls (`table_keys`: a primary key or a unique index over whole columns and every row); with ties a source has no order to cut by |
-| `Table.Unpivot`, `Table.UnpivotOtherColumns` | `CROSS JOIN` with the columns' names, `CASE` for the value, nulls left out | the columns are all whole numbers, all doubles, all decimals or all dates, or one text; no sort before it |
+| `Table.Skip`, `Table.Range`, `Table.LastN`, `Table.RemoveLastN` with counts | `LIMIT … OFFSET …` (SQL Server: `OFFSET … ROWS FETCH NEXT … ROWS ONLY`); the last rows are the first ones of the reverse sort, sorted again | after a sort whose keys hold a unique key without nulls (`table_keys`: a primary key or a unique index over whole columns and every row); with ties a source has no order to cut by |
+| `Table.Unpivot`, `Table.UnpivotOtherColumns` | `CROSS JOIN` with the columns' names, `CASE` for the value, nulls left out | the columns are all whole numbers, all doubles, all decimals or all dates, or one text; no sort before it; on SQL Server one decimal column only, as it gives decimals of several scales one scale, which rounds them (`RowsFolding::mixed_decimals`) |
 | `Table.ReplaceValue` with `Replacer.ReplaceValue` | `CASE WHEN c IS NULL THEN v ELSE c END`, or `c = old` | numbers, dates and texts (a text to look for only where the source compares it exactly), the new value a constant of the column's kind or null; not a key of the sort before it |
-| `Table.ReplaceValue` with `Replacer.ReplaceText` | `REPLACE(c, old, new)` | texts the source compares exactly (PostgreSQL's deterministic collations, MySQL's `utf8mb4_0900_bin`), the text to look for not empty |
+| `Table.ReplaceValue` with `Replacer.ReplaceText` | `REPLACE(c, old, new)` | texts the source compares exactly (none on SQL Server, whose comparisons drop the spaces at the end; PostgreSQL's deterministic collations, MySQL's `utf8mb4_0900_bin`), the text to look for not empty |
 
 `table_keys` believes only what the server enforces: no view, no foreign table, no PostgreSQL table others
 inherit from, no partial index or index over an expression, no prefix index of MySQL; a `NOT NULL` date
-column of MySQL may hold a zero date, a null for M. Its listing is read once for each table, and only for a
+column of MySQL may hold a zero date, a null for M; on SQL Server a unique index that is neither disabled nor filtered, of a
+server that enforces it (`EngineEdition` 2, 3, 4, 5 or 8). Its listing is read once for each table, and only for a
 merge or a cut that needs it.
 
 What stays here, and why:
 
 | Step | Why |
 |---|---|
-| Group By's median on MySQL, MariaDB; of decimals or doubles anywhere | no aggregate for it (MariaDB's is a window function); the mean of the middle two may round otherwise |
+| Group By's median on MySQL, MariaDB, SQL Server; of decimals or doubles anywhere | no aggregate for it (MariaDB's and SQL Server's are window functions); the mean of the middle two may round otherwise |
 | Remove duplicates of some columns | M keeps the first row of each, a source has no first row |
 | Pivot | the window writes its columns as `List.Distinct` of the column pivoted, which reads the rows before the step is known |
 | Split by a delimiter or by positions | the window's splitter follows the quotes of a CSV; positions count UTF-16 units in M, characters in SQL |
 | Fill down and up | only a sort without ties says which value is before; it takes window functions, which MySQL has since 8.0, and brings back every row all the same |
 | `JoinKind.RightAnti`, Merge with an aggregation, a merge whose other table is grouped, joined, sorted or changed | not tried |
-| Any of these on SQL Server | the SQL was not compared on a real one: nothing changes there |
+| Any of these on Dataverse, a datamart, Synapse or a Fabric warehouse | they take a part of T-SQL, and none was at hand: they are sent one `SELECT` over their tables, as before |
+| Two columns whose names differ by their case alone | SQL Server and MySQL refuse such a table inside a statement; the step is read on every source |
 
 The first rows of a query (`Table.FirstN` with a literal count: the editor's preview, a Keep top
 rows step) also reach the source through the steps that keep their input's rows in order:
@@ -2345,18 +2394,21 @@ The live test of each connector runs it when its server's variables are set (`BI
 |---|---|---|
 | PostgreSQL | `NaN` is greater than every number; M finds it greater than nothing | `(c > n AND c <> 'NaN')` for `>` and `>=` on `double precision` and `numeric`; within a row expression too since 2026-12-31 |
 | PostgreSQL | a text holds no NUL character, nor does a literal | a comparison with such a text is not folded |
-| PostgreSQL | a nondeterministic collation finds unlike texts equal (`a` and `A`), and groups, joins and compares by it | the listing of the tables names such columns: not folded for M, under `COLLATE "C"` for DirectQuery |
+| PostgreSQL | a nondeterministic collation finds unlike texts equal (`a` and `A`), and groups, joins and compares by it | the listing of the tables names such columns: not folded for M, under `COLLATE "C"` for DirectQuery. For a statement of the user's own, each answered column is looked up by the table and the number its description gives; one the statement computes is taken for such a column where the database has such a collation |
 | ClickHouse | `CAST(NULL AS Int64)` is an error, so were the sums of a nullable column and its row expressions | `Nullable(Int64)`, `Nullable(Float64)` |
+| Databricks, Snowflake, Oracle (by their documentation; no server met) | `NaN` is greater than every number | `(c > n AND NOT isnan(c))`; `c <> 'NaN'::FLOAT`; `c IS NOT NAN`, for `>` and `>=` on a double. Databricks compares with 0 as Spark is asked to ([hiveserver2.md](hiveserver2.md)) |
 | ClickHouse | `NULLS FIRST` and `NULLS LAST` place `NaN` with the nulls; `max` passes it over; M sorts it after the numbers and gives it as the maximum | `isNaN(c)` sorted first; `CASE WHEN max(isNaN(c)) = 1 THEN nan …` (not for DirectQuery) |
 | ClickHouse | a count is a `UInt64`, which reads as a decimal | `CAST(count(c) AS Int64)` |
-| ClickHouse | a `Decimal` compared with a whole number past 32 bits may fail, and an `IN` with a constant its type does not hold does | `toDecimal256(n, 0)`; equalities joined by `OR` |
+| ClickHouse | a `Decimal` compared with a whole number its type does not hold may fail, and so does an `IN`; equalities joined by `OR` are made one | `toDecimal256(n, 0)`; `toDecimal256(c, 38) IN (…)` |
+| ClickHouse | `-0.0` and `0.0` are two values of a group, of a list and of a join; `min` gives `NaN` where the first rows hold it | `c + 0.`, or a `CASE` for a group; the smallest of those that are not `NaN` first |
+| Impala, BigQuery (by its documentation) | a join matches no two `NaN`, and on Impala no `-0.0` with `0.0` | two `double` keys are not joined there |
 | ClickHouse | a `Float64` key has no common type with an `Int64` or a `Decimal` one | such a join is not folded (`Source::joins_types`) |
 | ClickHouse | its dates are of the years 1900 to 2299 | a comparison with another date is not folded (an error before) |
 | Trino | dates and times are rounded to the millisecond unless the client says it reads all their digits | the header `X-Trino-Client-Capabilities: PARAMETRIC_DATETIME` |
 | Trino | `NaN` comes first in a sort both ways, `max` passes it over, a join matches no two of them | `is_nan(c)` sorted first; `CASE WHEN bool_or(is_nan(c)) THEN nan() …` (not for DirectQuery); two `double` keys are not joined there |
 | MySQL, MariaDB | a `UNION ALL` gives a `TINYINT(1)` column the width 4, so it read as a number | the tables' logical columns are read so in its answer |
 | ClickHouse | a sum of `Decimal(38, s)` or `UInt64` values wraps past the digits of its type | added as `c * toDecimal256(1, 0)`, of 76 digits (2026-12-24, G612) |
-| MySQL, MariaDB | a zero date (`0000-00-00`), null for M, is counted, is the minimum, is not `NULL` and is before every date | `CASE WHEN c >= DATE '0001-01-01' THEN c END` in `MIN`, `COUNT` and M's group keys, and that condition beside `<`, `<=` and null tests (2026-12-24, G612); a sort still puts it after the nulls |
+| MySQL, MariaDB | a zero date (`0000-00-00`), null for M, is counted, is the minimum, is not `NULL` and is before every date; a date with a zero month or day, null for M too, is after the first day of the year 1 | `CASE WHEN TO_DAYS(c) >= 366 THEN c END` in `MIN`, `MAX`, `COUNT`, the group keys and the sorts, and that condition beside comparisons and null tests: the function is null for a date that is none |
 | MySQL, MariaDB; ClickHouse | a sum past 64 bits is cut to the largest, or wraps, without an error | see `Table.Group` above |
 
 Db2 11.5.8 gives the same answers since 2026-12-24 without a change of its SQL ([db2.md](db2.md), *Tested*).
@@ -2371,8 +2423,8 @@ which the values BIcraft reads do not have.
 The steps Power Query's windows and buttons write, as BIcraft's editor writes them too, compared over the same rows
 imported (`Table.Buffer`) on PostgreSQL 16.16, MariaDB 11.8.10, MySQL 8.4.13, SQL Server 2022, a SQLite file and a DuckDB file
 (`DIALOGS` in `testsupport/folding.rs`; G613, 2026-12-24): the same rows, types and order whether they fold or not.
-Compared again with the steps of G660 on PostgreSQL 16.16, MariaDB 10.11.14 and MySQL 8.0.46 (2026-12-24), SQL Server not.
-"Folds" is the whole step answered by the servers, by PostgreSQL, MySQL and MariaDB where "but SQL Server" is said; "read" is the source's answer up to the step before, the step
+Compared again with the steps of G660 on PostgreSQL 16.16, MariaDB 10.11.14 and MySQL 8.0.46 (2026-12-24), and on SQL Server 2022 (2026-12-31).
+"Folds" is the whole step answered by the four servers; "read" is the source's answer up to the step before, the step
 run here. A step after one that is read is read too. BIcraft reads the rows of SQLite and DuckDB files itself: nothing
 folds there. Not compared with what Desktop folds.
 
@@ -2380,21 +2432,21 @@ folds there. Not compared with what Desktop folds.
 |---|---|
 | Group By: count rows, sum, min, max | yes, with the types the window writes (`Int64.Type`, `type nullable number`, …), by whole numbers, dates and the texts the source compares as M does; a min or max of whole numbers, decimals, doubles and dates |
 | Group By with a whole-number or currency type on an average, or on a sum of decimals or doubles | read: a load rounds to these types or refuses a fraction, and the last digits of such a sum are the source's |
-| Group By: count distinct rows | but SQL Server, alone or beside another of its kind |
+| Group By: count distinct rows | yes, alone or beside another of its kind |
 | Group By: median | PostgreSQL, of whole numbers |
-| Group By: average | but SQL Server, of numbers of any kind; its last digit is the source's |
+| Group By: average | yes, of numbers of any kind; its last digit is the source's |
 | Group By: all rows | read |
-| A filter, sort or top rows after Group By | PostgreSQL, MySQL and MariaDB; read on SQL Server |
-| Merge (left outer), then expand | but SQL Server; there only when the other table's query has a filter without null on each key (`[key] <> null`): two nulls match in M and not in SQL, and the window writes none |
-| Merge, inner or right outer, then expand; left anti, its column removed | but SQL Server |
-| Merge, full outer | PostgreSQL |
+| A filter, sort or top rows after Group By | yes |
+| Merge (left outer), then expand | yes, two nulls matching as in M |
+| Merge, inner or right outer, then expand; left anti, its column removed | yes |
+| Merge, full outer | PostgreSQL and SQL Server |
 | Merge, right anti; aggregate instead of expand | read |
 | Append | yes, for tables of the same columns, types and order |
 | Keep top rows | yes, after a sort too |
-| Keep bottom rows, keep a range, remove top or bottom rows | but SQL Server, after a sort by a unique key; else read |
-| Remove duplicates of every column | but SQL Server, of whole numbers, decimals, doubles, dates and the texts compared as M does |
-| Unpivot columns, unpivot other columns | but SQL Server, of columns of one kind |
-| Replace a value | but SQL Server |
+| Keep bottom rows, keep a range, remove top or bottom rows | yes, after a sort by a unique key; else read |
+| Remove duplicates of every column | yes, of whole numbers, decimals, doubles, dates and the texts compared as M does |
+| Unpivot columns, unpivot other columns | yes, of columns of one kind; on SQL Server several decimals are read |
+| Replace a value | yes |
 | Replace a text | PostgreSQL; MySQL on `utf8mb4_0900_bin` columns |
 | Remove duplicates of some columns, keep duplicates, remove blank or alternate rows | read |
 | Pivot, split by a delimiter or by positions, fill down and up, index column | read |
@@ -2541,7 +2593,7 @@ with Desktop's own Databricks connector (no workspace was available while it was
 | `DOUBLE` | `Double.Type` | same | all |
 | `DECIMAL(p,s)` | `Decimal.Type`, exact decimals (> 28 digits: the double) | `-123.4500` | all |
 | `DATE` | `date` | `YYYY-MM-DD` | all |
-| `TIMESTAMP`, `TIMESTAMP_NTZ` | `datetime` | ISO 8601, `T` or space, fractions truncated to the millisecond, `Z` or `±hh:mm` converted to UTC (the warehouse session time zone is UTC by default) | none |
+| `TIMESTAMP`, `TIMESTAMP_NTZ` | `datetime` | ISO 8601, `T` or space, fractions truncated to 100 ns, `Z` or `±hh:mm` converted to UTC (the warehouse session time zone is UTC by default) | none |
 | `BINARY` | `binary` | base64 | none |
 | `VOID` | `any` | null | none |
 | `INTERVAL`, `ARRAY`, `MAP`, `STRUCT`, `VARIANT`, others | `text` | the text the API returns (JSON for complex types) | none |
@@ -2645,7 +2697,7 @@ smoke test runs truncated, flipped and random bodies through the parsers.
 | `text` | `text` | as is | `=`/`<>` unless a collation is set |
 | `boolean` | `logical` | `true`/`false` | `=`/`<>` |
 | `date` | `date` | days since 1970-01-01 | all |
-| `time` | `time` | seconds since midnight, fraction truncated to the millisecond | none |
+| `time` | `time` | seconds since midnight, fraction truncated to 100 ns | none |
 | `timestamp_ntz`, `timestamp_ltz` | `datetime` (LTZ in UTC) | seconds since the epoch | none |
 | `timestamp_tz` | `datetimezone` | seconds since the epoch, a space, the offset in minutes plus 1440 | none |
 | `binary` | `binary` | hex | none |
@@ -2785,8 +2837,8 @@ DirectQuery question opens a source of its own, which listed the database's tabl
 (`SELECT * FROM … LIMIT 0`, described). The sources of one question now share what the server said: one command, one page's
 snapshot. The next question asks again, so a table that another program changed is seen as before. The answers are kept by server,
 database, account, settings and native query; an error is not kept, and two sources that ask at once send one statement. For
-PostgreSQL's protocol (Amazon Redshift, Vertica and Data Virtuality with it), MySQL, MariaDB and SQL Server; a refresh, the query
-editor, the other connectors and the SQL endpoints of Fabric and Synapse ask as they did.
+PostgreSQL's protocol (Amazon Redshift, Vertica and Data Virtuality with it), MySQL, MariaDB, SQL Server and the SQL endpoints of Fabric and Synapse, ClickHouse, Trino, Db2, Informix, SAP HANA, Oracle, Exasol, Spark, Hive and Impala, Snowflake, Databricks, BigQuery, Amazon
+Athena and Azure Data Explorer; a refresh, the query editor and the other connectors ask as they did.
 
 **Large tables by several connections** (2026-12-26, G854; PostgreSQL documentation, *System Columns*, *TID Scan* in the release
 notes of version 14, *Snapshot Synchronization Functions*, `SET TRANSACTION SNAPSHOT`). A load that reads a table whole, or some of
@@ -2829,7 +2881,7 @@ arrive; `Execute` asks for every row so that PostgreSQL may plan the query in pa
 rows are decoded in place from one reused message buffer, the framing of a row checked before
 its values; an answer out of order, a truncated message or an
 unknown message type ends the connection with an error; after anything but a server error the
-connection is dropped, never reused. The fuzz smoke test `pg_messages` ([fuzzing.md](../dev/fuzzing.md))
+connection is dropped, never reused. The fuzz smoke test `pg_messages` ([checks.md](../dev/checks.md#fuzzing))
 runs truncated, flipped and random messages through the parser and the decoders.
 
 **Types** (by type OID; text and binary forms decode to the same value):
@@ -3456,6 +3508,12 @@ way. Sources: none beyond this repository: the cache is our own design.
   session, valid while the file keeps the size and modification time it had once written; a
   reused table keeps its storage byte for byte, and when every table is reused the file is not
   written (`written: false`). Nothing else is held in memory between refreshes.
+- **A PBIX opened again** (`crates/engine/src/refresh_kept.rs`). Its entries are also in this user's cache folder
+  ([what is kept on this computer](../dev/memory-and-files.md#what-is-kept-on-this-computer), kind `refreshes`), never in the
+  file, which travels: they are paths of this computer. They are used by the same version of BIcraft, while the file
+  keeps its size and modification time, and only when it is the file the session opened: a session that holds older rows does not
+  take them for the new ones. A save of the report alone leaves the tables as they are stored, so the entries follow the
+  file; a save that writes the model drops them, and so does **Save As**: the next refresh of the new file runs every query.
 - **Limits.** A source changed without changing its size or modification time (a tool that
   restores the time) is not seen; `full: true` covers that case.
 
@@ -3466,7 +3524,7 @@ Object Model reference, `Table.ExcludeFromModelRefresh`: the table is left out o
 the whole model) and the `ExcludeFromModelRefresh` column of the `Table` rows of a PBIX's
 `metadata.sqlitedb` ([metadata-sqlitedb.md](metadata-sqlitedb.md)); Desktop 2.160.1151.0's Home ›
 Refresh menu (schema and data, schema only, data only) and the queries list's "Include in report
-refresh", read as UI items only ([parity-checklist.md](../parity-checklist.md) "Desktop UI
+refresh", read as UI items only ([standing.md](../standing.md) "Desktop UI
 inventory").
 
 - **Include in report refresh** is written as the table's `excludeFromModelRefresh: true` (absent
@@ -3508,15 +3566,32 @@ modifies or copies `.pbi/cache.abf` (nor reads `localSettings.json`).
 | Bytes | Content |
 |---|---|
 | 16 | `BICRAFT-DATA` and four NUL bytes |
-| 4 | format version, 1 (another version is refused: refresh again) |
-| 8 | body length |
-| n | body, raw DEFLATE |
+| 4 | format version, 2 (version 1 is read too; another is refused: refresh again) |
+| 8 | directory length |
+| n | directory, raw DEFLATE |
+| … | the pieces of every column, one after the other, raw DEFLATE each |
 
-Body: refresh time (ISO UTC), producer, notes (connector names; `older_tables`, a JSON object with the
+Directory: refresh time (ISO UTC), producer, notes (connector names; `older_tables`, a JSON object with the
 refresh time of each table whose rows are older than the file's: kept by a refresh of other tables, or
-read back because nothing they came from changed), then per table its name, a
-**fingerprint**, its origin and its columns (name, data type, one tagged value per row: blank,
-int64, double, fixed decimal ×10 000, date, boolean, text). Integers are little-endian, strings
+read back because nothing they came from changed), the rows of a piece (65,536), then per table its name, a
+**fingerprint**, its origin, its rows and its columns (name, data type, and for each piece its bytes in the file and once
+decompressed).
+
+A **piece** is 65,536 rows of one column, compressed by itself: several threads write and read as many at once, and a table nobody
+asks for is passed over without being read. Its first byte says how its rows are (`crates/data/src/store/pieces.rs`):
+
+| First byte | Rows |
+|---|---|
+| 0 | tagged cells: blank, int64, double, fixed decimal ×10 000, date, boolean, text |
+| 1, 3 | whole numbers, fixed decimals: the blanks, the least, and what each is over it in as few bytes as they need |
+| 2, 4 | doubles, dates: the blanks, then eight bytes each |
+| 6 | texts: their lengths, then the texts |
+| 7 | few values beside the rows: a code of one or two bytes a row, then the values as one of the kinds above |
+
+Numbers are written byte by byte, the lowest of every row first. **Version 1**, written until 0.16.2, is one compressed body: the same directory
+without pieces, each column followed by its tagged cells. A BIcraft of before refuses version 2 and asks for a refresh.
+
+Integers are little-endian, strings
 `u32` length + UTF-8. Reading is bounded (16 GiB file and body, the rows of a PBIX's table, the column and
 text caps of `Limits`; a refresh whose rows take more is refused) and checks every length; truncated or corrupted files are errors (tested
 by truncating and flipping bytes).
@@ -3590,12 +3665,12 @@ of its last refresh, with their age, and asks again only when told to (`crates/e
   too (G706, 2026-12-28): those of a table removed or whose query changed
   since stay behind, `cache: false` takes none, and the project a viewer's Convert downloads has them in its `cache.abf` only.
 - **`model.forget_data`** removes the file; `{cache: true}` empties the user's cache of loaded tables
-  ([storage-engine.md](../dev/storage-engine.md#tables-kept-between-sessions-cratesenginesrcpreview_keptrs-2026-12-23-g270)),
+  ([memory-and-files.md](../dev/memory-and-files.md#tables-kept-between-sessions)),
   refused on a server, which keeps none.
 - **In the window** the status bar says **Data not loaded**, **Data read …** or **Data out of date, read …**; a click,
   or a refresh refused for want of a connector, opens the dialog that names the sources and runs the
   refresh with their connectors allowed, then without asking while the report is open. For files it names their folder,
-  and its **Refresh…** goes on in **Allow access to files** ([desktop.md](../dev/desktop.md#files-a-refresh-reads)).
+  and its **Refresh…** goes on in **Allow access to files** ([interface.md](../dev/interface.md#files-a-refresh-reads)).
 - **In a PBIX** (G618, G638, G644; `crates/engine/src/kept_rows.rs`). `file.save_as` and `file.convert` to `.pbix` write, for
   each import table, the newest rows its present query gave, and ask no source for rows that are kept:
   - those of the last refresh when they are newer than `.pbi/cache.abf`, or when the cache does not hold the table as it

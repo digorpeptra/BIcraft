@@ -61,6 +61,8 @@ pub enum PropKind {
     Bool,
     /// A text holding a JSON list of texts (the organization chart's toggled nodes).
     TextList,
+    /// A text only a command writes, of any length (a map's outlines of one's own).
+    LongText,
     /// A text, at most 200 characters (a label, a series name, a date).
     Text,
     /// The name of one of the fields of a role, as the visual shows it: a drop-down of them, the first when unset.
@@ -342,6 +344,9 @@ const STORY_TS: &str = include_str!("chart_pack/story.ts");
 const EVENTS_TS: &str = include_str!("chart_pack/events.ts");
 /// Zones coloured by thresholds (the Scatter+), or between two values or dates (the Line / Area+).
 const BANDS_TS: &str = include_str!("chart_pack/bands.ts");
+/// The scales of the Scatter+'s axes.
+const MULTIPLES_TS: &str = include_str!("chart_pack/multiples.ts");
+const SCALES_TS: &str = include_str!("chart_pack/scales.ts");
 /// Moves a drawing larger than its visual (the organization chart's tree).
 const PAN_TS: &str = include_str!("chart_pack/pan.ts");
 pub(crate) const LAYOUTS_TS: &str = include_str!("chart_pack/layouts.ts");
@@ -362,7 +367,9 @@ pub fn find(name: &str) -> Option<&'static Def> {
 fn role_max(d: &Def, role: &str) -> usize {
     match bicraft_render::chart_pack::multi_role(d.kind) {
         Some((m, max)) if m == role => max,
+        _ if role == bicraft_render::chart_pack::map::WITHIN => bicraft_render::chart_pack::map::MAX_WITHIN,
         _ if scatter::THRESHOLD_ROLES.contains(&role) => bicraft_render::chart_pack::bands::MAX_THRESHOLDS,
+        _ if scatter::ZONE_ROLES.contains(&role) => bicraft_render::chart_pack::bands::MAX_ZONES,
         _ if role == TOOLTIPS.name => bicraft_render::chart_pack::MAX_TOOLTIPS,
         _ => 1,
     }
@@ -389,7 +396,7 @@ pub fn capabilities(d: &Def) -> Value {
                 PropKind::Fill => json!({"fill": {"solid": {"color": true}}}),
                 PropKind::Numeric => json!({"numeric": true}),
                 PropKind::Bool => json!({"bool": true}),
-                PropKind::TextList | PropKind::Text => json!({"text": true}),
+                PropKind::TextList | PropKind::LongText | PropKind::Text => json!({"text": true}),
                 PropKind::FontSize => json!({"formatting": {"fontSize": true}}),
                 PropKind::FontFamily => json!({"formatting": {"fontFamily": true}}),
                 // (the items are the visual's: its TypeScript gives them)
@@ -415,6 +422,7 @@ pub fn capabilities(d: &Def) -> Value {
         "privileges": []
     });
     crate::table_pack::capabilities(d.kind, &mut caps);
+    crate::own_language::capabilities(d.kind, &mut caps);
     // `supportsHighlight` where highlights can reach the visual: they come on value columns
     // (docs/formats/bicraft-visuals.md "Highlights"), so not for the Venn diagram, which has none
     let highlight = highlights(d);
@@ -449,6 +457,7 @@ pub fn sources(d: &Def) -> BTreeMap<String, String> {
     }
     if d.kind == "scatter" {
         s.insert("src/bands.ts".to_string(), BANDS_TS.to_string());
+        s.insert("src/scales.ts".to_string(), SCALES_TS.to_string());
     }
     if d.kind == "card" {
         crate::table_pack::card::add_sources(&mut s);
@@ -457,11 +466,10 @@ pub fn sources(d: &Def) -> BTreeMap<String, String> {
         s.insert("src/pan.ts".to_string(), PAN_TS.to_string());
         crate::table_pack::add_scroll_sources(&mut s);
     }
-    if d.kind == "gauge" {
-        crate::visual_runtime::add_scroll(&mut s);
-    }
     if matches!(d.kind, "gauge" | "ring") {
         s.insert("src/arcs.ts".to_string(), ARCS_TS.to_string());
+        s.insert("src/multiples.ts".to_string(), MULTIPLES_TS.to_string());
+        crate::visual_runtime::add_scroll(&mut s);
     }
     if d.kind == "map" {
         map::add_sources(&mut s);
@@ -519,9 +527,11 @@ pub fn layout_script() -> Result<String, String> {
     files.insert("src/kit.ts".to_string(), KIT_TS.to_string());
     files.insert("src/layouts.ts".to_string(), LAYOUTS_TS.to_string());
     files.insert("src/arcs.ts".to_string(), ARCS_TS.to_string());
+    files.insert("src/multiples.ts".to_string(), MULTIPLES_TS.to_string());
     files.insert("src/story.ts".to_string(), STORY_TS.to_string());
     files.insert("src/events.ts".to_string(), EVENTS_TS.to_string());
     files.insert("src/bands.ts".to_string(), BANDS_TS.to_string());
+    files.insert("src/scales.ts".to_string(), SCALES_TS.to_string());
     crate::table_pack::card::add_sources(&mut files);
     map::add_sources(&mut files);
     files.insert("src/spec.ts".to_string(), crate::spec_visual::SPEC_TS.to_string());
@@ -582,7 +592,7 @@ pub(crate) fn def_of_type(t: &str) -> Option<&'static Def> {
 }
 
 /// The value of a format property: the entry without a selector of `objects.<object>`.
-fn prop_value<'a>(v: &'a Visual, object: &str, prop: &str) -> Option<&'a Value> {
+pub(crate) fn prop_value<'a>(v: &'a Visual, object: &str, prop: &str) -> Option<&'a Value> {
     crate::bound_values::object_entry(v, object, None)?.get(prop)
 }
 
@@ -630,8 +640,8 @@ fn comparisons<'a>(e: &'a Value, depth: usize, out: &mut Vec<(&'a Value, &'a str
 /// The Sankey's node colours (`nodeColors`, `[[value, "#RRGGBB"], …]`): each `colors` entry
 /// whose selector names a row (the identity of a node's first row, as the TypeScript saves it)
 /// colours, under the property of a place in the row ([`NODE_FILLS`]), the value its selector
-/// gives the field bound there. Texts, numbers and booleans become the layout's cells; dates and
-/// other literals are left out.
+/// gives the field bound there. Texts, numbers, booleans and dates become the layout's cells; other
+/// literals are left out.
 fn node_colors(v: &Visual) -> Vec<Value> {
     let entries = v
         .visual_extra
@@ -682,6 +692,13 @@ fn node_colors(v: &Visual) -> Vec<Value> {
                 Some(crate::visual_props::Lit::Text(t)) => json!(t),
                 Some(crate::visual_props::Lit::Num(n, _)) => json!(n),
                 Some(crate::visual_props::Lit::Bool(b)) => json!(b),
+                // a day, or a moment: the data writes either
+                Some(crate::visual_props::Lit::Date(d)) => {
+                    if let Some(day) = d.strip_suffix("T00:00:00") {
+                        out.push(json!([day, color]));
+                    }
+                    json!(d)
+                }
                 _ => continue,
             };
             out.push(json!([cell, color]));
@@ -735,6 +752,11 @@ fn option(v: &Value, kind: PropKind) -> Option<Value> {
                 .cloned()
                 .collect();
             Some(Value::Array(list))
+        }
+        PropKind::LongText => {
+            let text = unquote(literal(v)?)?;
+            (!text.is_empty() && text.len() <= bicraft_render::chart_pack::map_own::MAX_TEXT)
+                .then(|| json!(text))
         }
         PropKind::Text | PropKind::OneOf(_) => {
             let text = unquote(literal(v)?)?;
@@ -821,7 +843,7 @@ fn build_cards(d: &Def) -> Value {
                 o.name == object
                     && o.props
                         .iter()
-                        .any(|p| p.name == prop && matches!(p.kind, PropKind::TextList))
+                        .any(|p| p.name == prop && matches!(p.kind, PropKind::TextList | PropKind::LongText))
             })
     };
     cards_of_capabilities(d.kind, capabilities(d), internal)
@@ -861,8 +883,9 @@ pub(crate) fn cards_of_capabilities(
         .flatten()
     {
         let (en, f) = names(o);
-        // (the images of the report are named by the settings of a fill and a ground)
-        if en.is_empty() || object == crate::patterns::OBJECT {
+        // (the images of the report are named by the settings of a fill and a ground; `own_language` writes the model's language)
+        if en.is_empty() || [crate::patterns::OBJECT, crate::own_language::OBJECT].contains(&object.as_str())
+        {
             continue;
         }
         let mut props = Vec::new();
@@ -992,8 +1015,8 @@ pub(crate) fn snapshot_fields(o: &mut Map<String, Value>, v: &Visual, today: f64
             json!(crate::bvis::field_label(&f)),
         );
     }
-    // without a grouping, a gauge's colours are the one gauge's: Power BI evaluates no row's rule
-    if d.kind == "gauge" && !grouped(d, v) {
+    // without a grouping, a gauge's or a card's colours are the one gauge's: Power BI evaluates no row's rule
+    if matches!(d.kind, "gauge" | "card") && !grouped(d, v) {
         whole_rules(&mut cp["cards"], d.kind);
     }
     if !rules.is_empty() {
@@ -1172,7 +1195,10 @@ mod tests {
             let beside = |r: &Role| {
                 r.name == TOOLTIPS.name
                     || scatter::THRESHOLD_ROLES.contains(&r.name)
+                    || scatter::ZONE_ROLES.contains(&r.name)
                     || (d.kind == "card" && r.name == "previous")
+                    // (what says where a location is, which the map reads beside the cells)
+                    || r.name == bicraft_render::chart_pack::map::WITHIN
             };
             let cells: Vec<&Role> = d.roles.iter().filter(|r| !beside(r)).collect();
             if cells.len() < d.roles.len() {
@@ -1223,7 +1249,7 @@ mod tests {
             // no comparison on the source field: nothing to colour
             {"properties": {"sourceFill": fill("#FF0000")}, "selector": {"data": [{"scopeId": equals("Item", "'i3'")}]}},
             {"properties": {"step1Fill": fill("#123456")}, "selector": row(equals("Via", "7L"), equals("Grp", "'P'"))},
-            // a date is not a cell the layout compares
+            // a day is named as the data writes it, alone or with its hour
             {"properties": {"step2Fill": fill("#654321")}, "selector": row(equals("Day", "datetime'2024-01-02T00:00:00'"), equals("Grp", "'P'"))}
         ]});
         let mut v = Visual {
@@ -1238,7 +1264,9 @@ mod tests {
             vec![
                 json!(["i2", "#00AA00"]),
                 json!(["Q", "#0000FF"]),
-                json!([7.0, "#123456"])
+                json!([7.0, "#123456"]),
+                json!(["2024-01-02", "#654321"]),
+                json!(["2024-01-02T00:00:00", "#654321"])
             ]
         );
         // the entry without a selector stays the colour by place

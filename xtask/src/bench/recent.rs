@@ -1,5 +1,5 @@
 //! `cargo xtask bench recent gen|run`: the speed of features that so far had only functional
-//! tests (docs/dev/benches.md, *Recent features (2026-12-02)*): PostgreSQL in DirectQuery and
+//! tests (docs/dev/benches.md, *Recent features*): PostgreSQL in DirectQuery and
 //! import, refresh per connector, the Power Query editor's step preview and column profile, and
 //! the PDF and data exports.
 //!

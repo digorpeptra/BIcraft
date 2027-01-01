@@ -654,7 +654,8 @@ The culture of the evaluation | Culture.Current
 The parameter node of an expression tree | RowExpression.Row ItemExpression.Item
 The protocol of a Spark connection | SparkProtocol.Standard SparkProtocol.Azure SparkProtocol.HTTP
 The transport of a Hive LLAP connection | HiveProtocol.Standard HiveProtocol.HTTP
-A type | Any.Type None.Type Null.Type Logical.Type Number.Type Text.Type Date.Type DateTime.Type DateTimeZone.Type Time.Type Duration.Type Binary.Type List.Type Record.Type Table.Type Function.Type Type.Type Int64.Type Int32.Type Int16.Type Int8.Type Byte.Type Double.Type Single.Type Decimal.Type Currency.Type Percentage.Type RankKind.Type PercentileMode.Type BinaryEncoding.Type BinaryOccurrence.Type BufferMode.Type ByteOrder.Type Compression.Type CsvStyle.Type Day.Type ExtraValues.Type GroupKind.Type JoinAlgorithm.Type JoinKind.Type JoinSide.Type MissingField.Type Occurrence.Type Order.Type Precision.Type QuoteStyle.Type RelativePosition.Type RoundingMode.Type TextEncoding.Type TraceLevel.Type SparkProtocol.Type HiveProtocol.Type
+What an OData service may leave out of its answers | ODataOmitValues.Nulls
+A type | Any.Type None.Type Null.Type Logical.Type Number.Type Text.Type Date.Type DateTime.Type DateTimeZone.Type Time.Type Duration.Type Binary.Type List.Type Record.Type Table.Type Function.Type Type.Type Int64.Type Int32.Type Int16.Type Int8.Type Byte.Type Double.Type Single.Type Decimal.Type Currency.Type Percentage.Type RankKind.Type PercentileMode.Type BinaryEncoding.Type BinaryOccurrence.Type BufferMode.Type ByteOrder.Type Compression.Type CsvStyle.Type Day.Type ExtraValues.Type GroupKind.Type JoinAlgorithm.Type JoinKind.Type JoinSide.Type MissingField.Type Occurrence.Type Order.Type Precision.Type QuoteStyle.Type RelativePosition.Type RoundingMode.Type TextEncoding.Type TraceLevel.Type SparkProtocol.Type HiveProtocol.Type ODataOmitValues.Type
 ";
 
 /// The M keywords, with what each one does.

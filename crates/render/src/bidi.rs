@@ -309,17 +309,21 @@ mod tests {
         assert!((b.measure(&font(), &in_turned("12 $")) - b.measure(&font(), "12 $")).abs() < 0.01);
     }
 
-    /// Each glyph says which letters it stands for: a PDF needs it, a joined letter's glyph being none of
-    /// those its face gives for a letter alone.
+    /// A glyph that is not its letter's own says which letters it stands for, which a PDF needs: here a
+    /// letter and its vowel sign; the others say nothing.
     #[test]
     fn a_glyph_knows_its_letters() {
-        let (glyphs, _) = book().layout_vector(&font(), "אב 12");
-        let letters: String = glyphs.iter().map(|g| g.chars[0]).collect();
-        assert_eq!(letters, "12 בא");
-        // a ligature of two letters (two bytes each), between two others
-        let clusters = [0, 2, 6];
-        assert_eq!(crate::fonts::stands_for("سلام", &clusters, 2), ['ل', 'ا']);
-        assert_eq!(crate::fonts::stands_for("سلام", &clusters, 6), ['م', '\0']);
+        let of = |text: &str| -> Vec<(Option<String>, bool)> {
+            let (glyphs, _) = book().layout_vector(&font(), text);
+            let said = glyphs
+                .iter()
+                .map(|g| (g.text.as_ref().map(|t| t.letters.to_string()), g.within));
+            said.collect()
+        };
+        assert!(of("אב (12)").iter().all(|g| *g == (None, false)));
+        let marked = of("אב\u{5b8}");
+        assert_eq!(marked.len(), 3);
+        assert!(marked.contains(&(Some("\u{5b8}ב".into()), false)) && marked.contains(&(None, true)));
     }
 
     #[test]

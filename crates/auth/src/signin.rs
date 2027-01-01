@@ -264,42 +264,9 @@ pub fn code_challenge(verifier: &str) -> String {
     b64::encode(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, verifier.as_bytes()).as_ref())
 }
 
-/// Percent-encodes `s` for a URL query or a form body (RFC 3986 unreserved characters kept).
-pub fn encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-            out.push(char::from(b));
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-
 /// Decodes a query or form value (`%XX` and `+`).
 pub fn decode(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0usize;
-    while let Some(&c) = b.get(i) {
-        let hex = |j: usize| b.get(j).and_then(|x| char::from(*x).to_digit(16));
-        match (c, hex(i.saturating_add(1)), hex(i.saturating_add(2))) {
-            (b'%', Some(h), Some(l)) => {
-                out.push(u8::try_from(h.saturating_mul(16).saturating_add(l)).unwrap_or(b'?'));
-                i = i.saturating_add(3);
-            }
-            (b'+', _, _) => {
-                out.push(b' ');
-                i = i.saturating_add(1);
-            }
-            _ => {
-                out.push(c);
-                i = i.saturating_add(1);
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8_lossy(&bicraft_env::encode::unpercent(&s.replace('+', " "))).into_owned()
 }
 
 /// The pairs of a query string or form body, decoded.
@@ -317,7 +284,13 @@ pub fn pairs(q: &str) -> Vec<(String, String)> {
 pub(crate) fn form(fields: &[(&str, &str)]) -> String {
     fields
         .iter()
-        .map(|(k, v)| format!("{}={}", encode(k), encode(v)))
+        .map(|(k, v)| {
+            format!(
+                "{}={}",
+                bicraft_env::encode::url_part(k),
+                bicraft_env::encode::url_part(v)
+            )
+        })
         .collect::<Vec<_>>()
         .join("&")
 }
@@ -800,7 +773,10 @@ mod tests {
             code_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
             "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
         );
-        assert_eq!(encode("a b/c=d&é"), "a%20b%2Fc%3Dd%26%C3%A9");
+        assert_eq!(
+            bicraft_env::encode::url_part("a b/c=d&é"),
+            "a%20b%2Fc%3Dd%26%C3%A9"
+        );
         assert_eq!(decode("a+b%2Fc%3D%zz"), "a b/c=%zz");
         assert_eq!(
             pairs("code=x%2By&state=s&&e"),

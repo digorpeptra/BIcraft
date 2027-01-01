@@ -1,7 +1,7 @@
 //! FSST string decoding: a symbol table of up to 255 symbols of one to eight bytes, read from
 //! its serialized form, and codes that each emit a symbol, or code 255 followed by a literal
 //! byte (the format of the MIT-licensed FSST library DuckDB vendors in `third_party/fsst`;
-//! docs/formats/duckdb.md, *FSST*).
+//! docs/formats/duckdb.md, *Compressions*).
 //!
 //! Role: decompress duckdb value
 

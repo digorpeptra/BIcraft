@@ -1,7 +1,7 @@
 //! A structural reader of PDF files, so tests and agents can check a PDF without other tools:
 //! the header, the cross-reference table and every object it lists, the page tree with each
 //! page's size, the fonts (embedded or not, with a `ToUnicode` map or not), and the text of each
-//! page extracted through those maps (`report.export_pdf`'s check, `docs/dev/render.md`, "PDF").
+//! page extracted through those maps (`report.export_pdf`'s check, `docs/dev/render.md`, "PDF and printing").
 //!
 //! It reads one cross-reference table or stream, and object streams (ISO 32000-1 §7.5.4, §7.5.7,
 //! §7.5.8), not incremental updates. Input is hostile: every read is bounded

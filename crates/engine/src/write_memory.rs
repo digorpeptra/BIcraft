@@ -65,7 +65,7 @@ impl Drop for WriteMemory {
 fn work_beside() -> usize {
     const BLOCKS: usize = 32 << 20;
     const A_THREAD: usize = 16 << 20;
-    let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let threads = bicraft_env::threads::processors();
     let threads = threads.min(bicraft_xpress9::datamodel::MAX_AUTO_THREADS);
     BLOCKS.saturating_add(threads.saturating_mul(A_THREAD))
 }
@@ -175,6 +175,24 @@ impl WriteMemory {
         if let Some(aside) = &self.aside {
             aside.close();
         }
+    }
+
+    /// What is counted now, for [`WriteMemory::back_to`].
+    pub fn counted(&self) -> usize {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner).bytes()
+    }
+
+    /// What was counted since `counted` was let go of: a try that failed, before another.
+    pub fn back_to(&self, counted: usize) {
+        self.held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .shrink_to(counted);
+    }
+
+    /// What to tell of the temporary file ([`SetAside::told`]).
+    pub fn told(&self) -> Option<String> {
+        self.aside.as_ref().and_then(|a| a.told())
     }
 
     fn freed(&self, bytes: usize) {
@@ -560,6 +578,11 @@ impl Loading {
         }
     }
 
+    /// The memory limit they are held against.
+    pub fn pool(&self) -> &'static Pool {
+        self.pool
+    }
+
     /// The rows are held to answer questions, not written.
     pub fn to_be_asked(pool: &'static Pool) -> Self {
         Loading {
@@ -671,7 +694,7 @@ fn encoded_bytes(c: &CodedColumn, rows: usize) -> usize {
 /// the start of a text's sort key.
 fn work_bytes(c: &CodedColumn) -> usize {
     const SEGMENT_ROWS: usize = 1 << 20;
-    let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let threads = bicraft_env::threads::processors();
     let rows = c.len().min(threads.saturating_mul(SEGMENT_ROWS));
     let text = c.text_bytes();
     // (texts left where they were read are compared there, not copied)
@@ -692,7 +715,7 @@ fn turn_bytes(c: &CodedColumn, related: bool) -> usize {
     const SEGMENT_ROWS: usize = 1 << 20;
     /// The pages of texts written together.
     const PAGES: usize = 160 << 20;
-    let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let threads = bicraft_env::threads::processors();
     let rows = c.len().min(threads.saturating_mul(SEGMENT_ROWS));
     let distinct = c.distinct_len();
     let bits = usize::BITS.saturating_sub(distinct.leading_zeros()) as usize;

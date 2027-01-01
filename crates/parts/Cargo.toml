@@ -9,6 +9,10 @@ repository.workspace = true
 rust-version.workspace = true
 exclude.workspace = true
 
+[lib]
+# no example in its doc comments: no rustdoc run (`cargo xtask ci`, xtask/src/doctest_crates.rs)
+doctest = false
+
 [dependencies]
 
 [lints]

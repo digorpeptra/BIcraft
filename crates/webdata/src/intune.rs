@@ -131,6 +131,8 @@ pub fn options(args: &[Arg]) -> Result<odata::Options, ConnectError> {
         query,
         timeout: None,
         more_columns: false,
+        function_overloads: None,
+        omit_nulls: false,
     })
 }
 

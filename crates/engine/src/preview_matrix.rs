@@ -576,6 +576,7 @@ fn level_rows(
         filters,
         extra: &[],
         conditions: false,
+        counted: 0,
     };
     let mut grid = grid(ctx, &pv, &q)?;
     // "Show items with no data": a level lists its members without values too

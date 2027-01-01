@@ -1,4 +1,4 @@
-//! Report interactions of the live viewer (`docs/dev/view-snapshot.md`, "Interactions").
+//! Report interactions of the live viewer (`docs/dev/interface.md`, "What a reader does on a page").
 //!
 //! The viewer is a report reader: a click on a slicer item, a data point, a page tab or a button
 //! changes the *interaction state* held here, in the session, and the next snapshot shows the
@@ -45,6 +45,7 @@
 //! - page navigation (`pageNavigator`, `visualLink` `PageNavigation`, `Back`): changes the shown
 //!   page; each page keeps its slicers and selection.
 
+use bicraft_model::NameCase;
 use std::collections::{HashMap, HashSet};
 
 use bicraft_model::{DataType, SemanticModel};
@@ -117,6 +118,9 @@ struct Selection {
     /// The marks of measures clicked in a visual that draws one for each ([`selects_marks`]); empty in
     /// any other. `points` holds their points, none for a mark of a measure alone.
     marks: Vec<Mark>,
+    /// The parts of a scatter chart of many points clicked (`bicraft_render::crowd::Part`), whose points
+    /// `points` holds among others: the drawing tells them by their place, not by their rows.
+    parts: Vec<Value>,
 }
 
 /// A mark of one measure: its point (empty: the measure alone) and the measure's data column.
@@ -200,11 +204,18 @@ pub struct Interactions {
     /// The data report's visual carries them ([`reader::GANTT_STATE`]) after its saved `row`
     /// entries; the report is not changed ([`reader`]).
     gantt: HashMap<(String, String), Vec<GanttRow>>,
+    /// How the reader has the points of each scatter chart drawn, by (page, visual): `view.interact`
+    /// `scatter_drawing`. The data report's visual carries it ([`crate::preview::scatter::READER`]); the
+    /// report is not changed ([`reader`]).
+    drawings: HashMap<(String, String), bicraft_render::crowd::Drawing>,
     /// The influencer the reader drilled into in each key influencers visual, by (page,
     /// visual): `view.interact` `key_influencers_select`, its rank in the estimate's list (0:
     /// the first). Display only, like the focus: the snapshot's `key_influencers.selected`, the
     /// renderer's highlighted row and detail card.
     influencer: HashMap<(String, String), usize>,
+    /// Whether the reader sorts the influencers of each key influencers visual by their rows (else by their
+    /// effect), by (page, visual): `view.interact` `key_influencers_sort`. Display only, as `influencer`.
+    influencers_by_count: HashMap<(String, String), bool>,
 }
 
 /// A Gantt category's member path (top level first) and whether the reader collapsed it.
@@ -343,6 +354,7 @@ impl Interactions {
             && self.sorts.is_empty()
             && self.nodes.is_empty()
             && self.gantt.is_empty()
+            && self.drawings.is_empty()
     }
 
     /// The data and display reports for this state; `None` when the state changes nothing.
@@ -374,6 +386,7 @@ impl Interactions {
         reader::apply_sorts(self, &mut data);
         reader::apply_nodes(self, &mut data);
         reader::apply_gantt(self, &mut data);
+        reader::apply_drawings(self, &mut data);
         let mut display = (!self.pending.is_empty() || !self.selections.is_empty()).then(|| data.clone());
         for page in display.iter_mut().flat_map(|d| &mut d.pages) {
             for v in &mut page.visuals {
@@ -506,6 +519,11 @@ impl Interactions {
                         info.insert("mode".into(), json!(mode_of(page, &sel.visual, t, cf).as_str()));
                     }
                 }
+                if let Some(by_count) = self.influencers_by_count.get(&(page_name.clone(), name.clone()))
+                    && let Some(k) = v.get_mut("key_influencers")
+                {
+                    crate::preview::key_influencers::order(k, Some(*by_count));
+                }
                 if let Some(i) = self.influencer.get(&(page_name.clone(), name.clone()))
                     && let Some(k) = v.get_mut("key_influencers").and_then(Value::as_object_mut)
                 {
@@ -581,6 +599,12 @@ impl Interactions {
             .map(|((p, v), i)| json!({"page": p, "visual": v, "index": i}))
             .collect();
         influencers.sort_by_key(|x| x.to_string());
+        let mut influencers_sort: Vec<Value> = self
+            .influencers_by_count
+            .iter()
+            .map(|((p, v), c)| json!({"page": p, "visual": v, "by": if *c { "count" } else { "impact" }}))
+            .collect();
+        influencers_sort.sort_by_key(|x| x.to_string());
         json!({
             "seq": self.seq,
             "page": self.page,
@@ -602,7 +626,9 @@ impl Interactions {
             "spotlight": self.spotlight.as_ref().map(|(p, v)| json!({"page": p, "visual": v})),
             "sorts": reader::sorts_json(self),
             "gantt": reader::gantt_json(self),
+            "scatter_drawings": reader::drawings_json(self),
             "key_influencers_selected": influencers,
+            "key_influencers_sort": influencers_sort,
         })
     }
 
@@ -722,6 +748,9 @@ pub(crate) const ACTION_PARAMS: &[&str] = &[
     "then",
     "id",
     "collapsed",
+    "drawing",
+    // (what a click on a part of a scatter chart named, before its points were found: `points::listed`)
+    "part",
     "in",
     "not_in",
     "op",
@@ -732,10 +761,47 @@ pub(crate) const ACTION_PARAMS: &[&str] = &[
     "by",
     "after",
     "bound",
+    "actions",
 ];
 
-/// The choices a read may be asked under before they are made (`after` of `visual.rows`): a reader's slicers
-/// and filter cards.
+/// The parameters action `action` takes beside `action`, `page` and `visual`: those two tell where the click was
+/// made, which a navigator's buttons send with any action. `None`: it checks its own.
+fn params_of(action: &str) -> Option<&'static [&'static str]> {
+    Some(match action {
+        "slicer_toggle" => &["value", "ctrl"],
+        "slicer_set" => &["values", "inverted"],
+        "slicer_range" => &["from", "to"],
+        "slicer_text" => &["text"],
+        "slicer_relative" => &["range", "duration", "period"],
+        "select" => &["point", "points", "ctrl", "measure", "part"],
+        "bookmark" => &["bookmark"],
+        "decomp_path" => &["level", "value", "path"],
+        "decomp_expand" => &["level", "value", "column", "ai", "path", "columns"],
+        "decomp_collapse" => &["level"],
+        "decomp_scroll" => &["level", "start", "shift"],
+        "key_influencers" => &["mode"],
+        "key_influencers_select" => &["index"],
+        "drill_down" => &["point", "role"],
+        "drill_up" | "drill_next" | "drill_expand" => &["role"],
+        "drill_mode" => &["on", "role"],
+        "matrix_expand" | "matrix_collapse" => &["path", "level", "all", "role"],
+        "drillthrough" => &["point", "target", "report"],
+        "drillthrough_apply" => &["target", "values", "point", "context", "source"],
+        // a mark as its click names it: its `measure` chooses no other row
+        "tooltip" => &["point", "points", "measure", "part"],
+        "sort" => &["field", "direction", "then"],
+        "tree_toggle" => &["id"],
+        "gantt_toggle" => &["path", "collapsed"],
+        "scatter_drawing" => &["drawing"],
+        "reset" => &["keep_roles"],
+        "page" | "back" | "slicer_select_all" | "slicer_clear" | "slicer_apply" | "clear_selection"
+        | "clear_slicers" | "apply_slicers" | "bookmark_deselect" | "spotlight" => &[],
+        _ => return None,
+    })
+}
+
+/// The choices a read may be asked under before they are made (`after` of `visual.rows`), or made as one
+/// action (`choices`): a reader's slicers and filter cards.
 const AHEAD: [&str; 12] = [
     "slicer_toggle",
     "slicer_select_all",
@@ -756,16 +822,21 @@ const MAX_AHEAD: usize = 200;
 /// `view` as the reader actions `list` would leave it, each held to the rules it has when it is made; `view`
 /// itself does not change.
 pub(crate) fn ahead(s: &Session, view: &Interactions, list: &Value) -> Result<Interactions, String> {
+    under(s, view, list, "after")
+}
+
+/// [`ahead`], for the parameter `param`.
+fn under(s: &Session, view: &Interactions, list: &Value, param: &str) -> Result<Interactions, String> {
     let all = list
         .as_array()
         .filter(|a| a.len() <= MAX_AHEAD)
-        .ok_or_else(|| format!("`after` must be an array of at most {MAX_AHEAD} view.interact actions"))?;
+        .ok_or_else(|| format!("`{param}` must be an array of at most {MAX_AHEAD} view.interact actions"))?;
     let mut next = view.clone();
     for a in all {
         let name = a.get("action").and_then(Value::as_str).unwrap_or("");
         if !AHEAD.contains(&name) {
             return Err(format!(
-                "`after` takes a reader's slicers and filters ({}), not `{}`",
+                "`{param}` takes a reader's slicers and filters ({}), not `{}`",
                 AHEAD.join(", "),
                 name.chars().take(80).collect::<String>()
             ));
@@ -783,7 +854,22 @@ fn interact_on(s: &Session, current: &mut Interactions, p: &Value) -> Result<Val
         .ok_or("`action` is required, e.g. {action: \"page\", page: \"Overview\"}")?;
     // what no action takes is a misspelling; the filter actions check their own, and say what stays
     // the author's
-    if !matches!(action, "filter" | "filter_clear") {
+    if let Some(own) = params_of(action) {
+        let takes: Vec<&str> = ["action", "page", "visual"]
+            .into_iter()
+            .chain(own.iter().copied())
+            .collect();
+        crate::params::allow(p, &takes).map_err(|e| {
+            let other = p.as_object().into_iter().flatten().map(|(k, _)| k.as_str());
+            let other = other
+                .filter(|k| !takes.contains(k))
+                .find(|k| ACTION_PARAMS.contains(k));
+            match other {
+                Some(k) => format!("{e}; `{k}` is a parameter of other actions than `{action}`"),
+                None => e,
+            }
+        })?;
+    } else if !matches!(action, "filter" | "filter_clear") {
         crate::params::allow(p, ACTION_PARAMS)?;
     }
     if action == "view_as" {
@@ -799,7 +885,8 @@ fn interact_on(s: &Session, current: &mut Interactions, p: &Value) -> Result<Val
             || current.table_beside
             || current.spotlight.is_some()
             || current.view_as.is_some()
-            || !current.influencer.is_empty();
+            || !current.influencer.is_empty()
+            || !current.influencers_by_count.is_empty();
         if current.view_as.is_some() {
             s.preview.drop_secured();
         }
@@ -816,6 +903,13 @@ fn interact_on(s: &Session, current: &mut Interactions, p: &Value) -> Result<Val
     let mut next = current.clone();
     let mut result = Map::new();
     match action {
+        "choices" => {
+            crate::params::allow(p, &["action", "actions"])?;
+            let list = p.get("actions").ok_or("`actions` is required")?;
+            next = under(s, current, list, "actions")?;
+            // (one change of the view, however many choices)
+            next.seq = current.seq;
+        }
         "page" => {
             let page = find_page(report, p.get("page"))?;
             next.go_to(report, &page.name);
@@ -949,6 +1043,14 @@ fn interact_on(s: &Session, current: &mut Interactions, p: &Value) -> Result<Val
                     }
                     if !drill_mode {
                         let keys = member_keys(s.model.as_ref());
+                        let mine = next.selections.get(&page.name).filter(|x| x.visual == v.name);
+                        let mut parts = mine.map(|x| x.parts.clone()).filter(|_| ctrl).unwrap_or_default();
+                        if let Some(part) = p.get("part").filter(|x| x.is_object()) {
+                            match parts.iter().position(|x| x == part) {
+                                Some(i) => drop(parts.remove(i)),
+                                None => parts.push(part.clone()),
+                            }
+                        }
                         if group.len() > 1 {
                             select_points(&mut next, &page.name, &v.name, group, ctrl, &keys)?;
                         } else {
@@ -958,6 +1060,7 @@ fn interact_on(s: &Session, current: &mut Interactions, p: &Value) -> Result<Val
                         if let Some(sel) = next.selections.get_mut(&page.name).filter(|x| x.visual == v.name)
                         {
                             sel.measure = measure;
+                            sel.parts = parts;
                         }
                     }
                 }
@@ -1102,6 +1205,7 @@ fn interact_on(s: &Session, current: &mut Interactions, p: &Value) -> Result<Val
                             points: group,
                             measure: None,
                             marks: Vec::new(),
+                            parts: Vec::new(),
                         };
                         selection_filter(&sel).into_iter().collect()
                     }
@@ -1147,6 +1251,25 @@ fn interact_on(s: &Session, current: &mut Interactions, p: &Value) -> Result<Val
                     next.influencer.insert(key, i);
                 }
             }
+        }
+        "key_influencers_sort" => {
+            let (page, v) = find_visual(report, p)?;
+            if !crate::preview::key_influencers::is_key_influencers(v) {
+                return Err(format!("visual `{}` is not a key influencers visual", v.name));
+            }
+            let key = (page.name.clone(), v.name.clone());
+            let by_count = match p.get("by").and_then(Value::as_str) {
+                Some("count") => Some(true),
+                Some("impact") => Some(false),
+                None if p.get("by").is_none_or(Value::is_null) => None,
+                _ => return Err("`by` must be \"impact\", \"count\", or null (the report's order)".into()),
+            };
+            match by_count {
+                Some(c) => next.influencers_by_count.insert(key.clone(), c),
+                None => next.influencers_by_count.remove(&key),
+            };
+            // (a rank names another influencer in another order)
+            next.influencer.remove(&key);
         }
         "decomp_path" | "decomp_expand" | "decomp_collapse" | "decomp_scroll" => {
             let (page, v) = find_visual(report, p)?;
@@ -1258,6 +1381,7 @@ fn interact_on(s: &Session, current: &mut Interactions, p: &Value) -> Result<Val
             p,
             &crate::datasrc::member_keys(s.model.as_ref()),
         )?,
+        "scatter_drawing" => reader::scatter_drawing(&mut next, report, p)?,
         "gantt_toggle" => reader::gantt_toggle(
             &mut next,
             report,
@@ -1598,7 +1722,9 @@ fn same_state(a: &Interactions, b: &Interactions) -> bool {
         && a.sorts == b.sorts
         && a.nodes == b.nodes
         && a.gantt == b.gantt
+        && a.drawings == b.drawings
         && a.influencer == b.influencer
+        && a.influencers_by_count == b.influencers_by_count
         && drill::same(a, b)
 }
 
@@ -1688,24 +1814,28 @@ impl Interactions {
                     }
                     o.insert("drill".into(), j);
                 }
-                let shown_full = self.shown_visual(page, v);
-                let shown = displayed(model, &shown_full);
-                let mut targets: Vec<Value> = special
-                    .drillthrough_targets(&shown)
-                    .into_iter()
-                    .filter(|(t, _)| t.name != page.name)
-                    .map(|(t, cols)| {
-                        json!({"page": t.name, "label": t.display_name, "columns": cols,
+                let mut targets: Vec<Value> = Vec::new();
+                // (a report without a drillthrough page has none to look for)
+                if special.drills() || !cross.is_empty() {
+                    let shown_full = self.shown_visual(page, v);
+                    let shown = displayed(model, &shown_full);
+                    targets = special
+                        .drillthrough_targets(&shown)
+                        .into_iter()
+                        .filter(|(t, _)| t.name != page.name)
+                        .map(|(t, cols)| {
+                            json!({"page": t.name, "label": t.display_name, "columns": cols,
                                "cross_report": drill::cross_report(t)})
-                    })
-                    .collect();
-                // pages of other reports (interact_cross.rs): `report` names the file to open
-                for t in cross {
-                    let cols = drill::feeding_columns(&t.fields, &shown, true);
-                    if !cols.is_empty() {
-                        targets.push(json!({"page": t.page, "label": t.label, "columns": cols,
+                        })
+                        .collect();
+                    // pages of other reports (interact_cross.rs): `report` names the file to open
+                    for t in cross {
+                        let cols = drill::feeding_columns(&t.fields, &shown, true);
+                        if !cols.is_empty() {
+                            targets.push(json!({"page": t.page, "label": t.label, "columns": cols,
                                             "cross_report": true, "report": t.report,
                                             "report_label": t.file}));
+                        }
                     }
                 }
                 let normal = model.and_then(|m| crate::preview::normalized(m, v));
@@ -2036,7 +2166,7 @@ pub(crate) fn drill_filters_default(r: &Report) -> bool {
 }
 
 /// What the Edit interactions mode offers for a visual (`interactivity` in the snapshot,
-/// docs/dev/view-snapshot.md "Interactions"): whether it takes part (`target`: a visual with fields,
+/// docs/dev/interface.md "Edit interactions"): whether it takes part (`target`: a visual with fields,
 /// so a source or a target), whether it can highlight (`highlight`, the same table as
 /// [`mode_of`]), and whether it is a slicer (a slicer's selection only filters or does nothing).
 pub(crate) fn interactivity(v: &Visual) -> Value {
@@ -2299,8 +2429,8 @@ fn general_or_data<'a>(v: &'a Visual, object: &str) -> &'a [Value] {
 
 fn data_type(model: Option<&SemanticModel>, table: &str, column: &str) -> DataType {
     model
-        .and_then(|m| m.tables.iter().find(|t| t.name.eq_ignore_ascii_case(table)))
-        .and_then(|t| t.columns.iter().find(|c| c.name.eq_ignore_ascii_case(column)))
+        .and_then(|m| m.tables.iter().find(|t| t.name.same_name(table)))
+        .and_then(|t| t.columns.iter().find(|c| c.name.same_name(column)))
         .map_or(DataType::Unknown, |c| c.data_type)
 }
 
@@ -2368,12 +2498,23 @@ const MAX_FIRST_ITEMS: usize = 256;
 /// [`Interactions::effective`] with single select's automatic item: in Power BI Desktop
 /// 2.161.732.0 a slicer set to single select (`selection.strictSingleSelect`) with nothing
 /// selected selects its first item, and the other visuals of the page show only that item's rows
-/// (docs/dev/render.md, "Titles, line width, action buttons and single select"). Every path that
+/// (docs/dev/render.md, "Slicers"). Every path that
 /// evaluates or shows the report as the reader sees it goes through here, so they agree. A
 /// selection (saved, or clicked by the reader) wins; a slicer showing no item filters nothing.
 /// The item is a viewing state: it is written into the derived reports, never into the
 /// session's report or its files. `None` when nothing changes.
 pub(crate) fn effective_shown(s: &Session, view: &Interactions, r: &Report) -> Option<Effective> {
+    effective_with(s, view, r, None)
+}
+
+/// [`effective_shown`]; `last`: the items an earlier session of a window kept stand in for those to evaluate, or
+/// this one's are noted ([`crate::preview::last`]).
+pub(crate) fn effective_with(
+    s: &Session,
+    view: &Interactions,
+    r: &Report,
+    last: Option<crate::preview::last::Use<'_>>,
+) -> Option<Effective> {
     let effective = view.effective(r);
     let wanted = effective
         .as_ref()
@@ -2392,7 +2533,7 @@ pub(crate) fn effective_shown(s: &Session, view: &Interactions, r: &Report) -> O
         highlight_targets: Vec::new(),
     });
     let mut unknown = false;
-    let firsts = put_first_items(s, &mut e.data, &mut unknown);
+    let firsts = put_first_items(s, &mut e.data, &mut unknown, last);
     if firsts.is_empty() && !derived && !unknown {
         return None;
     }
@@ -2428,7 +2569,12 @@ fn wants_first_item(v: &Visual) -> bool {
 /// Selects the first item of every slicer of `r` that [`wants_first_item`], page by page in
 /// visual order (a later slicer's items are filtered by an earlier one's item); returns each
 /// (page, visual, selection) written, and sets `unknown` where one could not be found for want of time or memory.
-fn put_first_items(s: &Session, r: &mut Report, unknown: &mut bool) -> Vec<(String, String, SlicerState)> {
+fn put_first_items(
+    s: &Session,
+    r: &mut Report,
+    unknown: &mut bool,
+    last: Option<crate::preview::last::Use<'_>>,
+) -> Vec<(String, String, SlicerState)> {
     let model = s.model.as_ref();
     let mut out = Vec::new();
     let mut tried = 0usize;
@@ -2448,7 +2594,7 @@ fn put_first_items(s: &Session, r: &mut Report, unknown: &mut bool) -> Vec<(Stri
                 return out;
             }
             tried += 1;
-            let item = match crate::preview::slicer_first_item(s, r, page, v) {
+            let item = match crate::preview::slicer_first_item(s, r, page, v, last) {
                 Ok(Some(item)) => item,
                 Ok(None) => continue,
                 // the visuals it filters have no values then, rather than those of every item
@@ -2852,6 +2998,7 @@ fn select_mark(st: &mut Interactions, page: &str, visual: &str, mark: Mark, ctrl
             points,
             measure: None,
             marks,
+            parts: Vec::new(),
         },
     );
 }
@@ -3125,6 +3272,7 @@ fn select_point(
                 points,
                 measure: None,
                 marks: Vec::new(),
+                parts: Vec::new(),
             },
         );
     }
@@ -3179,6 +3327,7 @@ fn select_points(
                 points,
                 measure: None,
                 marks: Vec::new(),
+                parts: Vec::new(),
             },
         );
     }
@@ -3317,6 +3466,9 @@ fn selected_json(sel: &Selection, v: &Value, keys: &TextStorage) -> Value {
     }
     if sel.points.len() > MAX_LISTED {
         out["count"] = json!(sel.points.len());
+    }
+    if !sel.parts.is_empty() {
+        out["parts"] = json!(sel.parts);
     }
     if !sel.marks.is_empty() {
         let mark = |m: &Mark| {
@@ -3477,7 +3629,10 @@ pub(crate) fn iso_serial(s: &str) -> Option<f64> {
     if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
         return None;
     }
-    Some(bicraft_locale::datefmt::days_from_civil(y, m, d) as f64 + 25_569.0)
+    let time = rest
+        .strip_prefix('T')
+        .and_then(bicraft_locale::calendar::day_part);
+    Some(bicraft_locale::datefmt::days_from_civil(y, m, d) as f64 + 25_569.0 + time.unwrap_or(0.0))
 }
 
 /// Joins the highlight report's results to the data report's: each highlighted visual's `data`
@@ -3512,9 +3667,9 @@ pub(crate) fn merge_highlights(
         if kinds.iter().all(|g| *g) {
             continue;
         }
-        let group_key = |row: &Value| -> Vec<Result<EquivalenceKey, String>> {
+        let group_key = |row: &Value, level: Option<usize>| {
             let cells = row.as_array().map(Vec::as_slice).unwrap_or_default();
-            kinds
+            let cells: Vec<Result<EquivalenceKey, String>> = kinds
                 .iter()
                 .enumerate()
                 .filter(|(_, g)| **g)
@@ -3523,13 +3678,16 @@ pub(crate) fn merge_highlights(
                     Some(other) => Err(other.to_string()),
                     None => Err("null".into()),
                 })
-                .collect()
+                .collect();
+            (level, cells)
         };
         let ok = h.get("status").and_then(Value::as_str) == Some("ok");
         let mut by_key: HashMap<_, &Value> = HashMap::new();
         if ok {
-            for r in h.get("rows").and_then(Value::as_array).into_iter().flatten() {
-                by_key.entry(group_key(r)).or_insert(r);
+            let levels = crate::preview::decomp::row_levels(h);
+            let rows = h.get("rows").and_then(Value::as_array);
+            for (i, r) in rows.into_iter().flatten().enumerate() {
+                by_key.entry(group_key(r, levels.get(i).copied())).or_insert(r);
             }
         }
         let rows = d
@@ -3538,11 +3696,17 @@ pub(crate) fn merge_highlights(
             .cloned()
             .unwrap_or_default();
         let line = ok.then(|| crate::preview::wider::lit(d, h, keys)).flatten();
+        let other = ok.then(|| {
+            let held: HashSet<_> = rows.iter().map(|r| group_key(r, None)).collect();
+            crate::preview::rest::lit(d, h, &|r| held.contains(&group_key(r, None)))
+        });
         let mut missed = false;
+        let levels = crate::preview::decomp::row_levels(d);
         let highlights: Vec<Value> = rows
             .iter()
-            .map(|r| {
-                let hit = by_key.get(&group_key(r));
+            .enumerate()
+            .map(|(i, r)| {
+                let hit = by_key.get(&group_key(r, levels.get(i).copied()));
                 missed |= hit.is_none();
                 Value::Array(
                     kinds
@@ -3571,6 +3735,18 @@ pub(crate) fn merge_highlights(
                 let read = by_key.len();
                 let why = format!("only the first {read} rows under the selection are read");
                 said::put(o, Lacks::Highlight, &why);
+            }
+            match other.flatten() {
+                Some(Ok(rows)) => {
+                    if let Some(rest) = o
+                        .get_mut(crate::preview::rest::REST)
+                        .and_then(Value::as_object_mut)
+                    {
+                        rest.insert("highlights".into(), rows);
+                    }
+                }
+                Some(Err(why)) => said::put(o, Lacks::Highlight, &why),
+                None => {}
             }
             match line {
                 Some(Ok(rows)) => {
