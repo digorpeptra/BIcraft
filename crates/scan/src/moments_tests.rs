@@ -52,6 +52,49 @@ fn a_variance_is_that_of_the_exact_sums() {
     }
 }
 
+/// What is added a block at a time by cell gives the variance of the numbers of each, however far apart they are.
+#[test]
+fn the_squares_of_many_cells_give_the_variance_of_each() {
+    let mut x = 0x5_0A12_u64;
+    for case in 0..200 {
+        let cells = 1 + (random(&mut x) % 5) as usize * (random(&mut x) % 90) as usize;
+        let apart = random(&mut x) % 60;
+        let rows = (random(&mut x) % 5_000) as usize;
+        let at: Vec<u32> = (0..rows)
+            .map(|_| (random(&mut x) % (cells as u64 + 1)) as u32)
+            .collect();
+        let of: Vec<f64> = (0..rows)
+            .map(|_| match random(&mut x) % 20 {
+                0 => 0.0,
+                _ => {
+                    (random(&mut x) as i64) as f64 * 1.1 * 2f64.powi(-((random(&mut x) % (apart + 1)) as i32))
+                }
+            })
+            .collect();
+        let mut parts = [CellSquares::new(cells), CellSquares::new(cells)];
+        for (i, (at, of)) in at.chunks(1_024).zip(of.chunks(1_024)).enumerate() {
+            assert!(parts[i % 2].add(at, of));
+        }
+        let [mut all, mut other] = parts;
+        all.merge(&mut other);
+        for cell in 0..cells {
+            let own = at.iter().zip(&of).filter(|(c, _)| **c as usize == cell);
+            for sample in [false, true] {
+                let want = variance_of(own.clone().map(|(_, x)| (*x, 1)), sample);
+                let got = all.variance(cell, sample);
+                // (that of a sample of one is no number)
+                let bits = |v: Option<f64>| v.map(|v| if v.is_nan() { 0 } else { v.to_bits() });
+                assert_eq!(bits(got), bits(want), "case {case}, cell {cell} of {cells}");
+            }
+        }
+    }
+    let mut none = CellSquares::new(1);
+    for odd in [f64::NAN, f64::INFINITY, 1e200, 1e-200] {
+        assert!(!none.add(&[0, 0], &[1.0, odd]));
+    }
+    assert_eq!(none.variance(0, false), None);
+}
+
 #[test]
 fn both_ways_give_one_variance() {
     let mut x = 0x0DD5_u64;

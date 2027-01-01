@@ -65,6 +65,11 @@ pub(crate) fn protocol(message: impl Into<String>) -> ConnectError {
     wire::protocol(PRODUCT, message)
 }
 
+/// A limit met on this side, or what the connector does not do: `message` says it whole.
+pub(crate) fn stopped(message: impl Into<String>) -> ConnectError {
+    wire::stopped(PRODUCT, message)
+}
+
 fn malformed(e: crate::ber::Malformed) -> ConnectError {
     protocol(format!("a malformed answer ({e})"))
 }
@@ -218,7 +223,7 @@ impl Conn {
                 }
                 next_id += 1;
                 let Io::Plain(tcp) = plain else {
-                    return Err(protocol("StartTLS on a connection already secured"));
+                    return Err(stopped("StartTLS on a connection already secured"));
                 };
                 Io::Tls(Box::new(tls.handshake(tcp, Arc::clone(&t.tls), t.host)?))
             }

@@ -938,7 +938,8 @@ fn duck_matches(v: &Val, json: &serde_json::Value, ty: &str) -> bool {
 /// takes (`localsql-answers6.json`), `INTERVAL` results with typed literals
 /// (`localsql-answers7.json`), and decimals of several scales in an aggregate with `ROUND`'s extremes
 /// (`localsql-answers8.json`), and `RIGHT`, `FULL` and `NATURAL` joins with named windows and `GROUPS`
-/// (`localsql-answers9.json`).
+/// (`localsql-answers9.json`), and `UNION BY NAME`, `REPLACE`, `RENAME`, and the names of windows and subqueries
+/// (`localsql-answers10.json`).
 fn duck_answers() -> Vec<serde_json::Value> {
     let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../duckdb/tests/fixtures");
     let mut all = Vec::new();
@@ -952,6 +953,7 @@ fn duck_answers() -> Vec<serde_json::Value> {
         ("localsql-answers7.json", 0),
         ("localsql-answers8.json", 0),
         ("localsql-answers9.json", 0),
+        ("localsql-answers10.json", 0),
     ] {
         let text = std::fs::read_to_string(fixtures.join(file)).unwrap();
         let answers: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap();
@@ -1056,11 +1058,8 @@ fn duckdb_views_load_in_the_navigator_and_odbc_query_runs_statements() {
         &format!("Table.ColumnNames(Odbc.Query({c}, \"SELECT id + 1, lower(name) FROM people\"))"),
         "{\"(id + 1)\", \"lower(\"\"name\"\")\"}",
     );
-    let e = fails(
-        &o,
-        &format!("Odbc.Query({c}, \"SELECT row_number() OVER (ORDER BY id) FROM people\")"),
-    );
-    assert!(e.contains("window function") && e.contains("AS"), "{e}");
+    let e = fails(&o, &format!("Odbc.Query({c}, \"SELECT id * 1e3 FROM people\")"));
+    assert!(e.contains("number literal") && e.contains("AS"), "{e}");
     eq(
         &o,
         &format!("Table.RowCount(Odbc.Query({c}, \"SELECT * FROM sales.regions\"))"),
@@ -1153,13 +1152,17 @@ fn duckdb_constructs_outside_the_subset_are_refused_by_name() {
         ),
         ("SELECT * EXCLUDE (id, zz) FROM people", "`zz` to EXCLUDE"),
         ("SELECT * EXCLUDE (code, name) FROM sales.regions", "no column"),
-        ("SELECT * REPLACE (1 AS id) FROM people", "REPLACE"),
+        (
+            "SELECT * REPLACE (1 AS id) FROM people p JOIN orders o ON p.id = o.person",
+            "two tables",
+        ),
+        ("SELECT * LIKE 'n%' FROM people", "* LIKE"),
         (
             "SELECT p.id FROM people p JOIN people q ON p.id = q.id JOIN orders o USING (id)",
             "ambiguous",
         ),
         (
-            "SELECT id FROM people UNION BY NAME SELECT id FROM orders",
+            "SELECT id FROM people INTERSECT BY NAME SELECT id FROM orders",
             "BY NAME",
         ),
         ("SELECT id FROM people UNION SELECT name FROM people", "VARCHAR"),
@@ -1217,12 +1220,89 @@ fn duckdb_constructs_outside_the_subset_are_refused_by_name() {
         ("SELECT now() AS n", "NOW()"),
         ("SELECT date('2024-01-01') AS d", "DATE()"),
         // a column without AS whose name DuckDB prints in a way BIcraft does not reproduce
-        ("SELECT (SELECT 1)", "a subquery"),
+        (
+            "SELECT (SELECT id FROM (SELECT * EXCLUDE (name, city) FROM people) LIMIT 1)",
+            "several columns",
+        ),
         ("SELECT 1e3", "1e3"),
     ] {
         match bicraft_duck(&o, &path, sql) {
             Ok(r) => panic!("{sql} ran: {} rows", r.rows.len()),
             Err(e) => assert!(e.contains(named), "{sql}: {e}"),
+        }
+    }
+}
+
+/// The generated columns of DuckDB files, which hold their expressions as trees and no values: what DuckDB itself gave for
+/// each (`generated.csv`), from the files of two releases; an error cell, saying why, for what BIcraft does not run.
+#[test]
+fn duckdb_generated_columns_are_computed() {
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../duckdb/tests/fixtures");
+    let bytes = std::fs::read(fixtures.join("generated.csv")).unwrap();
+    let options = crate::csv::CsvOptions {
+        has_header: true,
+        infer_types: false,
+        ..crate::csv::CsvOptions::default()
+    };
+    let given = crate::csv::read_csv(&bytes, &options).unwrap();
+    let text = |v: &crate::CellValue| match v {
+        crate::CellValue::Text(t) => t.to_string(),
+        other => panic!("{other:?}"),
+    };
+    let not_run = ["dist", "narrow", "digest"];
+    for file in ["generated", "generated2"] {
+        let (_dir, o, path) = duck_file("mq-localsql-generated", file);
+        for c in given
+            .columns()
+            .iter()
+            .filter(|c| !not_run.contains(&c.name.as_str()))
+        {
+            let name = c.name.replace('"', "\"\"");
+            // (BIcraft gives no text of a DOUBLE)
+            let real = c.values.first().map(text).as_deref() == Some("DOUBLE");
+            let sql = match real {
+                true => format!("SELECT \"{name}\" AS v FROM g ORDER BY id"),
+                false => format!("SELECT CAST(\"{name}\" AS VARCHAR) AS v FROM g ORDER BY id"),
+            };
+            let rel = bicraft_duck(&o, &path, &sql).unwrap_or_else(|e| panic!("{file} {name}: {e}"));
+            // (the first row of the file says the types)
+            let wanted = c.values.iter().skip(1).map(text).map(|t| match t.parse::<f64>() {
+                Ok(x) if real => format!("{x:?}"),
+                _ => t,
+            });
+            let wanted: Vec<String> = wanted.collect();
+            let got = rel.rows.iter().map(|r| match &r[0] {
+                Val::Null => "\\N".to_string(),
+                Val::Text(t) => t.to_string(),
+                Val::Real(x) => format!("{x:?}"),
+                other => panic!("{file} {name}: {other:?}"),
+            });
+            assert_eq!(got.collect::<Vec<_>>(), wanted, "{file} {name}");
+        }
+        let c = super::sources::text_literal(&super::navigate::duckdb_connection(path.to_str().unwrap()));
+        let table = format!("Odbc.Query({c}, \"SELECT * FROM g\")");
+        eq(&o, &format!("{table}[twice]"), "{2, 4, 6, 8}");
+        let kinds = format!(
+            "Table.SelectRows(Table.Schema({table}), each List.Contains({{\"total\", \"label\", \"again\"}}, [Name]))"
+        );
+        eq(
+            &o,
+            &format!("{kinds}[TypeName]"),
+            "{\"Decimal.Type\", \"Text.Type\", \"DateTime.Type\"}",
+        );
+        for (column, why) in [
+            ("dist", "IS DISTINCT FROM"),
+            ("narrow", "FLOAT"),
+            ("digest", "MD5"),
+        ] {
+            let message = format!("(try {table}{{0}}[{column}])[Error][Message]");
+            eq(
+                &o,
+                &format!(
+                    "let m = {message} in Text.Contains(m, \"{why}\") and Text.Contains(m, \"`{column}`\")"
+                ),
+                "true",
+            );
         }
     }
 }

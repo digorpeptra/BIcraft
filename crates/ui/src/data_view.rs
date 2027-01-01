@@ -1,5 +1,6 @@
-//! The Data view (Power BI Desktop's table view; docs/dev/design.md §5 and §12, docs/dev/desktop.md "Data
-//! view"): a table's rows in a virtualized grid next to Report and Model, the same in both shells.
+//! The Data view (Power BI Desktop's table view; docs/dev/interface.md, "Data view" and §12,
+//! docs/dev/interface.md "Data view"): a table's rows in a virtualized grid next to Report and Model, the same in
+//! both shells.
 //!
 //! - The **Data** pane at the right lists the model's tables (a click shows its rows; its columns
 //!   under it select a column) and its Power Query queries (a click previews the query).

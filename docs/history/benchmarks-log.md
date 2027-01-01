@@ -421,7 +421,7 @@ before the fix are in the hot spots above.
 From the double click to the first page with its data, on the Windows laptop, medians of 5 starts before
 and after `perf/start-and-open`: a report of 1 M rows (PBIX) 1.32 → 0.60 s, of 10 M rows 2.52 → 0.63 s, a
 small one 0.71 → 0.49 s, the start screen 0.58 → 0.50 s. How it was measured, the processor time and each step:
-[ui-perf.md](../dev/ui-perf.md#measured-on-2026-12-23-starting-and-opening).
+[ui-perf.md](ui-perf.md#measured-on-2026-12-23-starting-and-opening).
 
 ### Where the time of a frame goes (2026-12-24)
 
@@ -478,8 +478,8 @@ Each of the two large ones holds on three documents, measured apart at the gate'
 turns (medians in ms, nothing changed in the document): without the copies, 60 visuals 5.51 → 1.49, changing data
 2.06 → 1.31, Arabic 1.61 → 1.32; with the icons kept as well, 1.25, 0.86 and 0.99, and 0.67 for the Data view's 0.77.
 
-What a single document would gain from was left ([G514](../gaps-open.md#g514-what-a-frame-still-spends-on-a-long-text-and-a-large-model-2026-12-24)).
-How to run it: [ui-perf.md](../dev/ui-perf.md#where-the-time-of-a-frame-goes).
+What a single document would gain from was left ([G514](gaps-done.md#g514-what-a-frame-still-spends-on-a-long-text-and-a-large-model-2026-12-24-closed-2026-12-31)).
+How to run it: [ui-perf.md](ui-perf.md#where-the-time-of-a-frame-goes).
 
 ### MCP (stdio, one session)
 
@@ -722,7 +722,7 @@ Without and with the change in turn, five runs each, median (range), same checks
 `crates/engine/examples/import_bench.rs` and `load_bench`, on a shared cloud machine of 4 threads (Linux;
 release builds without link-time optimisation), without and with the change in turn, median (range), five
 runs each and six of the refresh, same checksums
-([storage-engine.md](../dev/storage-engine.md), [formats/data-sources.md](../formats/data-sources.md#fast-reading-of-table-literals),
+([storage-engine.md](storage-engine.md), [formats/data-sources.md](../formats/data-sources.md#fast-reading-of-table-literals),
 [formats/local-sql.md](../formats/local-sql.md#evaluation-and-limits)):
 
 | What | Before | After | Peak memory |
@@ -783,7 +783,7 @@ threads (Linux), five runs each in turn, median (range) in seconds, same checksu
 
   Hashes are made on several threads, eight bytes at a time in en-US, over the bytes of the weights elsewhere; a
   key made for each text had the threads wait for one another
-  ([G456](../gaps-open.md#g456-threads-that-make-collation-keys-wait-for-one-another-2026-12-23)).
+  ([G456](gaps-done.md#g456-threads-that-make-collation-keys-wait-for-one-another-2026-12-23-closed-2027-01-01)).
 
 ### Two load lots on one tree (2026-12-24)
 
@@ -891,7 +891,7 @@ shared virtual machine, Linux), release builds, runs alternated. Medians [lowest
 - **Same bytes.** Of the 140 files of the backup, 136 are the same in both; the others hold times and
   random ids (`metadata.sqlitedb`, the database's XML, its key, the log). The metadata's
   rows differ only there too.
-- **What changed** is in [G262](../gaps-open.md#g262-a-large-import-waits-for-its-widest-column-2026-12-23), with what
+- **What changed** is in [G262](gaps-done.md#g262-a-large-import-waits-for-its-widest-column-2026-12-23-closed-2027-01-01), with what
   is left.
 
 ### Files unlike the bench's (2026-12-24)
@@ -962,7 +962,7 @@ runs), `orders` takes 2,199 → 2,226 MB and `Ventes` 1,160 → 1,175.
   each date in a culture's form; in Parquet, an M value and a cell for each timestamp, truth value
   and text of a column whose dictionary was full. In the encoder: a hash table of values already known to be distinct,
   and texts sorted by comparing whole keys on one thread, 5 s for the 4 M references.
-- **What changed** is in [G262](../gaps-open.md#g262-a-large-import-waits-for-its-widest-column-2026-12-23).
+- **What changed** is in [G262](gaps-done.md#g262-a-large-import-waits-for-its-widest-column-2026-12-23-closed-2027-01-01).
 - **Tried, not kept.** Numbers that are mostly distinct in an index half the size: 10 % off loading
   two of the tables, 3 to 4 % off the whole.
 
@@ -1563,7 +1563,7 @@ about 1.5 s.
 ### After G212, a continuous axis reduced from its codes (2026-12-21)
 
 A line over a continuous axis of 1,000,000 categories draws its whole range reduced to at most
-3,500 points ([render.md](../dev/render.md#continuous-axes-past-their-points-2026-12-20-35)). The
+3,500 points ([render.md](render.md#continuous-axes-past-their-points-2026-12-20-35)). The
 second step of G212 takes those points straight from the column store's codes, without a group,
 a row or a JSON value per category. Case: a PBIX of one 1,000,000-row table built by BIcraft
 (`X` whole numbers 0–999,999, `D` the dates from 1900-01-01, `Y` a sum with a spike), saved and
@@ -1586,7 +1586,7 @@ evaluation is writing the 3,499 rows kept as JSON. Before G212 the same range to
 
 Sorting many rows by text built both texts' collation keys at every comparison, on one thread.
 Each row's keys are now made at most twice and the rows sorted by blocks on the scan pool
-([storage-engine.md](../dev/storage-engine.md), "Sorting many rows"). Case: a PBIX built by BIcraft of
+([storage-engine.md](storage-engine.md), "Sorting many rows"). Case: a PBIX built by BIcraft of
 10 M sales and 2,000,000 customers, whose names are stored in order ("in order"), and the same
 customers under shuffled, accented names ("shuffled"). One release build with the change switched
 off and on, run in turn, a new process and an emptied cache each time, aggregations off, on one
@@ -1618,7 +1618,7 @@ machine and method, 3 runs: refused in 3.6–4.2 s instead of 46–50 s, 825 MiB
 no cost above the noise: 62–64 s before, 62–74 s after.
 
 The same day, the ends of a text column stopped ranking all of it
-([storage-engine.md](../dev/storage-engine.md), "Ranks and ends of a large column"). Same model, shuffled
+([storage-engine.md](storage-engine.md), "Ranks and ends of a large column"). Same model, shuffled
 names, two release builds run in turn on the same laptop shared with other sessions, a new process
 and an emptied cache for each case but the two `TOPN`, which share one (indicative). Ranges of 3 runs, 5 for
 `FIRSTNONBLANK` before, run apart from the 3 after; every answer is the same.
@@ -1656,7 +1656,7 @@ it makes them itself.
 
 New, returning and best customers were sets of values: each customer was looked up by key, and its
 first purchase date or its rank evaluated on its own. The sets now stay codes of the column, and one
-value per customer is one grouped scan ([storage-engine.md](../dev/storage-engine.md), "Sets of
+value per customer is one grouped scan ([storage-engine.md](storage-engine.md), "Sets of
 customers", "One value per customer"). Same model of 10 M sales and 2,000,000 customers, five years
 of dates, a release build without G233's ranks and G240 and one with both, run in turn on the same
 laptop shared with other sessions, an emptied cache for each query (indicative). Ranges of 4 runs; every
@@ -2337,7 +2337,7 @@ before its last change, to the check of number columns):
   killed: the 60 tables at 750 MB, the long table at 300.
 - **What is held in fact is less than the peak says.** With `MALLOC_MMAP_THRESHOLD_=1048576`, which has glibc give back
   the blocks over 1 MiB, the refresh of 3 M rows peaked at 163 MB (346 without) and that of the 60 tables at 668 (1,004 without)
-  ([G439](../gaps-open.md#g439-memory-a-limit-does-not-count-2026-12-23)): why the refresh of 3 M rows shows no gain above.
+  ([G439](gaps-done.md#g439-memory-a-limit-does-not-count-2026-12-23-closed-2027-01-01)): why the refresh of 3 M rows shows no gain above.
 - **What made a refresh slower on the way**: the files a refresh writes again unchanged are compared with the stored ones, whose
   blocks are decompressed on every thread only when enough of them are asked for at once.
 
@@ -2415,9 +2415,9 @@ page in 425 ms and is saved in 3.0 s.
 
 ## A measure for each row of a large table (2026-12-24)
 
-The 180 measures of twelve unlike businesses ([dax-oracle.md](../dev/dax-oracle.md)), each as one visual on a page, results
+The 180 measures of twelve unlike businesses ([dax-oracle.md](dax-oracle.md)), each as one visual on a page, results
 cleared before each, before and after the shared passes of
-[G643](../gaps-open.md#g643-a-measure-for-each-row-of-a-large-table-2026-12-24). Linux, 4 cores, a release build without LTO,
+[G643](gaps-done.md#g643-a-measure-for-each-row-of-a-large-table-2026-12-24-closed-2026-12-31). Linux, 4 cores, a release build without LTO,
 one run. Every answer given is DuckDB's, before and after.
 
 | Rows of the largest table | Refused | 1 s and more | Under a second |
@@ -2531,8 +2531,8 @@ different values of each column of its facts. The peak is the most the process h
 `cargo xtask engine-bench` runs 22 DAX queries, shaped like report visuals, through BIcraft's
 evaluator (`dax.evaluate` over `bicraft-cli mcp`) on a star schema from 10 k to 100 M fact rows. It
 records BIcraft's times and peak memory, and checks every answer cell by cell against reference
-results. The storage engine it exercises is described in [storage engine](../dev/storage-engine.md),
-and the memory budget and limit in [beyond RAM](../dev/beyond-ram.md).
+results. The storage engine it exercises is described in [storage engine](storage-engine.md),
+and the memory budget and limit in [beyond RAM](beyond-ram.md).
 
 ### Model and queries
 
@@ -2886,7 +2886,7 @@ run.
 | Peak working set | 0.48 GB | 0.48 GB |
 
 - Q17 warm is about 2.9 times as fast: the top-k reads each customer's sum from the kept scan
-  instead of building a million values ([storage-engine.md](../dev/storage-engine.md#one-group-per-customer-2026-12-10-g31)).
+  instead of building a million values ([storage-engine.md](storage-engine.md#one-group-per-customer-2026-12-10-g31)).
   Cold, the grouped scan of the value-encoded `Montant` by a million customers sums data ids
   instead of looking each row's value up through two tables.
 - The start median moved from 118–123 ms to 121–138 ms over the rounds while the first queries'
@@ -2898,7 +2898,7 @@ run.
 
 ### Grouped sums in one word, rows as text (2026-12-23)
 
-G31 ([storage engine](../dev/storage-engine.md#grouped-sums-one-word-per-group-sumsrs-2026-12-23-g31)): a virtual
+G31 ([storage engine](storage-engine.md#grouped-sums-one-word-per-group-sumsrs-2026-12-23-g31)): a virtual
 machine of 4 threads (Intel Xeon, 2.8 GHz, 16 GB, Linux) with nothing else running. The files are the
 engine bench's (`engine-bench gen`, then `bicraft-cli run`), aggregations off. One session of the release
 build before and one of the build after are open together and asked in turn: `dax.clear_cache`, a cold
@@ -3067,7 +3067,7 @@ among names.
 The same answers wherever both answer. Lost: under 512 MiB, `orders` (495,000 names) takes 8.0 s and not 6.3, in 459 MiB
 and not 532: its texts are decoded each time they are read, which a larger budget avoids by keeping them. `stock` has ten queries
 refused under 128 MiB that the build before answered with twice the memory allowed
-([G439](../gaps-open.md#g439-memory-a-limit-does-not-count-2026-12-23)).
+([G439](gaps-done.md#g439-memory-a-limit-does-not-count-2026-12-23-closed-2027-01-01)).
 
 Not measured here: the 100 M tier.
 
@@ -3163,7 +3163,7 @@ after the release build, 2026-10-29; a debug build took 260-440 s per test).
 
 In process (`variant_micro`, 4 M sales) and on a large model (`query_overhead_micro`: 200 extra
 tables, 2,000 measures; a card query 4.27 → 0.56 ms, a constant 1.33 → 0.22 ms), see
-[storage engine](../dev/storage-engine.md), "Big dimensions, skewed data and per-query costs".
+[storage engine](storage-engine.md), "Big dimensions, skewed data and per-query costs".
 
 ### Data nobody tuned for (2026-12-23)
 
@@ -3316,7 +3316,7 @@ tables by columns of many values ran on seven of the models.
 | 20,000 whole keys: following each other, then 7,001 apart (whole query; peak memory) | 5 ms, 29 MB | 369 ms, 640 MB |
 
 What each comes from, and the slowest queries, are in
-[G490](../gaps-open.md#g490-the-engine-on-data-it-was-not-tuned-for-2026-12-23).
+[G490](gaps-done.md#g490-the-engine-on-data-it-was-not-tuned-for-2026-12-23-closed-2027-01-01).
 
 **The same results by question, seed 1**, 4 threads, cold: the median query of each kind, then the worst of those that
 lose over 2 ms. `report --over 0` lists every query, with the path it took:
@@ -3433,7 +3433,7 @@ time: by month 99 → 116 ms, by subcategory 101 → 113 ms.
 
 4 threads, 26 queries a model; a query stopped counts for its 30 s, a refused one for none, which is why `claims`, where two
 refused queries now take 0.15 and 0.30 s, looks slower at its slow end. What each cause of the list became is in
-[G490](../gaps-open.md#g490-the-engine-on-data-it-was-not-tuned-for-2026-12-23).
+[G490](gaps-done.md#g490-the-engine-on-data-it-was-not-tuned-for-2026-12-23-closed-2027-01-01).
 
 **A second new seed, 660947**, the same day, machine, builds and method. Thirteen models: **`orders` could not be
 loaded by either build**, killed past 13 GB while saving a file made of 80 MB of CSV
@@ -3571,14 +3571,14 @@ cold, medians of three:
 | `PERCENTILE.INC` by month | 2.09 s | 2.03 s |
 | a running total by day | 122 ms | 81 ms |
 
-Which of the causes are gone: [G490](../gaps-open.md#g490-the-engine-on-data-it-was-not-tuned-for-2026-12-23). This seed has
+Which of the causes are gone: [G490](gaps-done.md#g490-the-engine-on-data-it-was-not-tuned-for-2026-12-23-closed-2027-01-01). This seed has
 been looked at and no longer judges anything.
 
 ### Groupings through many-to-many relationships (2026-12-24)
 
-Causes 8 and 16 of [G490](../gaps-open.md#g490-the-engine-on-data-it-was-not-tuned-for-2026-12-23): a grouping by a column
+Causes 8 and 16 of [G490](gaps-done.md#g490-the-engine-on-data-it-was-not-tuned-for-2026-12-23-closed-2027-01-01): a grouping by a column
 that a row of the facts leads to several values of was one scan for each member; it is one scan
-([storage-engine.md](../dev/storage-engine.md#groupings-where-a-row-counts-for-several-members-preview_eval_fanrs-2026-12-24-g490)).
+([storage-engine.md](storage-engine.md#groupings-where-a-row-counts-for-several-members-preview_eval_fanrs-2026-12-24-g490)).
 Release builds before (`16481678`) and after the change, `engine-bench unseen` on a cloud machine of 4 cores (Intel Xeon at
 2.3 GHz, 15 GB, Linux, nothing else running), 4 threads, cold, median of five, one build after the other on the same files. Seeds 512207 and
 738451 were drawn for this lot; 330565 and 660947 are those of the gap.
@@ -3626,8 +3626,8 @@ keys far apart, and the queries after it no longer make a table of their whole r
 
 ### Percentiles, running totals and sums of doubles (2026-12-24)
 
-G490, causes 9, 13 and 14 ([rows per value](../dev/storage-engine.md#rows-per-value-cratesscansrccountsrs-preview_eval_foundrs-2026-12-24-g490),
-[running totals in one pass](../dev/storage-engine.md#running-totals-in-one-pass-preview_eval_sweeprs-2026-12-24-g490)). Two seeds
+G490, causes 9, 13 and 14 ([rows per value](storage-engine.md#rows-per-value-cratesscansrccountsrs-preview_eval_foundrs-2026-12-24-g490),
+[running totals in one pass](storage-engine.md#running-totals-in-one-pass-preview_eval_sweeprs-2026-12-24-g490)). Two seeds
 nobody had looked at, 701925 and 113828, the first two drawn. Both builds, the merged tree the work starts from (`97f9aa32`) and
 this one, both with the release profile, open the same files, 4 threads, a cloud machine of 4 cores (15 GB, Linux), nothing
 else running, medians of five runs; the build that goes first alternates by model. The fourteen models of each seed at
@@ -3664,7 +3664,7 @@ against 18.
 
 ### Cards, sums of doubles and row expressions (2026-12-25)
 
-G772 ([sums of doubles](../dev/storage-engine.md#sums-of-doubles-cratesscansrcexactrs-realsrs-2026-12-24-g772)). Two seeds drawn after the build was finished,
+G772 ([sums of doubles](storage-engine.md#sums-of-doubles-cratesscansrcexactrs-realsrs-2026-12-24-g772)). Two seeds drawn after the build was finished,
 543839 and 807154, models `sensors`, `survey` and `meters` of `engine-bench unseen`, every question. The merged tree the work starts from (`fcb3a8b6`) and this one,
 both with the release profile, open the same files and take turns; a cloud machine of 4 cores (Xeon at 2.1 GHz, 16 GB, Linux), nothing else running, no
 answer kept, medians of five runs at 1 M rows and three at 10 M. Before → after, ms, median of the questions of a kind (and the slowest):
@@ -3698,7 +3698,7 @@ change run in turn, 3 rounds, `dax.clear_cache` before every query, ranges over 
 Windows laptop shared with other builds (processor load 47–99 % at the start of the rounds). The
 results were identical in every round. BIcraft's own numbers.
 
-**Sums of products** (G234, [storage engine](../dev/storage-engine.md#sums-of-products-preview_eval_linearrs-2026-12-22-g234)):
+**Sums of products** (G234, [storage engine](storage-engine.md#sums-of-products-preview_eval_linearrs-2026-12-22-g234)):
 `SUMX(Ventes, Ventes[Montant] - Ventes[Quantite] * RELATED(Produit[PrixCatalogue]))`.
 
 | Query | Before | After |
@@ -3708,7 +3708,7 @@ results were identical in every round. BIcraft's own numbers.
 | by month, one cell at a time (`ADDCOLUMNS`, `CALCULATE`) | 15.2–16.2 s | 20–23 ms |
 | one product by category, already a grouped scan | 3–13 ms | 3–4 ms |
 
-**Running totals by date** (G235, [storage engine](../dev/storage-engine.md#conditions-of-a-filter-preview_eval_oncers-2026-12-22-g235)):
+**Running totals by date** (G235, [storage engine](storage-engine.md#conditions-of-a-filter-preview_eval_oncers-2026-12-22-g235)):
 `SUMMARIZECOLUMNS(Calendrier[Date], "c", CALCULATE([CA], …))` with each filter below, one cell per
 date; processor load 13–55 % at the start of the rounds.
 
@@ -3719,7 +3719,7 @@ date; processor load 13–55 % at the start of the rounds.
 | `FILTER(ALL(Calendrier), Calendrier[Date] <= MAX(Calendrier[Date]))` | 11.0–11.7 s | 8.3–10.0 s |
 | `FILTER(ALLSELECTED(Calendrier), Calendrier[Date] <= MAX(Calendrier[Date]))` | 11.2–11.5 s | 8.2–9.5 s |
 
-**Running totals over the whole date table** (G235, [storage engine](../dev/storage-engine.md),
+**Running totals over the whole date table** (G235, [storage engine](storage-engine.md),
 "Aggregations"): the filter on the date table's rows is now read as codes of its key, a grouping
 column of a scan the cells share after the first 16, as a filter on one column is. The same
 release client with the change off and on, 3 interleaved rounds, `dax.clear_cache` before every
@@ -3765,7 +3765,7 @@ is the cost there), so each union makes its own.
 
 ### Standard deviations and medians by group (2026-12-23)
 
-G241 ([storage engine](../dev/storage-engine.md#requests-preview_eval_storagers)): the data and method of
+G241 ([storage engine](storage-engine.md#requests-preview_eval_storagers)): the data and method of
 [the margins below](#margins-over-doubles-and-divisions-2026-12-23) (10 M sales, Linux, 4 threads,
 no build running, five runs in turns). The results were the same bits in every run.
 
@@ -3779,7 +3779,7 @@ no build running, five runs in turns). The results were the same bits in every r
 
 ### Margins over doubles and divisions (2026-12-23)
 
-G234 ([storage engine](../dev/storage-engine.md#row-expressions-by-blocks-preview_eval_blocksrs-2026-12-23-g234)):
+G234 ([storage engine](storage-engine.md#row-expressions-by-blocks-preview_eval_blocksrs-2026-12-23-g234)):
 10 M sales with a price and a discount in doubles (synthetic, one file), `dax.evaluate` timed at the
 client of `bicraft-cli mcp`, optimized builds before and after run in turns, five runs each after one
 not counted, `dax.clear_cache` before each. A shared Linux machine of 4 threads, no build running.
@@ -3795,7 +3795,7 @@ Medians, ranges in parentheses; the results were the same bits in every run.
 
 ### Conditions with variables, outer rows and `RELATED` (2026-12-23)
 
-G235 ([storage engine](../dev/storage-engine.md#conditions-of-a-filter-preview_eval_oncers-2026-12-22-g235)):
+G235 ([storage engine](storage-engine.md#conditions-of-a-filter-preview_eval_oncers-2026-12-22-g235)):
 the data and method of [the margins](#margins-over-doubles-and-divisions-2026-12-23) (10 M sales,
 Linux, 4 threads, no build running, five runs in turns); each is the filter of a `CALCULATE([CA], …)`.
 Same answers.
@@ -3810,7 +3810,7 @@ Same answers.
 
 ### Running totals by `ISONORAFTER` (2026-12-23)
 
-G363 ([storage engine](../dev/storage-engine.md#conditions-of-a-filter-preview_eval_oncers-2026-12-22-g235)):
+G363 ([storage engine](storage-engine.md#conditions-of-a-filter-preview_eval_oncers-2026-12-22-g235)):
 `CALCULATE(SUM(F[Qty]), …)` by day over 2,000 days and fewer than 2,000 facts, so that the filter is nearly
 all the work. Linux, 4 cores, the test profile, nothing else running, medians of five runs in turns with
 `dax.clear_cache` before each. Same answers, but in the last row for the facts of no day: `>` and `<=` read
@@ -3825,7 +3825,7 @@ their blank date as 0, a sort order puts it first. The last column evaluates the
 
 ### Filters over the fact table (2026-12-23)
 
-G239 ([storage engine](../dev/storage-engine.md#filters-over-the-fact-table-preview_eval_factrowsrs-2026-12-23-g239)),
+G239 ([storage engine](storage-engine.md#filters-over-the-fact-table-preview_eval_factrowsrs-2026-12-23-g239)),
 10 M sales, `CALCULATE([CA], …)` with each filter below, alone or by month (60 cells). Release
 builds before and after, in turns, three rounds, each the best of three runs with `dax.clear_cache`
 before each; other sessions were building on the machine (processor 35–100 %). Same answers.
@@ -3864,7 +3864,7 @@ both give an answer it is the same. "Refused" is the message the visual showed. 
 numbers.
 
 **Measures made of several values, in a query** ([storage
-engine](../dev/storage-engine.md#composite-measures-preview_eval_cellsrs-2026-12-22-g238)): evaluation time;
+engine](storage-engine.md#composite-measures-preview_eval_cellsrs-2026-12-22-g238)): evaluation time;
 `PM` is `DIVIDE([CA], [Qte])`, `Evolution` this year's sales against last year's.
 
 | Query | Before | After |
@@ -3882,7 +3882,7 @@ engine](../dev/storage-engine.md#composite-measures-preview_eval_cellsrs-2026-12
 | table by customer: sales, `Evolution` | refused | 3.5–8.7 s |
 | matrix by product and month: sales, `Evolution` | refused | 0.10–0.17 s |
 | matrix by store and product: sales, `PM` (the row-by-row evaluator's in both) | 1.7–7.6 s | 1.8–3.4 s |
-| date, customer, product ([first rows](../dev/storage-engine.md#first-rows-of-a-large-table-2026-12-22-g238)) | refused after 2.0–3.3 s | 6.1–10.8 s, then 3.1–7.1 s |
+| date, customer, product ([first rows](storage-engine.md#first-rows-of-a-large-table-2026-12-22-g238)) | refused after 2.0–3.3 s | 6.1–10.8 s, then 3.1–7.1 s |
 | date, customer, product, sales, quantity | refused after 2.2–5.1 s | 5.4–10.8 s, then 5.2–9.2 s |
 
 A detail table's first window past those rows takes 3.5 to 10.3 s and holds 100,000 rows: the next
@@ -3894,7 +3894,7 @@ same detail table sorted by its sales is refused as before, and as its export is
 ### Tables iterated in the cells (2026-12-23)
 
 G238, G240, G235 and G233 ([storage
-engine](../dev/storage-engine.md#tables-iterated-in-the-cells-preview_eval_overrs-2026-12-23-g238)): 2 M sales, 200,000
+engine](storage-engine.md#tables-iterated-in-the-cells-preview_eval_overrs-2026-12-23-g238)): 2 M sales, 200,000
 customers in 2,000 cities, 1,000 products, 50 stores, 1,827 days; a shared cloud machine of 4 threads
 (Linux) with nothing else of ours running. Release builds of the commit before and after, without
 link-time optimisation, three rounds in turns, `dax.clear_cache` before each query; medians (lowest and
@@ -3930,7 +3930,7 @@ without a filter (0.79 → 0.83 s: the column is ranked, once).
 ### Conditions made of measures, functions by blocks and running distinct counts (2026-12-23)
 
 G239, G234, G235, G240 and G233
-([storage engine](../dev/storage-engine.md#filters-over-the-fact-table-preview_eval_factrowsrs-2026-12-23-g239)):
+([storage engine](storage-engine.md#filters-over-the-fact-table-preview_eval_factrowsrs-2026-12-23-g239)):
 2 M sales, 200,000 customers in 2,000 cities, 1,000 products, 50 stores, 1,827 days, the price and
 the discount of a sale in doubles (synthetic); a cloud machine of 4 threads (Linux) with nothing
 else of ours running. Release builds of the branch before and after, without link-time optimisation,
@@ -4011,7 +4011,7 @@ aggregations, two sessions of each in an order drawn for every query, the caches
 each run (*cold* above). 318 runs of each at 1 M rows, 106 at 10 M; every answer is the same. Medians,
 in ms:
 
-| Query | 1 M before → after | 10 M before → after | What changed ([storage-engine.md](../dev/storage-engine.md)) |
+| Query | 1 M before → after | 10 M before → after | What changed ([storage-engine.md](storage-engine.md)) |
 |---|---:|---:|---|
 | Q10, running total by month | 5.36 → 2.68 (×2.0) | 55.0 → 19.5 (×2.8) | the sum by month is read from the kept sum by date; a filter on the grouping's column is part of its lookup |
 | Q13, rank of 1,000 products | 8.04 → 3.77 (×2.1) | 25.0 → 15.2 (×1.6) | the ranking is computed over all the cells at once |
@@ -4029,7 +4029,7 @@ in ms:
 
 ### The slowest queries, and data unlike the bench's (2026-12-24)
 
-G31 and G234 ([storage engine](../dev/storage-engine.md#distinct-counts-cratesscansrcdistinctrs-2026-12-23)). The 22
+G31 and G234 ([storage engine](storage-engine.md#distinct-counts-cratesscansrcdistinctrs-2026-12-23)). The 22
 queries, the two variants (10 M sales each) and four synthetic data sets made to differ from the sales star,
 115 queries in all:
 
@@ -4074,7 +4074,7 @@ nothing else of ours running. Every answer is the same. In ms:
 - **Still slow**: sales by customer for one city, with the customer's segment (0.7 s: a group for every customer and
   segment), and what is refused past 5 s or 50 M combinations: a customer beside the customer's city and
   segment without a filter, a sum of decimals by hundreds of thousands of groups, columns of an article and
-  of its sector together ([G31](../gaps-open.md#g31-dax-evaluation-speed-on-large-models--fixed-for-the-bench-next-steps-open)).
+  of its sector together ([G31](gaps-done.md#g31-dax-evaluation-speed-on-large-models--fixed-for-the-bench-next-steps-open-closed-2027-01-01)).
 
 ### Edges of the fast paths (2026-12-24)
 
@@ -4179,7 +4179,7 @@ before measured against a copy of itself ("again") gives ×1.08 and ×0.96, so n
 
 ## Groups, ranks and first rows (2026-12-25)
 
-G722 ([storage engine](../dev/storage-engine.md#first-rows-of-many-groups-preview_eval_topn_narrowrs-2026-12-24-g722)): the tree of
+G722 ([storage engine](storage-engine.md#first-rows-of-many-groups-preview_eval_topn_narrowrs-2026-12-24-g722)): the tree of
 `lead-merge-1224b` before and after branch `claude/twice-as-fast-groups`. BIcraft's own numbers, measured: release builds, a Linux
 cloud machine (4 virtual cores at 2.1 GHz, 16 GB) with nothing else running, no answer or scan kept, the two builds in turns.
 
@@ -4234,7 +4234,7 @@ columns by three keys 84 → 49 and 18.7 → 14.5. A sum by one key did not chan
 
 ## Edges of the fast paths (2026-12-24)
 
-G31, G233 and G234 ([storage engine](../dev/storage-engine.md#edges-of-the-fast-paths-2026-12-23)): queries that
+G31, G233 and G234 ([storage engine](storage-engine.md#edges-of-the-fast-paths-2026-12-23)): queries that
 differ by one thing, before and after branch `claude/fast-path-edges`. BIcraft's own numbers, measured: optimized
 builds without and with the change (`BICRAFT_REAL_LIMITS`, no link-time optimization), 4 threads, a Linux cloud machine with nothing else
 running, caches emptied before each run, medians of five (one run past 2 s), in ms. *Refused*: past the 50 million
@@ -4297,7 +4297,7 @@ keys missing from the dimensions, amounts in doubles and quantities in decimals.
 
 ### Conditions on texts, first rows, large dimensions (2026-12-24)
 
-Causes 6, 10 and 19 of [G490](../gaps-open.md#g490-the-engine-on-data-it-was-not-tuned-for-2026-12-23), before (the tree
+Causes 6, 10 and 19 of [G490](gaps-done.md#g490-the-engine-on-data-it-was-not-tuned-for-2026-12-23-closed-2027-01-01), before (the tree
 `lead-merge-1224b`) and after, on a cloud machine of 4 cores and 16 GB, Linux, 4 threads. Both are release builds without
 link-time optimisation. *Cold* empties the kept results before each run, *warm* does not.
 
@@ -4408,7 +4408,7 @@ out of the system's cache but where said. Release builds, by turns, the same ans
   questions of each, three runs): at 10 M rows 2.2, 1.4 and 2.8 times sooner on average on 4 threads, 1.7, 1.3 and 2.0 on one; at 1 M rows
   1.3 to 1.4 on 4 threads and 1.2 to 1.3 on one. Of 120 questions, two are slower: one answered from the metadata alone, which only waits for the
   file's check (217 → 257 ms at 10 M rows), one by 4 % on one thread.
-- **What changed**: [storage-engine.md](../dev/storage-engine.md#only-the-blocks-a-query-reads-2026-12-23). Q15 read three columns and now reads its
+- **What changed**: [storage-engine.md](storage-engine.md#only-the-blocks-a-query-reads-2026-12-23). Q15 read three columns and now reads its
   two. The figures of the queries are of a build one commit older than the page's and those in the cache; the
   two were level when run by turns (six queries, 1 and 4 threads: 0.96 to 1.11).
 
@@ -4470,7 +4470,7 @@ lot's; test builds (`opt-level = 1`), so BIcraft's own part is slower than in a 
 
 ### Readers held to roles (2026-12-24)
 
-G484 ([storage engine](../dev/storage-engine.md#rows-the-roles-keep-preview_eval_rlsrs-2026-12-24-g484)). Linux, 4 cores, 15 GB; the
+G484 ([storage engine](storage-engine.md#rows-the-roles-keep-preview_eval_rlsrs-2026-12-24-g484)). Linux, 4 cores, 15 GB; the
 optimised build without link-time optimisation. Before, each of these answered with an error past 2,000,000 rows.
 
 **View as**, on three synthetic models in memory (`preview_eval_rls_large_tests.rs`, `BICRAFT_RLS_ROWS=30000000
@@ -4489,7 +4489,7 @@ were taken out. Every answer is the same as there. "Held" is what the role's row
 | the same, one host of 200 (`USERPRINCIPALNAME()`) | 52–61 ms | 35–39 ms | 7–8 ms | 8–9 ms | 6 ms | 6 MiB |
 | 15 M postings and 7.5 M balances, a person's accounts through a bridge filtering both ways | 22–27 ms | 26–28 ms | 1 ms | 4 ms | 1 ms | 10 MiB |
 
-**Served**: `cargo xtask readers` ([Many readers](../dev/web-deployment.md#many-readers)) on 10,000,000 sales, 20 s a run, the generator on
+**Served**: `cargo xtask readers` ([Many readers](web-deployment.md#many-readers)) on 10,000,000 sales, 20 s a run, the generator on
 the same machine. Of 20 readers, 6 are held to one region of eight and 4 to their own through
 `USERPRINCIPALNAME()`. All 369 answers compared were those of a reader alone under the same roles.
 
@@ -4602,8 +4602,8 @@ A/B "after" binary is rebuilt after touching the changed files and checked by ha
 
 ## A row at a time (2026-12-24)
 
-G643 ([storage engine](../dev/storage-engine.md#iterators-shared-between-contexts-preview_eval_itersharedrs-2026-12-24-g643)): the 180 measures of the [twelve
-businesses](../dev/dax-oracle.md#twelve-businesses-testsbusinesses-g642-2026-12-24), before and after branch
+G643 ([storage engine](storage-engine.md#iterators-shared-between-contexts-preview_eval_itersharedrs-2026-12-24-g643)): the 180 measures of the [twelve
+businesses](dax-oracle.md#twelve-businesses-testsbusinesses-g642-2026-12-24), before and after branch
 `claude/iterations-shared`, both on the tree of `lead-merge-1224b`. BIcraft's own numbers, measured: optimized builds without
 link-time optimization, 4 threads, a Linux cloud machine with 16 GB and nothing else running, one visual at a time, caches emptied before each, one run.
 Every answer given is DuckDB's, before and after. *Refused*: past the page's cap of work, or 30 s as a query.
@@ -4631,9 +4631,9 @@ Every answer given is DuckDB's, before and after. *Refused*: past the page's cap
 
 ## Row expressions on vectors with exact sums (2026-12-25)
 
-[G686](../gaps-open.md#g686-the-slowest-questions-of-unseen-data-what-costs-them-2026-12-24) and
+[G686](gaps-done.md#g686-the-slowest-questions-of-unseen-data-what-costs-them-2026-12-24-closed-2027-01-01) and
 [G772](../gaps-open.md#g772-sums-of-doubles-what-is-left-2026-12-24) on one tree: vectors, arrays of numbers and tagged values all add doubles without an
-error, so cost alone chooses the way ([storage-engine.md](../dev/storage-engine.md#row-expressions-on-vectors-preview_eval_vectorsrs-2026-12-24-g686)).
+error, so cost alone chooses the way ([storage-engine.md](storage-engine.md#row-expressions-on-vectors-preview_eval_vectorsrs-2026-12-24-g686)).
 BIcraft's own times, Linux, a cloud machine of 4 threads, release builds: `lead-merge-1224b` at 98b67842 (exact sums, no vectors), the vectors
 before (`claude/join-the-expressions` at 4042cf3c), and the joined tree, which was also asked without its vectors, then without its arrays either. The `SUMX` questions
 of `engine-bench unseen` on the seeds of both lots (377379, 118882, 151385, 317678), known, so they judge what is lost and not how
@@ -4662,9 +4662,9 @@ client. The joined tree gives the bits of the exact sums everywhere.
 
 ## Row expressions on vectors beside products as arrays (2026-12-25)
 
-[G686](../gaps-open.md#g686-the-slowest-questions-of-unseen-data-what-costs-them-2026-12-24) and
-[G490](../gaps-open.md#g490-the-engine-on-data-it-was-not-tuned-for-2026-12-23) on one tree: each iterator is tried on vectors, then as arrays of
-numbers ([storage-engine.md](../dev/storage-engine.md#row-expressions-by-blocks-preview_eval_blocksrs-2026-12-23-g234)). BIcraft's own times, Linux, a
+[G686](gaps-done.md#g686-the-slowest-questions-of-unseen-data-what-costs-them-2026-12-24-closed-2027-01-01) and
+[G490](gaps-done.md#g490-the-engine-on-data-it-was-not-tuned-for-2026-12-23-closed-2027-01-01) on one tree: each iterator is tried on vectors, then as arrays of
+numbers ([storage-engine.md](storage-engine.md#row-expressions-by-blocks-preview_eval_blocksrs-2026-12-23-g234)). BIcraft's own times, Linux, a
 cloud machine of 4 threads, release builds: `lead-merge-1224b` at 0c7ac5f7 (the arrays), `claude/expressions-by-blocks` at b1ef0845 (the
 vectors), and the joined tree. Every `SUMX` question of `engine-bench unseen` on the seeds of both lots (377379, 118882, 151385, 317678), which are
 known, so they judge what is lost and not how fast the engine is elsewhere. The three builds by turns over the same files, eleven
@@ -4685,14 +4685,14 @@ to 14 of the 130.
   (151385) 3.3 → 5.0, `orders 03` (377379) 3.8 → 5.3, `calls 10` (377379) 3.2 → 3.7. At 10 M rows, fifteen rounds: `stock 24` 11.7 → 20.4 ms, `orders 03` 28.8 → 38.6,
   `ledger 20` (317678) 47 → 60. Most are sums of doubles: the vectors added by task those of one combination of values per 8 to
   32 rows, which now have the digits of the evaluator row after row, as the arrays give them
-  ([G744](../gaps-open.md#g744-row-expressions-on-vectors-what-is-left-2026-12-24)).
+  ([G744](gaps-done.md#g744-row-expressions-on-vectors-what-is-left-2026-12-24-closed-2027-01-01)).
 - **The other kinds of questions** (570, seeds 377379 and 118882, 1 M rows): the median question the same (2.75 and 2.68 ms). 23 looked slower by a tenth
   in five rounds; none was in twenty-one.
 - **Not measured**: one thread, Windows, more than 4 threads, 10 M rows of the other models.
 
 ## Products of columns and tables of many columns (2026-12-24)
 
-[G490](../gaps-open.md#g490-the-engine-on-data-it-was-not-tuned-for-2026-12-23), causes 7, 11 and 17, and the load of wide tables. BIcraft's own
+[G490](gaps-done.md#g490-the-engine-on-data-it-was-not-tuned-for-2026-12-23-closed-2027-01-01), causes 7, 11 and 17, and the load of wide tables. BIcraft's own
 times, Linux, 4 cores, 16 GB, release builds: the tree this work starts from (`599dffef`) and `203daf0b`.
 
 **Queries.** The 26 queries of each of the fourteen models of `engine-bench unseen`, seeds 151385 and 317678 (drawn for this), 1 M rows: both
@@ -4741,7 +4741,7 @@ partition, one column of a million texts. Tried and not enough alone: the narrow
 
 ## The visuals of twelve businesses by the plan (2026-12-28)
 
-[G643](../gaps-open.md#g643-a-measure-for-each-row-of-a-large-table-2026-12-24): the 180 measures of the [twelve businesses](../dev/dax-oracle.md#twelve-businesses-testsbusinesses-g642-2026-12-24) on a page, before and after branch
+[G643](gaps-done.md#g643-a-measure-for-each-row-of-a-large-table-2026-12-24-closed-2026-12-31): the 180 measures of the [twelve businesses](dax-oracle.md#twelve-businesses-testsbusinesses-g642-2026-12-24) on a page, before and after branch
 `claude/table-measures`, by the plan by blocks, and by the former evaluator (`BICRAFT_BATCH=0`). BIcraft's own numbers, measured: optimized builds without link-time optimization, 4 threads, a Linux cloud machine of 16 GB with nothing
 else running, one visual at a time, caches emptied before each, one run. Every answer that has a reference is the reference's: all at 1,000,000 rows, 176 at 10,000,000, where the four others are the same by both evaluators.
 
@@ -4770,7 +4770,7 @@ else running, one visual at a time, caches emptied before each, one run. Every a
 | ledger: Running Balance | 0.79 → 0.24 s | 8.7 → 3.8 s | 4.8 → 3.6 s |
 | claims: Loss Ratio | 0.70 → 0.21 s | 7.1 → 2.4 s | 5.0 → 2.3 s |
 
-- **What changed**: a matrix's totals made of its cells ([subtotals](../dev/batch-evaluation.md#subtotals)), rows put in order for the cells that see them and the last value of each cell ([in order](../dev/batch-evaluation.md#the-rows-of-a-cell-in-order)), filters that do
+- **What changed**: a matrix's totals made of its cells ([subtotals](batch-evaluation.md#subtotals)), rows put in order for the cells that see them and the last value of each cell ([in order](batch-evaluation.md#the-rows-of-a-cell-in-order)), filters that do
   not reach a table no longer parting what is asked of it, conditions on two columns read by a scan for each day where the days are few, and the least and greatest of many cells read on every
   thread.
 - **Still slower than by the former evaluator**, at 10,000,000 rows, by more than twice: Expiring in Thirty Days (0.06 → 0.37 s) and Running Balance (0.8 → 3.8 s: the amount of each entry is computed at its account's rate row by row, where the evaluator adds up each day once).
@@ -4804,7 +4804,7 @@ next pages; the plain path holds the whole table as JSON (several GB at 10 M row
 
 ## Real public files (2026-12-24)
 
-Six of the files of [G578](../gaps-open.md#g578-real-public-files-what-is-left-2026-12-24), on a cloud machine (Linux, 4 cores,
+Six of the files of [G578](gaps-done.md#g578-real-public-files-what-is-left-2026-12-24-closed-2027-01-01), on a cloud machine (Linux, 4 cores,
 16 GB), one run each, process start included. BIcraft reads the file, builds the column store and writes a compressed PBIX
 (`source.load`, `file.save_as`). The build of `bicraft-cli` was `release` without link-time optimisation.
 
@@ -4823,7 +4823,7 @@ G578, 0.4 s and 0.2 GB after. The polygons cost their compression: 106,000 long 
 ## Texts with a value for each row (2026-12-25)
 
 G806, a cloud machine (Linux, 4 cores, 16 GB), release builds before and after run by turns, the files in the system's cache. The register of the
-Landsat scenes ([G806](../gaps-open.md#g806-texts-with-a-value-for-each-row-loading-and-saving-what-is-left-2026-12-25)): 9,608,135 rows, 17 columns, three of them texts of 21, 40 and 85 characters with a value for each row.
+Landsat scenes ([G806](gaps-done.md#g806-texts-with-a-value-for-each-row-loading-and-saving-what-is-left-2026-12-25-closed-2027-01-01)): 9,608,135 rows, 17 columns, three of them texts of 21, 40 and 85 characters with a value for each row.
 A load is a new process: the import, then one question that reads every column. Medians of three; one run of each save.
 
 | | Before | After |
@@ -4860,7 +4860,7 @@ Tables without such texts take the same time and memory.
 
 ## Writing a `.pbix` (2026-12-26)
 
-[G838](../gaps-open.md#g838-writing-a-pbix-where-the-time-goes-2026-12-26), a cloud machine (Linux, 4 cores, 16 GB), release builds before and after run by turns, each run a new process: the
+[G838](../gaps-open.md#g838-a-save-of-large-tables-what-is-left-2026-12-25), a cloud machine (Linux, 4 cores, 16 GB), release builds before and after run by turns, each run a new process: the
 Parquet files are imported, then the model is saved to a new `.pbix`, and only that save is timed. The sixteen drawn models of `engine-bench unseen`, on a seed drawn after the build measured (178781),
 and the register of the Landsat scenes (9.6 M rows). Medians of two runs, of three for `scenes`; one run on one thread. The highest memory is that of the save.
 
@@ -4889,7 +4889,7 @@ The same models at 1 M rows and the real `flights` (0.34 M): 13.4 s before, 8.6 
 The files are the same, part by part, but for the ids and the times each save draws.
 
 A save of `scenes` after one measure was added takes 1.97 s, as before: the compressed data is copied. A save with nothing to save writes nothing
-([G839](../gaps-open.md#g839-what-a-save-writes-again-though-it-did-not-change-2026-12-26)), except the first one after a new model was saved, 1.2 s here.
+([G839](gaps-done.md#g839-what-a-save-writes-again-though-it-did-not-change-2026-12-26-closed-2027-01-01)), except the first one after a new model was saved, 1.2 s here.
 `wide` (201 columns) gained least: its rows were more than an import kept, and its files were read twice. Joined with G845, which keeps up to three quarters of the memory limit,
 it is saved in 19.6 s and 5,475 MB where the build before took 35.2 s and 5,516 MB (one run by turns); five other models take the time they take above.
 
@@ -4990,5 +4990,5 @@ changes (halves joined as codes, what is not reserved counted); the sessions of 
 
 - **Nothing is killed under 4, 3 and 2 GB**, where 0.15.2 was in five of these cases. A column or a table of 30 million rows nearly all different is refused, with what it needs and what there is; the file stays as it was.
 - **Each command by itself**, two cores, 30 M rows under 1 GB: a load 6.9 s and 817 MB, a save 0.6 s and 185 MB, a calculated column 1.5 s and 715 MB, a refresh 5.3 s and 757 MB, a PDF 2.2 s and 860 MB; a load peaks at 1,217 MB under 2 GB, 911 in 0.15.2.
-- **A whole session under 1 GB** does what 10 M rows ask, but for a column and a table of as many values. With 30 M rows it is refused the table by three columns and the save of a calculated column, which 0.15.2 did (6.0 and 8.2 s), and one step was still killed ([G1068](../gaps-open.md#g1068-the-new-engine-on-a-small-computer-2026-12-29)).
+- **A whole session under 1 GB** does what 10 M rows ask, but for a column and a table of as many values. With 30 M rows it is refused the table by three columns and the save of a calculated column, which 0.15.2 did (6.0 and 8.2 s), and one step was still killed ([G1068](gaps-done.md#g1068-the-new-engine-on-a-small-computer-2026-12-29-closed-2027-01-01)).
 - **The window does not freeze.** The desktop app on a virtual screen, two cores, 4 and 2 GB, 10 and 30 M rows (`small_window.py`): while a report opens, a page is shown, a slicer clicked and a long table asked, the longest wait between two frames is 89 ms (102 in 0.15.2). The report of 30 M rows is there after 5.2 s instead of 18.2 under 4 GB, and 6.3 instead of 9.5 under 2.

@@ -2,8 +2,8 @@
 // slope chart"), the same as crates/render/src/bvis_dumbbell.rs.
 "use strict";
 
-import { Prim, TextOpts, dressed, est, inside, line, shownOr, text, unitText } from "./spec";
-import { Axis, Data, Lines, Out, Title, axisDomain, axisOf, fade, PAD, col, fit, labelOf, labelWidth, langIn, legend, legendRow, linesOf, namesOf, num, optColor, optFlag, outlined, path, plotBack, rowColor, rowExtra, roomFor, rows, scale, textAt, titleBelow, titleBeside, titleOf, titleWithin, turnedOptions, valueText, xAxis, xGrid, ownText } from "./common";
+import { FormatUnit, Prim, TextOpts, dressed, est, inside, line, shownOr, text } from "./spec";
+import { unitOfRoles, Axis, Data, Lines, Out, Title, axisDomain, axisOf, fade, PAD, col, fit, labelOf, labelWidth, langIn, legend, legendRow, linesOf, namesOf, num, optColor, optFlag, outlined, path, plotBack, rowColor, rowExtra, roomFor, rows, scale, textAt, titleBelow, titleBeside, titleOf, titleWithin, turnedOptions, valueText, xAxis, xGrid, ownText } from "./common";
 import { legendFirst } from "./runtime/legend";
 import { LEGEND_GAP, Look, along, bold, clipTo, color, dot, ledBy, lineWidth, lookOf, minimal, mix, pushCard, stemWidth, valueLabel } from "./runtime/style";
 import { inked } from "./runtime/contrast";
@@ -29,6 +29,7 @@ interface Texts {
     y: TextOpts;
     g: TextOpts;
     lang: string;
+    unit: FormatUnit;
     axis: Axis;
     lines: Lines;
     /** The dumbbell's axis titles (the slope chart has no scale to title). */
@@ -64,7 +65,7 @@ class Rows {
             return null;
         }
         const own = ownText(c, i, v, tt.lang);
-        return unitText(tt.l, v, most, tt.lang, own !== null ? own : valueText(this.d, VALUES, v, tt.lang));
+        return tt.unit.label(tt.l, v, most, own !== null ? own : valueText(this.d, VALUES, v, tt.lang));
     }
     name(i: number): string {
         const c = col(this.d, "category", 0);
@@ -135,7 +136,7 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
     const c = colorsOf(o, k);
     const tl = textAt(o, "labels", slopeMode ? k.tick : k.value, k.label);
     const labels = shownOr(tl, optFlag(o, "labels", "show", true));
-    const tt: Texts = { l: tl, x: textAt(o, "x", k.name, k.label), y: textAt(o, "y", k.tick, k.text), g: textAt(o, "legend", k.name, k.text), lang: langIn(d), axis: axisOf(o), lines: linesOf(o, k), xt: titleWithin(titleOf(o, "xTitle", "x", k, namesOf(d, ["category"]), false), h), yt: titleWithin(titleOf(o, "yTitle", "y", k, namesOf(d, VALUES), false), h), at: k.pass === "chart" ? "" : legendIn(placed(legendAt(o), turnedOptions(o, d.locale)), w, h), title: optFlag(o, "legend", "showTitle", false) ? legendTitleText(o) : "", first: legendFirst(o ? o.$legendFirst : 0) };
+    const tt: Texts = { l: tl, x: textAt(o, "x", k.name, k.label), y: textAt(o, "y", k.tick, k.text), g: textAt(o, "legend", k.name, k.text), lang: langIn(d), unit: unitOfRoles(d, VALUES, langIn(d)), axis: axisOf(o), lines: linesOf(o, k), xt: titleWithin(titleOf(o, "xTitle", "x", k, namesOf(d, ["category"]), false), h), yt: titleWithin(titleOf(o, "yTitle", "y", k, namesOf(d, VALUES), false), h), at: k.pass === "chart" ? "" : legendIn(placed(legendAt(o), turnedOptions(o, d.locale)), w, h), title: optFlag(o, "legend", "showTitle", false) ? legendTitleText(o) : "", first: legendFirst(o ? o.$legendFirst : 0) };
     if (slopeMode) {
         cut((out && out.cuts) || [], LEFT, rows(d) - r.n);
         slope(r, c, k, labels, tt, w, h, prims, out);
@@ -256,7 +257,10 @@ function dumbbell(r: Rows, c: Colors, k: Look, labels: boolean, tt: Texts, w: nu
     }
     pushCard(prims, k, full, h);
     if (side > 0) {
-        sideLegend(prims, k, tt.at, side, tt.title, keys, [c.start, c.end], "disc", tt.g.set.size, k.text, full, h, (p) => dressed(p, tt.g), (i) => ({ kind: i === 0 ? "hollow" : "", n: 0 }));
+        const view = sideLegend(prims, k, tt.at, side, tt.title, keys, [c.start, c.end], "disc", tt.g.set.size, k.text, full, h, (p) => dressed(p, tt.g), (i) => ({ kind: i === 0 ? "hollow" : "", n: 0 }), tt.first);
+        if (out) {
+            out.legend = view;
+        }
     }
     const plot = prims.length;
     const xs = (v: number) => scale(dom, left, right, v);
@@ -366,7 +370,7 @@ function dumbbell(r: Rows, c: Colors, k: Look, labels: boolean, tt: Texts, w: nu
         // a dot first: it takes the keyboard focus
         unit(r, i, dots.concat(marks), out);
     }
-    xAxis(prims, k, tt.lines.axis, dom, left, right, bottom, w, tt.y, tt.lang);
+    xAxis(prims, k, tt.lines.axis, dom, left, right, bottom, w, tt.y, tt.unit);
     if (rowed) {
         const view = legend(prims, k, tt.title, [[keys[0], c.start], [keys[1], c.end]], below ? h - PAD - row + LEGEND_GAP : PAD, w, tt.g, 0, tt.first);
         if (out) {

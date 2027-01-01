@@ -27,6 +27,10 @@ fn sets() -> Vec<(&'static str, Value)> {
             json!({"legendZone": {"side": "free", "x": 60, "y": 4, "width": 38, "height": 30}}),
         ),
         (
+            "legend with more than its room",
+            json!({"legendZone": {"side": "free", "x": 60, "y": 4, "width": 38, "height": 17}}),
+        ),
+        (
             "legend over",
             json!({"legendZone": {"side": "free", "x": 30, "y": 30, "width": 30, "height": 40, "over": true},
                 "chartZone": {"x": 15, "width": 80}}),
@@ -236,6 +240,10 @@ fn the_legend_of_a_ring_goes_to_its_zone_with_its_figures() {
             if input["options"]["labelPlace"] != "legend" || w < 300.0 || name.ends_with("_rtl") {
                 continue;
             }
+            // (each small multiple has its own figures: the legend names them all)
+            if name.starts_with("ring_years") {
+                continue;
+            }
             let id = json!({"legendZone": {"side": side, "size": 45}});
             input["theme"] = themed(&input["theme"], &id);
             let out = chart_pack::layout(kind, &input, w, h);
@@ -261,6 +269,57 @@ fn the_legend_of_a_ring_goes_to_its_zone_with_its_figures() {
         }
     }
     assert!(seen > 3, "{seen}");
+}
+
+/// The scale of a calendar's colours, and that of a density of points, go to the zone of the legend
+/// and are nowhere else.
+#[test]
+fn a_scale_of_colours_goes_to_the_zone_of_the_legend() {
+    let days: Value = (1..=28)
+        .map(|d| json!([format!("2026-02-{d:02}"), d * 3]))
+        .collect();
+    let points: Value = (0..600)
+        .map(|i| json!([format!("p{i}"), null, (i * 37 % 100), (i * 53 % 89), null]))
+        .collect();
+    for (kind, rows, options, first) in [
+        ("calendar", &days, json!({}), "3"),
+        ("calendar", &days, json!({"stripes": true}), "3"),
+        ("calendar", &days, json!({"stylePreset": "minimal"}), "3"),
+        ("scatter", &points, json!({"density": "on"}), "1"),
+    ] {
+        for side in ["left", "right", "top", "bottom"] {
+            let input = json!({"rows": rows, "names": ["A", "B", "C", "D", "E"], "options": options, "lang": "en",
+                "theme": themed(&json!({}), &json!({"legendZone": {"side": side, "size": 30}}))});
+            let out = chart_pack::layout(kind, &input, 700.0, 420.0);
+            let z = out.zones.clone().unwrap();
+            let l = z.legend.unwrap_or_else(|| panic!("{kind} {side}: {:?}", z.lost));
+            let prims: Vec<Value> = out.prims.iter().map(spec::Prim::json).collect();
+            let within = |p: &&Value| {
+                let (x, y) = (p["x"].as_f64().unwrap_or(-1.0), p["y"].as_f64().unwrap_or(-1.0));
+                x >= l[0] && x <= l[0] + l[2] && y >= l[1] && y <= l[1] + l[3]
+            };
+            let steps = prims.iter().filter(within).filter(|p| p["t"] == "rect").count();
+            assert!(steps >= 5, "{kind} {options} {side}: {steps} steps in {l:?}");
+            let low = |p: &&Value| p["text"] == first;
+            assert_eq!(
+                prims.iter().filter(within).filter(low).count(),
+                1,
+                "{kind} {options} {side}"
+            );
+            // (the axis of the points has figures of its own)
+            if kind == "calendar" {
+                assert_eq!(
+                    prims.iter().filter(low).count(),
+                    1,
+                    "{kind} {options} {side}: twice"
+                );
+            } else {
+                let title = |p: &&Value| p["text"] == "Points";
+                assert_eq!(prims.iter().filter(title).count(), 1, "{side}");
+                assert_eq!(prims.iter().filter(within).filter(title).count(), 1, "{side}");
+            }
+        }
+    }
 }
 
 /// The packaged visual with a zone and a ground: its drawing is placed as its ground is, and after it, so that
@@ -359,10 +418,30 @@ fn a_chart_is_where_it_is_asked_or_says_so() {
         if let Some(l) = four(&z["legend"])
             && !name.starts_with("legend over")
         {
-            let apart = l[0] + l[2] <= chart[0] + 0.1
-                || chart[0] + chart[2] <= l[0] + 0.1
-                || l[1] + l[3] <= chart[1] + 0.1
-                || chart[1] + chart[3] <= l[1] + 0.1;
+            // (a ring without a plot of its own is placed by its whole box, whose margin is blank: its legend may
+            // stand in that, but no part is under it)
+            let blank = if name.contains(", ring ") && four(&z["around"]) == Some(chart) {
+                7.0
+            } else {
+                0.1
+            };
+            let apart = l[0] + l[2] <= chart[0] + blank
+                || chart[0] + chart[2] <= l[0] + blank
+                || l[1] + l[3] <= chart[1] + blank
+                || chart[1] + chart[3] <= l[1] + blank;
+            let parts = got["prims"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|p| p["t"] == "poly");
+            for q in parts
+                .flat_map(|p| p["points"].as_array().unwrap())
+                .filter(|_| blank > 1.0)
+            {
+                let (x, y) = (q[0].as_f64().unwrap(), q[1].as_f64().unwrap());
+                let over = x > l[0] && x < l[0] + l[2] && y > l[1] && y < l[1] + l[3];
+                assert!(!over, "{name}: a part at {x}, {y} under the legend {l:?}");
+            }
             assert!(apart, "{name}: the legend {l:?} is over the chart {chart:?}");
         }
     }

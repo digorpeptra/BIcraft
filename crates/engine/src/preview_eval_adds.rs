@@ -4,6 +4,7 @@
 //! Role: find measure table
 
 use bicraft_dax::ast::Expr;
+use bicraft_model::NameCase;
 use bicraft_report::{FieldRef, Visual};
 
 use super::super::{Agg, agg_of_pbir};
@@ -63,7 +64,7 @@ impl Engine<'_, '_> {
         self.ctx.st.dq_model.as_ref()?;
         let model = self.ctx.s.model.as_ref()?;
         let mut of = model.tables.iter().flat_map(|t| &t.measures);
-        let m = of.find(|m| m.name.eq_ignore_ascii_case(measure))?;
+        let m = of.find(|m| m.name.same_name(measure))?;
         bicraft_dax::parse_expression(&m.expression).0
     }
 

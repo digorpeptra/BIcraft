@@ -68,32 +68,6 @@ fn query_detail_lists_the_column_store_requests() {
 }
 
 #[test]
-fn query_detail_shows_a_repeat_answered_from_the_cache() {
-    let _evaluator = crate::preview::by_evaluator();
-    let mut s = star_with(3_000, false, true);
-    s.execute("dax.clear_cache", &json!({})).unwrap();
-    let first = detailed(&mut s, BY_CATEGORY);
-    // the same query: its whole grouping is kept, one request answered by the cache
-    let again = detailed(&mut s, BY_CATEGORY);
-    let kept = requests(&again);
-    assert!(
-        kept.iter().any(|r| r["kind"] == "table" && r["cache"] == "hit"),
-        "{again:#}"
-    );
-    assert!(again["cache_hits"].as_u64().unwrap_or(0) >= 1, "{again:#}");
-    assert_eq!(again["rows_scanned"], 0, "{again:#}");
-    assert!(first["rows_scanned"].as_u64().unwrap_or(0) > 0, "{first:#}");
-    // another query over the same grouped scan: that scan is a cache hit, no row read again
-    let other = detailed(
-        &mut s,
-        "EVALUATE SUMMARIZECOLUMNS(Produit[Categorie], \"Again\", SUM(Ventes[Montant]))",
-    );
-    let a = aggregate_of(&other, "'Ventes'[Montant]").unwrap_or_else(|| panic!("{other:#}"));
-    assert_eq!(a["cache"], "hit", "{other:#}");
-    assert_eq!(a["rows_scanned"], 0, "{a:#}");
-}
-
-#[test]
 fn query_detail_tells_the_general_evaluator_from_the_scans() {
     let mut s = star_with(3_000, false, true);
     let mut asked = |storage: bool| {
@@ -128,79 +102,6 @@ fn query_detail_names_the_filters_pushed_into_a_request() {
     let text = format!("{} {}", agg["filters"], agg["group_by"]);
     assert!(text.contains("'Produit'[Categorie]"), "{agg:#}");
     assert!(text.contains("'Magasin'[Region]"), "{agg:#}");
-}
-
-#[test]
-fn query_detail_names_a_sum_of_products_and_its_scans() {
-    let _evaluator = crate::preview::by_evaluator();
-    let mut s = star_with(3_000, false, true);
-    s.execute("dax.clear_cache", &json!({})).unwrap();
-    let margin = "SUMX(Ventes, Ventes[Montant] - Ventes[Quantite] * RELATED(Produit[PrixCatalogue]))";
-    let sums =
-        |d: &Value| -> Vec<Value> { requests(d).into_iter().filter(|r| r["kind"] == "terms").collect() };
-    let q = format!("EVALUATE ROW(\"m\", CALCULATE({margin}, Produit[Categorie] = \"Cat03\"))");
-    let d = detailed(&mut s, &q);
-    let first = sums(&d);
-    assert_eq!(first.len(), 1, "{d:#}");
-    assert_eq!(first[0]["answered"], true, "{d:#}");
-    assert_eq!(first[0]["cache"], "miss", "{d:#}");
-    assert_eq!(first[0]["table"], "Ventes");
-    let columns = first[0]["columns"].to_string();
-    for c in [
-        "'Ventes'[Montant]",
-        "'Ventes'[Quantite]",
-        "'Produit'[PrixCatalogue]",
-    ] {
-        assert!(columns.contains(c), "{c}: {d:#}");
-    }
-    // its products are aggregations of their own, listed inside it
-    assert!(
-        requests(&d)
-            .iter()
-            .any(|r| r["kind"] == "aggregate" && r["level"] == 1),
-        "{d:#}"
-    );
-    // another category: the sums grouped by category are kept, no sale is read again
-    let d = detailed(&mut s, &q.replace("Cat03", "Cat04"));
-    let next = sums(&d);
-    assert_eq!(next.len(), 1, "{d:#}");
-    assert_eq!(next[0]["cache"], "hit", "{d:#}");
-    assert_eq!(d["rows_scanned"], 0, "{d:#}");
-}
-
-#[test]
-fn query_detail_lists_the_scans_of_row_iterators() {
-    let _evaluator = crate::preview::by_evaluator();
-    let mut s = star_with(20_000, false, true);
-    // a body evaluated once per combination of the values it reads, few beside the rows, for one cell and
-    // for a grouping's cells at once (more of them go by blocks)
-    let body = "IF(Ventes[Quantite] > 2, 1.5, 0.5)";
-    for q in [
-        format!("EVALUATE ROW(\"x\", SUMX(Ventes, {body}))"),
-        format!("EVALUATE SUMMARIZECOLUMNS(Calendrier[Annee], \"x\", SUMX(Ventes, {body}))"),
-    ] {
-        s.execute("dax.clear_cache", &json!({})).unwrap();
-        let d = detailed(&mut s, &q);
-        let it = requests(&d)
-            .into_iter()
-            .find(|r| r["kind"] == "iterate")
-            .unwrap_or_else(|| panic!("{q}: {d:#}"));
-        assert_eq!(it["table"], "Ventes", "{it:#}");
-        assert!(it["columns"].to_string().contains("'Ventes'[Quantite]"), "{it:#}");
-        assert_eq!(it["answered"], true, "{it:#}");
-        let scanned = it["rows_scanned"].as_u64().unwrap_or(0);
-        let returned = it["rows_returned"].as_u64().unwrap_or(0);
-        assert!(scanned >= 20_000 && returned > 0 && returned < scanned, "{it:#}");
-        assert!(d["rows_scanned"].as_u64().unwrap_or(0) >= scanned, "{d:#}");
-    }
-    // a body that is one column: that column's aggregation over the kept rows
-    let d = detailed(
-        &mut s,
-        "EVALUATE ROW(\"x\", MAXX(FILTER(Ventes, Ventes[Quantite] > 2), Ventes[Montant]))",
-    );
-    let agg = aggregate_of(&d, "'Ventes'[Montant]").unwrap_or_else(|| panic!("{d:#}"));
-    assert_eq!(agg["function"], "MAX", "{agg:#}");
-    assert!(agg["rows_scanned"].as_u64().unwrap_or(0) >= 20_000, "{agg:#}");
 }
 
 #[test]

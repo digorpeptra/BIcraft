@@ -4,6 +4,8 @@
 
 use serde_json::{Value, json};
 
+use bicraft_render::chart_pack::map::WITHIN;
+
 use super::{Def, Object, Prop, PropKind, Role};
 
 const fn role(name: &'static str, display: &'static str, kind: &'static str) -> Role {
@@ -33,14 +35,15 @@ pub(crate) const DEF: Def = Def {
     guid: "bicraftMap5C8E1A3D7F9B2C4E6A8D0F1B",
     name: "bicraftMap",
     display_name: "BIcraft Map",
-    version: "2.4.1.0",
-    description: "A map in four styles: bubbles, flows, colored areas or density, drawn from Natural Earth's outlines inside the visual, without any network access (BIcraft, docs/formats/chart-pack.md)",
+    version: "2.6.0.0",
+    description: "A map in four styles: bubbles, flows, colored areas or density, drawn from Natural Earth's outlines and GeoNames' places (CC BY 4.0) inside the visual, without any network access (BIcraft, docs/formats/chart-pack.md)",
     roles: &[
         role("location", "Location", "Grouping"),
         role("latitude", "Latitude", "Grouping"),
         role("longitude", "Longitude", "Grouping"),
         role("destination", "Destination", "Grouping"),
         role("legend", "Legend", "Grouping"),
+        role(WITHIN, "Country, region", "Grouping"),
         role("value", "Value", "Measure"),
         super::TOOLTIPS,
     ],
@@ -72,6 +75,8 @@ pub(crate) const DEF: Def = Def {
                     ]),
                     "mapPlan",
                 ),
+                // (written by `shape_map.set_map`: `internal`)
+                prop("outlines", "Outlines of your own", PropKind::LongText, "outlines"),
                 // (one click in Power BI's pane, which the visual turns into the plan: `internal`)
                 prop(FAIR, "Compare areas fairly", PropKind::Bool, "fairAreas"),
                 prop(
@@ -205,7 +210,7 @@ fn categorical() -> Value {
         "categories": {
             "select": [
                 {"bind": {"to": "location"}}, {"bind": {"to": "latitude"}}, {"bind": {"to": "longitude"}},
-                {"bind": {"to": "destination"}}, {"bind": {"to": "legend"}}
+                {"bind": {"to": "destination"}}, {"bind": {"to": "legend"}}, {"bind": {"to": WITHIN}}
             ],
             "dataReductionAlgorithm": {"top": {"count": bicraft_render::chart_pack::map::MAX_ROWS}}
         },
@@ -219,13 +224,15 @@ pub(super) fn add_sources(s: &mut std::collections::BTreeMap<String, String>) {
     s.insert(
         "src/map_data.ts".into(),
         format!(
-            "// Natural Earth's outlines and places (public domain), made lighter and written by BIcraft\n\
+            "// Natural Earth's outlines and places (public domain), made lighter, GeoNames' smaller towns and\n\
+             // postal codes (https://www.geonames.org/, CC BY 4.0), cut and rounded, written by BIcraft\n\
              // (crates/render/src/chart_pack/map_data.rs), read by ./map_places.\n\
              \"use strict\";\n\nexport const MAP_DATA = {text};\n"
         ),
     );
     for (name, text) in [
         ("map_places.ts", include_str!("map_places.ts")),
+        ("map_own.ts", include_str!("map_own.ts")),
         ("map_moves.ts", include_str!("map_moves.ts")),
         ("map_plan.ts", include_str!("map_plan.ts")),
         ("map_density.ts", include_str!("map_density.ts")),

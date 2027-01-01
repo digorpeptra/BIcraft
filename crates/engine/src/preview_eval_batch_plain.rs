@@ -1,4 +1,5 @@
-//! Arithmetic, comparisons and branches of the numbers of one group (`docs/dev/batch-evaluation.md`, "Every group"), where each of them
+//! Arithmetic, comparisons and branches of the numbers of one group (`docs/dev/engine.md`, "Every group in one
+//! reading"), where each of them
 //! is a decimal number far from what a double may not hold: asked once for each of millions of groups, on whatever thread met it. Anything else
 //! (a blank, an amount, a division by zero) gives no answer here, and the group is computed the general way.
 //!
@@ -74,6 +75,39 @@ impl Plain {
             _ => return None,
         };
         Some(Plain::Holds(than, Box::new([a, b])))
+    }
+
+    /// How many times it takes each of `count` leaves, where it adds them and takes them from one another alone; `None`: another
+    /// expression.
+    pub(super) fn times(&self, count: usize) -> Option<Vec<f64>> {
+        let constant = |x: &Plain| match x {
+            Plain::Const(k) => Some(*k),
+            _ => None,
+        };
+        match self {
+            Plain::Of(x) => x.times(count),
+            Plain::Leaf(i) => {
+                let mut times = vec![0.0; count];
+                *times.get_mut(*i)? = 1.0;
+                Some(times)
+            }
+            Plain::Makes(Made::Product, xs) => {
+                let [a, b] = xs.as_ref();
+                let (k, of) = match (constant(a), constant(b)) {
+                    (Some(k), None) => (k, b),
+                    (None, Some(k)) => (k, a),
+                    _ => return None,
+                };
+                Some(of.times(count)?.into_iter().map(|x| x * k).collect())
+            }
+            Plain::Makes(how @ (Made::Sum | Made::Difference), xs) => {
+                let [a, b] = xs.as_ref();
+                let sign = if matches!(how, Made::Sum) { 1.0 } else { -1.0 };
+                let sides = a.times(count)?.into_iter().zip(b.times(count)?);
+                Some(sides.map(|(a, b)| a + sign * b).collect())
+            }
+            _ => None,
+        }
     }
 
     /// The function `k` of `of`; `None`: it is none of those here.

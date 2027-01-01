@@ -437,7 +437,7 @@ pub(crate) const SUBS: &[Sub] = &[
            [--as-of YYYY-MM-DD] [--cache-abf CACHE.abf] [--no-open-button] [--read-only] \
            [--ui html|egui] [--control] [--control-file FILE] [--font-dir DIR]... [--play TIME]",
         ],
-        "The desktop app's UI in the browser at /app/, read again when the file changes (docs/dev/webui.md). \
+        "The desktop app's UI in the browser at /app/, read again when the file changes (docs/dev/interface.md). \
          --ui html: the HTML page it replaced, removed in 0.17.0; --control: the UI control channel \
          relayed to that page, its token in an owner-only file; --play: the pages one after the other in a \
          loop, TIME each (20s, 2m, 1h).",
@@ -451,7 +451,7 @@ pub(crate) const SUBS: &[Sub] = &[
         ],
         "Drives a running app through its control channel: bicraft --control, bicraft-cli view --control, \
          bicraft-cli serve --viewer-control (credential: BICRAFT_SERVER_TOKEN). `bicraft-cli ui methods` \
-         lists the methods; `ui command ID [PARAMS-JSON]` runs an engine command (docs/dev/desktop.md).",
+         lists the methods; `ui command ID [PARAMS-JSON]` runs an engine command (docs/dev/interface.md).",
         "bicraft-cli ui ui.screenshot --out shot.png",
     ),
     sub(

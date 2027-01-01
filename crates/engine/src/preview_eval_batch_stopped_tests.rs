@@ -1,4 +1,4 @@
-//! Questions stopped at any moment of the plan by blocks (`docs/dev/batch-evaluation.md`, "Memory, cancellation, roles, caches"):
+//! Questions stopped at any moment of the plan by blocks (`docs/dev/engine.md`, "Stopping a question"):
 //! what a stopped one leaves to the session changes no later answer.
 
 use std::sync::Mutex;

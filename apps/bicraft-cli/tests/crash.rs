@@ -281,11 +281,14 @@ fn work(h: &mut dyn Host, path: &str, from: u64) -> Answered {
     a
 }
 
-/// Everything under `dir` whose name says it is temporary.
+/// Everything under `dir` whose name says it is temporary, but what the next server removes (`lastopen.rs`).
 fn left(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
+        if name == ".workspace-open" {
+            continue;
+        }
         if name.contains("bicraft-tmp") || name.contains("bicraft-save") || name.ends_with(".tmp") {
             out.push(e.path());
         } else if e.path().is_dir() {

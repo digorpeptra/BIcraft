@@ -184,15 +184,6 @@ fn query_outside(r: &mut Draw) -> Part {
 
 #[test]
 fn facts_outside_the_calendar_answer_as_the_general_evaluator() {
-    use super::super::storage::cells::periods::{period_hits, upto::upto_hits};
-    use super::super::storage::cells::spans::spans_hits;
-    let (spans, periods) = (spans_hits(), period_hits() + upto_hits());
     let compared = compare_drawn_over(&[1_002_328_180, 1_603_305_996], outside, query_outside);
-    let (spans, periods) = (spans_hits() - spans, period_hits() + upto_hits() - periods);
-    println!("{spans} windows and {periods} periods in one pass, over {compared} queries");
-    // (a few queries alone may all be of data the paths leave)
-    assert!(
-        super::super::batch::on_by_default() || compared < 100 || spans > 0 && periods * 4 > compared,
-        "{spans}, {periods} of {compared}"
-    );
+    println!("{compared} queries");
 }

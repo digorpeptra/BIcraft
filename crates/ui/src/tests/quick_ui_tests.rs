@@ -322,3 +322,33 @@ fn a_ranking_makes_its_previous_period() {
     assert!(h.state().error.is_none(), "{:?}", h.state().error);
     assert!(h.query_by_label(label).is_none(), "it has one now");
 }
+
+/// A BIcraft Map takes the areas of a file from its Format pane, and no other visual offers them.
+#[test]
+fn a_map_takes_outlines_of_ones_own() {
+    let mut s = session();
+    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    let mut add = |kind: &str, role: &str| {
+        let fields = json!([{"role": role, "field": "Sales[Product]"}]);
+        let p = json!({"page": page, "visual_type": kind, "x": 10, "y": 10, "width": 400, "height": 300, "fields": fields});
+        let v = s.execute("visual.add", &p).unwrap();
+        v["visual"].as_str().unwrap().to_string()
+    };
+    let (card, map) = (add("bicraftCard", "category"), add("bicraftMap", "location"));
+    let mut h = app_of(s, "en-US");
+    let label = "Outlines of your own…";
+    for visual in [card, map.clone()] {
+        h.state_mut().cmd.visual = Some(crate::ribbon::VisualSel {
+            page: page.clone(),
+            visual: visual.clone(),
+        });
+        crate::format_pane::open_format(h.state_mut());
+        steps(&mut h, 4);
+        assert_eq!(h.query_by_label(label).is_some(), visual == map);
+    }
+    h.get_by_label(label).scroll_to_me();
+    steps(&mut h, 3);
+    click(&mut h, label);
+    let form = h.state().form.as_ref().unwrap();
+    assert_eq!(form.id, "shape_map.set_map");
+}

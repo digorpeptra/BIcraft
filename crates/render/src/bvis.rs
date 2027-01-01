@@ -20,13 +20,14 @@ use serde_json::{Value, json};
 use crate::canvas::Canvas;
 use crate::charts::Bx;
 use crate::data::{Ctx, Dataset};
+pub(crate) use crate::fmt::FormatUnit;
 use crate::inks::Ink;
 use crate::legends::{Key, Place};
 use crate::look::Look;
 use crate::own_hits;
 use crate::spec::{
     Domain, Prim, TextOpts, date_text, dressed, est, fmt_auto, fmt_fixed, local_num, parse_iso, r2, text,
-    text_opts, tick_decimals, unit_text,
+    text_opts, tick_decimals,
 };
 use crate::zones::{self, Described, Drawing, Zones};
 
@@ -324,10 +325,7 @@ pub(crate) fn number_text(v: f64, f: &str, lang: &str) -> Option<String> {
     if bicraft_locale::vb::is_date_format(f) {
         return None;
     }
-    let loc = crate::fmt::Locale::new(crate::visual_words::culture_of(lang).name);
-    let f = crate::scale_commas(f);
-    bicraft_locale::vb::format(bicraft_locale::vb::Value::Number(v), &f, loc.culture)
-        .filter(|s| !s.is_empty())
+    Some(crate::fmt::number_label(v, f, lang)).filter(|s| !s.is_empty())
 }
 
 /// A column's format string as the layouts read it (its first 200 characters).
@@ -766,27 +764,31 @@ fn most(d: &Domain) -> f64 {
 
 /// A tick's label: in the display units and decimals of `t` when set, else with the step's
 /// decimals.
-pub(crate) fn tick_text(t: &TextOpts, d: &Domain, v: f64, lang: &str, sfx: &str) -> String {
-    let s = unit_text(
-        t,
-        v,
-        most(d),
-        lang,
-        local_num(&fmt_fixed(v, tick_decimals(d.step)), lang),
-    );
-    format!("{s}{sfx}")
+pub(crate) fn tick_text(t: &TextOpts, d: &Domain, v: f64, lang: &str, unit: &FormatUnit) -> String {
+    unit.tick(t, v, d.step, most(d), lang, false)
+}
+
+/// The unit of the values of the first of `roles` with a format string, for their axis (an earlier version of a
+/// visual wrote none).
+pub(crate) fn unit_of_roles(d: &Data, k: &Look, roles: &[&str], lang: &str) -> FormatUnit {
+    let of = |r: &&str| d.col(r, 0).map(|c| c.format.as_str());
+    let f = roles.iter().filter_map(of).find(|f| !f.trim().is_empty());
+    match f {
+        Some(f) if !k.earlier => FormatUnit::of(f, lang),
+        _ => FormatUnit::default(),
+    }
 }
 
 /// How much wider than at the look's size the widest tick label of `d` is in the text of `t` (0
 /// when not shown or not wider).
-pub(crate) fn gutter_extra(k: &Look, t: &TextOpts, d: &Domain, lang: &str, sfx: &str) -> f64 {
+pub(crate) fn gutter_extra(k: &Look, t: &TextOpts, d: &Domain, lang: &str, unit: &FormatUnit) -> f64 {
     if !t.shown(true) {
         return 0.0;
     }
     // (the gutter is 36 px, 4 of them between the labels and the plot)
     let (mut a, mut b) = (0.0f64, 0.0f64);
     for v in &d.ticks {
-        a = a.max(est(&tick_text(t, d, *v, lang, sfx), t.set.size));
+        a = a.max(est(&tick_text(t, d, *v, lang, unit), t.set.size));
         b = b.max(est(&fmt_fixed(*v, tick_decimals(d.step)), k.tick));
     }
     (a - b).max(a - 32.0).max(0.0)
@@ -809,7 +811,7 @@ pub(crate) fn y_labels(
     bottom: f64,
     t: &TextOpts,
     lang: &str,
-    sfx: &str,
+    unit: &FormatUnit,
 ) {
     if !t.shown(true) {
         return;
@@ -820,7 +822,7 @@ pub(crate) fn y_labels(
             text(
                 x,
                 scale(d, bottom, top, *v),
-                tick_text(t, d, *v, lang, sfx),
+                tick_text(t, d, *v, lang, unit),
                 t.set.size,
                 &k.text,
                 "end",
@@ -878,7 +880,7 @@ pub(crate) fn x_axis(
     w: f64,
     t: &TextOpts,
     lang: &str,
-    sfx: &str,
+    unit: &FormatUnit,
 ) {
     out.push(crate::spec::line(left, bottom, right, bottom, ink, 1.0));
     if !t.shown(true) {
@@ -887,7 +889,7 @@ pub(crate) fn x_axis(
     let size = t.set.size;
     let mut end = f64::NEG_INFINITY;
     for v in &d.ticks {
-        let s = tick_text(t, d, *v, lang, sfx);
+        let s = tick_text(t, d, *v, lang, unit);
         let half = est(&s, size) / 2.0;
         let x = tick_inside(scale(d, left, right, *v), &s, size, w);
         if x - half < end + 4.0 {
@@ -965,6 +967,11 @@ pub(crate) fn legend(
         key: Key::Disc.reach(k),
     };
     let row = crate::legends::row(&names, &|s| crate::look::clip_to(s, 30), at, first, &k.text);
+    if row.squeezed && !k.earlier && !title.is_empty() {
+        // the title left too little room for the entries: the entries alone
+        out.truncate(from);
+        return legend(out, k, "", items, top, w, t, hollow, first);
+    }
     for (j, x, name) in row.entries {
         let c = items.get(j).map_or("", |(_, c)| c.as_str());
         let ink = if hollow == Some(j) {
@@ -1031,6 +1038,8 @@ pub struct Units {
     pub scroll: Option<crate::chart_pack::table::Scroll>,
     /// What the layout leaves out past its limits.
     pub cuts: crate::cuts::Cuts,
+    /// How many things it draws, when they are not its rows (a box is of many values).
+    pub(crate) things: Option<usize>,
     /// The plot area (x, y, w, h).
     pub(crate) chart: Option<[f64; 4]>,
     /// Its legend, for a layout run for it (`crate::zones`).
@@ -1179,7 +1188,8 @@ pub fn layout_units(
     if said {
         u.cuts.say(&mut out, &k, lang_in(data), (w, h), notice.as_ref());
     }
-    let items = data.cols.iter().map(|c| c.cells.len()).max().unwrap_or(0);
+    let rows = data.cols.iter().map(|c| c.cells.len()).max().unwrap_or(0);
+    let items = u.things.unwrap_or(rows);
     let unplaced = u.cuts.unplaced(!u.hits.is_empty(), items, w, h);
     if u.cuts.empty() || unplaced {
         out.clear();

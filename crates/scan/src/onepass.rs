@@ -1,5 +1,6 @@
-//! Rows filtered, dealt out to cells and added up in one pass over their blocks (`docs/dev/batch-evaluation.md`,
-//! "One pass"). The cell of a row is told by tables from what each column holds to a small number, its numbers by
+//! Rows filtered, dealt out to cells and added up in one pass over their blocks (`docs/dev/engine.md`,
+//! "One pass over the rows"). The cell of a row is told by tables from what each column holds to a small number, its
+//! numbers by
 //! tables or as they follow one another: nothing as long as the rows is written. Each worker has cells of its own,
 //! added together at the end; sums are exact, so that they do not depend on who read what.
 //!

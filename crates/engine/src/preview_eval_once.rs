@@ -1,5 +1,5 @@
-//! `FILTER` conditions against values that do not depend on the row (`docs/dev/storage-engine.md`,
-//! "Conditions of a `FILTER`"): `FILTER(ALL('Date'), 'Date'[Date] <= MAX('Date'[Date]))`.
+//! `FILTER` conditions against values that do not depend on the row (`docs/dev/engine.md`,
+//! "Conditions on one column"): `FILTER(ALL('Date'), 'Date'[Date] <= MAX('Date'[Date]))`.
 //!
 //! Role: filter table row (fast-path)
 //!
@@ -48,34 +48,22 @@ const MANY_ROWS: Seam = Seam::new("once::MANY_ROWS", 64);
 /// Rows per task of [`select`].
 const CHUNK: Seam = Seam::new("once::CHUNK", 1 << 16);
 
-/// A part's value.
-#[derive(Debug)]
-enum Once {
-    /// No row reached it yet, or it failed.
-    Waiting,
-    /// Being evaluated.
-    Running,
-    Known(V),
-}
-
 /// The parts of the condition of a running `FILTER`, by expression address, and the filter
 /// context and variables they are evaluated in.
 #[derive(Debug)]
 pub(super) struct Parts {
     fc: *const FCtx,
     env: *const Env,
-    parts: Vec<(usize, Once)>,
-    /// The rows of the condition, where `ALLSELECTED` restores them.
-    tab: Option<Tab>,
+    parts: Vec<usize>,
 }
 
 impl Parts {
-    fn at(&self, e: &Expr, fc: &FCtx, env: &Env) -> Option<usize> {
+    fn at(&self, e: &Expr, fc: &FCtx, env: &Env) -> bool {
         if !std::ptr::eq(self.fc, fc) || !std::ptr::eq(self.env, env) {
-            return None;
+            return false;
         }
         let at = address(e);
-        self.parts.iter().position(|(a, _)| *a == at)
+        self.parts.contains(&at)
     }
 }
 
@@ -109,58 +97,6 @@ fn names_allselected(e: &Expr, depth: usize) -> bool {
         || inside(e).into_iter().any(|x| names_allselected(x, d))
 }
 
-/// Whether `e` names the variable `name` (lower-cased).
-pub(super) fn names_variable(e: &Expr, name: &str, depth: usize) -> bool {
-    let d = depth.saturating_add(1);
-    depth > MAX_DEPTH
-        || matches!(e, Expr::Name { name: n, .. } if n.to_lowercase() == name)
-        || inside(e).into_iter().any(|x| names_variable(x, name, d))
-}
-
-/// `e` with the variables `columns` written as their columns ([`Engine::row_vars`]).
-fn with_columns(e: &Expr, columns: &[(String, Expr)], depth: usize) -> Option<Expr> {
-    if depth > MAX_DEPTH {
-        return None;
-    }
-    let d = depth.saturating_add(1);
-    Some(match e {
-        Expr::Name { name, .. } => match columns.iter().find(|(n, _)| *n == name.to_lowercase()) {
-            Some((_, c)) => c.clone(),
-            None => e.clone(),
-        },
-        Expr::Unary { op, operand, span } => Expr::Unary {
-            op: op.clone(),
-            operand: Box::new(with_columns(operand, columns, d)?),
-            span: *span,
-        },
-        Expr::Binary { op, lhs, rhs, span } if !op.eq_ignore_ascii_case("IN") => Expr::Binary {
-            op: op.clone(),
-            lhs: Box::new(with_columns(lhs, columns, d)?),
-            rhs: Box::new(with_columns(rhs, columns, d)?),
-            span: *span,
-        },
-        Expr::Call {
-            name,
-            name_span,
-            args,
-            span,
-        } if pure_function(&name.to_ascii_uppercase(), args.len()) => Expr::Call {
-            name: name.clone(),
-            name_span: *name_span,
-            args: args
-                .iter()
-                .map(|a| match a {
-                    None => Some(None),
-                    Some(a) => with_columns(a, columns, d).map(Some),
-                })
-                .collect::<Option<_>>()?,
-            span: *span,
-        },
-        e if columns.iter().any(|(n, _)| names_variable(e, n, d)) => return None,
-        e => e.clone(),
-    })
-}
-
 fn address(e: &Expr) -> usize {
     e as *const Expr as usize
 }
@@ -189,20 +125,6 @@ pub(super) struct Rows {
 }
 
 impl Rows {
-    pub(super) fn of(t: &Tab) -> Rows {
-        match t {
-            Tab::Rows { table, .. } => Rows {
-                tab: Some(t.clone()),
-                ..Rows::of_table(*table)
-            },
-            Tab::Tuples { cols, .. } => Rows {
-                table: None,
-                cols: cols.iter().filter_map(|c| c.lin).collect(),
-                tab: Some(t.clone()),
-            },
-        }
-    }
-
     pub(super) fn of_table(t: TabId) -> Rows {
         Rows {
             table: Some(t),
@@ -356,8 +278,7 @@ impl Engine<'_, '_> {
         self.once.push(Parts {
             fc: s.fc,
             env: s.env,
-            parts: parts.into_iter().map(|a| (a, Once::Waiting)).collect(),
-            tab: rows.tab.clone(),
+            parts,
         });
         let r = f(self);
         self.once.pop();
@@ -366,47 +287,7 @@ impl Engine<'_, '_> {
 
     /// Whether `e` is a part of the running condition, evaluated in the same context.
     pub(super) fn is_part(&self, e: &Expr, fc: &FCtx, env: &Env) -> bool {
-        self.once.last().is_some_and(|p| p.at(e, fc, env).is_some())
-    }
-
-    /// The value of a part of the running condition, evaluated the first time; `None`: `e` is not
-    /// one.
-    pub(super) fn part_value(&mut self, e: &Expr, s: &Scope) -> Result<Option<V>, Fail> {
-        let Some(level) = self.once.len().checked_sub(1) else {
-            return Ok(None);
-        };
-        let Some(i) = self.once.last().and_then(|p| p.at(e, s.fc, s.env)) else {
-            return Ok(None);
-        };
-        match self.part_slot(level, i) {
-            Some(Once::Known(v)) => return Ok(Some(v.clone())),
-            Some(slot @ Once::Waiting) => *slot = Once::Running,
-            Some(Once::Running) | None => return Ok(None),
-        }
-        hit(0);
-        // (asked in the rows, which `ALLSELECTED` goes back to: [`Engine::each_with`])
-        let tab = self.once.get(level).and_then(|p| p.tab.clone());
-        let tab = tab.filter(|_| s.rc.is_empty());
-        let r = self.for_rows(tab.as_ref(), e, s, |eng, s| eng.scalar(e, s));
-        if let Some(slot) = self.part_slot(level, i) {
-            *slot = match &r {
-                Ok(v) => Once::Known(v.clone()),
-                Err(_) => Once::Waiting,
-            };
-        }
-        r.map(Some)
-    }
-
-    /// The value of `e`, which reads no row ([`Engine::reads_no_row`]), evaluated once for all the rows of
-    /// an expression.
-    pub(super) fn once_for_all(&mut self, e: &Expr, s: &Scope) -> Result<V, Fail> {
-        if !matches!(
-            e,
-            Expr::Number { .. } | Expr::Str { .. } | Expr::Date { .. } | Expr::Bool { .. }
-        ) {
-            hit(0);
-        }
-        self.value_once(e, s)
+        self.once.last().is_some_and(|p| p.at(e, fc, env))
     }
 
     /// Runs `f`, which evaluates `e` once for the rows `tab` of a condition: `ALLSELECTED` in it
@@ -423,12 +304,6 @@ impl Engine<'_, '_> {
         };
         let fc = s.fc.going_back_to(self.shadow_of(s.fc, tab)?);
         f(self, &Scope { fc: &fc, ..*s })
-    }
-
-    /// The parts of the running condition, told in `from`, are those met in `to`, the same filters; whether there are some.
-    pub(super) fn parts_under(&mut self, from: &FCtx, to: &FCtx) -> bool {
-        let running = self.once.last_mut().filter(|p| std::ptr::eq(p.fc, from));
-        running.map(|p| p.fc = std::ptr::from_ref(to)).is_some()
     }
 
     /// Whether `CALCULATE(given…)` has one value for the rows of the condition: its filter
@@ -464,69 +339,6 @@ impl Engine<'_, '_> {
             }
         }
         (all || !replaced.is_empty() && replaced.iter().all(|c| removed.contains(c))) && self.pure_exprs(&[x])
-    }
-
-    /// The condition `pred` over the rows `rows` with the variables that are a column of the row written as that
-    /// column, beside others that read no row: `VAR d = 'Date'[Date] VAR m = MAX('Date'[Date])
-    /// RETURN d <= m`. `None`: it has no such variable, or one is used elsewhere than under
-    /// operators and pure functions, where a column would not be the row's.
-    pub(super) fn row_vars(&mut self, pred: &Expr, rows: &Tab) -> Result<Option<Expr>, Fail> {
-        let Expr::Var { bindings, body, span } = pred else {
-            return Ok(None);
-        };
-        if self.store.is_none() {
-            return Ok(None);
-        }
-        let mut columns: Vec<(String, Expr)> = Vec::new();
-        let mut kept = Vec::new();
-        let mut names: Vec<String> = Vec::new();
-        for b in bindings {
-            let name = b.name.to_lowercase();
-            if names.contains(&name) {
-                return Ok(None);
-            }
-            if let Some(c) = self.col_ref(&b.value) {
-                // (a column the rows do not hold is another row's, or an error)
-                let held = match rows {
-                    Tab::Rows { table, .. } => self.col_table(c)? == *table,
-                    Tab::Tuples { cols, .. } => cols.iter().any(|x| x.lin == Some(c)),
-                };
-                if !held {
-                    return Ok(None);
-                }
-                // (a text beside a constant is compared as its column stores it)
-                let d = self.col(c)?;
-                if d.values.texts() {
-                    return Ok(None);
-                }
-                columns.push((name.clone(), b.value.clone()));
-            } else {
-                if columns.iter().any(|(n, _)| names_variable(&b.value, n, 0)) {
-                    return Ok(None);
-                }
-                kept.push(b.clone());
-            }
-            names.push(name);
-        }
-        if columns.is_empty() {
-            return Ok(None);
-        }
-        let Some(body) = with_columns(body, &columns, 0) else {
-            return Ok(None);
-        };
-        Ok(Some(if kept.is_empty() {
-            body
-        } else {
-            Expr::Var {
-                bindings: kept,
-                body: Box::new(body),
-                span: *span,
-            }
-        }))
-    }
-
-    fn part_slot(&mut self, level: usize, i: usize) -> Option<&mut Once> {
-        self.once.get_mut(level)?.parts.get_mut(i).map(|(_, slot)| slot)
     }
 
     /// The addresses of the largest parts of `e` that read no row.
@@ -714,7 +526,6 @@ impl Engine<'_, '_> {
         let Some(kept) = self.rows_where(&cond, rows, None, s)? else {
             return Ok(None);
         };
-        hit(1);
         Ok(Some(
             rows.iter()
                 .zip(&kept)
@@ -832,7 +643,7 @@ impl Engine<'_, '_> {
                     return Ok(Some(vec![false; n]));
                 }
                 // (an error is left to the evaluation row by row, which reports it)
-                let Ok(v) = self.scalar(value, s) else {
+                let Ok(v) = self.value_once(value, s) else {
                     return Ok(None);
                 };
                 let Some(codes) = self.codes_where(*col, *op, &v, *stored)? else {
@@ -855,7 +666,7 @@ impl Engine<'_, '_> {
                 // where each value of a column sorts beside the one it is compared with
                 let mut placed = Vec::with_capacity(keys.len());
                 for (col, value, descending) in keys {
-                    let Ok(v) = self.scalar(value, s) else {
+                    let Ok(v) = self.value_once(value, s) else {
                         return Ok(None);
                     };
                     let d = self.col(*col)?;
@@ -1011,28 +822,4 @@ fn select(n: usize, keep: impl Fn(usize) -> bool + Sync) -> Option<Vec<bool>> {
         return Some(chunk(0));
     }
     Some(bicraft_scan::pool::map(tasks, chunk)?.concat())
-}
-
-#[cfg(test)]
-thread_local! {
-    /// (values of parts evaluated, tables filtered through the columns' order), for the tests.
-    static HITS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
-}
-
-/// One more part evaluated (`0`) or table filtered through the columns' order (`1`).
-#[cfg(test)]
-fn hit(path: usize) {
-    HITS.with(|h| {
-        let (a, b) = h.get();
-        h.set(if path == 0 { (a + 1, b) } else { (a, b + 1) });
-    });
-}
-
-#[cfg(not(test))]
-fn hit(_path: usize) {}
-
-/// Parts evaluated and tables filtered through the columns' order so far on this thread.
-#[cfg(test)]
-pub(super) fn once_hits() -> (usize, usize) {
-    HITS.with(|h| h.get())
 }

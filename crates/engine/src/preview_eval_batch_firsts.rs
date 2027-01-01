@@ -1,5 +1,6 @@
-//! The first cells of a grouping by several columns in the plan by blocks (`docs/dev/batch-evaluation.md`, "Pages and
-//! lists"): `TOPN` over `SUMMARIZECOLUMNS` by what the rows of a table count or add up to. The rows are added up as their
+//! The first cells of a grouping by several columns in the plan by blocks (`docs/dev/engine.md`, "First rows and
+//! pages"): `TOPN` over `SUMMARIZECOLUMNS` by what the rows of a table count or add up to. The rows are added up as
+//! their
 //! groups are told apart ([`scan::firsts`]) and the few that may be shown are the only ones made: no list of every group, no
 //! number for each row, no second scan.
 //!
@@ -34,6 +35,8 @@ const FEW_TEXTS: Seam = seam("batch::firsts::FEW_TEXTS", 1 << 12, 4);
 thread_local! {
     /// Lists of first groups made so on this thread.
     pub(in crate::preview::general::batch) static MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Values of a dimension counted among the rows that lead to them.
+    pub(in crate::preview::general::batch) static MET: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The columns of a grouping, each with the codes the rows give it by their key.
@@ -533,6 +536,46 @@ impl Run<'_, '_, '_> {
             codes: made.codes.into_iter().map(Arc::new).collect(),
             sums,
         }))
+    }
+
+    /// [`Met`], counted among the rows, where each leads to one value of the column and every filter that reaches it reaches them: no list
+    /// of the members that the rows of each cell lead to is made. `None`: rows without a match, or a table filtered another way.
+    pub(super) fn met_by_rows(&mut self, c: &Calc, f: &Rc<Frame>) -> Out<Option<Column>> {
+        let Some(met) = &c.met else {
+            return Ok(None);
+        };
+        let base = &f.ctx.base;
+        if !f.ctx.rowed.is_empty() || !f.ctx.links.is_empty() || self.led(base, met.home, met.col)?.is_none()
+        {
+            return Ok(None);
+        }
+        let to = self.eng.col_table(met.col)?;
+        let (rows, of) = (self.eng.reach(base, met.home)?, self.eng.reach(base, to)?);
+        let led: Vec<TabId> = self
+            .eng
+            .expanded_in(base, met.home)
+            .iter()
+            .map(|(t, _)| *t)
+            .collect();
+        // the tables on the way
+        for t in led.iter().filter(|t| **t != met.home) {
+            if !self.eng.expanded_in(base, *t).iter().any(|(t, _)| *t == to) {
+                continue;
+            }
+            // (the blank that rows without a match lead to is a group of the rows, and no value of the column)
+            if rows.get(*t) != Some(&true) || self.eng.hides_blank(*t) || self.eng.has_blank_row(*t)? {
+                return Ok(None);
+            }
+        }
+        let others = of.iter().enumerate().filter(|(t, by)| **by && *t != to);
+        for (t, _) in others {
+            if t == met.home || !led.contains(&t) {
+                return Ok(None);
+            }
+        }
+        #[cfg(test)]
+        MET.with(|n| n.set(n.get().saturating_add(1)));
+        self.scalar(&met.of, f).map(Some)
     }
 
     /// How many different values together several columns of a table, or of those it leads to, have in the rows that the filters every row of `f` has

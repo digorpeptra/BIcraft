@@ -18,7 +18,7 @@ import { turnRoot } from "./runtime/direction";
 import { Card, Slice, card, color, group, model, withLook } from "./runtime/formatting";
 import { Interactions, Target } from "./runtime/interactions";
 import { keyAction } from "./runtime/keys";
-import { landingText, showLanding, showMessage } from "./runtime/landing";
+import { landingText, noDataText, showLanding, showMessage } from "./runtime/landing";
 import { Framed, autoTitle } from "./runtime/frame";
 import { HostTheme, decorate, freshData, hostTheme, lookSvg, motionAllowed, svgOf } from "./runtime/paint";
 import { Shape, Sheet } from "./runtime/sheet";
@@ -219,7 +219,7 @@ export abstract class TableVisual {
     public getFormattingModel(): powerbi.visuals.FormattingModel {
         const k = this.look();
         const all = withText(this.cards(k), this.locale, this.textShown(this.text(), k));
-        return model(withLook(all, this.locale, k, String(this.value("style", "palette", "theme")), this.value("style", "direction", ""))) as any;
+        return model(withLook(all, this.locale, k, String(this.value("style", "palette", "theme")), this.value("style", "direction", ""), this.frame.lost)) as any;
     }
 
     protected draw(): void {
@@ -243,7 +243,7 @@ export abstract class TableVisual {
             this.sheet.none();
         }
         if (bound.length === 0) {
-            showLanding(this.box, this.title(), landingText(this.locale, this.required().map((r) => this.say(r.name))));
+            showLanding(this.box, this.title(), noDataText(this.locale, this.required().map((r) => this.say(r.name))));
             return;
         }
         if (missing.length > 0) {
@@ -265,6 +265,7 @@ export abstract class TableVisual {
         // a data view cut by Power BI, and what the layout leaves out, are said under the drawing
         input.unread = input.unread || unreadOf(this.dataView);
         const out = turnTable(input, said(input, this.w, this.h, MAX_ROWS, (i, w, h) => this.layout(i, w, h), this.bare), this.w);
+        this.frame.told(out.zones);
         this.bars = out.scroll;
         const bar = (across: boolean) => out.scroll.filter((s) => s.across === across)[0];
         this.first = { down: bar(false) ? bar(false).first : 0, across: bar(true) ? bar(true).first : 0 };

@@ -1,4 +1,4 @@
-//! Rich report content in the Report view (ROADMAP M11.20, docs/dev/desktop.md "Insert"): the Insert
+//! Rich report content in the Report view (ROADMAP M11.20, docs/dev/interface.md "Editing on the canvas"): the Insert
 //! tab's Text box, Buttons and Image, the text box editor in place on the canvas with its rich
 //! text toolbar, the action editor of buttons, images and shapes (with the button states), the
 //! image options and the page's Format window. Every committed change is one engine command
@@ -65,6 +65,12 @@ pub enum ImageTarget {
     Insert,
     /// `image.set` of this visual.
     Replace(VisualSel),
+    /// `image.set` of this part of this button, in this state.
+    Button {
+        sel: VisualSel,
+        part: String,
+        state: String,
+    },
     /// `page.format`'s background (`true`) or wallpaper image of this page.
     Page { page: String, background: bool },
     /// `visual.format`: an image of one's own as this setting of this visual.
@@ -208,6 +214,8 @@ pub struct ActionForm {
 pub struct ImageForm {
     pub sel: VisualSel,
     pub scaling: String,
+    /// Of a button: its `part` (fill or icon) and its state.
+    pub button: Option<(String, String)>,
 }
 
 /// The page format window's values (the snapshot's at opening; only what changed is sent).
@@ -497,10 +505,20 @@ pub fn intercept(app: &mut App, id: &str, params: &Value) -> bool {
                 && params.get("scaling").is_none() =>
         {
             let Some(sel) = sel else { return false };
-            if !vtype(app, &sel).eq_ignore_ascii_case("image") {
+            let of = vtype(app, &sel);
+            if of.eq_ignore_ascii_case("actionButton") {
+                let given =
+                    |k: &str, def: &str| params.get(k).and_then(Value::as_str).unwrap_or(def).to_string();
+                open_button_image(app, &sel, &given("part", "fill"), &given("state", "default"));
+                return true;
+            }
+            if !of.eq_ignore_ascii_case("image") {
                 app.status = app
                     .lang
-                    .t("Select an image first.", "Sélectionnez d'abord une image.")
+                    .t(
+                        "Select an image or a button first.",
+                        "Sélectionnez d'abord une image ou un bouton.",
+                    )
                     .into();
                 return true;
             }
@@ -511,7 +529,11 @@ pub fn intercept(app: &mut App, id: &str, params: &Value) -> bool {
                         .map(str::to_string)
                 })
                 .unwrap_or_else(|| "normal".into());
-            app.cmd.rich.image = Some(ImageForm { sel, scaling });
+            app.cmd.rich.image = Some(ImageForm {
+                sel,
+                scaling,
+                button: None,
+            });
             true
         }
         "visual.set_action" if params.get("type").is_none() => {
@@ -526,6 +548,36 @@ pub fn intercept(app: &mut App, id: &str, params: &Value) -> bool {
         }
         _ => false,
     }
+}
+
+/// Opens the image window on the `part` (fill or icon) of a button in `state`.
+pub fn open_button_image(app: &mut App, sel: &VisualSel, part: &str, state: &str) {
+    let at = match state {
+        "default" => format!("/button/{part}_image/fit"),
+        s => format!("/button/states/{s}/{part}_image/fit"),
+    };
+    let scaling = snap_visual(app, &sel.page, &sel.visual)
+        .and_then(|v| v.pointer(&at).and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_else(|| "fit".into());
+    app.cmd.rich.image = Some(ImageForm {
+        sel: sel.clone(),
+        scaling,
+        button: Some((part.to_string(), state.to_string())),
+    });
+}
+
+/// Whether the button of `f` has an image there.
+fn has_button_image(app: &App, f: &ImageForm) -> bool {
+    let Some((part, state)) = &f.button else {
+        return false;
+    };
+    let at = match state.as_str() {
+        "default" => format!("/button/{part}_image"),
+        s => format!("/button/states/{s}/{part}_image"),
+    };
+    snap_visual(app, &f.sel.page, &f.sel.visual)
+        .and_then(|v| v.pointer(&at).map(Value::is_object))
+        .unwrap_or(false)
 }
 
 /// Opens the in-place editor on a text box.
@@ -771,6 +823,17 @@ pub fn send_image(
             }
             run(app, "image.set", p, Step::Committed);
         }
+        ImageTarget::Button { sel, part, state } => {
+            let mut p =
+                json!({"page": sel.page, "visual": sel.visual, "name": name, "part": part, "state": state});
+            if let Some(d) = data {
+                p["data"] = json!(d);
+            }
+            if let Some(f) = path {
+                p["path"] = json!(f);
+            }
+            run(app, "image.set", p, Step::Committed);
+        }
         ImageTarget::Page { page, background } => {
             let k = if background { "background" } else { "wallpaper" };
             let mut p = json!({"page": page});
@@ -784,8 +847,16 @@ pub fn send_image(
         }
         ImageTarget::Pattern { sel, object, prop } => {
             // (the command names an image as its file, or as the report does)
+            let value = if crate::motif_ui::is(&object, &prop) {
+                let section = if object == "idFills" { "fills" } else { "ground" };
+                let drawing = snap_visual(app, &sel.page, &sel.visual);
+                let cur = drawing.and_then(|v| v.get("identity")?.get(section)?.get(&prop).cloned());
+                crate::motif_ui::with_image(&cur.unwrap_or_default(), name)
+            } else {
+                json!(name)
+            };
             let mut p = json!({"page": sel.page, "visual": sel.visual,
-                "objects": [{"object": object, "property": prop, "value": name}]});
+                "objects": [{"object": object, "property": prop, "value": value}]});
             if let Some(d) = data {
                 p["image_data"] = json!([{"name": name, "data": d}]);
             }
@@ -1414,7 +1485,7 @@ fn buttons_window(app: &mut App, ctx: &egui::Context) {
 
 fn is_image_file(p: &str) -> bool {
     let p = p.to_ascii_lowercase();
-    [".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp"]
+    [".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".bmp"]
         .iter()
         .any(|e| p.ends_with(e))
 }
@@ -1514,8 +1585,14 @@ fn image_window(app: &mut App, ctx: &egui::Context) {
     let l = app.lang;
     let mut open = true;
     let mut close = false;
-    let (mut apply, mut replace) = (false, false);
-    egui::Window::new(l.t("Image", "Image"))
+    let (mut apply, mut replace, mut remove) = (false, false, false);
+    let has = f.button.is_none() || has_button_image(app, &f);
+    let title = match f.button.as_ref().map(|b| b.0.as_str()) {
+        Some("icon") => l.t("Button icon", "Icône du bouton"),
+        Some(_) => l.t("Button image", "Image du bouton"),
+        None => l.t("Image", "Image"),
+    };
+    egui::Window::new(title)
         .id(Id::unique("bicraft-image-options"))
         .open(&mut open)
         .collapsible(false)
@@ -1528,26 +1605,44 @@ fn image_window(app: &mut App, ctx: &egui::Context) {
             });
             let primary = widgets::Primary {
                 label: l.t("Apply scaling", "Appliquer la mise à l'échelle"),
-                enabled: true,
-                why: "",
+                enabled: has,
+                why: l.t("Choose an image first.", "Choisissez d'abord une image."),
             };
             let footer = widgets::dialog_footer(ui, Some(primary), l.t("Cancel", "Annuler"), |ui| {
-                replace = ui.button(l.t("Replace image…", "Remplacer l'image…")).clicked();
+                let choose = if has {
+                    l.t("Replace image…", "Remplacer l'image…")
+                } else {
+                    l.t("Choose image…", "Choisir une image…")
+                };
+                replace = ui.button(choose).clicked();
+                if has && f.button.is_some() {
+                    remove = ui.button(l.t("Remove image", "Supprimer l'image")).clicked();
+                }
             });
             apply = footer.ok();
             close = footer.cancel.clicked();
         });
     open &= !close && !crate::keyboard::escape(ctx);
     if replace {
-        pick_image(app, ImageTarget::Replace(f.sel.clone()));
+        let sel = f.sel.clone();
+        let target = match f.button.clone() {
+            Some((part, state)) => ImageTarget::Button { sel, part, state },
+            None => ImageTarget::Replace(sel),
+        };
+        pick_image(app, target);
     }
-    if apply {
-        run(
-            app,
-            "image.set",
-            json!({"page": f.sel.page, "visual": f.sel.visual, "scaling": f.scaling}),
-            Step::Committed,
-        );
+    if apply || remove {
+        let mut p = json!({"page": f.sel.page, "visual": f.sel.visual});
+        if let Some((part, state)) = &f.button {
+            p["part"] = json!(part);
+            p["state"] = json!(state);
+        }
+        if remove {
+            p["remove"] = json!(true);
+        } else {
+            p["scaling"] = json!(f.scaling);
+        }
+        run(app, "image.set", p, Step::Committed);
         open = false;
     }
     app.cmd.rich.image = open.then_some(f);

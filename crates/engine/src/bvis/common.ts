@@ -3,7 +3,7 @@
 // browser, so BIcraft's golden tests run the layouts under Node.
 "use strict";
 
-import { Domain, GRID_STYLES, Prim, TextOpts, dateText, domain, dressed, est, fmtAuto, fmtFixed, localNum, parseIso, r2, rect, shownOr, styledLine, text, textOpts, tickDecimals, line, unitText } from "./spec";
+import { Domain, FormatUnit, fmtFixed, tickDecimals, GRID_STYLES, Prim, TextOpts, dateText, domain, dressed, est, fmtAuto, localNum, parseIso, r2, rect, shownOr, styledLine, text, textOpts, line } from "./spec";
 import { mirror, turned } from "./runtime/direction";
 import { dateLabel, formatNumber, isDateFormat } from "./runtime/format";
 import { } from "./runtime/contrast";
@@ -91,6 +91,8 @@ export interface Out {
     scroll?: Bar | null;
     /** What the layout leaves out past its limits. */
     cuts?: Cut[];
+    /** How many things it draws, when they are not its rows (a box is of many values). */
+    things?: number;
     /** The plot area (x, y, w, h), its legend, for a layout run for it, and where its zones stand, when one is set (./runtime/zones). */
     chart?: number[];
     key?: Described;
@@ -173,7 +175,8 @@ export function layoutSaid(lay: Layout, d: Data, o: any, w: number, h: number, o
         l.out.u.legend = untagged(l.out.u.legend);
     }
     const why = whyEmpty(l.out.u.cuts);
-    const items = d.cols.reduce((n, c) => Math.max(n, c.cells.length), 0);
+    const things = l.out.u.things;
+    const items = things !== undefined ? things : d.cols.reduce((n, c) => Math.max(n, c.cells.length), 0);
     const none = unplaced(l.out.u.cuts, l.out.u.hits.length > 0, items, w, h);
     if (why !== null || none) {
         l.out.prims = [];
@@ -719,12 +722,18 @@ function most(d: Domain): number {
 }
 
 /** A tick's label: in the display units and decimals of `t` when set, else with the step's decimals. */
-export function tickText(t: TextOpts, d: Domain, v: number, lang: string, sfx?: string): string {
-    return unitText(t, v, most(d), lang, localNum(fmtFixed(v, tickDecimals(d.step)), lang)) + (sfx || "");
+export function tickText(t: TextOpts, d: Domain, v: number, unit: FormatUnit): string {
+    return unit.tick(t, v, d.step, most(d), false);
+}
+
+/** The unit of the values of the first of `roles` with a format string, for their axis. */
+export function unitOfRoles(d: Data, roles: string[], lang: string): FormatUnit {
+    const f = roles.map((r) => (col(d, r, 0) || { format: "" }).format || "").filter((f) => f.trim() !== "")[0];
+    return new FormatUnit(f || "", lang);
 }
 
 /** How much wider than at the look's size the widest tick label of `d` is in the text of `t` (0 when not shown or not wider). */
-export function gutterExtra(k: Look, t: TextOpts, d: Domain, lang: string, sfx?: string): number {
+export function gutterExtra(k: Look, t: TextOpts, d: Domain, unit: FormatUnit): number {
     if (!shownOr(t, true)) {
         return 0;
     }
@@ -732,7 +741,7 @@ export function gutterExtra(k: Look, t: TextOpts, d: Domain, lang: string, sfx?:
     let a = 0;
     let b = 0;
     for (const v of d.ticks) {
-        a = Math.max(a, est(tickText(t, d, v, lang, sfx), t.set.size));
+        a = Math.max(a, est(tickText(t, d, v, unit), t.set.size));
         b = Math.max(b, est(fmtFixed(v, tickDecimals(d.step)), k.tick));
     }
     return Math.max(a - b, a - 32, 0);
@@ -743,13 +752,13 @@ export function roomFor(along: number, least: number): number {
     return Math.min(Math.max(Math.floor(along / least), 1), 1e6);
 }
 
-export function yLabels(out: Prim[], k: Look, d: Domain, x: number, top: number, bottom: number, t: TextOpts, lang: string, sfx?: string): void {
+export function yLabels(out: Prim[], k: Look, d: Domain, x: number, top: number, bottom: number, t: TextOpts, unit: FormatUnit): void {
     if (!shownOr(t, true)) {
         return;
     }
     const every = everyTick(d, bottom - top, t.set.size);
     for (const v of d.ticks.filter((_, i) => i % every === 0)) {
-        out.push(dressed(text(x, scale(d, bottom, top, v), tickText(t, d, v, lang, sfx), t.set.size, k.text, "end", 0), t));
+        out.push(dressed(text(x, scale(d, bottom, top, v), tickText(t, d, v, unit), t.set.size, k.text, "end", 0), t));
     }
 }
 
@@ -769,7 +778,7 @@ export function xGrid(out: Prim[], l: Lines, d: Domain, left: number, right: num
     }
 }
 
-export function xAxis(out: Prim[], k: Look, ink: string, d: Domain, left: number, right: number, bottom: number, w: number, t: TextOpts, lang: string, sfx?: string): void {
+export function xAxis(out: Prim[], k: Look, ink: string, d: Domain, left: number, right: number, bottom: number, w: number, t: TextOpts, unit: FormatUnit): void {
     out.push(line(left, bottom, right, bottom, ink, 1));
     if (!shownOr(t, true)) {
         return;
@@ -777,7 +786,7 @@ export function xAxis(out: Prim[], k: Look, ink: string, d: Domain, left: number
     const size = t.set.size;
     let end = -Infinity;
     for (const v of d.ticks) {
-        const s = tickText(t, d, v, lang, sfx);
+        const s = tickText(t, d, v, unit);
         const half = est(s, size) / 2;
         const x = tickInside(scale(d, left, right, v), s, size, w);
         if (x - half < end + 4) {
@@ -822,6 +831,11 @@ export function legend(out: Prim[], k: Look, title: string, items: string[][], t
     const height = legendRow(k, t) - LEGEND_GAP;
     const at = { x0: x, right: w - PAD, top, height, bar: top + height - 4, gap: 12, size, key: reach("disc") };
     const row = legendRowOf(items.map((i) => i[0]), (s) => clipTo(s, 30), at, first, k.text);
+    if (row.squeezed && !k.earlier && title !== "") {
+        // the title left too little room for the entries: the entries alone
+        out.length = from;
+        return legend(out, k, "", items, top, w, t, hollow, first);
+    }
     for (const e of row.entries) {
         pushKey(out, k, "disc", e.x, cy, items[e.i][1], e.i === hollow ? "hollow" : "", 0);
         out.push(dressed(text(e.x + at.key, cy, e.name, size, k.text, "start", 0), t));

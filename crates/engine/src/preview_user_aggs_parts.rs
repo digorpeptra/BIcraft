@@ -14,6 +14,7 @@
 
 use bicraft_dax::Span;
 use bicraft_dax::ast::Expr;
+use bicraft_model::NameCase;
 use bicraft_model::SemanticModel;
 
 use super::super::store::model_table;
@@ -244,7 +245,7 @@ impl Names<'_> {
             .tables
             .iter()
             .flat_map(|t| t.measures.iter().map(move |m| (t, m)))
-            .find(|(_, m)| m.name.eq_ignore_ascii_case(name))
+            .find(|(_, m)| m.name.same_name(name))
             .map(|(t, m)| (t.name.as_str(), m.name.as_str(), m.expression.as_str()))
     }
 
@@ -317,7 +318,7 @@ impl Names<'_> {
                     Some(t) => {
                         // a column first when its table is named, a measure otherwise
                         let column = model_table(self.model, t)
-                            .and_then(|t| t.columns.iter().find(|c| c.name.eq_ignore_ascii_case(name)));
+                            .and_then(|t| t.columns.iter().find(|c| c.name.same_name(name)));
                         match (column, self.measure(name)) {
                             (None, Some((_, m, _))) => out.measures.push(m.to_string()),
                             _ => {
@@ -444,7 +445,7 @@ impl Measures {
 
     /// The measure's own text read (once); its index.
     fn enter(&mut self, names: &Names<'_>, name: &str) -> Option<usize> {
-        if let Some(i) = self.all.iter().position(|m| m.name.eq_ignore_ascii_case(name)) {
+        if let Some(i) = self.all.iter().position(|m| m.name.same_name(name)) {
             return Some(i);
         }
         let (home, name, text) = names.measure(name)?;

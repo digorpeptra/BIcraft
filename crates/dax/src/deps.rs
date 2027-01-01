@@ -13,7 +13,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
-use bicraft_model::SemanticModel;
+use bicraft_model::{NameCase, SemanticModel};
 use serde::Serialize;
 
 use crate::ast::Expr;
@@ -62,7 +62,7 @@ impl fmt::Display for ObjectRef {
 impl ObjectRef {
     /// Case-insensitive identity (DAX object names are case-insensitive).
     pub(crate) fn key(&self) -> (u8, String, String) {
-        let up = |s: &str| s.to_ascii_uppercase();
+        let up = |s: &str| s.name_key();
         match self {
             ObjectRef::Measure { name, .. } => (0, String::new(), up(name)),
             ObjectRef::Column { table, name } => (1, up(table), up(name)),
@@ -281,7 +281,7 @@ fn references(names: Names<'_>, text: &str, home: Option<&str>, row_context: boo
         match e {
             Expr::Name { name, .. } => {
                 // A variable wins over a table of the same name, even quoted.
-                let is_var = vars.contains(&name.to_ascii_uppercase());
+                let is_var = vars.contains(&name.name_key());
                 if !is_var && let Some(t) = names.table(name) {
                     push(ObjectRef::Table { name: t.name.clone() });
                 }
@@ -292,9 +292,7 @@ fn references(names: Names<'_>, text: &str, home: Option<&str>, row_context: boo
                 variation,
                 ..
             } => {
-                let table_is_var = table
-                    .as_deref()
-                    .is_some_and(|t| vars.contains(&t.to_ascii_uppercase()));
+                let table_is_var = table.as_deref().is_some_and(|t| vars.contains(&t.name_key()));
                 match resolve(names, scope, table.as_deref(), name, table_is_var, &[]) {
                     Resolved::Column(t, c) => {
                         push(ObjectRef::Column {
@@ -320,7 +318,7 @@ fn references(names: Names<'_>, text: &str, home: Option<&str>, row_context: boo
                 }
             }
             Expr::Call { name, args, .. } => {
-                if crate::home::counts_home(&name.to_ascii_uppercase(), args)
+                if crate::home::counts_home(&name.name_key(), args)
                     && let Some(t) = home.and_then(|h| names.table(h))
                 {
                     push(ObjectRef::Table { name: t.name.clone() });
@@ -355,7 +353,7 @@ fn variable_names(expr: &Expr) -> HashSet<String> {
         match e {
             Expr::Var { bindings, body, .. } => {
                 for b in bindings {
-                    out.insert(b.name.to_ascii_uppercase());
+                    out.insert(b.name.name_key());
                     stack.push(&b.value);
                 }
                 stack.push(body);
@@ -614,7 +612,7 @@ fn add_context_transition_edges(names: Names<'_>, g: &mut DependencyGraph) {
     let keyed: HashSet<String> = model
         .relationships
         .iter()
-        .map(|r| r.to_table.to_ascii_uppercase())
+        .map(|r| r.to_table.name_key())
         .collect();
     let mut reverse: Vec<Vec<usize>> = vec![Vec::new(); g.nodes.len()];
     for (from, targets) in g.edges.iter().enumerate() {
@@ -630,7 +628,7 @@ fn add_context_transition_edges(names: Names<'_>, g: &mut DependencyGraph) {
             .columns
             .iter()
             .any(|c| c.extra.get("isKey").and_then(|v| v.as_bool()) == Some(true));
-        if has_key || keyed.contains(&t.name.to_ascii_uppercase()) {
+        if has_key || keyed.contains(&t.name.name_key()) {
             continue;
         }
         let calculated: Vec<(usize, &str)> = t

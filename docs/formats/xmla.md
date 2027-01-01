@@ -149,7 +149,7 @@ one with `xsi:nil="true"`.
 | `unsignedLong`, `decimal` | `Decimal.Type` (exact text) |
 | `float` | `Single.Type` |
 | `double` | `Double.Type` (`INF`, `-INF`, `NaN` read) |
-| `dateTime` | datetime (the server's clock; a trailing `Z` dropped, finer than milliseconds truncated) |
+| `dateTime` | datetime (the server's clock; a trailing `Z` dropped, to 100 ns) |
 | `date` | date |
 | `time` | time |
 | `base64Binary`, `hexBinary` | binary |

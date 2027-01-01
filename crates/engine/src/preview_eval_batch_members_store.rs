@@ -1,5 +1,6 @@
-//! The members in sets that the cells of a frame see, counted for every cell at once (`docs/dev/batch-evaluation.md`, "Members of a
-//! period"): those of the cell and not of the days before it, those of both, those whose own number is within the cell's
+//! The members in sets that the cells of a frame see, counted for every cell at once (`docs/dev/engine.md`, "Members
+//! of a period"): those of the cell and not of the days before it, those of both, those whose own number is within
+//! the cell's
 //! limits. One distinct count by the stretches of days that some cell tells apart holds, for each, the members met there;
 //! the sets are unions of these, taken together word by word ([`scan::membersets`]).
 //!

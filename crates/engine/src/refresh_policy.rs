@@ -136,6 +136,16 @@ pub(crate) fn query_of(t: &Table) -> Option<String> {
     query.or_else(|| text_of(t.extra.get("refreshPolicy")?.get("sourceExpression")))
 }
 
+/// The query the Power Query editor shows for `t`: its first M partition's, or, of a table whose partitions are all the
+/// ranges of an applied policy, the policy's. `None`: no query loads it.
+pub(crate) fn table_query(t: &Table) -> Option<String> {
+    let part = t.partitions.iter().find(|p| is_m(&p.source_type));
+    match part {
+        Some(p) => p.expression.clone(),
+        None => crate::refresh_ranges::ranged(t).then(|| query_of(t)).flatten(),
+    }
+}
+
 /// The M texts of `t`'s policy that no partition holds too: what they are, and the text. Once the policy
 /// is applied its query is there alone, and whatever reads the model's M reads it with the partitions'.
 pub(crate) fn own_texts(t: &Table) -> Vec<(&'static str, String)> {

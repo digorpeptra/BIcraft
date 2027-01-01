@@ -11,6 +11,10 @@ exclude.workspace = true
 keywords = ["rdl", "paginated-report", "power-bi"]
 categories = ["parser-implementations"]
 
+[lib]
+# no example in its doc comments: no rustdoc run (`cargo xtask ci`, xtask/src/doctest_crates.rs)
+doctest = false
+
 [dependencies]
 roxmltree = "0.21"
 # the size check before an XML text is parsed

@@ -3,8 +3,8 @@
 //! cumulatively). The same layout is in `crates/engine/src/bvis/histogram.ts`.
 
 use super::{
-    Data, Opts, PAD, Unit, Units, axis_domain, density, gutter_extra, lang_in, names_of, path, plot_back,
-    row_extra, scale, text_at, x_axis, y_grid, y_labels,
+    Data, FormatUnit, Opts, PAD, Unit, Units, axis_domain, density, gutter_extra, lang_in, names_of, path,
+    plot_back, row_extra, scale, text_at, unit_of_roles, x_axis, y_grid, y_labels,
 };
 use crate::inks::Ink;
 use crate::look::mix;
@@ -201,7 +201,7 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     let yt = o
         .title("yTitle", "y", &k, height_name(d, dens, cumulative, lang), false)
         .within(h);
-    let left = PAD + yt.h + 36.0 + gutter_extra(&k, &ty, &yd, lang, "");
+    let left = PAD + yt.h + 36.0 + gutter_extra(&k, &ty, &yd, lang, &FormatUnit::default());
     let right = w - PAD;
     let top = PAD + 6.0;
     let bottom = h - PAD - 18.0 - row_extra(&k, &tx) - xt.h;
@@ -300,8 +300,30 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         }
         out.push(path(&pts, &curve_c, width));
     }
-    y_labels(out, &k, &yd, left - 4.0, top, bottom, &ty, lang, "");
-    x_axis(out, &k, &ln.axis, &xd, left, right, bottom, w, &tx, lang, "");
+    y_labels(
+        out,
+        &k,
+        &yd,
+        left - 4.0,
+        top,
+        bottom,
+        &ty,
+        lang,
+        &FormatUnit::default(),
+    );
+    x_axis(
+        out,
+        &k,
+        &ln.axis,
+        &xd,
+        left,
+        right,
+        bottom,
+        w,
+        &tx,
+        lang,
+        &unit_of_roles(d, &k, &["values"], lang),
+    );
     xt.below(out, &k, left, right, h - PAD);
     yt.beside(out, &k, top, bottom);
 }

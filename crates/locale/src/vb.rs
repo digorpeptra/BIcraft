@@ -791,6 +791,44 @@ fn parse_section(f: &str) -> Option<Section> {
     })
 }
 
+/// What a number format writes around the digits of a number that is not negative: a currency, a unit, a percent sign.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Shape {
+    pub before: String,
+    pub after: String,
+    /// The number is multiplied by 100.
+    pub percent: bool,
+    /// How many times it is divided by 1,000.
+    pub thousands: usize,
+}
+
+/// The [`Shape`] of format string `f`, its first section's; `None` for a date format, a scientific one, one that writes
+/// something between the digits or no digit, and one [`format`] refuses.
+pub fn shape(f: &str) -> Option<Shape> {
+    if f.len() > MAX_FORMAT || is_date_format(f) {
+        return None;
+    }
+    let sec = parse_section(split_sections(f).first()?)?;
+    if sec.exponent.is_some() || !sec.embedded.is_empty() || !sec.frac_embedded.is_empty() {
+        return None;
+    }
+    let digits = sec.tokens.iter().position(|t| !matches!(t, Tok::Lit(_)))?;
+    let text = |l: &[Tok]| -> String {
+        l.iter()
+            .filter_map(|t| match t {
+                Tok::Lit(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect()
+    };
+    Some(Shape {
+        before: text(sec.tokens.get(..digits)?),
+        after: text(sec.tokens.get(digits..)?),
+        percent: sec.percent,
+        thousands: sec.scale_commas,
+    })
+}
+
 /// `x` (or the whole number of digits `whole` it stands for) in section `sec`.
 fn render(x: f64, whole: Option<u64>, sec: &Section, sign: bool, loc: &Locale) -> Option<String> {
     let whole = whole.filter(|_| !sec.percent && sec.scale_commas == 0 && sec.exponent.is_none());

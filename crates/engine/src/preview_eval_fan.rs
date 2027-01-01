@@ -1,6 +1,6 @@
 //! Groupings by columns that a row of the facts leads to several values of: through a many-to-many
-//! relationship, a bridge table, or a relationship filtered both ways (`docs/dev/storage-engine.md`,
-//! "Groupings where a row counts for several members").
+//! relationship, a bridge table, or a relationship filtered both ways (`docs/dev/engine.md`,
+//! "Relationships and big dimensions").
 //! Role: group relationship row (fast-path)
 //!
 //! A grouped scan needs one code per row, and a sale of a zone that three sellers cover has three. The
@@ -529,7 +529,7 @@ impl Told {
 /// (keys far apart).
 fn range(d: &ColData) -> Option<usize> {
     let packed = d.codes.col_packed()?;
-    Some(packed.lut().len()).filter(|n| *n > packed.rows())
+    Some(packed.places()).filter(|n| *n > packed.rows())
 }
 
 /// Unpacks the codes of such a column: each scan of it would make a table of that length.
@@ -965,6 +965,10 @@ fn places(strides: &[(usize, usize)]) -> Vec<usize> {
     out
 }
 
+fn ways_bytes(way: &Option<Arc<Vec<Fan>>>) -> usize {
+    way.iter().flat_map(|f| f.iter()).map(Fan::bytes).sum()
+}
+
 /// The kept [`Fan`]s and [`Spread`]s (`None`: a way that is not followed), and their bytes.
 #[derive(Default)]
 pub(super) struct Fans {
@@ -978,6 +982,30 @@ pub(super) struct Fans {
 }
 
 impl Fans {
+    /// The ways kept, for the evaluations beside this one.
+    pub(super) fn sharing(&self) -> Fans {
+        Fans {
+            bytes: self.fans.values().map(ways_bytes).sum(),
+            fans: self.fans.clone(),
+            ..Fans::default()
+        }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.fans.len()
+    }
+
+    /// Takes from `other` the ways it lacks, those that fit under `cap` bytes in all.
+    pub(super) fn take_from(&mut self, other: Fans, cap: usize) {
+        for (key, way) in other.fans {
+            let bytes = self.bytes.saturating_add(ways_bytes(&way));
+            if self.fans.len() < MAX_FANS && bytes <= cap && !self.fans.contains_key(&key) {
+                self.bytes = bytes;
+                self.fans.insert(key, way);
+            }
+        }
+    }
+
     /// Makes room for `bytes` more, of `cap` in all.
     fn grow(&mut self, bytes: usize, cap: usize) {
         if self.fans.len() >= MAX_FANS || self.bytes.saturating_add(bytes) > cap {
@@ -1027,7 +1055,7 @@ impl Engine<'_, '_> {
             return Ok(kept.clone());
         }
         let made = self.make_fans(t, fc, fps, cols, must)?.map(Arc::new);
-        let bytes = made.iter().flat_map(|f| f.iter()).map(Fan::bytes).sum();
+        let bytes = ways_bytes(&made);
         if self.keep_soft_result(&|| "the members a grouping's rows lead to".into(), bytes) {
             let store = self.store_mut()?;
             let cap = store.cap() / 4;
@@ -2228,6 +2256,17 @@ impl Engine<'_, '_> {
         let out = self.read_unmade(fc, t, groups)?;
         out.keys.iter().for_each(|(_, l)| l.make());
         Ok(out)
+    }
+
+    /// Whether the rows of `t` lead to the codes of each of `groups`, to one or to several.
+    pub(in crate::preview::general) fn leads_to(
+        &mut self,
+        t: TabId,
+        fc: &FCtx,
+        groups: &[ColId],
+    ) -> Result<bool, Fail> {
+        let through = self.read_unmade(fc, t, groups)?;
+        Ok(through.keys.len().saturating_add(through.fanned.len()) == groups.len())
     }
 
     /// [`Engine::read_through`], its lookup tables as [`Engine::lut_unmade`] gives them: a scan that is kept is

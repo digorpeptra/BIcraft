@@ -7,7 +7,9 @@ use std::collections::BTreeSet;
 
 use bicraft_engine::Session;
 use bicraft_engine::chart_pack::{capabilities, find, layout_script, package_bytes};
+use bicraft_render::chart_pack::map_own::{self, Given};
 use bicraft_render::chart_pack::{self, map_data::packed};
+use bicraft_render::spec::Prim;
 use serde_json::{Value, json};
 
 use crate::chart_pack_tests::{DOM, has_node, package_json, same};
@@ -86,7 +88,7 @@ const WORLD: &[&str] = &[
     "Singapore",
     "Fiji",
     "Lesotho",
-    "Atlantis",
+    "Lemuria",
     "Utopia",
 ];
 const STATES: &[&str] = &[
@@ -210,7 +212,7 @@ pub(crate) fn cases() -> Vec<(String, Value, f64, f64)> {
         case("one", places(&["Dakar"]), &[0, 5], json!({})),
         case(
             "none_found",
-            places(&["Atlantis", "Utopia", "Freedonia", "Ruritania", "Narnia"]),
+            places(&["Lemuria", "Utopia", "Freedonia", "Ruritania", "Narnia"]),
             &[0, 5],
             json!({}),
         ),
@@ -269,9 +271,122 @@ pub(crate) fn cases() -> Vec<(String, Value, f64, f64)> {
     );
     beside["meanings"][4] = json!("Country");
     more.push(("beside".into(), beside, 720.0, 440.0));
+    // a land of the reader's own colour, dark in a light report and light in a dark one
+    for (name, style, land, background) in [
+        ("night_light", "light", "#14232E", ""),
+        ("night_flows", "flows", "#14232E", ""),
+        ("night_areas", "areas", "#14232E", ""),
+        ("day_light", "light", "#F4F1E8", "#1B1A19"),
+        ("day_areas", "areas", "#F4F1E8", "#1B1A19"),
+    ] {
+        let from = l.iter().find(|c| c.0 == style);
+        let mut input = from.map(|c| c.1.clone()).unwrap();
+        input["options"]["landColor"] = json!(land);
+        input["options"]["seaColor"] = json!(if background.is_empty() {
+            "#0B141A"
+        } else {
+            "#DDE8F0"
+        });
+        if !background.is_empty() {
+            input["theme"]["background"] = json!(background);
+        }
+        more.push((name.into(), input, 720.0, 440.0));
+    }
+    more.push(("near_bubbles".into(), near_bubbles(), 324.0, 300.0));
+    let (_, mut lost, ..) = case(
+        "",
+        places(&["Punjab", "33", "Lyon", "Lemuria"]),
+        &[0, 5],
+        json!({}),
+    );
+    lost["meanings"][0] = json!("StateOrProvince");
+    more.push(("namesakes".into(), lost, 720.0, 440.0));
+    more.push(("above".into(), springfields(true), 720.0, 440.0));
+    for (name, options) in [
+        ("own_areas", json!({"mapStyle": "areas"})),
+        ("own_light", json!({})),
+        (
+            "own_equal_earth",
+            json!({"mapStyle": "areas", "mapPlan": "equalEarth"}),
+        ),
+        ("own_globe", json!({"mapPlan": "globe"})),
+    ] {
+        let (_, mut own, ..) = case("", places(&["north", "South", "B-3", "France"]), &[0, 5], options);
+        own["options"]["outlines"] = json!(sales_areas());
+        more.push((name.into(), own, 720.0, 440.0));
+    }
     l.extend(more);
     l.extend(plan_cases());
     l
+}
+
+/// Places whose names say nothing alone, and the country and the state they are in when `above`.
+fn springfields(above: bool) -> Value {
+    let names = ["Springfield", "Springfield", "Paris", "Paris", "Punjab", "33"];
+    let (_, mut input, ..) = case("", places(&names), &[0, 5], json!({"legendPosition": "None"}));
+    if above {
+        input["within"] = json!([
+            {"meaning": "", "values": ["USA", "USA", "France", "USA", "India", "France"]},
+            {"meaning": "StateOrProvince", "values": ["Illinois", "Missouri", null, "Texas", null, null]}
+        ]);
+    }
+    input
+}
+
+/// Three sales areas that no map of the world knows, the last one inside the first.
+fn sales_areas() -> String {
+    let given = |keys: &[&str], at, ring: &[(i32, i32)]| Given {
+        keys: keys.iter().map(|k| (*k).to_string()).collect(),
+        at,
+        rings: vec![ring.to_vec()],
+    };
+    map_own::write(&[
+        given(
+            &["North", "A-1"],
+            (4_700, 45_900),
+            &[
+                (4_500, 45_750),
+                (4_800, 45_720),
+                (5_200, 45_760),
+                (5_250, 46_050),
+                (4_450, 46_100),
+            ],
+        ),
+        given(
+            &["South", "A-2"],
+            (4_800, 45_500),
+            &[
+                (4_500, 45_750),
+                (4_550, 45_400),
+                (5_100, 45_380),
+                (5_200, 45_760),
+                (4_800, 45_720),
+            ],
+        ),
+        given(
+            &["Centre", "B-3"],
+            (5_000, 45_900),
+            &[(4_950, 45_860), (5_060, 45_860), (5_050, 45_950), (4_940, 45_950)],
+        ),
+    ])
+}
+
+/// Large bubbles close to one another.
+fn near_bubbles() -> Value {
+    let cities = [
+        ("Turin", 80),
+        ("Lyon", 95),
+        ("Milan", 100),
+        ("Genève", 60),
+        ("Grenoble", 40),
+        ("Nice", 70),
+        ("Marseille", 90),
+    ];
+    let rows: Value = cities
+        .iter()
+        .map(|(c, v)| json!([c, null, null, null, null, v]))
+        .collect();
+    case("", rows, &[0, 5], json!({"bubbleSize": 130, "labelCount": 20})).1
 }
 
 /// Every style in every plan of the world from three centres, light and dark, wide and narrow; then
@@ -486,7 +601,7 @@ fn the_packaged_map_draws_what_the_renderer_draws() {
 fn the_packaged_map_finds_the_places_the_renderer_finds() {
     let sections: Vec<&str> = packed().split("\n\n").collect();
     let mut cases = Vec::new();
-    for (section, step) in [(2, 1), (3, 7), (4, 13)] {
+    for (section, step) in [(2, 1), (3, 7), (4, 13), (7, 97)] {
         for (c, category) in ["", "Country", "StateOrProvince", "City"].iter().enumerate() {
             let keys: BTreeSet<&str> = sections[section]
                 .lines()
@@ -513,6 +628,46 @@ fn the_packaged_map_finds_the_places_the_renderer_finds() {
                 input["meanings"][0] = json!(category);
                 cases.push((name, input, w, h));
             }
+        }
+    }
+    // the postal codes, as they are kept and as people write them
+    let written = [
+        "SW1A 1AA",
+        "sw1a1aa",
+        "K1A 0B1",
+        "1012 LG",
+        "F-75001",
+        "FR-75001",
+        "L-1111",
+        "75001 Paris",
+        "75001, France",
+        "75 001",
+        "10115 Berlin",
+        "1000",
+        "1000-205",
+        "100-0001",
+        "12345-6789",
+        "L1",
+        "A1",
+        "4",
+    ];
+    let codes = &bicraft_render::geonames::postals().all;
+    for category in ["PostalCode", "", "City"] {
+        for skip in 0..3 {
+            let some = codes.iter().skip(skip * 7).step_by(397).map(|c| c.code.as_str());
+            let keys: Vec<&str> = written.iter().copied().chain(some).collect();
+            let rows: Vec<Value> = keys
+                .iter()
+                .map(|k| json!([k, null, null, null, null, 1]))
+                .collect();
+            let (name, mut input, w, h) = case(
+                &format!("postal/{category}/{skip}"),
+                json!(rows),
+                &[0, 5],
+                json!({"showLabels": false}),
+            );
+            input["meanings"][0] = json!(category);
+            cases.push((name, input, w, h));
         }
     }
     let Some(ts) = ts(&cases) else { return };
@@ -597,26 +752,26 @@ fn texts(input: &Value, w: f64, h: f64) -> Vec<String> {
 fn a_place_not_found_is_counted_and_named() {
     let (_, mut input, w, h) = case(
         "",
-        places(&["France", "Atlantis", "Utopia", "Atlantis"]),
+        places(&["France", "Lemuria", "Utopia", "Lemuria"]),
         &[0, 5],
         json!({}),
     );
-    let said = |input: &Value| texts(input, w, h).into_iter().find(|t| t.contains("Atlantis"));
+    let said = |input: &Value| texts(input, w, h).into_iter().find(|t| t.contains("Lemuria"));
     assert_eq!(
         said(&input).as_deref(),
-        Some("Places not found: 2 (Atlantis, Utopia)")
+        Some("Places not found: 2 (Lemuria, Utopia)")
     );
     input["lang"] = json!("fr");
     assert_eq!(
         said(&input).as_deref(),
-        Some("Lieux introuvables : 2 (Atlantis, Utopia)")
+        Some("Lieux introuvables : 2 (Lemuria, Utopia)")
     );
     // too narrow for the names: the number stays
     let narrow = texts(&input, 170.0, 200.0);
     assert!(narrow.iter().any(|t| t.contains("2")), "{narrow:?}");
     // the note of report.render has them too
     let o = chart_pack::layout("map", &input, w, h);
-    assert!(o.cuts.note().unwrap().contains("Atlantis, Utopia"));
+    assert!(o.cuts.note().unwrap().contains("Lemuria, Utopia"));
 }
 
 /// 0, 1, 30 and 50,000 rows: every row is drawn, or what is not is said.
@@ -764,7 +919,8 @@ fn the_package_asks_for_no_web_access_and_stays_light() {
         pkg.len(),
         js.len()
     );
-    assert!(pkg.len() < 900_000, "{}", pkg.len());
+    // (half of it is the smaller towns and the postal codes)
+    assert!(pkg.len() < 2_000_000, "{}", pkg.len());
 }
 
 const MOVES: &str = r##"
@@ -777,6 +933,12 @@ v.update({ dataViews: [{ metadata: { columns: [] } }], viewport: { width: 600, h
 r.landing = element.all("p").map(function (p) { return p.textContent; });
 var dv = dataView(cats, [col("Sales", "value", [5, 7, 6], "0")]);
 v.update({ dataViews: [dv], viewport: { width: 600, height: 400 } });
+var inside = new El("div"), cities = [col("City", "location", ["Paris", "Paris"]), col("Country", "within", ["France", "USA"]), col("State", "within", [null, "Texas"])];
+host.cats = cities;
+var second = PLUGIN.create({ element: inside, host: host });
+second.update({ dataViews: [dataView(cities, [col("Sales", "value", [5, 7], "0")])], viewport: { width: 600, height: 400 } });
+r.above = inside.all("circle").map(function (e) { return e.attrs["aria-label"]; }).filter(Boolean).sort();
+host.cats = cats;
 var points = function () { return element.all("circle").filter(function (e) { return e.attrs.tabindex === "0"; }); };
 var buttons = function () { return element.all("rect").filter(function (e) { return e.attrs.role === "button"; }); };
 var at = function () { return points().map(function (p) { return Math.round(+p.attrs.cx); }); };
@@ -898,7 +1060,8 @@ fn the_packaged_map_moves_and_selects() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let got: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
     let want = json!({
-        "landing": ["BIcraft Map", "Add fields to Location to draw this visual."],
+        "landing": ["BIcraft Map", "No data yet. This visual is drawn from fields in Location."],
+        "above": ["City: Paris, State: (Blank), Country: France, Sales: 5", "City: Paris, State: Texas, Country: USA, Sales: 7"],
         "labels": ["Place: France, Sales: 11", "Place: Spain, Sales: 7"],
         "buttons": ["Zoom in", "Zoom out"], "wheel": [true, false],
         "moved_buttons": ["Back to the whole map", "Zoom in", "Zoom out"],
@@ -1135,6 +1298,53 @@ fn a_flow_stops_inside_the_outline_of_the_globe() {
     }
 }
 
+/// A report's map takes the country from its own field: two towns of one name are two bubbles, each
+/// with its country in its tooltip.
+#[test]
+fn a_report_says_the_country_of_a_location_in_a_field_of_its_own() {
+    let mut s = Session::new();
+    let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+    run(&mut s, "model.new", json!({"name": "Shop"}));
+    run(
+        &mut s,
+        "table.import",
+        json!({"name": "T", "m": "#table(type table [City = text, Country = text, Amount = Int64.Type], {{\"Cordoba\", \"Spain\", 5}, {\"Cordoba\", \"Argentina\", 7}})"}),
+    );
+    run(
+        &mut s,
+        "measure.add",
+        json!({"table": "T", "name": "Total", "expression": "SUM(T[Amount])"}),
+    );
+    run(&mut s, "report.new", json!({}));
+    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    for (i, above) in [false, true].into_iter().enumerate() {
+        let mut fields = vec![
+            json!({"role": "location", "field": "T[City]"}),
+            json!({"role": "value", "field": "[Total]"}),
+        ];
+        if above {
+            fields.push(json!({"role": "within", "field": "T[Country]"}));
+        }
+        run(
+            &mut s,
+            "visual.add",
+            json!({"page": page, "visual_type": "bicraftMap", "x": 10, "y": 10 + 350 * i, "width": 600, "height": 340, "fields": fields}),
+        );
+    }
+    let r = run(
+        &mut s,
+        "report.render",
+        json!({"page": page, "system_fonts": false}),
+    );
+    let said: Vec<bool> = r["pages"][0]["visuals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.to_string().contains("Places to check: 1 (Cordoba)"))
+        .collect();
+    assert_eq!(said, [true, false], "{:#}", r["pages"][0]["visuals"]);
+}
+
 /// A map in a report: placed, formatted, drawn, saved as PBIP and as PBIX, opened again: the same.
 #[test]
 fn a_map_is_saved_and_opened_again_the_same() {
@@ -1144,7 +1354,7 @@ fn a_map_is_saved_and_opened_again_the_same() {
     run(
         &mut s,
         "table.import",
-        json!({"name": "T", "m": "#table(type table [Place = text, To = text, Amount = Int64.Type], {{\"France\", \"Tokyo\", 5}, {\"Spain\", \"Dakar\", 7}, {\"Atlantis\", \"Lima\", 2}})"}),
+        json!({"name": "T", "m": "#table(type table [Place = text, To = text, Amount = Int64.Type], {{\"France\", \"Tokyo\", 5}, {\"Spain\", \"Dakar\", 7}, {\"Lemuria\", \"Lima\", 2}})"}),
     );
     run(
         &mut s,
@@ -1178,7 +1388,7 @@ fn a_map_is_saved_and_opened_again_the_same() {
             .execute("report.render", &json!({"page": page, "system_fonts": false}))
             .unwrap();
         let notes = r["pages"][0]["visuals"].to_string();
-        assert!(notes.contains("Places not found: 1 (Atlantis)"), "{notes}");
+        assert!(notes.contains("Places not found: 1 (Lemuria)"), "{notes}");
         let png = r["pages"][0]["image"]["base64"].clone();
         assert!(png.as_str().is_some_and(|b| b.len() > 10_000));
         png
@@ -1552,4 +1762,257 @@ fn the_colours_of_a_density_are_the_users_choice() {
         own["densityMiddle"] = json!("#0000FF");
         assert_eq!(drawn(own).1, ["#00FF00", "#0000FF", "#FF0000"], "{look}");
     }
+}
+
+/// A name stands by its own bubble where a side of it allows: Turin's was nearer to Lyon's. Where
+/// bubbles are on one another it is still written.
+#[test]
+fn a_name_is_nearer_to_its_own_bubble_than_to_any_other() {
+    let input = near_bubbles();
+    let v = chart_pack::layout("map", &input, 324.0, 300.0).json();
+    let prims = v["prims"].as_array().unwrap();
+    let rows = input["rows"].as_array().unwrap();
+    let num = |p: &Value, k: &str| p[k].as_f64().unwrap();
+    // each bubble by the name of its row
+    let discs: Vec<(&str, f64, f64, f64)> = v["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|h| {
+            let p = &prims[h["prim"].as_u64()? as usize];
+            let row = &rows[h["rows"][0].as_u64()? as usize];
+            Some((row[0].as_str()?, num(p, "cx"), num(p, "cy"), num(p, "r")))
+        })
+        .collect();
+    assert_eq!(discs.len(), 7);
+    let mut named = Vec::new();
+    for t in prims.iter().filter(|p| p["t"] == "text") {
+        let Some(own) = discs.iter().find(|d| Some(d.0) == t["text"].as_str()) else {
+            continue;
+        };
+        let (x, y) = (num(t, "x"), num(t, "y"));
+        // the end of the name nearest to its bubble
+        let out = |d: &(&str, f64, f64, f64)| (x - d.1).hypot(y - d.2) - d.3;
+        let sure = discs.iter().all(|d| d.0 == own.0 || out(own) <= out(d));
+        named.push((own.0, sure));
+    }
+    for city in ["Turin", "Lyon", "Milan", "Marseille"] {
+        assert!(named.contains(&(city, true)), "{city}: {named:?}");
+    }
+}
+
+/// On a dark land under a light theme (and the other way round), names read on it, and the scale
+/// goes from the land's colour to the one furthest from it.
+#[test]
+fn a_land_of_ones_own_colour_has_the_inks_that_read_on_it() {
+    use bicraft_render::look::contrast;
+    let all = cases();
+    for (name, land) in [
+        ("night_light", "#14232E"),
+        ("night_areas", "#14232E"),
+        ("day_light", "#F4F1E8"),
+        ("day_areas", "#F4F1E8"),
+    ] {
+        let (_, input, w, h) = all.iter().find(|c| c.0 == name).unwrap();
+        let v = chart_pack::layout("map", input, *w, *h).json();
+        let prims = v["prims"].as_array().unwrap();
+        for t in prims.iter().filter(|p| p["halo"].is_string()) {
+            let ink = t["fill"].as_str().unwrap();
+            assert!(contrast(ink, land) >= 4.5, "{name}: {t}");
+            assert!(contrast(ink, t["halo"].as_str().unwrap()) >= 4.5, "{name}: {t}");
+        }
+        if name.ends_with("areas") {
+            // (Japan's value is the greatest drawn, Canada's among the least)
+            let mut by_value: Vec<(f64, &str)> = v["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|h| {
+                    let p = &prims[h["prim"].as_u64()? as usize];
+                    Some((h["value"].as_f64()?, p["fill"].as_str()?))
+                })
+                .collect();
+            by_value.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let (least, most) = (by_value[0].1, by_value[by_value.len() - 1].1);
+            assert!(
+                contrast(most, land) > contrast(least, land),
+                "{name}: {least} to {most}"
+            );
+        }
+    }
+}
+
+/// A name several regions have, and a department's number alone, are told apart from a name nobody
+/// knows.
+/// Outlines of one's own take the place of countries: the view is theirs, a location is found by any of
+/// their names, an area inside another is seen over it, and a country is no longer found.
+#[test]
+fn outlines_of_ones_own_are_drawn_and_named() {
+    let all = cases();
+    let of = |name: &str| {
+        let (_, input, w, h) = all.iter().find(|c| c.0 == name).unwrap();
+        chart_pack::layout("map", input, *w, *h)
+    };
+    let out = of("own_areas");
+    let note = out.cuts.note().unwrap();
+    assert!(note.contains("Places not found: 1 (France)"), "{note}");
+    let marks: Vec<&Value> = out.hits.iter().filter(|h| h.get("rows").is_some()).collect();
+    assert_eq!(marks.len(), 3);
+    // (the box of each area, by its row)
+    let boxes: Vec<[f64; 4]> = (0..3)
+        .map(|row| {
+            let m = marks.iter().find(|h| h["rows"] == json!([row])).unwrap();
+            let p = m["prim"].as_u64().unwrap() as usize;
+            let Prim::Poly { points, .. } = &out.prims[p] else {
+                panic!("no area: {m}");
+            };
+            points
+                .iter()
+                .fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, p| {
+                    [b[0].min(p.0), b[1].min(p.1), b[2].max(p.0), b[3].max(p.1)]
+                })
+        })
+        .collect();
+    let (north, south, inside) = (boxes[0], boxes[1], boxes[2]);
+    assert!(north[2] - north[0] > 200.0, "the view is not theirs: {north:?}");
+    assert!(north[1] < south[1]);
+    assert!(inside[0] > north[0] && inside[2] < north[2] && inside[1] > north[1]);
+    let prim = |row: i32| marks.iter().find(|h| h["rows"] == json!([row])).unwrap()["prim"].as_u64();
+    assert!(prim(2) > prim(0), "the area inside is under the other");
+    assert_eq!(
+        of("own_light")
+            .hits
+            .iter()
+            .filter(|h| h.get("rows").is_some())
+            .count(),
+        3
+    );
+}
+
+/// An author gives a BIcraft Map the areas of a file: they are drawn, kept with the report, and leave with
+/// `remove`.
+#[test]
+fn a_report_takes_outlines_of_ones_own_from_a_file() {
+    let mut s = Session::new();
+    let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+    run(&mut s, "model.new", json!({"name": "Shop"}));
+    run(
+        &mut s,
+        "table.import",
+        json!({"name": "T", "m": "#table(type table [Area = text, Amount = Int64.Type], {{\"Z1\", 5}, {\"Z2\", 7}, {\"Z9\", 1}})"}),
+    );
+    run(
+        &mut s,
+        "measure.add",
+        json!({"table": "T", "name": "Total", "expression": "SUM(T[Amount])"}),
+    );
+    run(&mut s, "report.new", json!({}));
+    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    let v = run(
+        &mut s,
+        "visual.add",
+        json!({"page": page, "visual_type": "bicraftMap", "x": 10, "y": 10, "width": 600, "height": 340,
+            "fields": [{"role": "location", "field": "T[Area]"}, {"role": "value", "field": "[Total]"}]}),
+    )["visual"]
+        .clone();
+    let note = |s: &mut Session| {
+        let r = s
+            .execute("report.render", &json!({"page": page, "system_fonts": false}))
+            .unwrap();
+        r["pages"][0]["visuals"].to_string()
+    };
+    assert!(note(&mut s).contains("Places not found: 3"));
+    let square = |id: &str, x: f64| {
+        json!({"type": "Feature", "id": id, "properties": {"label": format!("Zone {id}")}, "geometry": {"type": "Polygon",
+            "coordinates": [[[x, 45.0], [x + 0.5, 45.0], [x + 0.5, 45.5], [x, 45.5], [x, 45.0]]]}})
+    };
+    let file = json!({"type": "FeatureCollection", "features": [square("Z1", 4.0), square("Z2", 4.5)]});
+    let r = run(
+        &mut s,
+        "shape_map.set_map",
+        json!({"page": page, "visual": v, "data": file.to_string(), "key": "id"}),
+    );
+    assert_eq!((&r["shapes"], &r["changed"]), (&json!(2), &json!(true)));
+    assert_eq!(r["matching"]["unmatched"], json!(["Z9"]), "{r:#}");
+    assert!(note(&mut s).contains("Places not found: 1 (Z9)"));
+    let dir = TempDir::new("map-outlines");
+    let path = dir.join("shop.pbix");
+    run(&mut s, "file.save_as", json!({"path": path}));
+    let mut again = Session::new();
+    run(&mut again, "file.open", json!({"path": path}));
+    assert!(note(&mut again).contains("Places not found: 1 (Z9)"));
+    run(
+        &mut s,
+        "shape_map.set_map",
+        json!({"page": page, "visual": v, "remove": true}),
+    );
+    assert!(note(&mut s).contains("Places not found: 3"));
+}
+
+/// The country and the region above a location, as a hierarchy's upper levels, tell its namesakes apart.
+#[test]
+fn the_fields_above_a_location_say_which_place_it_is() {
+    let bubbles = |input: &Value| {
+        let out = chart_pack::layout("map", input, 720.0, 440.0);
+        let marks = out.hits.iter().filter(|h| h.get("rows").is_some()).count();
+        (marks, out.cuts.note())
+    };
+    assert_eq!(bubbles(&springfields(true)), (6, None));
+    let (marks, note) = bubbles(&springfields(false));
+    assert!(marks < 4, "{marks}");
+    let note = note.unwrap();
+    assert!(note.contains("(Punjab)") && note.contains("(33)"), "{note}");
+}
+
+#[test]
+fn a_namesake_and_a_number_alone_say_what_is_missing() {
+    let all = cases();
+    let (_, input, w, h) = all.iter().find(|c| c.0 == "namesakes").unwrap();
+    let note = chart_pack::layout("map", input, *w, *h).cuts.note().unwrap();
+    assert!(
+        note.contains("Several places of this name, add the country: 1 (Punjab)"),
+        "{note}"
+    );
+    assert!(note.contains("Numbers alone, add the country: 1 (33)"), "{note}");
+    assert!(note.contains("Places not found: 2 (Lyon, Lemuria)"), "{note}");
+}
+
+/// Russia's two halves overlap at the 180th meridian on the map nobody has set: no line of the sea
+/// shows between them.
+#[test]
+fn no_line_shows_where_a_land_is_cut_at_the_180th_meridian() {
+    let all = cases();
+    let (_, input, w, h) = all.iter().find(|c| c.0 == "view_antimeridian").unwrap();
+    let out = chart_pack::layout("map", input, *w, *h);
+    let v = out.json();
+    let view = out.view.unwrap();
+    // the meridian on the page, and the latitudes of Chukotka
+    let (cx, cy) = (
+        view.area[0] + view.area[2] / 2.0,
+        view.area[1] + view.area[3] / 2.0,
+    );
+    let unit = chart_pack::map::UNIT;
+    let at = cx + (1.0 - view.x / unit) * view.side;
+    let y = cy + (0.2466 - view.y / unit) * view.side;
+    assert!(at > view.area[0] && at < view.area[0] + view.area[2], "{at}");
+    let over = |x: f64| {
+        v["prims"].as_array().unwrap().iter().any(|p| {
+            let Some(l) = p["points"].as_array().filter(|_| p["t"] == "poly") else {
+                return false;
+            };
+            let l: Vec<(f64, f64)> = l
+                .iter()
+                .map(|p| (p[0].as_f64().unwrap(), p[1].as_f64().unwrap()))
+                .collect();
+            l.iter()
+                .zip(l.iter().cycle().skip(1))
+                .filter(|(a, b)| (a.1 > y) != (b.1 > y) && x < (b.0 - a.0) * (y - a.1) / (b.1 - a.1) + a.0)
+                .count()
+                % 2
+                == 1
+        })
+    };
+    assert!(over(at - 5.0) && over(at + 5.0), "land on both sides");
+    // both halves hold the meridian itself
+    assert!(over(at - 0.3) && over(at) && over(at + 0.3));
 }

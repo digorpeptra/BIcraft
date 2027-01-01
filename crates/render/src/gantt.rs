@@ -77,6 +77,8 @@ pub struct View {
     pub zoom: f32,
     /// Where the zoomed window is: 0 at the time line's start, 1 at its end.
     pub at: f32,
+    /// How far a task list wider than its panel is scrolled, in report pixels.
+    pub across: f32,
 }
 
 /// A date unit of the time axis, finest first.
@@ -204,6 +206,11 @@ pub struct Layout {
     /// The magnification and window position applied (1 and 0: not zoomed).
     pub zoom: f32,
     pub at: f32,
+    /// The width of the task list's panel, and that of its columns where they go past it: the list then has
+    /// its own scroll bar, under the rows, and is scrolled by `across`.
+    pub panel: f32,
+    pub list: Option<f32>,
+    pub across: f32,
     /// The task column and each detail column.
     pub task_w: f32,
     pub detail_w: Vec<f32>,
@@ -443,6 +450,11 @@ pub fn layout(v: &Value, ds: &Dataset, w: f32, h: f32) -> Layout {
     layout_in(v, ds, w, h, View::default(), TextIdentity::default())
 }
 
+/// The narrowest panel whose scroll bar can be held.
+const LEAST_PANEL: f32 = 24.0;
+/// The lowest body that has the room for it under its rows.
+const LEAST_BODY: f32 = 100.0;
+
 /// The width a month needs for auto-scale to show months (Desktop 2.160.1233.0 showed years at
 /// 44.2 px a month and months at 46.0 px).
 const MONTH_MIN_PX: f64 = 45.0;
@@ -467,15 +479,22 @@ pub fn layout_in(v: &Value, ds: &Dataset, w: f32, h: f32, view: View, same: Text
     // the task list: the task column, then each detail column, all as wide as
     // `columnHeaders.defaultColumnWidth` (Desktop 2.160 applied it to the task column too and
     // drew no per-column `columnWidth`); the panel is `columnPanel.width`, else the columns'
-    // sum, and cuts the columns that go past it
+    // sum; columns that go past it scroll under it
     let col_w = number(opt(v, "column_headers", "default_width"), COLUMN_W, 10.0, 2000.0);
     let natural = col_w * (1 + roles.details.len()) as f32;
     let panel = match fin(opt(v, "column_panel", "width")) {
         Some(p) => clampf(p as f32, 0.0, w),
         None => natural.min(w),
     };
-    let task_w = col_w.min(panel);
-    let mut room = panel - task_w;
+    let list = (natural > panel + 0.5 && panel >= LEAST_PANEL && h >= LEAST_BODY).then_some(natural);
+    let across = match list {
+        Some(all) if view.across.is_finite() => view.across.clamp(0.0, all - panel),
+        _ => 0.0,
+    };
+    // the columns keep their width under a scroll bar; a panel too narrow for one cuts them
+    let held = if list.is_some() { natural } else { panel };
+    let task_w = col_w.min(held);
+    let mut room = held - task_w;
     let detail_w: Vec<f32> = roles
         .details
         .iter()
@@ -573,7 +592,7 @@ pub fn layout_in(v: &Value, ds: &Dataset, w: f32, h: f32, view: View, same: Text
     let row_h = (bar_h + 7.0).max(value_px * 1.9).max(ROW_H).round();
     // the rows' area, above the zoom bar and the bottom axis; the reader's scroll position
     // keeps it full (the last line at its bottom)
-    let rows_bottom = (h - footer_h - if hbar { SCROLL_W } else { 0.0 }).max(header_h);
+    let rows_bottom = (h - footer_h - if hbar || list.is_some() { SCROLL_W } else { 0.0 }).max(header_h);
     let fit = ((rows_bottom - header_h + 0.5) / row_h).floor().max(0.0) as usize;
     let total = lines.len();
     let first = view.first.min(total.saturating_sub(fit));
@@ -598,6 +617,9 @@ pub fn layout_in(v: &Value, ds: &Dataset, w: f32, h: f32, view: View, same: Text
         full,
         zoom,
         at,
+        panel,
+        list,
+        across,
         task_w,
         detail_w,
         chart_x,
@@ -909,6 +931,7 @@ pub fn gantt_body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_>
                     "header_h": lay.header_h, "rows_bottom": rows_bottom, "row_h": lay.row_h,
                     "chart_x": lay.chart_x, "chart_w": lay.chart_w, "footer_h": lay.footer_h,
                     "vbar": lay.vbar, "hbar": lay.hbar, "zoom": lay.zoom, "at": lay.at,
+                    "panel": lay.panel, "list": lay.list, "across": lay.across,
                 }),
             ),
             Vec::new(),
@@ -1051,6 +1074,11 @@ pub fn gantt_body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_>
             None,
         );
     }
+    // the texts of a list that scrolls are drawn apart, to be cut at its panel's edges
+    let mut apart = lay
+        .list
+        .and_then(|_| cv.layer(0.0, 0.0, lay.panel, rows_bottom.max(1.0)));
+    let from = if apart.is_some() { -lay.across } else { 0.0 };
     // column headers
     let pad = 4.0;
     if flag(opt(v, "column_headers", "show"), true) && lay.header_h > 0.0 {
@@ -1061,7 +1089,8 @@ pub fn gantt_body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_>
             f
         };
         let y = lay.header_h - LEVEL_H / 2.0;
-        let mut x = 0.0;
+        let mut x = from;
+        let cv = apart.as_mut().unwrap_or(&mut *cv);
         let heads = lay.roles.task.into_iter().zip([lay.task_w]).chain(
             lay.roles
                 .details
@@ -1161,9 +1190,10 @@ pub fn gantt_body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_>
         let cy = l.y + lay.row_h / 2.0;
         let is_cat = matches!(l.kind, Kind::Category { .. });
         // the label, indented, with its icon
-        let x = pad + l.level as f32 * indent;
+        let x = from + pad + l.level as f32 * indent;
+        let on = apart.as_mut().unwrap_or(&mut *cv);
         let lx = if let Kind::Category { collapsed, .. } = l.kind {
-            toggle_icon(cv, toggle, x, cy, !collapsed, icon_ink);
+            toggle_icon(on, toggle, x, cy, !collapsed, icon_ink);
             x + ICON_W
         } else if lay.roles.cats.is_empty() {
             x
@@ -1190,8 +1220,8 @@ pub fn gantt_body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_>
         } else {
             value_font.clone()
         };
-        let s = ctx.fonts.fit(&f, &label, (lay.task_w - lx - pad).max(0.0));
-        cv.text(
+        let s = ctx.fonts.fit(&f, &label, (from + lay.task_w - lx - pad).max(0.0));
+        on.text(
             ctx.fonts,
             &Text {
                 alpha,
@@ -1220,7 +1250,7 @@ pub fn gantt_body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_>
             missing.then_some((&none.0, &none.1, 0))
         });
         if let Some((values, fmts, row)) = values {
-            let mut dx = lay.task_w;
+            let mut dx = from + lay.task_w;
             for (c, cw) in lay.roles.details.iter().zip(&lay.detail_w) {
                 let x = values.get(*c).unwrap_or(&Value::Null);
                 let s = match ds.cols.get(*c) {
@@ -1238,7 +1268,7 @@ pub fn gantt_body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_>
                     _ if num => (dx + cw - pad, Anchor::End),
                     _ => (dx + pad, Anchor::Start),
                 };
-                cv.text(
+                on.text(
                     ctx.fonts,
                     &Text {
                         alpha,
@@ -1330,13 +1360,16 @@ pub fn gantt_body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_>
                 tip(&lay, ds, l, ctx),
             ));
             // the expand/collapse icon, over the row: the reader's gantt_toggle
-            if let Kind::Category { collapsed, .. } = l.kind {
+            let icon = (x - 2.0).max(0.0)..(x + ICON_W).min(lay.panel);
+            if let Kind::Category { collapsed, .. } = l.kind
+                && icon.end - icon.start > 4.0
+            {
                 let (page, visual) = ctx.ix.page_visual();
                 cv.hit(ctx.ix.hit(
                     HitShape::Rect {
-                        x: (x - 2.0).max(0.0),
+                        x: icon.start,
                         y: l.y,
-                        w: ICON_W + 2.0,
+                        w: icon.end - icon.start,
                         h: lay.row_h,
                     },
                     ctx.ix.plain(serde_json::json!({
@@ -1347,6 +1380,9 @@ pub fn gantt_body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_>
                 ));
             }
         }
+    }
+    if let Some(list) = &apart {
+        cv.draw(list, 0.0, 0.0, 1.0);
     }
     today_line(cv, &lay, rows_end, ctx);
     scroll_bars(cv, &lay, ctx);
@@ -1408,10 +1444,17 @@ fn today_line(cv: &mut Canvas, lay: &Layout, rows_end: f32, ctx: &Ctx<'_>) {
     }
 }
 
-/// The rows' scroll bar on the right of the time line and, when zoomed, the window's bar under
+/// The task list's scroll bar where its columns go past its panel, the rows' on the right of the time line and, when zoomed, the window's bar under
 /// the rows: a track and a thumb for the part shown.
 fn scroll_bars(cv: &mut Canvas, lay: &Layout, ctx: &Ctx<'_>) {
     let thumb = ctx.muted;
+    if let Some(all) = lay.list {
+        let y = lay.rows_bottom;
+        let wide = (lay.panel * lay.panel / all.max(1.0)).max(12.0_f32.min(lay.panel));
+        let at = lay.across / (all - lay.panel).max(1e-3) * (lay.panel - wide);
+        cv.rect(0.0, y, lay.panel, SCROLL_W, ctx.band, 1.0);
+        cv.round_rect(at, y + 1.5, wide, SCROLL_W - 3.0, 2.5, Some((thumb, 1.0)), None);
+    }
     if lay.vbar {
         let (x, y0) = (lay.chart_x + lay.chart_w, lay.header_h);
         let len = (lay.rows_bottom - y0).max(0.0);

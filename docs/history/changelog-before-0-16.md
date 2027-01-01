@@ -47,7 +47,7 @@ the first three lines came with 0.15.0.
 - On a server, `"jwt": true` in an issuer's `introspection` asks the provider about its JWTs too, so a
   person signed out there loses access at once instead of when the token expires; Keycloak's
   lightweight access tokens work this way. The Keycloak, Dex and oauth2-proxy setups in
-  [docs/dev/auth.md](../dev/auth.md) were run against the real programs.
+  [docs/dev/auth.md](auth.md) were run against the real programs.
 - The Power Query editor makes a column from examples: type what one or two rows should hold and
   BIcraft looks for the formula, shows it with the values it gives, and says when none fits. It also
   calls a function query for each row (Invoke custom function), computes between several columns
@@ -260,17 +260,17 @@ the first three lines came with 0.15.0.
   with the same roles or through a role that keeps the same rows for them, and an answer already known no
   longer waits for a slow query. The page shown comes first, the others after it. Fifty
   readers on a synthetic report of 1,900,000 rows: a step in 12 ms instead of 1.4 s (median), 1.1 GB instead of 2.0
-  ([figures](../dev/web-deployment.md#many-readers)).
+  ([figures](web-deployment.md#many-readers)).
 - One reader's slow requests no longer take every place on the server, and what a reader who left asked for
   is no longer computed.
 - `bicraft-cli serve` holds its limits more strictly: what queries build and what files hold once read
   counts against `--memory-limit`, on Windows and macOS too, clients that read answers too slowly are let go, and names with
   control characters are refused. Texts that a spreadsheet would run stay texts in exported CSV headers
-  too. [docs/dev/server-attacks.md](../dev/server-attacks.md) lists what an exposed server is tried against (G568).
+  too. [docs/dev/server-attacks.md](server-attacks.md) lists what an exposed server is tried against (G568).
 - BIcraft's own visuals read 30,000 rows instead of 1,000 (the Spec visual still 1,000), and each says on a line under
   its drawing what it leaves out: "Years not drawn: 3", "First rows only: 30,000 / 45,000". `report.render` repeats it
   in the visual's `note`. The built-in charts say their series past the 60th and a matrix its columns past the limit, in the HTML
-  viewer too, whose matrices show 2,000 rows instead of 301. [docs/dev/drawing-limits.md](../dev/drawing-limits.md) lists
+  viewer too, whose matrices show 2,000 rows instead of 301. [docs/dev/drawing-limits.md](drawing-limits.md) lists
   every limit (G462, G110).
 - Two editors of one workspace on a server each undo and redo their own changes. Where the other changed or
   uses the same thing since, the undo is refused and says why (`edit.undo {anyone}` takes back the last change
@@ -315,7 +315,7 @@ the first three lines came with 0.15.0.
   journals included: uploads, exports and copies that do not fit are refused, a warning comes from 80 %, and the open
   file can still be saved. Both are in the Helm charts (`server.maxCommandSeconds`, `server.maxRefreshSeconds`,
   `server.workspaceQuota`), the quota in the controller's resource too (`spec.volume.quota`)
-  ([docs/dev/server-mode.md](../dev/server-mode.md#the-time-of-a-call-2026-12-24), G568).
+  ([docs/dev/server-mode.md](server-mode.md#the-time-of-a-call-2026-12-24), G568).
 - On Kubernetes, the controller's gateway lets go of clients that read answers too slowly, as the server does (G568).
 - `report.render` writes its pages once all are drawn: a render that fails leaves none behind.
 - Tables of many columns over large facts answer: a customer with the customer's city, customers by product,
@@ -469,7 +469,7 @@ the first three lines came with 0.15.0.
   columns that no many-to-one relates open the New relationship dialog; an error's message goes once the
   command succeeds; a click beside the page clears the selection.
 - The commands written in the documentation are run and checked (`cargo xtask doc-commands`): wrong examples
-  are corrected, and [docs/dev/mcp.md](../dev/mcp.md) has the 45 commands it lacked, bookmarks, groups of
+  are corrected, and [docs/dev/mcp.md](mcp.md) has the 45 commands it lacked, bookmarks, groups of
   visuals, page filters and visual calculations among them (G476).
 - Every dialog fits a small window (640 × 420) in the seven languages: none is wider than the window,
   their bodies scroll with Page Up and Page Down and sideways, long menus scroll, the ribbon's tabs
@@ -1437,7 +1437,7 @@ the first three lines came with 0.15.0.
   fonts. Chinese characters follow the model's language, then the app's. Hebrew and Arabic
   are not reordered yet: numbers beside them, and in the panes the words of a phrase, are in the
   wrong order, and the app says so
-  ([render.md](../dev/render.md#characters-the-bundled-faces-lack-in-the-app-2026-12-22)).
+  ([render.md](render.md#characters-the-bundled-faces-lack-in-the-app-2026-12-22)).
 - Five more cultures: Basque (eu-ES), Galician (gl-ES), Kazakh (kk-KZ), Serbian in Cyrillic
   (sr-Cyrl-RS) and Thai (th-TH): numbers, currency, percentages, dates, display units and sort
   order. Thai dates are written with the years of the Buddhist era, and read in either. Their data
@@ -2106,10 +2106,10 @@ unsigned and not notarized), with `SHA256SUMS` and a CycloneDX bill of materials
   called as `bicraft-cli` or with `cli` first it runs the CLI. Without FUSE,
   `--appimage-extract-and-run` runs it from a temporary folder. Built reproducibly by
   `cargo xtask dist` and listed in `SHA256SUMS` and the bill of materials
-  ([docs/desktop.md](../dev/desktop.md#the-appimage)).
+  ([docs/desktop.md](desktop.md#the-appimage)).
 - **A render test report** (G146): `cargo xtask oracle-gen rendertest` writes one synthetic
   report with a page per visual family; it was opened in Power BI Desktop 2.161.732.0 and
-  compared visual by visual ([docs/dev/render.md](../dev/render.md)).
+  compared visual by visual ([docs/dev/render.md](render.md)).
 
 ### Changed
 
@@ -2299,11 +2299,11 @@ bill of materials. Figures are BIcraft's own, on its own test machines, indicati
   login of the workspace. Viewer logins can be kept across restarts (`--viewer-logins-dir`), the
   tokens file is reloaded while the server runs, opaque tokens can be checked by token
   introspection (RFC 7662), and rate limits answer 429 with `Retry-After`
-  ([docs/dev/auth.md](../dev/auth.md), [docs/dev/server-mode.md](../dev/server-mode.md)).
+  ([docs/dev/auth.md](auth.md), [docs/dev/server-mode.md](../dev/server-mode.md)).
 - **Server caps and load tests**: a mandatory memory limit, caps on DAX query time and batch
   size, `--max-connections` and `--max-connections-per-address` (Helm values too), and
   `cargo xtask load`, which runs N clients against a server and reports throughput, latency
-  percentiles, refusals by cap and peak memory ([docs/dev/web-deployment.md](../dev/web-deployment.md#load-tests)).
+  percentiles, refusals by cap and peak memory ([docs/dev/web-deployment.md](web-deployment.md#load-tests)).
 - **IBM Db2 connector**: `DB2.Database(server, database, options)` over DRDA with TLS and a user
   id and password, query folding to Db2's SQL and the table listing for Linux/UNIX/Windows, z/OS
   and i; tested against a fake Db2 server of BIcraft's own only (G21, [docs/formats/db2.md](../formats/db2.md)).
@@ -2325,9 +2325,9 @@ bill of materials. Figures are BIcraft's own, on its own test machines, indicati
 - **A contextual Format tab** before Visual when a visual is selected, with its Interactions and
   Arrange groups.
 - **Bill of materials**: `cargo xtask sbom` writes a CycloneDX 1.5 SBOM of `bicraft` and
-  `bicraft-cli`; each release attaches it ([docs/dev/ci.md](../dev/ci.md)).
+  `bicraft-cli`; each release attaches it ([docs/dev/ci.md](ci.md)).
 - **Fuzzing of the server**: `http_request` and `zip_extract` cargo-fuzz targets with smoke tests
-  ([docs/dev/fuzzing.md](../dev/fuzzing.md)).
+  ([docs/dev/fuzzing.md](fuzzing.md)).
 
 ### Changed
 
@@ -2620,7 +2620,7 @@ Third public release, the first with macOS. Archives for Windows x64, Linux x64 
 - **PostgreSQL and MySQL connectors** in Rust (PostgreSQL protocol 3.0 with SCRAM-SHA-256; MySQL
   protocol with both sign-in methods; TLS for both): navigation, query folding, refresh, native
   queries, DirectQuery and their Get data buttons; run only when allowed (G21, G58).
-- **Threat model** ([docs/dev/threat-model.md](../dev/threat-model.md)): what BIcraft protects, from
+- **Threat model** ([docs/dev/threat-model.md](threat-model.md)): what BIcraft protects, from
   whom, how, and what it leaves out.
 - **Power Query editor**: Expand reads the nested columns from the data; query groups keep their
   order in the file (`PBI_QueryGroupOrder`); drag and drop of queries; the Advanced editor asks

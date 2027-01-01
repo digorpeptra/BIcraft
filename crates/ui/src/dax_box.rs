@@ -2,12 +2,12 @@
 //! ([`crate::formula`]) in a box of several lines: the DAX colours of the theme, the first
 //! error underlined, completion of the model's tables, columns and measures, the engine's
 //! functions and the keywords (typing, or Ctrl+Space), ↑/↓ and Enter or Tab to accept, Esc to
-//! close the list. Enter adds a line. No engine: the caller checks the text.
+//! close the list, and the signature of the call being typed. Enter adds a line. No engine: the caller checks the text.
 
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use egui::text::{CCursor, CCursorRange, LayoutJob};
+use egui::text::{CCursor, CCursorRange};
 use egui::{Galley, Id, Key, Modifiers, Stroke, Ui};
 
 use crate::dax_text::{self, Func, Names, Want};
@@ -25,7 +25,7 @@ pub struct DaxBox {
     pub cursor_to: Option<usize>,
     /// Take the keyboard on the next frame.
     pub focus: bool,
-    galley: Option<(u64, LayoutJob)>,
+    galley: Option<crate::laid_text::LaidText>,
 }
 
 impl PartialEq for DaxBox {
@@ -51,6 +51,8 @@ pub struct Scope<'a> {
     /// The expression's table: its columns come bare (a row context) when `columns_bare`.
     pub home: Option<&'a str>,
     pub columns_bare: bool,
+    /// The snapshot, for the signatures of the model's own functions.
+    pub snap: Option<&'a serde_json::Value>,
 }
 
 /// The editor, `w` wide and `rows` lines high, labelled `label` for the accessibility tree;
@@ -113,14 +115,9 @@ pub fn show(
         theme_key.hash(&mut hs);
         underline.hash(&mut hs);
         let key = hs.finish();
-        if cache.as_ref().is_none_or(|(k, _)| *k != key) {
-            *cache = Some((
-                key,
-                formula::job(s, &Tokens::get(ui.ctx()), underline.clone(), wrap),
-            ));
-        }
-        let laid = cache.as_ref().map(|(_, j)| j.clone()).unwrap_or_default();
-        ui.fonts_mut(|f| f.layout_job(laid))
+        crate::laid_text::layout(ui, cache, key, || {
+            formula::job(s, &Tokens::get(ui.ctx()), underline.clone(), wrap)
+        })
     };
     let row = ctx.fonts_mut(|f| f.row_height(&formula::mono()));
     let h = row * rows.max(1) as f32 + 8.0;
@@ -207,10 +204,17 @@ pub fn show(
                 .left_bottom()
                 .to_vec2()
     });
-    if let (Some(c), Some(pos)) = (b.completion.clone(), anchor)
-        && let Some(i) = formula::list_ui(&ctx, id.with("list"), &c, pos, &t, l, scope.funcs)
-    {
-        accept = Some(i);
+    if let (Some(c), Some(pos)) = (b.completion.clone(), anchor) {
+        if let Some(i) = formula::list_ui(&ctx, id.with("list"), &c, pos, &t, l, scope.funcs) {
+            accept = Some(i);
+        }
+    } else if let (Some(pos), Some(cb), true) = (anchor, cursor_byte, resp.has_focus()) {
+        let look = crate::dax_help::Lookup {
+            text: &b.text,
+            snap: scope.snap,
+            known: scope.funcs,
+        };
+        crate::dax_help::signature_ui(&ctx, id.with("signature"), &look, cb, pos, &t, l);
     }
     if let Some(i) = accept
         && let Some(c) = b.completion.take()

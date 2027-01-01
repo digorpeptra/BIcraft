@@ -728,7 +728,8 @@ fn large_tables_of_a_project_wait_on_the_disk() {
                 0 => String::new(),
                 1 => "Same".into(),
                 2 => "SAME ".into(),
-                _ => format!("name {}", i * k),
+                // (that the compressor leaves longer than what stays in memory)
+                _ => format!("name {:x}", (i * k).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
             };
             let (paid, day) = (i * 7919 % 100_003, 1 + i % 28);
             s.push_str(&format!(

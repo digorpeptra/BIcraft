@@ -82,10 +82,8 @@ pub(crate) fn connector(s: &Session) -> Result<Arc<HanaConnector>, String> {
         None => Settings::from_env()?,
     };
     let store = s.hana_credentials.clone();
-    Ok(Arc::new(HanaConnector::new(
-        Arc::new(move |server: &str| credential(&store, server)),
-        settings,
-    )))
+    let c = HanaConnector::new(Arc::new(move |server: &str| credential(&store, server)), settings);
+    Ok(Arc::new(c.with_told(crate::call_scope::told_now())))
 }
 
 /// `source.credentials {kind: saphana, server, user, password?, clear?}`.

@@ -32,8 +32,8 @@ use bicraft_data::connect::{
 };
 use serde_json::{Map, Value};
 
-use crate::csdl::{FunctionImport, Metadata, Property, Returns, Shape};
-use crate::http::{self, Client, net, unsupported};
+use crate::csdl::{FunctionImport, Metadata, Parameter, Property, Returns, Shape};
+use crate::http::{self, Client, net, source, unsupported};
 use crate::odata::{self, Options};
 
 /// Deepest nesting of complex values (and collections of them) read.
@@ -112,7 +112,7 @@ pub fn structural(
         Shape::Duration => v
             .as_str()
             .and_then(odata::duration)
-            .map(|millis| RemoteValue::Duration { millis })
+            .map(|ticks| RemoteValue::Duration { ticks })
             .ok_or_else(|| mismatch(v, p)),
         Shape::Complex(t) => {
             if depth >= MAX_DEPTH {
@@ -911,6 +911,83 @@ pub fn returns(r: &Returns) -> RemoteType {
     }
 }
 
+/// One function for the overloads `all` of a name: a parameter that some of them do not have may be left out.
+/// `None` for none.
+pub fn union(all: &[&FunctionImport]) -> Option<FunctionImport> {
+    let (first, rest) = all.split_first()?;
+    if rest.is_empty() {
+        return Some((*first).clone());
+    }
+    let mut params: Vec<Parameter> = Vec::new();
+    for p in all.iter().flat_map(|f| &f.params) {
+        let of: Vec<&Parameter> = all
+            .iter()
+            .filter_map(|f| f.params.iter().find(|q| q.name == p.name))
+            .collect();
+        if params.iter().any(|q| q.name == p.name) {
+            continue;
+        }
+        let everywhere = of.len() == all.len();
+        let same = of.iter().all(|q| q.edm == p.edm);
+        params.push(Parameter {
+            name: p.name.clone(),
+            edm: if same { p.edm.clone() } else { String::new() },
+            ty: p.ty.filter(|_| same),
+            nullable: !everywhere || of.iter().any(|q| q.nullable),
+            optional: !everywhere || of.iter().any(|q| q.optional),
+        });
+    }
+    // (an M function's optional parameters are its last)
+    params.sort_by_key(|p| p.optional);
+    let same = all.iter().all(|f| returns(&f.returns) == returns(&first.returns));
+    Some(FunctionImport {
+        name: first.name.clone(),
+        bound: None,
+        params,
+        returns: if same {
+            first.returns.clone()
+        } else {
+            Returns::Unknown(String::new())
+        },
+        entity_set: None,
+        overloads: all.iter().map(|f| (*f).clone()).collect(),
+    })
+}
+
+/// The overload that takes the arguments given to the function `f` stands for, with them in its order: the one
+/// with the fewest parameters among those that have every one given and miss none they need.
+fn chosen(f: &FunctionImport, args: &[Arg]) -> Result<(FunctionImport, Vec<Arg>), ConnectError> {
+    let given: Vec<(&str, &Arg)> = f.params.iter().map(|p| p.name.as_str()).zip(args).collect();
+    let arg = |name: &str| given.iter().find(|(n, _)| *n == name).map(|(_, a)| *a);
+    let known = |a: &&(&str, &Arg)| !matches!(a.1, Arg::Null);
+    let fits = f.overloads.iter().filter(|o| {
+        given
+            .iter()
+            .filter(known)
+            .all(|(n, _)| o.params.iter().any(|p| p.name == *n))
+            && o.params
+                .iter()
+                .all(|p| p.optional || arg(&p.name).is_some_and(|a| p.nullable || !matches!(a, Arg::Null)))
+    });
+    let Some(o) = fits.min_by_key(|o| o.params.len()) else {
+        let names: Vec<&str> = given.iter().filter(known).map(|(n, _)| *n).collect();
+        return Err(source(format!(
+            "OData.Feed: no overload of the function `{}` takes these parameters ({})",
+            f.name,
+            names.join(", ")
+        )));
+    };
+    // (left out at the end, not sent)
+    let mut args: Vec<Option<Arg>> = o.params.iter().map(|p| arg(&p.name).cloned()).collect();
+    while args.last().is_some_and(Option::is_none) {
+        args.pop();
+    }
+    Ok((
+        o.clone(),
+        args.into_iter().map(|a| a.unwrap_or(Arg::Null)).collect(),
+    ))
+}
+
 /// A function import of the feed: an M function whose call reads `Name(p=…)` (v2/v3
 /// `Name?p=…`) below the service root, with the feed's credentials, headers and custom query
 /// options.
@@ -931,7 +1008,19 @@ impl Function {
     pub fn url(&self, args: &[Arg]) -> Result<String, ConnectError> {
         let name = &self.import.name;
         let mut pairs = Vec::with_capacity(args.len());
+        // the values of the parameters written `p=@p`: records and lists, in JSON (OData v4 *Part 2: URL
+        // Conventions*, *Complex and Collection Literals* and *Parameter Aliases*)
+        let mut aliases: Vec<(String, String)> = Vec::new();
         for (p, a) in self.import.params.iter().zip(args) {
+            if !self.svc.legacy
+                && p.ty.is_none()
+                && matches!(a, Arg::Record(_) | Arg::List(_))
+                && let Some(v) = parameter_json(a, 0)
+            {
+                pairs.push((p.name.clone(), format!("@{}", p.name)));
+                aliases.push((format!("@{}", p.name), v.to_string()));
+                continue;
+            }
             let text = parameter_literal(a, p.ty, &p.edm, self.svc.legacy).ok_or_else(|| {
                 unsupported(format!(
                     "OData.Feed: the parameter `{}` ({}) of the function `{name}` is not sent by BIcraft for this value",
@@ -956,7 +1045,9 @@ impl Function {
                     }
                 };
                 let to = http::join_path(&self.root, &http::encode(&b.to));
-                format!("{to}{key}/{}", http::encode(&b.function))
+                // ([MS-ODATA] 2.2.3.1: a v3 call has its parentheses, its parameters after them)
+                let call = if self.svc.legacy { "()" } else { "" };
+                format!("{to}{key}/{}{call}", http::encode(&b.function))
             }
         };
         let url = if self.svc.legacy {
@@ -966,9 +1057,13 @@ impl Function {
         } else {
             let inside: Vec<String> = pairs
                 .iter()
-                .map(|(k, v)| format!("{}={}", http::encode(k), in_path(v)))
+                .map(|(k, v)| match aliases.iter().any(|(a, _)| a == v) {
+                    true => format!("{0}=@{0}", http::encode(k)),
+                    false => format!("{}={}", http::encode(k), in_path(v)),
+                })
                 .collect();
-            http::with_query(&format!("{at}({})", inside.join(",")), &self.svc.opts.query)
+            aliases.extend(self.svc.opts.query.iter().cloned());
+            http::with_query(&format!("{at}({})", inside.join(",")), &aliases)
         };
         http::check_url(&url)?;
         Ok(url)
@@ -1066,6 +1161,47 @@ fn parameter_literal(a: &Arg, ty: Option<RemoteType>, edm: &str, legacy: bool) -
     })
 }
 
+/// A record or a list given to a parameter, in the JSON of OData v4 (*JSON Format*, *Primitive Value*); `None` for
+/// a value it has no form for.
+fn parameter_json(a: &Arg, depth: usize) -> Option<Value> {
+    if depth > MAX_DEPTH {
+        return None;
+    }
+    let text = |a: &Arg, ty: RemoteType, edm: &str| {
+        let t = parameter_literal(a, Some(ty), edm, false)?;
+        // (`duration'P1D'` in a URL is `P1D` in JSON)
+        let bare = t
+            .split_once('\'')
+            .map_or(t.as_str(), |(_, v)| v.trim_end_matches('\''));
+        Some(Value::String(bare.to_string()))
+    };
+    Some(match a {
+        Arg::Null => Value::Null,
+        Arg::Logical(b) => Value::Bool(*b),
+        Arg::Text(t) => Value::String(t.clone()),
+        Arg::Number(x) if x.fract() == 0.0 && x.abs() < 9_007_199_254_740_992.0 => Value::from(*x as i64),
+        Arg::Number(x) if x.is_finite() => Value::from(*x),
+        Arg::Number(_) => text(a, RemoteType::Double, "Edm.Double")?,
+        Arg::Date { .. } => text(a, RemoteType::Date, "Edm.Date")?,
+        Arg::Time(_) => text(a, RemoteType::Time, "Edm.TimeOfDay")?,
+        Arg::DateTime { .. } => text(a, RemoteType::DateTimeZone, "Edm.DateTimeOffset")?,
+        Arg::Duration(_) => text(a, RemoteType::Any, "Edm.Duration")?,
+        Arg::Binary(b) => Value::String(base64url(b)),
+        Arg::List(l) => l
+            .iter()
+            .map(|v| parameter_json(v, depth.saturating_add(1)))
+            .collect::<Option<Vec<_>>>()?
+            .into(),
+        Arg::Record(fields) => Value::Object(
+            fields
+                .iter()
+                .map(|(n, v)| Some((n.clone(), parameter_json(v, depth.saturating_add(1))?)))
+                .collect::<Option<Map<_, _>>>()?,
+        ),
+        Arg::Other(_) => return None,
+    })
+}
+
 /// `bytes` in base64url without padding (the ABNF's `binaryValue`).
 fn base64url(bytes: &[u8]) -> String {
     let text = crate::auth::base64(bytes);
@@ -1104,6 +1240,10 @@ impl RemoteFunction for Function {
 
     fn call(&self, args: &[Arg], max_rows: usize) -> Result<RemoteValue, ConnectError> {
         let name = &self.import.name;
+        if !self.import.overloads.is_empty() {
+            let (import, args) = chosen(&self.import, args)?;
+            return Function::new(Arc::clone(&self.svc), import, self.root.clone()).call(&args, max_rows);
+        }
         if let Returns::Unknown(t) = &self.import.returns {
             return Err(unsupported(format!(
                 "OData.Feed: the function `{name}` returns {t}, which BIcraft does not read"
@@ -1209,6 +1349,8 @@ pub fn function_answers(body: &[u8], metadata: Metadata) -> Result<usize, Connec
             query: Vec::new(),
             timeout: None,
             more_columns: false,
+            function_overloads: None,
+            omit_nulls: false,
         },
         metadata: Arc::new(metadata),
         legacy: false,
@@ -1286,6 +1428,8 @@ pub fn page_entities(body: &[u8], metadata: Metadata, set: &str) -> Result<usize
             query: Vec::new(),
             timeout: None,
             more_columns: false,
+            function_overloads: None,
+            omit_nulls: false,
         },
         metadata: Arc::new(metadata),
         legacy: false,
@@ -1400,6 +1544,8 @@ mod tests {
                 query: Vec::new(),
                 timeout: None,
                 more_columns: false,
+                function_overloads: None,
+                omit_nulls: false,
             },
             metadata: Arc::new(meta()),
             legacy: false,
@@ -1460,6 +1606,8 @@ mod tests {
                 query: Vec::new(),
                 timeout: None,
                 more_columns: false,
+                function_overloads: None,
+                omit_nulls: false,
             },
             metadata: Arc::new(meta()),
             legacy: false,

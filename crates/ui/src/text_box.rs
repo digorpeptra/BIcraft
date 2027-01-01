@@ -3,7 +3,8 @@
 //! ([`crate::bidi::editable`]); what it would do to the caret by counting characters (arrows,
 //! Home, End, clicks, drags, the selection's colour) is done here, on what is drawn
 //! ([`crate::caret`]). Typing, deleting, copying, pasting and undoing stay egui's, on the text in
-//! the order it is stored. Every text box of the app is one of these (docs/dev/webui.md).
+//! the order it is stored. Every text box of the app is one of these (docs/dev/interface.md, "Text boxes and right
+//! to left").
 //!
 //! Role: edit text (egui)
 

@@ -20,6 +20,7 @@ use crate::spec::{
     unit_text,
 };
 use crate::visual_words;
+use crate::zones::Pass;
 
 #[path = "calendar_stripes.rs"]
 mod stripes;
@@ -242,7 +243,11 @@ fn day_cell(
     values: Option<&Values>,
 ) {
     out.hit(row as i64, json!({"day": z, "value": v}));
-    let tile = lk.tile(x, y, w, h, c, corner, false);
+    let cell = |y: f64, h: f64| {
+        lk.tile(x, y, w, h, c, corner, false)
+            .marked(crate::identity::Mark::Flow)
+    };
+    let tile = cell(y, h);
     let Some(parts) = parts else {
         out.prims.push(tile.inked(Ink::Size(scale)));
         if let Some(s) = values {
@@ -254,7 +259,7 @@ fn day_cell(
     if let Some(p) = crate::look::part(v, parts.get(&z).copied()) {
         let ph = h * p / v;
         out.hit(row as i64, json!({"day": z, "value": v}));
-        out.prims.push(lk.tile(x, y + h - ph, w, ph, c, corner, false));
+        out.prims.push(cell(y + h - ph, ph));
     }
 }
 
@@ -492,6 +497,43 @@ fn shade(lk: &Look, low: &str, high: &str, t: f64) -> String {
     }
 }
 
+/// Describes the scale for a zone of its own: its five steps, the lowest and the highest value beside
+/// the first and the last, and what the dash of a day without data (`missing`: its colour) stands for.
+fn scale_key(
+    out: &mut Out,
+    lk: &Look,
+    scale: &Scale<'_>,
+    place: &'static str,
+    lang: &str,
+    t: &TextOpts,
+    missing: Option<&str>,
+) {
+    let steps: Vec<f64> = if scale.flat {
+        vec![1.0]
+    } else {
+        (0..5).map(|i| f64::from(i) / 4.0).collect()
+    };
+    let last = steps.len() - 1;
+    let mut names: Vec<String> = (0..=last)
+        .map(|i| match i {
+            i if i == last => scale.hi.clone(),
+            0 => scale.lo.clone(),
+            _ => String::new(),
+        })
+        .collect();
+    let mut colors: Vec<String> = steps
+        .iter()
+        .map(|t| shade(lk, scale.low, scale.high, *t))
+        .collect();
+    if let Some(c) = missing {
+        names.push(visual_words::word(lang, "Day without data").to_string());
+        colors.push(c.to_string());
+    }
+    let ink = |i: usize| steps.get(i).map_or(Ink::Empty, |t| Ink::Size(*t));
+    let place = if place.is_empty() { "Bottom" } else { place };
+    out.describe(lk, place, scale.title, &names, &colors, t, Key::Bar, &ink);
+}
+
 /// Moves the scale's row, drawn from primitive `start` on against the days' end with its first text
 /// at `from`, to the place along the days the look gives: its title (`head`, where it ends, from
 /// [`PAD`]) goes with it from their start `x0`.
@@ -696,7 +738,9 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let text9 = input.get("text").unwrap_or(&Value::Null);
     // a stroke per day over the whole height (`stripes`)
     let striped = opt_bool(o, "stripes", false) && !lk.earlier;
-    let show_legend = text_opts(text9, "legend", 9.0, &lk.text).shown(opt_bool(o, "showLegend", true));
+    // (in a zone of its own, the scale is drawn there: `scale_key`)
+    let show_legend = lk.pass != Pass::Chart
+        && text_opts(text9, "legend", 9.0, &lk.text).shown(opt_bool(o, "showLegend", true));
     let tx9 = text_opts(text9, "x", 9.0, &lk.text);
     let tg9 = text_opts(text9, "legend", 9.0, &lk.text);
     let show_x9 = tx9.shown(true);
@@ -835,6 +879,11 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     };
     // the scale at the left or right takes its column from the days
     let scale = Scale::new(&title, vmin, vmax, &low, &high, lang);
+    if show_legend {
+        let own = text_opts(text9, "legend", lk.tick, &lk.text);
+        let t = if lk.minimal() { &tg9 } else { &own };
+        scale_key(&mut out, &lk, &scale, place, lang, t, None);
+    }
     let side = if !show_legend {
         0.0
     } else if lk.minimal() {
@@ -1076,4 +1125,15 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         }
     }
     out
+}
+/// Gives each of `rows` its day's value: the cells of a calendar are all of one size.
+pub(super) fn values_of_days(out: &Out, rows: &mut [crate::identity::Row]) {
+    let of: HashMap<u64, f64> = out
+        .hits
+        .iter()
+        .filter_map(|h| Some((h.get("row")?.as_u64()?, h.get("value")?.as_f64()?)))
+        .collect();
+    for r in rows {
+        r.value = of.get(&(r.row as u64)).copied();
+    }
 }

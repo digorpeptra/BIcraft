@@ -127,7 +127,7 @@ pub struct Icons {
 }
 
 /// A value as the list knows it: the case and the spaces around it are not told apart, as in DAX.
-pub(crate) fn key_of(s: &str) -> String {
+pub fn key_of(s: &str) -> String {
     s.trim().to_lowercase()
 }
 
@@ -723,7 +723,7 @@ fn filled(p: &Prim) -> Option<&str> {
         }
         | Prim::Poly {
             fill, opacity, deco, ..
-        } if *opacity > 0.0 && !matches!(deco.mark, Mark::None | Mark::Under | Mark::Plate) => {
+        } if *opacity > 0.0 && !matches!(deco.mark, Mark::None | Mark::Under | Mark::Plate | Mark::Flow) => {
             let pat = deco.worn.as_ref().and_then(|w| w.pat.as_ref());
             Some(match pat {
                 Some(p) => &p.ink,
@@ -1012,6 +1012,22 @@ fn within(points: &[(f64, f64)], x: f64, y: f64) -> bool {
     on
 }
 
+/// The box of a mark without its slanted end.
+fn straight(p: &Prim) -> Option<Box4> {
+    let mut s = span(p)?;
+    if let Prim::Rect { deco, .. } = p {
+        let slant = deco.worn.as_ref().map_or(0.0, |w| w.slant);
+        match deco.sq {
+            _ if slant <= 0.0 => {}
+            "b" => s[1] += slant,
+            "t" => s[3] -= slant,
+            "l" => s[2] -= slant,
+            _ => s[0] += slant,
+        }
+    }
+    Some(s)
+}
+
 /// Whether the mark `p` holds the box `b`.
 fn holds(p: &Prim, b: &Box4) -> bool {
     match p {
@@ -1038,7 +1054,7 @@ fn holds(p: &Prim, b: &Box4) -> bool {
                     .iter()
                     .any(|(x, y)| *x > b[0] && *x < b[2] && *y > b[1] && *y < b[3])
         }
-        _ => span(p).is_some_and(|s| b[0] >= s[0] && b[1] >= s[1] && b[2] <= s[2] && b[3] <= s[3]),
+        _ => straight(p).is_some_and(|s| b[0] >= s[0] && b[1] >= s[1] && b[2] <= s[2] && b[3] <= s[3]),
     }
 }
 
@@ -1397,6 +1413,8 @@ pub(crate) fn repeat(
         if let Some(worn) = &mut deco.worn {
             worn.pat = None;
             worn.cast = None;
+            // (the last icon ends at the value, not on a slope)
+            worn.slant = 0.0;
         }
         deco.grad.clear();
         deco.stroke.clear();

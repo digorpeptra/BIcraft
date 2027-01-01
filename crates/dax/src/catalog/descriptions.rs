@@ -83,7 +83,7 @@ pub(super) const DESCRIPTIONS: &[(&str, &str, &str)] = &[
     ("COUPNCD", "Returns the next coupon date after the settlement date.", "Renvoie la date du prochain coupon après la date de règlement."),
     ("COUPNUM", "Returns the number of coupons payable between settlement and maturity.", "Renvoie le nombre de coupons payables entre le règlement et l'échéance."),
     ("COUPPCD", "Returns the last coupon date before the settlement date.", "Renvoie la date du dernier coupon avant la date de règlement."),
-    ("CROSSFILTER", "Sets the cross-filter direction of a relationship during a calculation.", "Définit le sens de filtrage croisé d'une relation pendant un calcul."),
+    ("CROSSFILTER", "Sets the cross-filter direction of a relationship during a calculation.", "Définit la direction du filtrage croisé d'une relation pendant un calcul."),
     ("CROSSJOIN", "Returns every combination of the rows of the given tables.", "Renvoie toutes les combinaisons des lignes des tables données."),
     ("CUMIPMT", "Returns the cumulative interest paid on a loan between two periods.", "Renvoie les intérêts cumulés payés sur un emprunt entre deux périodes."),
     ("CUMPRINC", "Returns the cumulative principal repaid on a loan between two periods.", "Renvoie le capital cumulé remboursé sur un emprunt entre deux périodes."),
