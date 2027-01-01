@@ -421,6 +421,15 @@ fn a_functions_type_keeps_its_documentation() {
     meta(&format!("Type.ListItem(type {{{x}}})"), "[x = 1]");
     meta(&format!("Type.RecordFields(type [A = {x}])[A][Type]"), "[x = 1]");
     eq(&format!("Type.ListItem(type {{{x}}}) = type text"), "true");
+    // a type made by a function from others
+    meta(
+        &format!("Type.RecordFields(Type.ForRecord([A = [Type = {x}, Optional = false]], false))[A][Type]"),
+        "[x = 1]",
+    );
+    let made = format!("Type.ForFunction([ReturnType = {x}, Parameters = [p = {x}, q = type number]], 1)");
+    meta(&format!("Type.FunctionReturn({made})"), "[x = 1]");
+    meta(&format!("Type.FunctionParameters({made})[p]"), "[x = 1]");
+    eq(&format!("Type.FunctionRequiredParameters({made})"), "1");
 }
 
 /// Values with metadata reach the functions, the row functions and the load as plain ones.

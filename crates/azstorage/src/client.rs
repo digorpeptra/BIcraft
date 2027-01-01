@@ -125,7 +125,7 @@ impl Client {
         let mut path = self.prefix.clone();
         for s in segments {
             path.push('/');
-            path.push_str(&crate::encode_segment(s));
+            path.push_str(&bicraft_env::encode::url_part(s));
         }
         self.request(credential, path, segments, query, max_bytes)
     }
@@ -157,9 +157,9 @@ impl Client {
         let mut url = format!("{}{path}", self.base);
         for (i, (n, v)) in query.iter().enumerate() {
             url.push(if i == 0 { '?' } else { '&' });
-            url.push_str(&crate::encode_segment(n));
+            url.push_str(&bicraft_env::encode::url_part(n));
             url.push('=');
-            url.push_str(&crate::encode_segment(v));
+            url.push_str(&bicraft_env::encode::url_part(v));
         }
         if let Credential::Sas(sas) = credential {
             if !self.sas_safe {

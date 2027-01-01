@@ -3,8 +3,8 @@
 
   since.py --sets DIR --reports FILE --turns FILE... --out FILE
 
---sets: the folder t4/sets of a run of run.py, for the names of the questions; --reports: scripts/whole_report.py with --before; --turns:
-loading_turns.py --bin now=EXE --bin before=EXE --ask 3 (the scripts of the bench, not in this folder) over the models of --sets.
+run.py --before EXE does it all. --sets: the folder t4/sets of a run of run.py, for the names of the questions; --reports: scripts/whole_report.py with
+--before; --turns: scripts/two_versions.py over the models of --sets, a file whose name has `composed` for the questions put together at random.
 Each figure is a sum of medians of three processes of each version, the caches of answers emptied. Slower families first.
 """
 
@@ -40,9 +40,7 @@ def main():
             if not runs["now"] or not runs["before"]:
                 continue
             of = lambda k, b: mid(r[k] for r in runs[b])
-            count, name = len(runs["now"][0]["again"]), m["model"].split("-")[0]
-            if name == "whole":  # (the three real sets are in this order)
-                name = ["flights", "scenes", "weather"][sum(x[0] in ("flights", "scenes", "weather") for x in lines)]
+            count, name = len(runs["now"][0]["again"]), m["model"]
             composed = "composed" in os.path.basename(f)
             asked = (drawn if composed else named)[name]["queries"]
             assert len(asked) == count, (name, count, len(asked))

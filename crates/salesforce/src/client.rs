@@ -30,19 +30,6 @@ fn net(message: impl Into<String>) -> ConnectError {
     ConnectError::new(ConnectErrorKind::Network, message.into())
 }
 
-/// `text` as a URL query component.
-pub(crate) fn encode(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for b in text.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(char::from(b));
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-
 /// The limits one read runs under.
 struct Budget {
     deadline: Instant,
@@ -222,7 +209,10 @@ impl Client {
     /// The fields of object `name` (its describe).
     pub(crate) fn fields(&self, name: &str) -> Result<Vec<reply::Field>, ConnectError> {
         let mut budget = self.budget();
-        reply::fields(&self.call(&format!("sobjects/{}/describe/", encode(name)), &mut budget)?)
+        reply::fields(&self.call(
+            &format!("sobjects/{}/describe/", bicraft_env::encode::url_part(name)),
+            &mut budget,
+        )?)
     }
 
     /// Runs `soql`, handing each record to `record` as its page arrives, page after page by
@@ -233,7 +223,10 @@ impl Client {
         record: &mut dyn FnMut(&Value) -> Result<(), ConnectError>,
     ) -> Result<(), ConnectError> {
         let mut budget = self.budget();
-        let mut page = reply::page(self.call(&format!("query/?q={}", encode(soql)), &mut budget)?)?;
+        let mut page = reply::page(self.call(
+            &format!("query/?q={}", bicraft_env::encode::url_part(soql)),
+            &mut budget,
+        )?)?;
         loop {
             for r in &page.records {
                 record(r)?;
@@ -290,14 +283,20 @@ impl Client {
     /// A report's describe.
     pub(crate) fn report_describe(&self, id: &str) -> Result<Value, ConnectError> {
         let mut budget = self.budget();
-        self.call(&format!("analytics/reports/{}/describe", encode(id)), &mut budget)
+        self.call(
+            &format!("analytics/reports/{}/describe", bicraft_env::encode::url_part(id)),
+            &mut budget,
+        )
     }
 
     /// A report's synchronous run with its detail rows.
     pub(crate) fn report_run(&self, id: &str) -> Result<Value, ConnectError> {
         let mut budget = self.budget();
         self.call(
-            &format!("analytics/reports/{}?includeDetails=true", encode(id)),
+            &format!(
+                "analytics/reports/{}?includeDetails=true",
+                bicraft_env::encode::url_part(id)
+            ),
             &mut budget,
         )
     }

@@ -203,7 +203,7 @@ name and password, or Impala's anonymous access.
 
 On TCP a statement's calls must be answered within `CommandTimeout` however slowly the server
 sends, and the sign-in within the connect and command timeouts; over HTTP each request is bounded
-by `CommandTimeout`, and the fetches by the row cap ([fuzzing.md](../dev/fuzzing.md#servers-that-never-stop-database-clients)).
+by `CommandTimeout`, and the fetches by the row cap ([checks.md](../dev/checks.md#servers-that-never-stop)).
 
 A `TStatus` of `ERROR_STATUS` (3) or `INVALID_HANDLE_STATUS` (4) becomes the M error
 `DataSource.Error` "Spark: error 10001 (42S02): Table not found: …" (the product, the
@@ -224,14 +224,13 @@ negotiation or HTTP 401 is a credentials error.
 | DECIMAL | Decimal | `stringVal`, the exact digits |
 | STRING, VARCHAR, CHAR | Text | `stringVal` |
 | DATE | Date | `stringVal`, `yyyy-mm-dd` |
-| TIMESTAMP | DateTime | `stringVal`, `yyyy-mm-dd hh:mm:ss[.fffffffff]`, cut to milliseconds |
+| TIMESTAMP | DateTime | `stringVal`, `yyyy-mm-dd hh:mm:ss[.fffffffff]`, cut to 100 ns |
 | BINARY | Binary | `binaryVal` (or `stringVal`'s bytes) |
 | NULL | any | any member, every value null |
 | ARRAY, MAP, STRUCT, UNIONTYPE, USER_DEFINED, VARIANT, INTERVAL_*, TIMESTAMP WITH LOCAL TIME ZONE, UNKNOWN | Text | `stringVal`, the server's text form |
 
-Integers, `DOUBLE`, `DECIMAL`, `DATE` and `BOOLEAN` columns compare as M does (folded filters,
-sorts and groups); text, `FLOAT` and timestamps do not (text is kept local, as for the other
-connectors). A value the column's type cannot read (a member of another type, a malformed date)
+Integers, `DOUBLE`, `DECIMAL`, `DATE`, `BOOLEAN` and text columns compare as M does (folded filters,
+sorts, groups and joins); `CHAR`, `FLOAT` and timestamps do not. A value the column's type cannot read (a member of another type, a malformed date)
 fails the query with the column's name.
 
 ## SQL and folding
@@ -256,6 +255,17 @@ Parquet), and what is written:
 | `x = 0`, `<=`, `>=`, `IN (0, …)` where `x` is `-0.0` | false where a part of the file has no other zero | false | `CASE WHEN ABS(x) = 0 THEN CAST(0 AS DOUBLE) ELSE x END` in place of `x` (Hive takes `x + 0` for `x`) |
 | `ORDER BY` and `GROUP BY` of a `DOUBLE` | one zero | `-0.0` before `0.0`, two groups | the same expression, on Hive |
 | `MIN` and `MAX` with `NaN` | `NaN` the largest, as M | passed over or kept, by the way they are computed | an explicit `CASE`, on Hive |
+
+**Texts** are compared by their bytes by the three (observed on 2027-01-01 on Spark 4.3.0, Hive 4.2.1 and Impala 4.5.3, over cases,
+accents, spaces at the end and an emoji), but for two things. Spark fills the shorter of a `CHAR` and another text with spaces, and describes
+the `CHAR` of an answer as a text; and it may give a column a collation, which that description leaves out too. So Spark is asked
+`DESCRIBE QUERY SELECT * FROM t`, once with the columns of the table, and only a column it calls `string` and nothing more is compared there;
+a comparison is written twice, `(c = 'a' AND concat(c, '') = 'a')`: the bare one lets it skip parts of a file, the other is exact where a view
+hides a `CHAR`. A join's key and a group of such a text are `concat(c, '')`. A text with a NUL is not sent.
+
+**Joins by a `DOUBLE`**: Hive finds `-0.0` beside no `0.0`, so both sides take the expression of one zero; Impala does neither that nor find
+two `NaN` equal, so the tables are read. **Sums** of whole numbers past 64 bits are an error of Spark and another number of Hive and
+Impala: M's own are made of `CAST(c AS DECIMAL(38, 0))`, and a row expression of whole numbers in `DOUBLE`, as M computes it.
 
 A table's columns are read with `SELECT * FROM t LIMIT 0` and
 `GetResultSetMetadata`. DirectQuery visuals send the same grouped query (G141).
@@ -313,12 +323,19 @@ Since 2026-12-13 (`crates/engine/src/hive.rs`; Hive LLAP the same day, later):
 password that the server checks. On each transport: the certificate checked, and refused when unknown; a wrong password, a
 mistake in a statement and a table that is not there told; the lists of tables and views; every type at its edges
 (`-128`, `-2^63`, 38 digits, `NaN`, `0001-01-01`, `9999-12-31`, a moment of 1850, accents, an emoji, empty and null texts, `CHAR` padded, a text of 600 KB; on Spark also
-arrays, maps, structs, intervals, `TIMESTAMP_NTZ`, `VOID`, as `beeline` shows them); a million rows; native queries. On Spark a statement past its time, and one given up by its user, are
-gone from the server's list of running jobs. Random folded queries of seeds drawn that day, and a fixed list of steps on `NaN`, the infinities and `-0`, give what they give over the rows
-imported. On Spark, random DirectQuery visuals give those of the tables imported.
+arrays, maps, structs, intervals, `TIMESTAMP_NTZ`, `VOID`, as `beeline` shows them); a million rows; native queries. A statement past its time, and one given up by its user, are
+gone from the server's list of what it runs. Random folded queries of seeds drawn that day, and a fixed list of steps on `NaN`, the infinities and `-0`, give what they give over the rows
+imported. On both, random DirectQuery visuals give those of the tables imported.
 
-An **Impala 4.5.3** (daemon, catalogue, state store and Hive metastore), over TLS and TCP without SASL, its anonymous access: the same but for a cancel, HTTP, DirectQuery and a password, which
-needs an LDAP directory. It sorts `NaN` before every number and takes it for the smallest and the largest, so there a sort is `ORDER BY is_nan(x), x` and the extremes are written as on Hive.
+An **Impala 4.5.3** (daemon, catalogue, state store and Hive metastore), over TLS and TCP, with its anonymous access without SASL and with a
+password that it asks an LDAP directory for (`IMPALA_SIGN_IN=ldap`, over SASL `PLAIN`): the same but for HTTP. What it does otherwise (observed on 2027-01-01):
+
+- **It keeps the session, and what it runs, of a connection that is closed**, for a quarter of an hour by default. The session is closed first,
+  by a request sent after the one whose answer nobody waits for; the two others end a session with its connection.
+- **Over SASL a long answer comes in several frames**: a text of 600 KB did.
+- **It hangs up on a wrong password** without a message: this is told as a refused sign-in.
+
+It sorts `NaN` before every number and takes it for the smallest and the largest, so there a sort is `ORDER BY is_nan(x), x` and the extremes are written as on Hive.
 
 Against the fake server (`crates/hive/tests/fake_hive.rs`,
 `crates/hive/tests/fuzz_smoke.rs`; in the engine `crates/engine/tests/model/hive_tests.rs` and
@@ -341,7 +358,7 @@ sends it.
 
 ## Not done
 
-- Not tried against a real Spark, Impala, Hive LLAP server or HDInsight cluster.
+- Not tried against an LLAP daemon, a HDInsight cluster, nor Impala over HTTP.
 - Hive LLAP: the Navigator's shape (and whether it writes `HiveProtocol.Standard` or the
   number) not checked against Desktop: Desktop 2.160.1233.0's Get data has no Hive LLAP entry;
   Learn announces the connector's deprecation from April 2026.

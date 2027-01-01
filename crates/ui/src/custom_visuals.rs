@@ -248,7 +248,7 @@ fn poll(app: &mut App) {
             app.run(
                 Call {
                     id: IMPORT,
-                    params: json!({"data": crate::rich::base64(&bytes)}),
+                    params: json!({"data": bicraft_env::encode::base64(&bytes)}),
                 },
                 Then::Nothing,
             );

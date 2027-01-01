@@ -1,3 +1,4 @@
+use bicraft_engine::Session;
 use serde_json::{Value, json};
 
 use crate::{
@@ -1048,6 +1049,10 @@ fn query_replies_as_text_are_the_bytes_of_the_value_path() {
                 \"d\", DATE(2024, 1, 1) + [Value] / 7, \"c\", CURRENCY([Value] / 3), \"q\", [Value] / 7, \
                 \"b\", [Value] > 5) ORDER BY [n] DESC";
     let several = "EVALUATE {1, 2} EVALUATE FILTER({1}, FALSE()) EVALUATE ROW(\"x\", 0.1 + 0.2)";
+    let query = |q: &str| json!({"command": "dax.evaluate", "params": {"query": q}});
+    let summary = json!({"command": "model.summary"});
+    let read =
+        json!({"command": "dax.evaluate", "params": {"query": {"$ref": "0.results.0.rows.0.[Value]"}}});
     let calls = [
         json!({"name": "evaluate_dax_query", "arguments": {"query": wide}}),
         json!({"name": "evaluate_dax_query", "arguments": {"query": wide, "max_rows": 3}}),
@@ -1058,6 +1063,14 @@ fn query_replies_as_text_are_the_bytes_of_the_value_path() {
         json!({"name": "run_command", "arguments": {"command": "dax.evaluate", "expected_revision": 99,
             "params": {"query": several}}}),
         json!({"name": "run_command", "arguments": {"command": "model.summary"}}),
+        // batches: queries alone and beside a command, one whose answer the next step reads, one that fails
+        // after a query, atomic or not
+        json!({"name": "batch", "arguments": {"commands": [query(wide), query(several), summary]}}),
+        json!({"name": "batch", "arguments": {"atomic": false, "commands": [query(several), query("EVALUATE {1, 2}")]}}),
+        json!({"name": "batch", "arguments": {"commands": [query("EVALUATE {\"EVALUATE {7}\"}"), read, query(several)]}}),
+        json!({"name": "batch", "arguments": {"commands": [query(wide), {"command": "nope"}]}}),
+        json!({"name": "batch", "arguments": {"atomic": false, "commands": [query(wide), query("EVALUATE [No]")]}}),
+        json!({"name": "batch", "arguments": {"commands": []}}),
     ];
     // (the time taken differs from one run to the next)
     let timeless = |line: String| {
@@ -1077,6 +1090,27 @@ fn query_replies_as_text_are_the_bytes_of_the_value_path() {
             "{params}:\n{line}\n{value}"
         );
         assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["id"], k);
+    }
+}
+
+/// The rows of a query are written as text wherever the reply is: alone, in a batch, on a shared session.
+#[test]
+fn the_rows_of_every_query_are_text_at_once() {
+    let mut s = Session::new();
+    s.execute("model.new", &json!({"name": "M"})).unwrap();
+    let query = json!({"command": "dax.evaluate", "params": {"query": "EVALUATE {1, 2}"}});
+    let batch = json!({"commands": [query, query]});
+    let cancel = Some(std::sync::Arc::default());
+    let told = [
+        crate::tools::call_tool_text(&mut s, "run_command", &query),
+        crate::tools::call_tool_text(&mut s, "batch", &batch),
+        crate::tools::call_tool_role(&mut s, "batch", &batch, crate::Role::Reader).0,
+        crate::tools::call_tool_shared(&s, "run_command", &query, crate::Role::Reader, cancel).0,
+    ];
+    for (i, r) in told.iter().enumerate() {
+        assert!(!r.is_error, "{i}: {r:?}");
+        assert_eq!(r.structured, json!({}), "{i}: a value was built");
+        assert!(r.to_value()["structuredContent"]["results"][0].is_object(), "{i}");
     }
 }
 

@@ -34,6 +34,16 @@ pub(crate) enum Auth {
     Bearer(Token),
 }
 
+impl Auth {
+    /// Who signs in: the user, when it is not the token's, and the secret.
+    pub(crate) fn account(&self) -> (Option<&str>, &str) {
+        match self {
+            Auth::Basic(c) => (Some(&c.user), c.password.text()),
+            Auth::Bearer(t) => (None, t.text()),
+        }
+    }
+}
+
 /// The `X-Trino-Source` of every request.
 pub const SOURCE: &str = "bicraft";
 /// Most retries of one request answered `429`, `502`, `503` or `504`.

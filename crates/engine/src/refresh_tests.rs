@@ -728,12 +728,13 @@ fn large_tables_of_a_project_wait_on_the_disk() {
                 0 => String::new(),
                 1 => "Same".into(),
                 2 => "SAME ".into(),
-                _ => format!("name {}", i * k),
+                // (that the compressor leaves longer than what stays in memory)
+                _ => format!("name {:x}", ((i * k) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
             };
             let (paid, day) = (i * 7919 % 100_003, 1 + i % 28);
             s.push_str(&format!(
                 "{},{name},{paid}.25,{}.5,2024-02-{day:02}\n",
-                i * k * 10_007,
+                i as u64 * k as u64 * 10_007,
                 i % 77
             ));
         }
@@ -790,7 +791,7 @@ fn large_tables_of_a_project_wait_on_the_disk() {
     let ((aside, a), (held, b)) = (made(&waits, "Aside"), made(&dir.join("none"), "Held"));
     assert_eq!((aside, held), (vec![true, true], vec![false, false]));
     assert_eq!(a, b);
-    let ids = (0..ROWS).sum::<usize>() * 10_007;
+    let ids = (0..ROWS as u64).sum::<u64>() * 10_007;
     assert_eq!((&a["[a]"], &a["[b]"]), (&json!(2 * ids), &json!(7 * ids)), "{a}");
     assert_eq!(std::fs::read_dir(&waits).unwrap().count(), 0);
 }

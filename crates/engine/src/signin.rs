@@ -8,7 +8,8 @@
 //! login URL of a Salesforce org and the user's own connected app (browser only): in the
 //! system browser (authorization code with PKCE, a loopback redirect; the answer carries the
 //! page to open) or with a device code (the answer carries the code and the page to type it
-//! in). The flow finishes on a thread of its own; `source.settings` shows its state, and `wait`
+//! in), or, where nobody is there to sign in, as a service (`bicraft_auth::service`: the application's own secret or
+//! certificate, from the environment). The flow finishes on a thread of its own; `source.settings` shows its state, and `wait`
 //! blocks the command until it ends. A signed-in source's access token is renewed with its
 //! refresh token when it is about to expire. With `remember` (the default) the refresh token and
 //! the provider's settings are kept in the user's credential store (`bicraft_auth::signin_store`:
@@ -24,6 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bicraft_auth::oidc::now_secs;
+use bicraft_auth::service::{self, Proof};
 use bicraft_auth::signin::{self, BrowserFlow, Client, DeviceFlow, Endpoints, Token, Tokens};
 use bicraft_auth::signin_store::{self, Saved, TokenStore};
 use serde_json::{Value, json};
@@ -41,6 +43,8 @@ pub const AUTHORITY_ENV: &str = "BICRAFT_SIGNIN_AUTHORITY";
 /// The consumer key of the user's Salesforce connected app, when the command does not give one.
 pub const SALESFORCE_CLIENT_ID_ENV: &str = "BICRAFT_SALESFORCE_CLIENT_ID";
 
+/// The flow of a service: nobody signs in.
+const SERVICE: &str = "service";
 /// How long a browser or device sign-in may take.
 const FLOW_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// An access token this close to its expiry is renewed first (seconds).
@@ -82,6 +86,8 @@ struct Entry {
     client: Client,
     flow: &'static str,
     remember: bool,
+    /// What a service signs in by, again when its access token expires.
+    proof: Option<Proof>,
     /// Set to stop the flow's thread; also identifies the flow (a newer sign-in replaces it).
     cancel: Arc<AtomicBool>,
     state: State,
@@ -94,6 +100,8 @@ struct Inner {
     entries: HashMap<(String, String), Entry>,
     /// Sources looked up in the store and not found there, so it is not read for every request.
     absent: HashSet<(String, String)>,
+    /// How many flows have ended signed in.
+    ended: u64,
 }
 
 /// The sign-ins of a session, shared with the connectors and the flows' threads.
@@ -101,6 +109,8 @@ struct Inner {
 pub struct SignIns {
     inner: Arc<Mutex<Inner>>,
     store: Arc<dyn TokenStore>,
+    /// What a service signs in by; `None`: what the environment says ([`Proof::from_env`]).
+    service: Option<Proof>,
 }
 
 impl Default for SignIns {
@@ -139,7 +149,14 @@ impl SignIns {
         Self {
             inner: Arc::default(),
             store,
+            service: None,
         }
+    }
+
+    /// Signs in as a service by `proof`, whatever the environment says.
+    pub fn with_service(mut self, proof: Proof) -> Self {
+        self.service = Some(proof);
+        self
     }
 
     /// Where the user's secrets are kept.
@@ -178,6 +195,7 @@ impl SignIns {
                     client: s.client,
                     flow: "remembered",
                     remember: true,
+                    proof: None,
                     cancel: Arc::new(AtomicBool::new(false)),
                     state: State::SignedIn {
                         access: Token::new(""),
@@ -205,7 +223,11 @@ impl SignIns {
         if !self.ensure(&key) {
             return None;
         }
-        let (client, refresh) = {
+        enum Again {
+            With(Token),
+            Service(Proof),
+        }
+        let (client, again) = {
             let g = self.lock();
             let e = g.entries.get(&key)?;
             match &e.state {
@@ -218,9 +240,10 @@ impl SignIns {
                     if !access.is_empty() && *expires_at > now_secs().saturating_add(RENEW_MARGIN) {
                         return Some(Ok(access.clone()));
                     }
-                    match refresh {
-                        Some(r) => (e.client.clone(), r.clone()),
-                        None => {
+                    match (&e.proof, refresh) {
+                        (Some(proof), _) => (e.client.clone(), Again::Service(proof.clone())),
+                        (None, Some(r)) => (e.client.clone(), Again::With(r.clone())),
+                        (None, None) => {
                             return Some(Err(format!(
                                 "the sign-in to {source} has expired: sign in again (Data source settings)"
                             )));
@@ -239,12 +262,18 @@ impl SignIns {
                 }
             }
         };
-        match signin::refresh(&client, &refresh) {
+        let (made, service) = match &again {
+            Again::With(refresh) => (signin::refresh(&client, refresh), false),
+            Again::Service(proof) => (service::sign_in(&client, proof), true),
+        };
+        match made {
             Ok(t) => {
                 let access = t.access.clone();
                 self.complete(&key, None, t);
                 Some(Ok(access))
             }
+            // (the provider may answer the next time: a service asks again)
+            Err(e) if service => Some(Err(format!("the service's sign-in to {source} failed: {e}"))),
             Err(e) => {
                 let mut g = self.lock();
                 if let Some(entry) = g.entries.get_mut(&key) {
@@ -312,6 +341,36 @@ impl SignIns {
             not_remembered,
         };
         g.absent.remove(key);
+        g.ended = g.ended.saturating_add(u64::from(flow.is_some()));
+    }
+
+    /// A sign-in to `source` that ended well in the browser.
+    #[cfg(test)]
+    pub(crate) fn end_one(&self, source: &str) {
+        let key = ("web".to_string(), source.to_string());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let endpoints = Endpoints::entra(signin::ENTRA_AUTHORITY, signin::ENTRA_DEFAULT_TENANT).unwrap();
+        let entry = Entry {
+            client: Client::new(endpoints, "app", vec!["scope".into()]).unwrap(),
+            flow: "browser",
+            remember: false,
+            proof: None,
+            cancel: Arc::clone(&cancel),
+            state: State::Failed("not finished".into()),
+        };
+        self.lock().entries.insert(key.clone(), entry);
+        let tokens = Tokens {
+            access: Token::new("t"),
+            refresh: None,
+            expires_at: i64::MAX,
+            account: None,
+        };
+        self.complete(&key, Some(&cancel), tokens);
+    }
+
+    /// How many sign-ins have ended well, in the browser or with a code: what was asked of a source before one may be told now.
+    pub(crate) fn ended(&self) -> u64 {
+        self.lock().ended
     }
 
     fn fail(&self, key: &(String, String), flow: &Arc<AtomicBool>, why: String) {
@@ -321,6 +380,35 @@ impl SignIns {
         {
             e.state = State::Failed(why);
         }
+    }
+
+    /// Signs in to a source as a service, in place of its previous sign-in; it is not remembered.
+    fn start_service(&self, key: (String, String), client: Client, proof: Proof) -> Result<(), String> {
+        let tokens = service::sign_in(&client, &proof).map_err(|e| e.message)?;
+        let mut g = self.lock();
+        if !g.entries.contains_key(&key) && g.entries.len() >= MAX_SIGN_INS {
+            return Err(format!("this session already signs in to {MAX_SIGN_INS} sources"));
+        }
+        let entry = Entry {
+            client,
+            flow: SERVICE,
+            remember: false,
+            proof: Some(proof),
+            cancel: Arc::new(AtomicBool::new(false)),
+            state: State::SignedIn {
+                access: tokens.access,
+                expires_at: tokens.expires_at,
+                refresh: None,
+                account: None,
+                not_remembered: None,
+            },
+        };
+        if let Some(old) = g.entries.insert(key.clone(), entry) {
+            old.cancel.store(true, Ordering::Relaxed);
+        }
+        g.absent.remove(&key);
+        g.ended = g.ended.saturating_add(1);
+        Ok(())
     }
 
     /// Starts a sign-in, replacing the source's previous one; the flow finishes on its thread.
@@ -370,6 +458,7 @@ impl SignIns {
                     client: client.clone(),
                     flow: if device { "device" } else { "browser" },
                     remember,
+                    proof: None,
                     cancel: Arc::clone(&cancel),
                     state: pending,
                 },
@@ -636,10 +725,15 @@ pub(crate) fn sign_in(s: &mut Session, p: &Value) -> Result<Value, String> {
     )?;
     let (kind, source, given) = source_param(p)?;
     crate::sandbox::require_network(s, "signing in to a data source")?;
-    let device = match opt_str(p, "flow")?.map(str::to_ascii_lowercase).as_deref() {
-        None | Some("browser") => false,
-        Some("device" | "device_code") => true,
-        Some(f) => return Err(format!("unknown `flow` `{f}` (expected browser or device)")),
+    let (device, as_service) = match opt_str(p, "flow")?.map(str::to_ascii_lowercase).as_deref() {
+        None | Some("browser") => (false, false),
+        Some("device" | "device_code") => (true, false),
+        Some(SERVICE) => (false, true),
+        Some(f) => {
+            return Err(format!(
+                "unknown `flow` `{f}` (expected browser, device or service)"
+            ));
+        }
     };
     let port = match p.get("redirect_port") {
         None | Some(Value::Null) => 0,
@@ -650,6 +744,9 @@ pub(crate) fn sign_in(s: &mut Session, p: &Value) -> Result<Value, String> {
             .ok_or("`redirect_port` must be a port number from 1024 to 65535")?,
     };
     if kind == "salesforce" {
+        if as_service {
+            return Err("Salesforce sign-in runs in the browser only (flow: browser)".into());
+        }
         return sign_in_salesforce(s, p, &source, device, port);
     }
     let client_id = setting(p, "client_id", CLIENT_ID_ENV, None)?.ok_or_else(|| {
@@ -711,10 +808,35 @@ pub(crate) fn sign_in(s: &mut Session, p: &Value) -> Result<Value, String> {
         None => vec![signin::default_scope(&given).ok_or("give the `scope` of the source's access token")?],
     };
     let wait = wait_param(p)?;
-    let remember = opt_bool(p, "remember")?.unwrap_or(true);
-    let client = Client::new(Endpoints::entra(&authority, &tenant)?, &client_id, scopes)?;
+    let remember = opt_bool(p, "remember")?;
     let key = (kind.clone(), source.clone());
-    s.sign_ins.start(key.clone(), client, device, port, remember)?;
+    if as_service {
+        if remember == Some(true) {
+            return Err(
+                "a service's sign-in is not remembered: its secret stays where the environment has it".into(),
+            );
+        }
+        // (an application has a home: no organization of its own answers for "any")
+        if ["organizations", "common", "consumers"].contains(&tenant.to_ascii_lowercase().as_str()) {
+            return Err(format!(
+                "a service signs in to one tenant: give its id or domain as `tenant` or in {TENANT_ENV}"
+            ));
+        }
+        let scopes = match opt_str(p, "scope")?.map(str::trim).filter(|v| !v.is_empty()) {
+            Some(_) => scopes,
+            None => vec![whole_resource(&scopes)],
+        };
+        let client = Client::new(Endpoints::entra(&authority, &tenant)?, &client_id, scopes)?;
+        let proof = match &s.sign_ins.service {
+            Some(proof) => proof.clone(),
+            None => Proof::from_env(&|name| bicraft_env::var(name).ok())?,
+        };
+        s.sign_ins.start_service(key.clone(), client, proof)?;
+    } else {
+        let client = Client::new(Endpoints::entra(&authority, &tenant)?, &client_id, scopes)?;
+        s.sign_ins
+            .start(key.clone(), client, device, port, remember.unwrap_or(true))?;
+    }
     // one credential per source: the sign-in replaces what source.credentials stored
     match kind.as_str() {
         "sqlserver" => {
@@ -736,7 +858,7 @@ pub(crate) fn sign_in(s: &mut Session, p: &Value) -> Result<Value, String> {
             s.starburst_credentials.clear(&given);
         }
         "bigquery" => {
-            s.bigquery_credentials.clear_entra();
+            s.bigquery_credentials.entra.clear();
         }
         "fhir" => {
             s.fhir_tokens.clear(&given);
@@ -752,6 +874,14 @@ pub(crate) fn sign_in(s: &mut Session, p: &Value) -> Result<Value, String> {
     v["kind"] = json!(kind);
     v["source"] = json!(source);
     Ok(v)
+}
+
+/// The scope by which an application asks for what it was granted of the resource of `scopes`: delegated
+/// permissions, such as a person's, are not its own.
+fn whole_resource(scopes: &[String]) -> String {
+    let first = scopes.first().map_or("", String::as_str);
+    let resource = first.rsplit_once('/').map_or(first, |(r, _)| r);
+    format!("{resource}/.default")
 }
 
 /// `wait` of `source.sign_in`, in seconds.

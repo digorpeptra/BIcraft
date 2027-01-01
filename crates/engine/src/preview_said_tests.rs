@@ -1,5 +1,5 @@
 //! A visual whose answer is a part of what was asked, or in another order, for want of time, rows or
-//! memory says so (docs/dev/drawing-limits.md "What was cut short"): each question that a visual asks beside
+//! memory says so (docs/dev/render.md "What was cut short"): each question that a visual asks beside
 //! its rows is refused in its turn, and what the visual then gives is its whole answer, a refusal, or an
 //! answer that says what it lacks.
 
@@ -363,7 +363,7 @@ fn a_first_item_that_was_refused_is_asked_again() {
         .find(|p| p.visuals.iter().any(|x| x.name == slicer))
         .unwrap();
     let of = page.visuals.iter().find(|x| x.name == slicer).unwrap();
-    let first = || crate::preview::slicer_first_item(&s, report, page, of);
+    let first = || crate::preview::slicer_first_item(&s, report, page, of, None);
     refuse_after(Some((0, Fail::Unsupported(general::TIME_CAP.into()))));
     assert!(first().is_err());
     assert!(refuse_after(None).is_none(), "the slicer's items were asked for");

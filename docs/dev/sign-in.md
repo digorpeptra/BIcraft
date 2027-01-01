@@ -1,12 +1,16 @@
-# Signing in to data sources
+# Signing in to data sources: how
 
-Status: implemented 2026-12-01 (G68, G69, the OAuth sign-in row of G46). Code: the OAuth 2.0
-client in `crates/auth/src/signin.rs` and `signin_store.rs` (`bicraft-auth`), the session's
-sign-ins and the commands in `crates/engine/src/signin.rs`, the `FEDAUTH` and SSPI logins in
-`crates/sqlserver` (`login.rs`, `conn.rs`, `sspi.rs`), the dialog in
-`crates/ui/src/source_settings.rs`. This note is about the **client** side: BIcraft signing in
-to a data source. The server side (`bicraft-cli serve` validating callers' tokens) is
-[auth.md](auth.md).
+What a person does, what an administrator registers, the settings and where accounts are kept: [sign in to a data source](../guide/sign-in.md). What this page was before:
+[the history](../history/sign-in.md).
+
+This page is about BIcraft signing in to a source; people signing in to a BIcraft server are in [auth.md](auth.md).
+
+| Part | Where |
+|---|---|
+| the OAuth 2.0 client and the store of sign-ins | `crates/auth/src/signin.rs`, `signin_store.rs` |
+| the session's sign-ins, `source.sign_in`, `source.sign_out` | `crates/engine/src/signin.rs` |
+| the token and Windows logins of SQL Server | `crates/sqlserver` (`login.rs`, `conn.rs`, `sspi.rs`) |
+| the dialogs | `crates/ui/src/source_settings.rs`, and Get data's *Sign in with Microsoft Entra ID* section, one for every entry that shows it (`get_data.rs`) |
 
 **Sources.** RFC 6749 (OAuth 2.0), RFC 7636 (PKCE), RFC 8252 (OAuth for native apps: loopback
 redirect), RFC 8628 (device authorization grant), OpenID Connect Core 1.0 §3.1.3.7; Microsoft
@@ -15,70 +19,33 @@ Learn, *Microsoft identity platform* (the v2.0 authorize, token and device code 
 *Microsoft Entra authentication with Azure SQL* (the `https://database.windows.net/.default`
 scope); `[MS-TDS]` 2.2.6.4 (`LOGIN7`: `FeatureExt`, `FEDAUTH`, `SSPI`), 2.2.6.5 (`PRELOGIN`:
 `FEDAUTHREQUIRED`, `NONCEOPT`), 2.2.6.8 (SSPI message), 2.2.7.22 (`SSPI` token); `[MS-NLMP]` for
-the NTLM messages of the test server. Tested only against local test servers: a provider of our
-own (`bicraft_auth::fake_provider`), the scripted TDS server and the test HTTP server; the OAuth
-client itself (browser flow, refresh, device code) also against Keycloak and Dex, below. No real
-tenant, Azure SQL database, SharePoint site or domain controller was used.
+the NTLM messages of the test server. Only test servers were used, and Keycloak and Dex for the OAuth client:
+[no real tenant](#what-needs-a-real-tenant-to-verify).
 
 ## Organizational account (Microsoft Entra ID)
 
-`source.sign_in {server | url, flow?, client_id?, tenant?, authority?, scope?, remember?, wait?}`
-([mcp.md](mcp.md), *Get data*), or Home › Data source settings › select a source › **Sign in…**.
-`kind: "kusto"` with `server` signs in to an Azure Data Explorer cluster (2026-12-14, G21;
-[formats/kusto.md](../formats/kusto.md)); its sign-in is keyed by the cluster's host.
-`kind: "analysisservices"` with `server` signs in to an Analysis Services HTTP endpoint, the URL of
-`msmdpump.dll` (2026-12-15, G21; [formats/xmla.md](../formats/xmla.md)): the scope defaults to the
-URL's host (`https://<host>/.default`), and the sign-in is keyed by the URL.
-`kind: "azurestorage"` with `account` signs in to an Azure Storage account, Blob or Data Lake
-(2026-12-14, G21; [formats/azure-storage.md](../formats/azure-storage.md)); its sign-in is keyed by
-the account's name.
-`kind: "resourcegraph"` (no `server`, `account` or `url`) signs in to Azure Resource Graph, the
-session's one source (2026-12-15, G21; [formats/resource-graph.md](../formats/resource-graph.md)):
-the scope defaults to Azure Resource Manager's, `https://management.azure.com/.default`.
-`kind: "fhir"` with `url` signs in to a FHIR server (2026-12-16, G21, G58;
-[formats/fhir.md](../formats/fhir.md)): keyed by its base URL, the scope `<base URL>/user_impersonation`
-(Learn's FHIR connector page: the audience is the base URL), the token sent to that server only;
-Get data's FHIR entry has the sign-in button too.
-Get data's *Sign in with Microsoft Entra ID* section (one for every entry that shows it, G58)
-runs `source.sign_in` for the entry's own source with the scope above, as the command palette
-would: FHIR and Google BigQuery (Microsoft Entra ID) (2026-12-16); Intune Data Warehouse (v2)
-(`{kind: web, url}`, Intune's API scope on an Intune host), OData feed (`{kind: odata, url}`),
-Common Data Service (legacy) (`{kind: web, url}`), Dynamics 365 Business Central (`{kind: web,
-url: https://api.businesscentral.dynamics.com/}`), Dataverse (`{kind: sqlserver, server}`, the
-environment's own URL as scope) and the two Fabric entries (`{kind: sqlserver, server}` for the
-host picked, `api.fabric.microsoft.com` then `fabric.microsoft.com`) since 2026-12-17; and, also
-since 2026-12-17, Azure Data Explorer (`{kind: kusto, server}`), Azure Resource Graph and Azure
-Cost Management (`{kind: resourcegraph}`), Azure Blob Storage, Azure Data Lake Storage Gen2 and
-Azure Table Storage (`{kind: azurestorage, account}`), OneLake Files (`{kind: azurestorage,
-account: onelake}`), Starburst (Microsoft Entra ID) (`{kind: starburst, server, scope}`, the
-scope typed in the entry), SQL Server Analysis Services (`{kind: analysisservices, server}`),
-Microsoft Outlook Calendar (`{kind: odata, url: https://graph.microsoft.com/}`) and the Azure
-Synapse Analytics workspace (the host picked: Azure Resource Manager, `{kind: resourcegraph}`,
-or `sql.azuresynapse.net`, `{kind: sqlserver, server: sql.azuresynapse.net}`), Cognite Data Fusion
-(OData) (`{kind: odata, url}` for the origin of the host serving the project: a data model URL
-typed as the identifier, else the CDF API URL, else `https://api.cognitedata.com`; a token for
-the origin applies to the service under it) and Power BI datamarts (`{kind: sqlserver, server}`
-for the endpoint typed, the Azure SQL scope).
-The Azure Cost Management connector (2026-12-17, [formats/cost-management.md](../formats/cost-management.md))
-uses this sign-in too: both reach Azure Resource Manager. So does the Azure Synapse Analytics
-workspace connector's listing of workspaces and SQL pools (2026-12-17,
-[formats/synapse-workspace.md](../formats/synapse-workspace.md)); its pools take the SQL Server
-sign-in of the endpoint, else `{kind: sqlserver, server: sql.azuresynapse.net}`, kept for every
-workspace's endpoints.
-`kind: "salesforce"` with an optional `url` (the login URL, production's by default) signs in to a
-Salesforce org (2026-12-15, G21; [formats/salesforce.md](../formats/salesforce.md)): the same browser
-flow against the login URL's `/services/oauth2/authorize` and `/token`, with the consumer key of
-the user's connected app (`client_id` or `BICRAFT_SALESFORCE_CLIENT_ID`), scope `api`, and
-`redirect_port` to fix the loopback port the connected app's callback URL names; no device flow,
-tenant or authority; keyed by the login URL.
+`source.sign_in {kind?, server | url | account, flow?, client_id?, tenant?, authority?, scope?, remember?, wait?}`. Each kind is kept under one key, which its connector asks by:
+
+| `kind` | Names | Key | Scope when none is given |
+|---|---|---|---|
+| `sqlserver` (also with `server` alone) | `server` | host, instance, port | Azure SQL's `https://database.windows.net/.default`; a Dataverse environment's own host; for `api.fabric.microsoft.com`, the Fabric API's |
+| `web`, `odata`, `sharepoint` (also with `url` alone) | `url` | the URL: the longest signed-in prefix wins | the URL's host; Intune's API for an Intune host |
+| `kusto` | `server` | the cluster's host | the cluster's host |
+| `analysisservices` | `server`, the URL of `msmdpump.dll` | the URL | the URL's host |
+| `azurestorage` | `account` | the account's name (`onelake` for OneLake) | `https://storage.azure.com/.default` |
+| `resourcegraph` | nothing: one source, which Azure Cost Management and the listing of Synapse workspaces use too | one | `https://management.azure.com/.default` |
+| `fhir` | `url` | the base URL; the token goes to that server only | `<base URL>/user_impersonation` |
+| `starburst`, `bigquery` | `server`; nothing | host; one | none: the organization's own application names it |
+| `salesforce` | `url`, the login URL, production's when absent | the login URL | `api`, with the consumer key of a connected app; `redirect_port` fixes the loopback port; no device flow, tenant or authority |
 
 | Step | What BIcraft does |
 |---|---|
 | Endpoints | `{authority}/{tenant}/oauth2/v2.0/authorize`, `/token`, `/devicecode`; authority `https://login.microsoftonline.com` (or `BICRAFT_SIGNIN_AUTHORITY`, for a sovereign cloud), tenant `organizations` (or a tenant id or domain, `BICRAFT_SIGNIN_TENANT`) |
 | Client | a **public client** the organization registers in its tenant (no secret), redirect URI `http://localhost`, delegated permissions to the source; its id is `client_id` or `BICRAFT_SIGNIN_CLIENT_ID`. BIcraft ships no client id of its own. |
-| Scopes | SQL Server: `https://database.windows.net/.default`, but `https://<host>/.default` for a Dataverse environment (`<org>.crm[N].dynamics.com`, its TDS endpoint: [formats/tds.md](../formats/tds.md) *Dataverse*); Azure Data Explorer: `https://<cluster host>/.default` (Learn, the Kusto REST API's authentication: the cluster is the token's audience); Azure Storage: `https://storage.azure.com/.default` (Learn, *Authorize with Microsoft Entra ID*: one resource for every account); a URL: `<scheme>://<host>/.default` (a Dataverse environment's Web API for `Cds.Entities`: its URL's host; Business Central: `https://api.businesscentral.dynamics.com/.default`, derived the same way from its API root, [formats/dynamics.md](../formats/dynamics.md)) (SharePoint Online: `https://<tenant>.sharepoint.com/.default`); `scope` overrides; `openid profile offline_access` are added (the account's name, a refresh token) |
+| Scopes | those above, or `scope`; `openid profile offline_access` are added (the account's name, a refresh token) |
 | Browser flow (default) | a loopback listener on `127.0.0.1` (and `::1`, same port) on a free port; the authorization URL with `response_type=code`, `redirect_uri=http://localhost:<port>/`, a random `state` (16 bytes) and a PKCE `S256` challenge of a random verifier (32 bytes), `prompt=select_account`. The UI opens it in the system browser; the command's answer carries it (`authorize_url`) for the CLI and MCP clients. The listener answers only a `GET /` whose `state` matches (other requests get 400/404 and are ignored, 64 at most), then exchanges the code with the verifier. |
 | Device flow | `flow: "device"`: the device code endpoint gives a user code and a verification page; the answer carries them (`user_code`, `verification_uri`), the dialog shows them; the token endpoint is polled at the provider's interval (`slow_down` adds 5 s), until approval, refusal or expiry. For machines without a browser. |
+| As a service | `flow: "service"`, for what nobody attends (`crates/auth/src/service.rs`; Microsoft Learn, *OAuth 2.0 client credentials flow*, *certificate credentials*): `grant_type=client_credentials` with the application's secret (`BICRAFT_SIGNIN_CLIENT_SECRET`, or the file `_FILE` names), or with a token for 10 minutes signed PS256 by the key of its certificate (`BICRAFT_SIGNIN_CLIENT_CERTIFICATE_FILE`, a PEM of both; `x5t#S256`). It needs a tenant of its own and asks for `<resource>/.default`. The secret is read from the environment only, is no parameter, and is kept in memory; nothing is remembered, and a token that ends is asked for again. The command answers once it is signed in. |
 | Background | the flow runs on its own thread (10 minutes at most); `source.settings` shows `sign_in.state` (`pending`, `signed_in`, `failed`); `wait: <seconds>` blocks the command until it ends. A new sign-in to the same source cancels the previous one. |
 | Use | SQL Server: `LOGIN7` with the `FEDAUTH` feature extension (below); Azure Data Explorer: `Authorization: Bearer` on every request to the cluster (a token stored with `source.credentials {kind: kusto}` comes first); Azure Storage: `Authorization: Bearer` on every request to the account (a key or token stored with `source.credentials {kind: azurestorage}` comes first); Web, OData, SharePoint: `Authorization: Bearer`, for every URL under the signed-in prefix (the longest prefix wins; a credential stored with `source.credentials` for the URL comes first). |
 | Renewal | an access token within 2 minutes of expiry is renewed with the refresh token (`grant_type=refresh_token`) when a connector needs it; a rotated refresh token replaces the kept one. A refused renewal fails the query with "the sign-in to … has expired and could not be renewed (…): sign in again". |
@@ -110,7 +77,8 @@ Tokens, codes and verifiers have a `Debug` that hides them; answers (`source.sig
 never hold one; an error from the provider shows its code and the first line of its
 description. Both commands are refused in server mode (a shared session would lend its
 sign-in to every user) and to readers. Requests go over HTTPS (rustls with the bundled Mozilla
-roots and an [organization's own](auth.md#an-organizations-own-authority), no proxy, 30 s timeout, 256 KiB answers, no redirects); `http://` only to a loopback host.
+roots, the system's and an [organization's own](auth.md#an-organizations-own-authority)), through the [company's proxy](proxy.md) when there is one, with a 30 s timeout, 256 KiB
+answers and no redirects; `http://` only to a loopback host.
 
 ## SQL Server: the access token in TDS
 
@@ -140,8 +108,21 @@ Permissions › *Windows: use my current credentials* / *use alternate credentia
 - **Kerberos is not offered**: SSPI is asked for NTLM, which SQL Server accepts unless NTLM is
   disabled in the domain or the server requires Kerberos (then the login fails). No
   pure-Rust Kerberos client fit (`sspi` needs an async stack and pre-release crates).
-- Web, OData and SharePoint do not offer Windows authentication (NTLM over HTTP is not
-  implemented).
+
+## Web, OData and SharePoint: a Windows account
+
+`source.credentials {kind: "web", url, authentication: "windows", user, password}`, or *Windows account* in the
+Authentication list of Get data and of Edit Permissions: NTLMv2 over HTTP, as the Open Specification `[MS-NTHT]`
+frames it (`Message::by_ntlm` in `crates/webdata/src/http.rs`, `Ntlm` in `crates/env/src/authority/sign_in.rs`,
+which the sign-in on a proxy shares).
+
+- `user` is `DOMAIN\user`, `user@domain` or an account of the server's own. The password is never sent.
+- The connection is what is signed in: each request has its own, which no other request uses. It takes two round
+  trips. The first message goes with a `GET` without the body, so a server that asks for no sign-in reads a body once.
+- A refused account gives the server's 401 after one try: more could close the account.
+- A challenge whose parts lie outside it is refused before the crate that reads it sees it.
+- A server that offers `Negotiate` alone (Kerberos) is named as such. Not offered either: the signed-in Windows user
+  without a password, and channel bindings (a server whose Extended Protection is *Required* refuses the sign-in).
 
 ## Tests
 
@@ -154,7 +135,8 @@ Permissions › *Windows: use my current credentials* / *use alternate credentia
   refused token without its text in the error; an NTLM login with a domain account (the test
   server sends its own `CHALLENGE` and checks the `AUTHENTICATE`'s names); on Windows, a login as
   the signed-in user checked by Windows' SSPI on both sides.
-- `bicraft-engine` (`tests/model/signin_tests.rs`): Azure SQL sign-in in the browser, the query
+- `bicraft-auth` (`service::tests`): a service by its secret and by its certificate, whose signature the local provider checks.
+- `bicraft-engine` (`tests/model/signin_tests.rs`): Azure SQL sign-in in the browser, as a service, the query
   over `FEDAUTH`, no token in answers, `Debug` or the remembered record; a later session signs in
   from the remembered refresh token; a revoked refresh token asks to sign in again; sign out
   forgets both. A web source signed in with a device code sends the bearer token. The refusals.
@@ -164,9 +146,8 @@ Permissions › *Windows: use my current credentials* / *use alternate credentia
 ## The OAuth client against real providers
 
 `cargo xtask idp-check` ([auth.md](auth.md#checked-against-real-providers)) runs this client against
-Keycloak 26.8.0 and Dex 2.47.0 on loopback (2026-12-23): the browser flow with PKCE, the refresh, a
-refresh after the sign-out (`invalid_grant`), and with Keycloak the device code. No fault was found in
-it. `source.sign_in` itself addresses Microsoft Entra ID's paths, so these providers cannot be
+Keycloak and Dex on loopback: the browser flow with PKCE, the refresh, a
+refresh after the sign-out (`invalid_grant`), and with Keycloak the device code. `source.sign_in` itself addresses Microsoft Entra ID's paths, so these providers cannot be
 named there; what they ask of any client of this kind:
 
 - Keycloak matches the redirect's path: register `http://localhost/` (any port), not `http://localhost`.
@@ -181,5 +162,4 @@ The Entra endpoints, scopes and error codes are from Microsoft Learn and were ex
 against our provider; Azure SQL's `FEDAUTH` acceptance (including servers that send a nonce),
 SharePoint Online and Dataverse tokens (OData, and the TDS endpoint's resource), an Azure Data Explorer cluster's and an Azure Storage account's acceptance of the token, sovereign-cloud authorities, conditional access
 prompts in the browser, and NTLM against a real SQL Server and domain controller were not
-tried. The organization's app registration (redirect URI `http://localhost`, public client
-flows enabled for the device code, API permissions) is a prerequisite.
+tried.

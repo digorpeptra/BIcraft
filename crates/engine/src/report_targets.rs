@@ -186,6 +186,13 @@ fn fields(names: Option<&ModelIndex<'_>>, r: &Report, v: &Visual, out: &mut Vec<
             ));
         }
     }
+    if let Some(f) = sorted_by_hidden(v) {
+        out.push(format!(
+            "it is sorted by {}, which it does not show: nothing on it says the order; sort it by one of its fields \
+             (visual.set {{sort}}) or add this one",
+            crate::refs::field_text(&f)
+        ));
+    }
     for axis in ["valueAxis", "categoryAxis"] {
         for o in entries(v, "objects", axis) {
             let end = |k: &str| {
@@ -203,6 +210,27 @@ fn fields(names: Option<&ModelIndex<'_>>, r: &Report, v: &Visual, out: &mut Vec<
             }
         }
     }
+}
+
+/// The field that sorts the visual and is none of its own. A column shown with another aggregation, or as a
+/// level of a hierarchy or of its dates, counts as shown.
+fn sorted_by_hidden(v: &Visual) -> Option<FieldRef> {
+    let sorts = crate::visual_props::current_sort(v)?.ok()?;
+    let name = |f: &FieldRef| match f {
+        FieldRef::Column { table, column } | FieldRef::Aggregation { table, column, .. } => {
+            Some((false, table.to_lowercase(), column.to_lowercase()))
+        }
+        FieldRef::Measure { measure, .. } => Some((true, String::new(), measure.to_lowercase())),
+        FieldRef::Other { .. } => None,
+    };
+    // (a field this does not read may be any column)
+    if v.fields.is_empty() || v.fields.iter().any(|b| name(&b.field).is_none()) {
+        return None;
+    }
+    let (f, _) = sorts.into_iter().find(|(f, _)| {
+        name(f).is_some_and(|n| !v.fields.iter().any(|b| name(&b.field).as_ref() == Some(&n)))
+    })?;
+    Some(f)
 }
 
 /// Pictures the file does not hold and colours that are none, anywhere under `v`.

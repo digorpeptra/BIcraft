@@ -1,8 +1,9 @@
-//! The UI control channel (ROADMAP M11.6, docs/dev/desktop.md "Control channel", docs/dev/webui.md): an
+//! The UI control channel (ROADMAP M11.6, docs/dev/interface.md "The control channel", docs/dev/interface.md,
+//! "Control channel in the browser"): an
 //! agent drives the running app and looks at it, through the same code as a person's clicks.
 //! Opt-in in every shell, never OS-level synthetic input.
 //!
-//! The protocol is the Crafting Apps' JSON-lines shape (DeckCraft's `docs/control-protocol.md`):
+//! The protocol is the Crafting Apps' JSON-lines shape (DeckCraft's `control-protocol.md`):
 //! one request object `{"id", "method", "params", "token"}`, one reply
 //! `{"id", "ok": true, "result"}` or `{"id", "ok": false, "error"}`. This module is the part both
 //! shells share: [`parse`] checks a request, [`Job`] carries it to the window, and [`pump`] runs
@@ -52,7 +53,7 @@ const SHOT_SECS: f64 = 10.0;
 const WAIT_SECS: f64 = 55.0;
 
 /// The methods, their parameters and what they do (`methods` returns this list;
-/// docs/dev/desktop.md has the same table).
+/// docs/dev/interface.md, "The control channel" has the same table).
 pub const METHODS: &[(&str, &str, &str)] = &[
     ("methods", "", "this list"),
     (
@@ -277,7 +278,7 @@ impl Ticket {
             err(
                 &self.id,
                 format!(
-                    "timeout: the window did not take the request within {secs} s (it will not run; is the window minimized?)"
+                    "timeout: the window did not take the request within {secs} s (it will not run; is the window minimized or covered by another?)"
                 ),
             )
         } else {
@@ -476,6 +477,9 @@ pub fn pump(app: &mut App, ctx: &egui::Context) {
             Some(r) => Some(if w.inspect { r.map(|_| inspect(app, ctx)) } else { r }),
             None if now > w.until => Some(Err(match w.wait {
                 Wait::Shot(_) => "no frame was captured: the window draws no frame (minimized, hidden or without a GPU renderer)".to_string(),
+                _ if hidden(ctx) => {
+                    "timeout: the window is still busy (it is minimized, or covered by another window)".to_string()
+                }
                 _ => "timeout: the window is still busy".to_string(),
             })),
             None => None,
@@ -489,9 +493,19 @@ pub fn pump(app: &mut App, ctx: &egui::Context) {
         }
     }
     if !c.waiting.is_empty() {
+        // a window that is minimized or covered draws nothing by itself, and its clock stands still: what is
+        // waited for (a page drawn, the window idle) would never come
+        if hidden(ctx) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+        }
         ctx.request_repaint_after(std::time::Duration::from_millis(30));
     }
     app.control = c;
+}
+
+/// Whether the system says that nobody sees the window: minimized, or covered whole by another.
+fn hidden(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.viewport().visible()) == Some(false)
 }
 
 fn reply(id: &Value, r: Result<Value, String>) -> Value {
@@ -1329,7 +1343,7 @@ fn shot_result(image: &egui::ColorImage) -> Result<Value, String> {
     Ok(json!({
         "width": image.resolution()[0],
         "height": image.resolution()[1],
-        "png": base64(&png),
+        "png": bicraft_env::encode::base64(&png),
     }))
 }
 
@@ -1352,45 +1366,6 @@ pub fn png(image: &egui::ColorImage) -> Result<Vec<u8>, String> {
     }
     let pm = tiny_skia::Pixmap::from_vec(data, size).ok_or("a damaged frame")?;
     pm.encode_png().map_err(|e| e.to_string())
-}
-
-const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-/// Standard base64 with padding (RFC 4648 Â§4).
-pub fn base64(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len().div_ceil(3).saturating_mul(4));
-    for chunk in bytes.chunks(3) {
-        let b = [
-            chunk.first().copied().unwrap_or(0),
-            chunk.get(1).copied().unwrap_or(0),
-            chunk.get(2).copied().unwrap_or(0),
-        ];
-        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
-        let sym = |shift: u32| char::from(B64.get(((n >> shift) & 63) as usize).copied().unwrap_or(b'A'));
-        out.push(sym(18));
-        out.push(sym(12));
-        out.push(if chunk.len() > 1 { sym(6) } else { '=' });
-        out.push(if chunk.len() > 2 { sym(0) } else { '=' });
-    }
-    out
-}
-
-/// Decodes standard base64 (padding optional; whitespace refused).
-pub fn unbase64(s: &str) -> Option<Vec<u8>> {
-    let s = s.trim_end_matches('=');
-    let mut out = Vec::with_capacity(s.len().saturating_mul(3) / 4);
-    let mut acc: u32 = 0;
-    let mut bits = 0u32;
-    for c in s.bytes() {
-        let v = u32::try_from(B64.iter().position(|x| *x == c)?).ok()?;
-        acc = (acc << 6) | v;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(u8::try_from((acc >> bits) & 0xff).ok()?);
-        }
-    }
-    Some(out)
 }
 
 #[cfg(test)]

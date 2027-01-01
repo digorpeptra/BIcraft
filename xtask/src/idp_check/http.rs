@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use bicraft_auth::signin::encode;
+use bicraft_env::encode::url_part;
 use serde_json::Value;
 use ureq::tls::{Certificate, ClientCert, PrivateKey, RootCerts, TlsConfig};
 
@@ -101,7 +101,7 @@ pub const JSON: (&str, &str) = ("Content-Type", "application/json");
 pub fn form(fields: &[(&str, &str)]) -> String {
     let pairs: Vec<String> = fields
         .iter()
-        .map(|(k, v)| format!("{}={}", encode(k), encode(v)))
+        .map(|(k, v)| format!("{}={}", url_part(k), url_part(v)))
         .collect();
     pairs.join("&")
 }

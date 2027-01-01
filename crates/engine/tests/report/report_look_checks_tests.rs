@@ -241,6 +241,44 @@ fn a_pale_series_and_a_pale_shape_lack_contrast() {
     assert_eq!(v["passed"], true, "{v:#}");
 }
 
+/// A mark drawn in no data colour as it is, half transparent or by a colour scale, is judged as it is seen.
+#[test]
+fn a_mark_faded_or_coloured_by_a_scale_is_judged_as_drawn() {
+    let mut r = Report::new("bicraft");
+    let chart = r.chart([16, 16, 400, 300]);
+    let scale = |min: &str| {
+        json!({"target": "data_color", "series": "[Total]",
+               "rule": {"gradient": {"field": "[Total]", "min": min, "max": "#1F3864"}}})
+    };
+    r.on("visual.conditional", &chart, scale("#1F5864"));
+    assert!(low(&r.contrast(json!({}))).is_empty());
+    r.on("visual.conditional", &chart, scale("#FFF2B3"));
+    let v = r.contrast(json!({}));
+    assert_eq!(
+        low(&v),
+        [("series".into(), "mark".into(), "#FFF2B3".into())],
+        "{v:#}"
+    );
+    // the bubbles of a scatter chart let the page through: the grey that reads alone does not so
+    let mut r = Report::new("bicraft");
+    let bubbles = r.add(
+        "scatterChart",
+        [16, 16, 400, 300],
+        json!([{"role": "Category", "field": "Sales[Category]"}, {"role": "X", "field": "[Total]"},
+               {"role": "Y", "field": "[Total]"}, {"role": "Size", "field": "[Total]"}]),
+    );
+    let drawn_in = |r: &mut Report, color: &str| {
+        r.on(
+            "visual.format",
+            &bubbles,
+            json!({"objects": [{"object": "dataPoint", "property": "defaultColor", "value": {"color": color}}]}),
+        );
+        let found = low(&r.contrast(json!({})));
+        found.iter().filter(|f| f.1 == "mark").count()
+    };
+    assert_eq!((drawn_in(&mut r, "#8A8A8A"), drawn_in(&mut r, "#101010")), (1, 0));
+}
+
 #[test]
 fn text_a_visual_covers_is_not_judged() {
     let mut r = Report::new("bicraft");
@@ -298,7 +336,8 @@ fn the_built_in_themes_have_enough_contrast_alone_and_drawn() {
                 .map(|(_, part, color)| format!("{id} {part} {color}")),
         );
     }
-    // The page navigator's current page takes Desktop's own look (docs/dev/render.md): the theme's
+    // The page navigator's current page takes Desktop's own look (docs/dev/render.md, "Text boxes, shapes, buttons
+    // and navigators"): the theme's
     // background as text on its first data colour, darkened. Under Dusk that is too dark, and no
     // colour of the theme sets it (gap G343).
     assert_eq!(failing, ["dusk button #1E2130"]);
@@ -322,6 +361,44 @@ fn a_theme_alone_is_judged_on_its_background() {
     assert!(
         s.execute("report.contrast", &json!({"builtin": "bicraft", "min_text": 0}))
             .is_err()
+    );
+}
+
+/// The texts that the theme's styles and its links colour, each on what its style puts behind it.
+#[test]
+fn a_themes_styles_and_links_are_judged_on_what_lies_behind_them() {
+    let solid = |c: &str| json!({"solid": {"color": c}});
+    let swatch =
+        |id: i64| json!({"solid": {"color": {"expr": {"ThemeDataColor": {"ColorId": id, "Percent": 0}}}}});
+    let theme = json!({
+        "name": "Styled", "dataColors": ["#1F3864"], "foreground": "#222222", "background": "#FFFFFF",
+        "hyperlink": "#FFD966",
+        "visualStyles": {
+            "*": {"*": {"title": [{"fontColor": solid("#333333"), "background": solid("#1F3864")}]}},
+            "tableEx": {"*": {"columnHeaders": [{"fontColor": solid("#FFFFFF"), "backColor": solid("#1F3864")}],
+                              "values": [{"fontColorPrimary": solid("#DDDDDD"), "backColorPrimary": solid("#FFFFFF")}],
+                              "total": [{"fontColor": swatch(1), "backColor": swatch(2)}]}},
+            "card": {"*": {"background": [{"color": solid("#000000")}],
+                           "labels": [{"fontColor": solid("#FFFFFF")}]}},
+            "kpi": {"*": {"background": [{"show": false, "color": solid("#000000")}],
+                          "labels": [{"fontColor": solid("#FFFFFF")}]}}
+        }
+    });
+    let v = run(&mut Session::new(), "report.contrast", json!({"theme": theme}));
+    let parts: Vec<String> = low(&v).into_iter().map(|(_, part, _)| part).collect();
+    assert_eq!(
+        parts,
+        [
+            "hyperlink",
+            // dark on the dark the same entry sets
+            "visualStyles.*.*.title.fontColor",
+            "visualStyles.tableEx.*.values.fontColorPrimary",
+            // the theme's own colours, by their place
+            "visualStyles.tableEx.*.total.fontColor",
+            // the card's background is not shown: white on the page's white
+            "visualStyles.kpi.*.labels.fontColor",
+        ],
+        "{v:#}"
     );
 }
 

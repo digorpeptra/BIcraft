@@ -316,3 +316,158 @@ fn bad_orders_are_refused() {
             .is_err()
     );
 }
+
+/// The cards of `level` (`/report`, `/report/pages/0`…) as the snapshot lists them: (column, condition's `in`).
+fn cards(s: &Session, level: &str) -> Vec<(String, Value)> {
+    let list = s.snapshot().pointer(&format!("{level}/filters")).cloned();
+    let list = list.unwrap_or(Value::Null);
+    list.as_array()
+        .into_iter()
+        .flatten()
+        .map(|c| {
+            (
+                c["column"].as_str().unwrap_or_default().to_string(),
+                c["condition"]["in"].clone(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_card_moves_to_another_section_with_its_condition() {
+    let mut s = shop();
+    let page = first_page(&s);
+    let table = run(
+        &mut s,
+        "visual.add",
+        json!({"page": page, "visual_type": "tableEx", "x": 0, "y": 0, "width": 300, "height": 200,
+               "fields": [{"role": "Values", "field": "Sales[Region]"}]}),
+    )["visual"]
+        .clone();
+    run(
+        &mut s,
+        "page.filter",
+        json!({"page": page, "field": "Sales[Region]", "in": ["East"], "locked": true, "single_select": true}),
+    );
+    let before = s.report.clone();
+    // to every page, with its lock and its single selection
+    let go = |s: &mut Session, p: Value| run(s, "filter.move", p);
+    let v = go(
+        &mut s,
+        json!({"level": "page", "page": page, "field": "Sales[Region]", "to_level": "report"}),
+    );
+    assert_eq!(v["changed"], true, "{v}");
+    let region = ("Region".to_string(), json!(["East"]));
+    assert_eq!(cards(&s, "/report"), std::slice::from_ref(&region));
+    assert!(!cards(&s, "/report/pages/0").iter().any(|c| c.0 == "Region"));
+    let card = s.snapshot()["report"]["filters"][0].clone();
+    assert_eq!(
+        (&card["locked"], &card["single_select"]),
+        (&json!(true), &json!(true))
+    );
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.report, before, "one undo step");
+    // to a visual that shows the field, and back: its own card stays, empty
+    let to_visual = json!({"level": "page", "page": page, "field": "Sales[Region]", "to_level": "visual",
+                           "to_visual": table});
+    go(&mut s, to_visual.clone());
+    assert_eq!(
+        cards(&s, "/report/pages/0/visuals/0"),
+        std::slice::from_ref(&region)
+    );
+    go(
+        &mut s,
+        json!({"level": "visual", "page": page, "visual": table, "field": "Sales[Region]", "to_level": "page"}),
+    );
+    assert!(cards(&s, "/report/pages/0").contains(&region));
+    assert!(
+        cards(&s, "/report/pages/0/visuals/0")
+            .iter()
+            .all(|c| c.1.is_null())
+    );
+    // refused, and nothing changed: a filter there already, no card, the same section
+    let same = |s: &mut Session, p: Value| {
+        let was = s.report.clone();
+        let e = s.execute("filter.move", &p).unwrap_err();
+        assert_eq!(s.report, was, "{p}");
+        e
+    };
+    run(
+        &mut s,
+        "report.filter",
+        json!({"field": "Sales[Region]", "in": ["West"]}),
+    );
+    let report = |f: &str| json!({"level": "page", "page": page, "field": f, "to_level": "report"});
+    assert!(same(&mut s, report("Sales[Region]")).contains("already have a filter"));
+    let mut here = report("Sales[Region]");
+    here["to_level"] = json!("page");
+    same(&mut s, here);
+    let mut none = to_visual;
+    none["level"] = json!("report");
+    none["field"] = json!("Sales[Amount]");
+    assert!(same(&mut s, none).contains("no card"));
+    // a top N stays on its visual
+    run(
+        &mut s,
+        "visual.filter",
+        json!({"page": page, "visual": table, "field": "Sales[Region]", "top": 1, "by": "Sum(Sales[Amount])"}),
+    );
+    run(&mut s, "report.clear_filters", json!({}));
+    let top = json!({"level": "visual", "page": page, "visual": table, "field": "Sales[Region]", "to_level": "report"});
+    assert!(same(&mut s, top).contains("filters a visual only"));
+}
+
+#[test]
+fn a_card_that_takes_one_value_refuses_two() {
+    let mut s = shop();
+    let page = first_page(&s);
+    let p = |more: Value| {
+        let mut p = json!({"page": page, "field": "Sales[Region]"});
+        for (k, v) in more.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        p
+    };
+    run(&mut s, "page.filter", p(json!({"in": ["East", "West"]})));
+    let err = s
+        .execute("page.filter", &p(json!({"single_select": true})))
+        .unwrap_err();
+    assert!(err.contains("several values"), "{err}");
+    run(
+        &mut s,
+        "page.filter",
+        p(json!({"in": ["East"], "single_select": true})),
+    );
+    let stored = |s: &Session| {
+        let cfg = config(s);
+        let cards = cfg["filters"].as_array().unwrap().clone();
+        cards
+            .into_iter()
+            .find(|c| c["field"]["Column"]["Property"] == "Region")
+            .unwrap()
+    };
+    let at = "/objects/general/0/properties/requireSingleSelect/expr/Literal/Value";
+    assert_eq!(stored(&s).pointer(at), Some(&json!("true")));
+    for bad in [json!({"in": ["East", "West"]}), json!({"not_in": ["East"]})] {
+        let err = s.execute("page.filter", &p(bad)).unwrap_err();
+        assert!(err.contains("one value at a time"), "{err}");
+    }
+    // another value, or none, keeps it so
+    run(&mut s, "page.filter", p(json!({"in": ["West"]})));
+    run(
+        &mut s,
+        "page.clear_filters",
+        json!({"page": page, "field": "Sales[Region]", "keep_cards": true}),
+    );
+    assert_eq!(stored(&s).pointer(at), Some(&json!("true")));
+    // a reader is held to it too
+    let reader = |v: Value| json!({"action": "filter", "page": page, "field": "Sales[Region]", "in": v});
+    assert!(
+        s.execute("view.interact", &reader(json!(["East", "West"])))
+            .is_err()
+    );
+    run(&mut s, "view.interact", reader(json!(["East"])));
+    // off: several again
+    run(&mut s, "page.filter", p(json!({"single_select": false})));
+    run(&mut s, "page.filter", p(json!({"in": ["East", "West"]})));
+}

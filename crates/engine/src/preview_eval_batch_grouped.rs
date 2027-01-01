@@ -1,10 +1,11 @@
-//! `SUMMARIZE` in the plan by blocks (`docs/dev/batch-evaluation.md`, "Subtotals"): the groups of a table's rows are its columns'
+//! `SUMMARIZE` in the plan by blocks (`docs/dev/engine.md`, "Subtotals"): the groups of a table's rows are its columns'
 //! different values, and what is made of each group is evaluated where these values are filters; with `ROLLUP`, each level is
 //! such a grouping by fewer columns, one after the other.
 //!
 //! Role: group dax-expression row
 
 use super::*;
+use bicraft_model::NameCase;
 
 /// The columns `SUMMARIZE` groups by: their number, and those `ROLLUP` rolls up together, by their places.
 struct By {
@@ -170,7 +171,7 @@ impl Planner<'_, '_, '_> {
                     },
                     _,
                 ) => {
-                    let named = |x: &TCol| self.eng.tcol_name(x).eq_ignore_ascii_case(name);
+                    let named = |x: &TCol| self.eng.tcol_name(x).same_name(name);
                     shape.cols.iter().position(named)
                 }
                 (_, Some(c)) => shape.cols.iter().position(|x| x.lin == Some(c)),

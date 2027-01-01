@@ -29,15 +29,35 @@ pub fn languages() -> impl Iterator<Item = (&'static str, &'static str)> {
 
 /// The catalogue's language of a UI language or host locale tag (`pt-PT` is `pt`, `zh-CN` is
 /// `zh`), `en` for one it does not have; Chinese in traditional characters is not `zh`, whose
-/// phrases are in simplified ones. The TypeScript twin is `langOf` in
-/// `crates/engine/src/visual_runtime/strings.ts`.
+/// phrases are in simplified ones. A region with a culture of its own keeps it beside the language's
+/// words: `pt-PT` and `es-MX` write the words of `pt` and `es` and their own marks and dates
+/// ([`regions`]). The TypeScript twin is `langOf` in `crates/engine/src/visual_runtime/strings.ts`.
 ///
 /// A reader's language with the culture of the report's numbers and dates ([`reader_lang`]) stays so.
 pub fn lang_of(tag: &str) -> &'static str {
     match tag.split_once(NUMBERS) {
         Some((words, culture)) => pair(words_of(words), culture),
-        None => words_of(tag),
+        None => {
+            let words = words_of(tag);
+            if !tag.contains(['-', '_']) {
+                return words;
+            }
+            let tag = tag.trim().replace('_', "-");
+            match regions().find(|(l, c)| *l == words && c.eq_ignore_ascii_case(&tag)) {
+                Some((_, culture)) => pair(words, culture),
+                None => words,
+            }
+        }
     }
+}
+
+/// The cultures of the languages' other regions, each with its language: those of the culture table but
+/// the one [`languages`] gives.
+pub fn regions() -> impl Iterator<Item = (&'static str, &'static str)> {
+    bicraft_locale::Locale::all().iter().filter_map(|c| {
+        let (lang, own) = languages().find(|(l, _)| *l == c.language())?;
+        (c.name != own && words_of(c.name) == lang).then_some((lang, c.name))
+    })
 }
 
 /// Between a reader's language and the culture of the report's numbers and dates.
@@ -79,10 +99,10 @@ fn words_of(tag: &str) -> &'static str {
 
 /// The culture of the numbers and dates written in language `lang` ([`lang_of`]).
 pub fn culture_of(lang: &str) -> &'static bicraft_locale::Locale {
-    if let Some((_, culture)) = lang.split_once(NUMBERS) {
+    let l = lang_of(lang);
+    if let Some((_, culture)) = l.split_once(NUMBERS) {
         return bicraft_locale::Locale::get(culture);
     }
-    let l = words_of(lang);
     let name = languages().find(|(x, _)| *x == l).map_or("en-US", |(_, c)| c);
     bicraft_locale::Locale::get(name)
 }
@@ -162,6 +182,21 @@ pub fn display_name(lang: &str, name: &str) -> Option<String> {
     p.get(&key).map(|t| filled(t, &[n]))
 }
 
+/// The phrase of a format pane given by its English and its French, in language `lang`: a phrase with a
+/// context (`Range|axis`) is the one its French is of. `None` when the catalogue lacks it.
+pub fn translated(lang: &str, en: &str, fr: &str) -> Option<String> {
+    let has = |key: &String| phrases("fr").and_then(|p| p.get(key)).is_some_and(|t| t == fr);
+    let of_context = || {
+        let all = phrases(lang)?.iter();
+        let mut same = all.filter(|(k, _)| k.contains('|') && english(k) == en && has(k));
+        same.next().map(|(_, t)| t.clone())
+    };
+    phrases(lang)?;
+    let plain = phrases("fr").is_some_and(|p| p.get(en).is_some_and(|t| t == fr));
+    let context = if plain { None } else { of_context() };
+    context.or_else(|| display_name(lang, en))
+}
+
 /// The months' short names as headings and ticks write them (`Jan`, `janv.`, `1月`).
 pub fn month_names(lang: &str) -> &'static [&'static str; 12] {
     let c = culture_of(lang);
@@ -179,7 +214,9 @@ pub fn month_names(lang: &str) -> &'static [&'static str; 12] {
 /// How language `lang` writes a month and its year, and a month and its day: `{m}` the month's
 /// short name, `{y}` the year, `{d}` the day.
 pub fn month_patterns(lang: &str) -> (&'static str, &'static str) {
-    match words_of(culture_of(lang).name) {
+    let culture = culture_of(lang);
+    match words_of(culture.name) {
+        "en" if culture.day_first() => ("{m} {y}", "{d} {m}"),
         "en" => ("{m} {y}", "{m} {d}"),
         "de" => ("{m} {y}", "{d}. {m}"),
         "ja" | "zh" => ("{y}年{m}", "{m}{d}日"),

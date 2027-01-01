@@ -1,6 +1,6 @@
 //! `query.preview`: the first rows of a Power Query (M) query, evaluated by BIcraft's M evaluator
 //! without loading them into the model, as Power BI Desktop's Power Query editor previews a
-//! query (docs/dev/mcp.md "Query preview").
+//! query (docs/dev/mcp.md "Data view reads").
 //!
 //! The query is a shared expression of the model (a query or a parameter), a table's M
 //! partition, or M text. It is evaluated as `Table.FirstN(<query>, limit + 1)`, so a source that
@@ -11,6 +11,7 @@
 //! names them changes nothing either, but counts as writing for the server's roles (a reader
 //! cannot open connections) and runs exclusively.
 
+use bicraft_model::NameCase;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -21,6 +22,7 @@ use serde_json::{Value, json};
 
 use crate::Session;
 use crate::params::{allow, opt_bool, opt_str};
+use crate::query_diagnostics::For;
 
 /// Rows previewed when `limit` is not given (Power Query's editor shows a thousand).
 const DEFAULT_LIMIT: usize = 1_000;
@@ -89,20 +91,18 @@ pub(crate) fn source(s: &Session, p: &Value) -> Result<(&'static str, String, St
             let t = model
                 .tables
                 .iter()
-                .find(|t| t.name.eq_ignore_ascii_case(n))
+                .find(|t| t.name.same_name(n))
                 .ok_or_else(|| crate::not_found::query(model, n))?;
-            let part = match partition {
-                Some(pn) => t
-                    .partitions
-                    .iter()
-                    .find(|x| x.name.eq_ignore_ascii_case(pn))
-                    .ok_or_else(|| crate::not_found::partition(t, pn))?,
-                None => t
-                    .partitions
-                    .iter()
-                    .find(|x| x.source_type.eq_ignore_ascii_case("m"))
-                    .ok_or_else(|| format!("table `{}` has no Power Query (M) partition", t.name))?,
+            let Some(pn) = partition else {
+                let text = crate::refresh_policy::table_query(t)
+                    .ok_or_else(|| format!("table `{}` has no Power Query (M) partition", t.name))?;
+                return Ok(("table", t.name.clone(), text));
             };
+            let part = t
+                .partitions
+                .iter()
+                .find(|x| x.name.eq_ignore_ascii_case(pn))
+                .ok_or_else(|| crate::not_found::partition(t, pn))?;
             if !part.source_type.eq_ignore_ascii_case("m") {
                 return Err(format!(
                     "partition `{}` of table `{}` is `{}`, not Power Query (M)",
@@ -399,9 +399,14 @@ impl Prepared<'_> {
         if let Some(run) = &self.recording {
             let name = p.get("of").and_then(Value::as_str).unwrap_or(&self.name);
             let report = self.reuse.report();
-            self.s
-                .query_diagnostics
-                .end(run, name, self.step.as_deref(), result, &report);
+            self.s.query_diagnostics.end(
+                run,
+                For::Preview,
+                (name, None),
+                self.step.as_deref(),
+                result,
+                &report,
+            );
         }
     }
 
@@ -476,6 +481,19 @@ pub(crate) fn binary_items(
 ) -> Result<bicraft_data::m::navigate::Listed, String> {
     let pr = prepare(s, p)?;
     bicraft_data::m::navigate::binary_items(&pr.text, file, &pr.opts(&pr.text), nav)
+        .map_err(|e| pr.describe(&e))
+}
+
+/// The items of the database file `path`, which the query of `p` gives the path of (Combine files' example), as the
+/// Navigator lists them.
+pub(crate) fn database_items(
+    s: &Session,
+    p: &Value,
+    path: &str,
+    nav: &bicraft_data::m::navigate::NavOptions,
+) -> Result<bicraft_data::m::navigate::Listed, String> {
+    let pr = prepare(s, p)?;
+    bicraft_data::m::navigate::database_file_items(&pr.text, path, &pr.opts(&pr.text), nav)
         .map_err(|e| pr.describe(&e))
 }
 

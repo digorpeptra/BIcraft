@@ -5,7 +5,7 @@ visuals have for their legend, title and plot area are Microsoft Learn's "Use re
 report theme schema. ROADMAP M12.3, G1273.
 
 By itself a visual of ours shares its room out: axis titles, legend, values and names give way in the order of
-[drawing-limits.md](../dev/drawing-limits.md) "In a small place". **That stays the default, equal to the byte.** Each part can also be
+[render.md](../dev/render.md#in-a-small-place) "In a small place". **That stays the default, equal to the byte.** Each part can also be
 given a zone, and each setting stands alone: what is not set is still found by the visual.
 
 ## The settings
@@ -17,7 +17,7 @@ them too. A section is a format object of the visual: `legendZone` is `idLegendZ
 | Section | Settings | Visuals |
 |---|---|---|
 | `titleZone` | `side` (`top`, `bottom`, `left`, `right`, `free`), `size` with its `unit` (`percent` of the visual, the default, or `pixels`), `align` (`start`, `center`, `end`), `margin` (px), and for `free`: `x`, `y`, `width`, `height` in percent, `over` (the chart does not make room) | all, for the title they draw (`title.show`) |
-| `legendZone` | the same | Spec, Dumbbell, Line / Area+, Waterfall+, Marimekko, Scatter+, Venn, Map, Ring |
+| `legendZone` | the same | Spec, Dumbbell, Line / Area+, Waterfall+, Marimekko, Scatter+, Venn, Map, Ring, Calendar (its scale; so is that of a Scatter+ drawn as a density) |
 | `chartZone` | `x`, `y`, `width`, `height` in percent: **the plot area itself**, without the names of its axes; `margin` (px) around the chart and its names | all |
 | `axesZone` | `beside` and `under`, the width and height the names of the axes have, with their `unit` | those with axes: Spec, Histogram, Bullet, Box plot, Dumbbell, Line / Area+, Waterfall+, Marimekko, Scatter+ |
 | `noticeZone` | `side` (`top`, `bottom`), `size` with its `unit`, `align`, `margin`: the line that says what is not drawn | all |
@@ -33,7 +33,7 @@ map, card…) has its whole drawing in the chart's zone. So has BIcraft Ring: th
 
 1. The notice's band, then the title's (`identity::title`, around the drawing) leave the drawing its room.
 2. The layout is run once for its legend, which it **describes** (title, items, swatches, texts) instead of being placed by it. The legend is then
-   drawn in its own box: one item a row in a column, side by side on as many rows as the box holds, a single row scrolling as before, and
+   drawn in its own box: one item a row in a column, side by side on as many rows as the box holds, which the reader scrolls when it does not hold them all (a single row by its items, more by their lines, a column under its title), and
    `+7` for what is left out. A ring's items have their figures after their names, and a name is cut before its figure is; its column stands by the ring's middle
    and may take what a square leaves it, as without a zone. The names of a ring that stand beside it are no legend: `legendZone` places them once they are
    in one (`labels.place`, or by itself in a small place).

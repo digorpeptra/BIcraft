@@ -563,19 +563,6 @@ pub fn tables(level: Level) -> impl Iterator<Item = &'static Table> {
     TABLES.iter().filter(move |t| t.at(level))
 }
 
-/// Percent-encodes a query value (letters, digits and `-._~` kept).
-fn encode(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for b in text.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-            out.push(char::from(b));
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-
 /// The first page's URL (after `base`, `scheme://host[:port]`) of `table` over `call`.
 pub fn url(base: &str, call: &Call, table: &Table) -> String {
     let Range { start, end } = call.range;
@@ -583,7 +570,7 @@ pub fn url(base: &str, call: &Call, table: &Table) -> String {
     let filter = |property: &str| {
         format!(
             "$filter={}",
-            encode(&format!(
+            bicraft_env::encode::url_part(&format!(
                 "properties/{property} ge {start} AND properties/{property} le {end}"
             ))
         )
@@ -602,7 +589,7 @@ pub fn url(base: &str, call: &Call, table: &Table) -> String {
             "reservationRecommendations",
             Some(format!(
                 "$filter={}",
-                encode(&format!("properties/scope eq '{scope}'"))
+                bicraft_env::encode::url_part(&format!("properties/scope eq '{scope}'"))
             )),
         ),
         Request::Transactions => ("reservationTransactions", Some(filter("eventDate"))),
@@ -960,6 +947,10 @@ impl Source for Tables {
             return Err(unsupported(format!("{PRODUCT}: a table has no children")));
         }
         Ok(tables(self.call.scope.level).map(entry).collect())
+    }
+
+    fn fields(&self, _: &[String]) -> &'static [&'static str] {
+        &["Key"]
     }
 
     fn columns(&mut self, path: &[String]) -> Result<Vec<RemoteColumn>, ConnectError> {

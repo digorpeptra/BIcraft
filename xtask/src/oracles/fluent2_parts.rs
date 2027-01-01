@@ -11,8 +11,8 @@
 //! cargo xtask oracle-gen fluentparts DIR patch  -> the slicer selection written into the project
 //! bicraft-cli run --file DIR/cmds2.json         -> DIR/parts.pbix
 //! ```
-//! Pages Lines, Tables, Slicers, Picked, Radio, Sort. What Desktop drew is in docs/dev/render.md ("Fluent 2 base
-//! theme"), what it exported in docs/formats/export-data.md ("Text order").
+//! Pages Lines, Tables, Slicers, Picked, Radio, Sort. What Desktop drew is in docs/dev/render.md ("Line shapes,
+//! tables and slicers under Fluent 2"), what it exported in docs/formats/export-data.md ("Text order").
 
 use std::path::Path;
 

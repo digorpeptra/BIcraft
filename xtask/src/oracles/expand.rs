@@ -4,7 +4,7 @@
 //! `isToggled`), nested and inverted members, expanded column levels, row subtotals at the
 //! bottom, per-level `subTotals` entries (`perRowLevel` + `selector.metadata`) and custom
 //! subtotal labels. The `expansionStates` and `subTotals` shapes are the ones Desktop 2.158
-//! saved after the same actions in its UI (docs/formats/visual-options.md, "Matrix expansion").
+//! saved after the same actions in its UI (docs/formats/drill-desktop.md).
 //!
 //! ```text
 //! cargo xtask oracle-gen expand DIR          -> DIR/cmds1.json, DIR/cmds2.json, DIR/layout.json

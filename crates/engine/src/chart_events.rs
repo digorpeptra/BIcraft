@@ -1,4 +1,4 @@
-//! `visual.set_events` and `visual.add_event`: what happened that day, over the curve of a BIcraft
+//! `visual.set_events`, `visual.add_event`, `visual.edit_event` and `visual.remove_event`: what happened that day, over the curve of a BIcraft
 //! Line / Area+ (docs/formats/chart-pack.md "Events", G1241).
 //!
 //! Role: write visual measure
@@ -10,9 +10,11 @@
 //! on another axis (months, years) each value gives those of its days.
 //!
 //! An event added from the chart is a row of a table entered as data: the one the visual's events come
-//! from, else one made on the first use.
+//! from, else one made on the first use, its columns named in the model's language. One is corrected or
+//! taken away there too, from its mark.
 
 use bicraft_dax::TokenKind;
+use bicraft_model::NameCase;
 use bicraft_model::{Annotation, DataType, Measure, SemanticModel, Table};
 use bicraft_report::FieldRef;
 use serde_json::{Map, Value, json};
@@ -34,6 +36,12 @@ const PARTS: [(&str, &str); 6] = [
     ("detail", "Detail"),
     ("link", "Link"),
 ];
+/// The name of a part's column, of the table or of the measure (`en`) in the language of the model.
+fn named(s: &Session, en: &'static str) -> String {
+    let culture = s.model.as_ref().and_then(|m| m.culture.as_deref());
+    bicraft_render::visual_words::word(culture.unwrap_or("en-US"), en).to_string()
+}
+
 /// Longest text of an event.
 const MAX_TEXT: usize = 1000;
 
@@ -87,11 +95,11 @@ fn target(s: &Session, p: &Value) -> Result<Target, String> {
 }
 
 /// The column of `t` a parameter names, else the one with the usual name.
-fn column<'a>(t: &'a Table, p: &Value, key: &str, usual: &str) -> Result<Option<&'a str>, String> {
+fn column<'a>(t: &'a Table, p: &Value, key: &str, usual: &'static str) -> Result<Option<&'a str>, String> {
     let named = |n: &str| {
         t.columns
             .iter()
-            .find(|c| !c.is_row_number() && c.name.eq_ignore_ascii_case(n))
+            .find(|c| !c.is_row_number() && c.name.same_name(n))
     };
     match opt_str(p, key)? {
         Some(n) => {
@@ -103,8 +111,29 @@ fn column<'a>(t: &'a Table, p: &Value, key: &str, usual: &str) -> Result<Option<
             let c = named(&n).ok_or_else(|| format!("`{key}`: table `{}` has no column `{n}`", t.name))?;
             Ok(Some(c.name.as_str()))
         }
-        None => Ok(named(usual).map(|c| c.name.as_str())),
+        None => {
+            // the usual name in English, else in one of the languages the table could be made in
+            let languages = bicraft_render::visual_words::languages();
+            let words = languages.map(|(l, _)| bicraft_render::visual_words::word(l, usual));
+            let found = std::iter::once(usual).chain(words).find_map(named);
+            Ok(found.map(|c| c.name.as_str()))
+        }
     }
+}
+
+/// The table and the column of a level of a hierarchy; of a date's own hierarchy, the date itself.
+fn level_of(m: &SemanticModel, f: &FieldRef) -> Option<(String, String)> {
+    let FieldRef::Other { raw } = f else { return None };
+    let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+    let entity = |v: &Value| text(v.pointer("/Expression/SourceRef")?, "Entity");
+    let level = raw.get("HierarchyLevel")?;
+    let of = level.pointer("/Expression/Hierarchy")?;
+    if let Some(date) = of.pointer("/Expression/PropertyVariationSource") {
+        return Some((entity(date)?, text(date, "Property")?));
+    }
+    let table = entity(of)?;
+    let column = crate::hierarchy::level_column(m, &table, &text(of, "Hierarchy")?, &text(level, "Level")?)?;
+    Some((table, column))
 }
 
 /// The days of the axis: its own column when it holds dates; else `calendar`, else the one date column
@@ -120,11 +149,12 @@ fn calendar(m: &SemanticModel, axis: Option<&FieldRef>, p: &Value) -> Result<(St
         }
         None => None,
     };
+    let level = axis.and_then(|f| level_of(m, f));
     let axis = match axis {
         Some(FieldRef::Column { table, column }) => Some((table, column)),
-        _ => None,
+        _ => level.as_ref().map(|(t, c)| (t, c)),
     };
-    let of = |table: &str| m.tables.iter().find(|t| t.name.eq_ignore_ascii_case(table));
+    let of = |table: &str| m.tables.iter().find(|t| t.name.same_name(table));
     let dated = |table: &str, column: &str| {
         of(table)
             .and_then(|t| t.column(column))
@@ -228,6 +258,7 @@ pub(crate) fn visual_set_events(s: &mut Session, p: &Value) -> Result<Value, Str
 
 fn set_events(s: &mut Session, p: &Value) -> Result<Value, String> {
     let at = target(s, p)?;
+    let words = named(s, "Events by {0}");
     let m = crate::commands::model(s)?;
     let t = m
         .tables
@@ -280,7 +311,7 @@ fn set_events(s: &mut Session, p: &Value) -> Result<Value, String> {
     let name = match held {
         Some(n) => n,
         None => {
-            let base = format!("Events by {day}");
+            let base = words.replace("{0}", &day);
             let taken = |n: &str| {
                 m.tables.iter().any(|t| {
                     t.measures.iter().any(|x| x.name.eq_ignore_ascii_case(n)) || t.column(n).is_some()
@@ -466,12 +497,12 @@ fn add_event(s: &mut Session, p: &Value) -> Result<Value, String> {
     let (table, columns) = match held {
         Some(x) => x,
         None => {
-            let base = opt_str(p, "table")?.map_or("Events", str::trim).to_string();
+            let base = opt_str(p, "table")?.map_or_else(|| named(s, "Events"), |t| t.trim().to_string());
             let name = std::iter::once(base.clone())
                 .chain((2..1000).map(|i| format!("{base} {i}")))
-                .find(|n| !m.tables.iter().any(|t| t.name.eq_ignore_ascii_case(n)))
+                .find(|n| !m.tables.iter().any(|t| t.name.same_name(n)))
                 .ok_or("every name for the table of events is taken")?;
-            (name, PARTS.map(|(k, c)| (k, c.to_string())).to_vec())
+            (name, PARTS.map(|(k, c)| (k, named(s, c))).to_vec())
         }
     };
     let mut grid = if created {
@@ -531,4 +562,181 @@ fn add_event(s: &mut Session, p: &Value) -> Result<Value, String> {
         out["measure"] = set_events(s, &set)?["measure"].clone();
     }
     Ok(out)
+}
+
+/// The event a command names: the grid of its table (`table_entered_data`), the place of each part among its
+/// columns, and its row.
+struct Found {
+    table: String,
+    grid: Value,
+    parts: Vec<(&'static str, usize)>,
+    row: usize,
+}
+
+/// The day a cell of a date column holds, as `2025-03-10`, with its time as `2025-03-10T14:30`.
+fn moment(cell: &str) -> Option<String> {
+    let ms = bicraft_render::spec::parse_iso(cell.trim())?;
+    let text = bicraft_render::spec::date_text(ms, true);
+    let (day, time) = text.split_once(' ')?;
+    Some(match time {
+        "00:00" => day.to_string(),
+        _ => format!("{day}T{time}"),
+    })
+}
+
+/// The event titled `event` of the visual (of the day `on`, when several have that title).
+fn found(s: &Session, at: &Target, p: &Value) -> Result<Found, String> {
+    let title = str_param(p, "event")?.trim().to_string();
+    let on = date(p, "on")?.map(|(d, _)| d);
+    if at.events.is_none() {
+        return Err("the visual shows no events (visual.set_events, visual.add_event)".into());
+    }
+    let (table, columns) = source(crate::commands::model(s)?, at.events.as_ref())?
+        .ok_or("internal: the events have no table")?;
+    let grid = crate::get_data::table_entered_data(s, &json!({"name": table}))?;
+    let names = grid["columns"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let place = |(part, name): &(&'static str, String)| {
+        let i = names
+            .iter()
+            .position(|c| c["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name)));
+        i.map(|i| (*part, i))
+    };
+    let parts: Vec<(&'static str, usize)> = columns.iter().filter_map(place).collect();
+    let cell = |row: &Value, part: &str| -> String {
+        let i = parts.iter().find(|(k, _)| *k == part).map(|x| x.1);
+        let text = i.and_then(|i| row.get(i)).and_then(Value::as_str);
+        text.unwrap_or_default().trim().to_string()
+    };
+    let rows = grid["rows"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let same: Vec<(usize, Option<String>)> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| cell(r, "title") == title)
+        .map(|(i, r)| (i, moment(&cell(r, "date"))))
+        .collect();
+    let day = |d: &Option<String>| d.as_ref().and_then(|d| d.get(..10)).unwrap_or("?").to_string();
+    let chosen: Vec<&(usize, Option<String>)> = same
+        .iter()
+        .filter(|(_, d)| on.as_ref().is_none_or(|on| on.get(..10) == Some(day(d).as_str())))
+        .collect();
+    let row = match chosen.as_slice() {
+        [] => {
+            let days: Vec<String> = same.iter().take(5).map(|(_, d)| day(d)).collect();
+            return Err(match days.is_empty() {
+                true => format!("table `{table}` has no event titled `{title}`"),
+                false => format!(
+                    "no event titled `{title}` on that day: table `{table}` has one on {}",
+                    days.join(", ")
+                ),
+            });
+        }
+        // (two rows that say the same are one event to the reader: the first)
+        [(i, d), rest @ ..] if on.is_some() || rest.iter().all(|x| x.1 == *d) => *i,
+        all => {
+            let days: Vec<String> = all.iter().take(5).map(|(_, d)| day(d)).collect();
+            return Err(format!(
+                "several events are titled `{title}`: give `on`, the day of the one you mean ({})",
+                days.join(", ")
+            ));
+        }
+    };
+    Ok(Found {
+        table,
+        grid,
+        parts,
+        row,
+    })
+}
+
+/// Writes the table of `f` again with its `rows`.
+fn rewrite(s: &mut Session, at: &Target, f: &Found, rows: Vec<Value>) -> Result<Value, String> {
+    let count = rows.len();
+    crate::get_data::table_enter_data(
+        s,
+        &json!({"name": f.table, "columns": f.grid["columns"], "rows": rows, "replace": true}),
+    )?;
+    Ok(json!({"page": at.page, "visual": at.visual, "table": f.table, "events": count}))
+}
+
+/// `visual.edit_event {page, visual, event, on?, date?, title?, end?, kind?, detail?, link?}`: a part given
+/// replaces the event's, an empty one takes it away.
+pub(crate) fn visual_edit_event(s: &mut Session, p: &Value) -> Result<Value, String> {
+    let mut keys = vec!["page", "visual", "event", "on"];
+    keys.extend(PARTS.map(|(k, _)| k));
+    allow(p, &keys)?;
+    crate::parameters::atomic(s, |s| edit_event(s, p))
+}
+
+fn edit_event(s: &mut Session, p: &Value) -> Result<Value, String> {
+    let at = target(s, p)?;
+    let mut f = found(s, &at, p)?;
+    let mut rows = match f.grid["rows"].take() {
+        Value::Array(l) => l,
+        _ => Vec::new(),
+    };
+    let mut changed = false;
+    for (key, _) in PARTS {
+        let Some(given) = opt_str(p, key)?.map(str::trim) else {
+            continue;
+        };
+        let cell = match key {
+            "date" | "end" => date(p, key)?,
+            _ => (!given.is_empty()).then(|| (given.to_string(), false)),
+        };
+        if cell.is_none() && matches!(key, "title" | "date") {
+            return Err(format!("`{key}` is empty"));
+        }
+        if given.chars().count() > MAX_TEXT {
+            return Err(format!("`{key}` has more than {MAX_TEXT} characters"));
+        }
+        let Some((_, i)) = f.parts.iter().find(|(k, _)| *k == key).copied() else {
+            if cell.is_none() {
+                continue;
+            }
+            return Err(format!(
+                "table `{}` gives the visual no column for `{key}`: name it with visual.set_events first",
+                f.table
+            ));
+        };
+        if cell.as_ref().is_some_and(|c| c.1)
+            && let Some(c) = f.grid["columns"].get_mut(i)
+        {
+            c["type"] = json!("datetime");
+        }
+        if let Some(to) = rows.get_mut(f.row).and_then(|r| r.get_mut(i)) {
+            let text = json!(cell.map(|c| c.0));
+            changed |= *to != text;
+            *to = text;
+        }
+    }
+    if !changed {
+        return Err("nothing changes: give the event another date, title, end, kind, detail or link".into());
+    }
+    let day = |key: &str| {
+        let i = f.parts.iter().find(|(k, _)| *k == key)?.1;
+        moment(rows.get(f.row)?.get(i)?.as_str()?)
+    };
+    if let (Some(from), Some(to)) = (day("date"), day("end"))
+        && to < from
+    {
+        return Err("`end` is before `date`".into());
+    }
+    rewrite(s, &at, &f, rows)
+}
+
+/// `visual.remove_event {page, visual, event, on?}`.
+pub(crate) fn visual_remove_event(s: &mut Session, p: &Value) -> Result<Value, String> {
+    allow(p, &["page", "visual", "event", "on"])?;
+    crate::parameters::atomic(s, |s| {
+        let at = target(s, p)?;
+        let mut f = found(s, &at, p)?;
+        let mut rows = match f.grid["rows"].take() {
+            Value::Array(l) => l,
+            _ => Vec::new(),
+        };
+        if f.row < rows.len() {
+            rows.remove(f.row);
+        }
+        rewrite(s, &at, &f, rows)
+    })
 }

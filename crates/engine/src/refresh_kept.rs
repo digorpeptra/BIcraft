@@ -92,7 +92,7 @@ fn place(s: &Session, path: &Path) -> Option<(PathBuf, String)> {
     let dir = s.kept_home().dir(Kind::Refreshes)?;
     let whole = std::fs::canonicalize(path).ok()?.to_str()?.to_string();
     let name = digest(&SHA256, whole.as_bytes());
-    let name: String = name.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    let name = bicraft_env::encode::hex(name.as_ref());
     Some((Kind::Refreshes.file(&dir, &name), whole))
 }
 

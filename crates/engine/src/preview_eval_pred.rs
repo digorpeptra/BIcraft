@@ -1,5 +1,5 @@
 //! Row predicates over a one-column table of values, evaluated without the formula engine's
-//! per-row machinery (`docs/dev/storage-engine.md`, "Filters over a big dimension").
+//! per-row machinery (`docs/dev/engine.md`, "Conditions on one column").
 //!
 //! A slicer or a `CALCULATE` filter on a column with millions of distinct values (a customer
 //! key, a date-time) is a `FILTER` over the column's values: `CALCULATE([CA], Client[ClientKey]
@@ -47,7 +47,7 @@ use super::once::Rows;
 use super::textof::TextOf;
 use super::{
     ColId, Engine, Fail, Scope, Tab, TabId, V, compare_vals, currency, equal_vals, internal, reads_data,
-    same_value, strictly_equal, subset, truth,
+    same_value, strictly_equal, truth,
 };
 use crate::preview::general::limits::{self, Limits};
 use crate::preview::{limit, seam};
@@ -70,8 +70,30 @@ const MIN_ROWS: usize = 64;
 /// Constants compared with each value of a column one after the other.
 const FEW_WANTED: Seam = Seam::new("pred::FEW_WANTED", 8);
 
-/// The same over the rows of a grouping by several columns.
-const MIN_GROUPS: Seam = seam("pred::MIN_GROUPS", 64, 2);
+/// Whether the values of `d`, a column of numbers, are as each of `tests` asks, an order and what they are compared with, by code: where
+/// they are stored, a block at a time. `None`: another order or value, or one of the comparisons fails.
+pub(super) fn codes_compared(d: &ColData, tests: &[(&str, V)], lang: TextOrder) -> Option<Vec<bool>> {
+    let one = |(op, with): &(&str, V)| {
+        let op = Cmp::of(op).filter(|op| matches!(op, Cmp::Lt | Cmp::Le | Cmp::Gt | Cmp::Ge))?;
+        let number = matches!(with, V::Num(x) | V::Date(x) if x.is_finite());
+        (number || matches!(with, V::Cur(_) | V::Whole(_)))
+            .then(|| P::Cmp(op, Box::new(P::Col), Box::new(P::Const(with.clone())), lang))
+    };
+    let mut each = tests.iter().map(one);
+    let first = each.next()??;
+    let p = each.try_fold(first, |all, p| Some(P::And(Box::new(all), Box::new(p?))))?;
+    if !d.values.ready() {
+        return None;
+    }
+    let mut codes = allowed(&p, d)?;
+    let blank = p.holds(0, &BLANK).ok()?;
+    for code in d.values.blank_codes() {
+        if let Some(kept) = codes.get_mut(code) {
+            *kept = blank;
+        }
+    }
+    Some(codes)
+}
 
 /// A compiled predicate (or value) over a row: its value `x` of the column, its position `i`.
 #[derive(Debug, Clone)]
@@ -465,21 +487,6 @@ impl P {
         }
     }
 
-    /// Whether the column's own value is read.
-    fn reads_value(&self) -> bool {
-        match self {
-            P::Col => true,
-            P::Const(_) | P::Part(_) | P::Each(_) => false,
-            P::Cmp(_, a, b, _) | P::AndThen(a, b) | P::OrElse(a, b) | P::And(a, b) => {
-                a.reads_value() || b.reads_value()
-            }
-            P::After(pairs, _, _) => pairs.iter().any(|(a, b, _)| a.reads_value() || b.reads_value()),
-            P::Not(a) | P::IsBlank(a) | P::In(a, _, _) | P::Stored(_, a, _, _) | P::Text(_, a) => {
-                a.reads_value()
-            }
-        }
-    }
-
     /// Whether the row is read at all (a constant predicate is left to the reference).
     fn reads_row(&self) -> bool {
         match self {
@@ -525,35 +532,6 @@ fn plain_cell(c: &CellValue) -> Option<f64> {
         CellValue::Int(n) => plain(&V::whole(*n)),
         _ => None,
     }
-}
-
-/// Values per task of [`picks`].
-const PICK_CHUNK: Seam = Seam::new("pred::PICK_CHUNK", 1 << 15);
-
-/// The positions `0..n` where `holds` is true, in order, on the worker pool for many values;
-/// `None` when `holds` fails somewhere (`None` for a position).
-fn picks(n: usize, holds: impl Fn(usize) -> Option<bool> + Sync) -> Option<Vec<usize>> {
-    let chunk = |k: usize| -> Option<Vec<usize>> {
-        let lo = k.saturating_mul(PICK_CHUNK.get());
-        let hi = lo.saturating_add(PICK_CHUNK.get()).min(n);
-        let mut out = Vec::new();
-        for i in lo..hi {
-            if holds(i)? {
-                out.push(i);
-            }
-        }
-        Some(out)
-    };
-    let tasks = n.div_ceil(PICK_CHUNK.get());
-    if tasks <= 1 {
-        return chunk(0);
-    }
-    let parts = bicraft_scan::pool::map(tasks, chunk)?;
-    let mut out = Vec::new();
-    for p in parts {
-        out.extend(p?);
-    }
-    Some(out)
 }
 
 /// Whether `holds` is true at each position of `0..n`, on the worker pool for many; `None` when it fails
@@ -715,6 +693,35 @@ fn allowed(p: &P, d: &ColData) -> Option<Vec<bool>> {
             }
         };
         let all = bicraft_scan::pool::each(out.chunks_mut(Values::PART).collect(), part);
+        return (all && !failed.load(Atomic::Relaxed)).then_some(out);
+    }
+    // (letters beyond ASCII, or a language that says which texts are one)
+    if let Some((texts, keys)) = p.texts_wanted()
+        && texts.len() <= FEW_WANTED.get()
+        && d.values.by_parts()
+        && let Some(wanted) = texts.iter().map(|t| keys.wanted(t)).collect::<Option<Vec<_>>>()
+    {
+        let part = |part: usize, out: &mut [bool]| {
+            let told = d.values.text_part(part, |texts, at| {
+                for (text, o) in texts.each().zip(out.iter_mut().skip(at)) {
+                    *o = wanted.iter().any(|w| w.is(text));
+                }
+            });
+            if !told {
+                for (o, code) in out.iter_mut().zip(part.saturating_mul(Values::PART)..) {
+                    *o = one(code);
+                }
+            }
+        };
+        #[cfg(test)]
+        TOLD_IN_PLACE.with(|n| n.set(n.get().saturating_add(1)));
+        let all = bicraft_scan::pool::each(out.chunks_mut(Values::PART).collect(), part);
+        // (a blank's place holds no text)
+        for code in d.values.blank_codes() {
+            if let Some(o) = out.get_mut(code) {
+                *o = one(code);
+            }
+        }
         return (all && !failed.load(Atomic::Relaxed)).then_some(out);
     }
     let part = |task: usize, out: &mut [bool]| {
@@ -894,77 +901,6 @@ struct On<'t, 'e> {
 }
 
 impl Engine<'_, '_> {
-    /// `FILTER` over a table of one model column's values (`VALUES(c)`, `ALL(c)`, the values a
-    /// boolean `CALCULATE` filter ranges over), with the columns `ADDCOLUMNS` gave it, whose
-    /// predicate compiles: the rows where it holds, as the reference picks them. `None`: the
-    /// reference path.
-    pub(super) fn filter_values(&mut self, tab: &Tab, pred: &Expr, s: &Scope) -> Result<Option<Tab>, Fail> {
-        let Tab::Tuples { cols, rows, .. } = tab else {
-            return Ok(None);
-        };
-        let mut from_model = cols.iter().enumerate().filter(|(_, c)| c.lin.is_some());
-        let (Some((at, col)), other) = (from_model.next(), from_model.next()) else {
-            return Ok(None);
-        };
-        let (Some(c), None) = (col.lin, &col.name) else {
-            return Ok(None);
-        };
-        let least = if other.is_some() {
-            MIN_GROUPS.get()
-        } else {
-            MIN_ROWS
-        };
-        if rows.len() < least || self.store.is_none() {
-            return Ok(None);
-        }
-        // the rows of a grouping: by their computed values alone
-        if other.is_some() {
-            let mut read = Vec::new();
-            if self.predicate_cols(pred, &mut read, 0).is_err() || !read.is_empty() {
-                return Ok(None);
-            }
-        }
-        let on = On {
-            tab: Some(tab),
-            c,
-            t: self.col_table(c)?,
-            parts: RefCell::default(),
-        };
-        let Some(p) = self.compile(pred, &on, s, 0)?.filter(P::reads_row) else {
-            return Ok(None);
-        };
-        self.tick(rows.len())?;
-        // an error is left to the reference (its own message, or none when it stops earlier)
-        let reads_value = p.reads_value();
-        let picked = self.pick_rows(&on, s, rows.len(), |i| {
-            if !reads_value && let Some(h) = p.holds_number(i, 0.0) {
-                return Some(h);
-            }
-            let x = if reads_value {
-                rows.cell(i, at)?
-            } else {
-                Cow::Borrowed(&BLANK)
-            };
-            if let Some(h) = plain(&x).and_then(|x| p.holds_number(i, x)) {
-                return Some(h);
-            }
-            p.holds(i, &x).ok()
-        });
-        Ok(picked.map(|picked| subset(tab, &picked)))
-    }
-
-    /// [`picks`], each value that reads no row computed when a row reaches it: the rows are then
-    /// looked at again. `None`: an evaluation error.
-    fn pick_rows(
-        &mut self,
-        on: &On<'_, '_>,
-        s: &Scope,
-        n: usize,
-        holds: impl Fn(usize) -> Option<bool> + Sync,
-    ) -> Option<Vec<usize>> {
-        self.look(on, s, || picks(n, &holds))
-    }
-
     /// What `look` finds in the rows, looked at again once a value that reads no row, which one reached, is
     /// computed. `None`: an evaluation error.
     fn look<T>(&mut self, on: &On<'_, '_>, s: &Scope, look: impl Fn() -> Option<T>) -> Option<T> {
@@ -975,7 +911,7 @@ impl Engine<'_, '_> {
             let mut computed = false;
             for (e, part) in on.parts.borrow().iter() {
                 if part.value.get().is_none() && part.reached.load(Atomic::Relaxed) {
-                    let v = self.scalar(e, s).ok()?;
+                    let v = self.value_once(e, s).ok()?;
                     computed |= part.value.set(v).is_ok();
                 }
             }
@@ -1021,13 +957,7 @@ impl Engine<'_, '_> {
                     return Ok(Some(P::Each(v)));
                 }
                 if self.measure_def(table.as_deref(), name).is_some() {
-                    // the measure for every row at once, as each row's context transition
-                    // (a failure is left to the reference, which may not evaluate it at all)
-                    let Some(tab) = on.tab else {
-                        return Ok(None);
-                    };
-                    let v = self.each_direct(tab, e, s).ok().flatten();
-                    return Ok(v.map(|v| P::Each(Arc::new(v))));
+                    return Ok(None);
                 }
                 let Some(table) = table else {
                     return Ok(None);
@@ -1146,13 +1076,6 @@ impl Engine<'_, '_> {
                             out.push((*a, *b, descending));
                         }
                         return Ok(Some(P::After(out, up == "ISONORAFTER", self.lang)));
-                    }
-                    ("CALCULATE" | "RANKX", _) => {
-                        let Some(tab) = on.tab else {
-                            return Ok(None);
-                        };
-                        let v = self.each_direct(tab, e, s).ok().flatten();
-                        return Ok(v.map(|v| P::Each(Arc::new(v))));
                     }
                     _ => {}
                 }
@@ -1300,6 +1223,7 @@ impl Engine<'_, '_> {
                     self.holding_as_read(
                         c,
                         (&holds, &|t| find.position(t, 0).is_some()),
+                        find.letters().as_deref(),
                         (blank, blank_row),
                     )?
                 }
@@ -1372,8 +1296,6 @@ impl Engine<'_, '_> {
             && (d.codes.affine().is_some() || self.numbers_in_rows(&d, d.codes.len(), 1))
             && let Some(l) = self.look(&on, s, || between_limits(&p, &d))
         {
-            #[cfg(test)]
-            CONDITIONS_MADE.with(|n| n.set(n.get().saturating_add(1)));
             // (the blank's own turn: it is one of the values when a row holds it, or the blank row)
             let l = match d.codes.holds_blank() || blank_row && self.has_blank_row(on.t)? {
                 true => l,
@@ -1399,8 +1321,6 @@ impl Engine<'_, '_> {
                 _ => self.texts_looked_up(&p, c, &d)?,
             };
             if let Some(f) = one {
-                #[cfg(test)]
-                CONDITIONS_MADE.with(|n| n.set(n.get().saturating_add(1)));
                 if let Some(k) = kept_as {
                     self.keep_condition(k, &f, d.values.len())?;
                 }
@@ -1419,8 +1339,6 @@ impl Engine<'_, '_> {
                 *first = blank && kept.1;
             }
             let f = self.filter_allowing(c, kept.0)?;
-            #[cfg(test)]
-            CONDITIONS_MADE.with(|n| n.set(n.get().saturating_add(1)));
             if let Some(k) = kept_as {
                 self.keep_condition(k, &f, d.values.len())?;
             }
@@ -1473,8 +1391,6 @@ impl Engine<'_, '_> {
                 }
             }
         };
-        #[cfg(test)]
-        CONDITIONS_MADE.with(|n| n.set(n.get().saturating_add(1)));
         if let Some(k) = kept_as {
             self.keep_condition(k, &f, d.values.len())?;
         }
@@ -1489,7 +1405,13 @@ impl Engine<'_, '_> {
         };
         // (a blank is equal to an empty text)
         // (another type than a text is an error of the comparison, told where each value is judged)
-        if d.derived.get().index.get().is_none() || !d.values.texts() || texts.iter().any(|t| t.is_empty()) {
+        if !d.values.texts() || texts.iter().any(|t| t.is_empty()) {
+            return Ok(None);
+        }
+        // (a few are looked for once, and what was found is kept: the list behind a chart asks for the same one)
+        if d.derived.get().index.get().is_none()
+            && (texts.len() > FEW_WANTED.get() || d.look_for(&texts, &self.text_keys()).is_none())
+        {
             return Ok(None);
         }
         let mut codes = Vec::with_capacity(texts.len());
@@ -1525,34 +1447,32 @@ impl Engine<'_, '_> {
         s: &Scope,
     ) -> Result<Option<Vec<bool>>, Fail> {
         let d = self.col(c)?;
-        self.with_parts(e, s, &Rows::of_table(t), |eng| {
-            let on = On {
-                tab: None,
-                c,
-                t,
-                parts: RefCell::default(),
-            };
-            let Some(p) = eng.compile(e, &on, s, 0)?.filter(P::reads_row) else {
-                return Ok(None);
-            };
-            eng.tick(d.values.len())?;
-            // (read here, for the threads that compare them)
-            if !d.values.ready() {
-                return Ok(None);
-            }
-            let kept = eng.look(&on, s, || {
-                let mut kept = allowed(&p, &d)?;
-                if p.holds(0, &BLANK).ok()? {
-                    for c in d.blank_codes() {
-                        if let Some(k) = kept.get_mut(c) {
-                            *k = true;
-                        }
+        let on = On {
+            tab: None,
+            c,
+            t,
+            parts: RefCell::default(),
+        };
+        let Some(p) = self.compile(e, &on, s, 0)?.filter(P::reads_row) else {
+            return Ok(None);
+        };
+        self.tick(d.values.len())?;
+        // (read here, for the threads that compare them)
+        if !d.values.ready() {
+            return Ok(None);
+        }
+        let kept = self.look(&on, s, || {
+            let mut kept = allowed(&p, &d)?;
+            if p.holds(0, &BLANK).ok()? {
+                for c in d.blank_codes() {
+                    if let Some(k) = kept.get_mut(c) {
+                        *k = true;
                     }
                 }
-                Some(kept)
-            });
-            Ok(kept)
-        })
+            }
+            Some(kept)
+        });
+        Ok(kept)
     }
 
     /// The model column a qualified column reference names (not a measure).
@@ -1674,8 +1594,8 @@ impl Engine<'_, '_> {
 thread_local! {
     /// Texts looked for in a column's, those of a part read together ([`allowed`]).
     pub(super) static SEARCHED_TOGETHER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Conditions looked at value by value to filter a column (tests).
-    static CONDITIONS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Lists of values made by comparing each text with a few where it is, as a language tells them apart.
+    pub(super) static TOLD_IN_PLACE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Conditions compared with the values where they are stored, a block at a time ([`allowed`]).
     pub(super) static ALL_COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Numbers whose codes were told by the scale of their column's ids (tests).
@@ -1686,12 +1606,6 @@ thread_local! {
 #[cfg(test)]
 pub(super) fn told_by_a_scale() -> usize {
     BY_SCALE.with(std::cell::Cell::get)
-}
-
-/// How many filters were made of conditions so far on this thread (tests).
-#[cfg(test)]
-pub(super) fn conditions_made() -> usize {
-    CONDITIONS_MADE.with(std::cell::Cell::get)
 }
 
 #[cfg(test)]

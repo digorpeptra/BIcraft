@@ -73,6 +73,13 @@ fn row_column_and_value_transforms_evaluate() {
             {"column": "Qty", "op": "greater", "value": 5, "output": "big"}], "otherwise": "small"}),
     );
     assert_eq!(column(&p, "Size"), [json!("small"), json!("small"), json!("big")]);
+    let (_, p) = step_preview(
+        &mut s,
+        json!({"kind": "conditional_column", "name": "Named", "rules": [
+            {"column": "City", "op": "contains", "value": {"column": "City"}, "output": {"column": "Product"}}],
+            "otherwise": {"column": "City"}}),
+    );
+    assert_eq!(column(&p, "Named"), column(&p, "Product"));
     let (v, p) = step_preview(
         &mut s,
         json!({"kind": "column_op", "op": "upper", "columns": ["City"]}),
@@ -256,6 +263,10 @@ fn step_settings_read_back_and_rewrite_the_step() {
         json!({"kind": "conditional_column", "name": "Size", "rules": [
             {"column": "Qty", "op": "greater", "value": 5.0, "output": "big"},
             {"column": "City", "op": "is_null", "output": null}], "otherwise": "small"}),
+        json!({"kind": "conditional_column", "name": "Most", "rules": [
+            {"column": "Qty", "op": "less", "value": {"column": "Limit, or not"}, "output": {"column": "Qty"}},
+            {"column": "City", "op": "begins_with", "value": {"column": "Product"}, "output": "x"}],
+            "otherwise": {"column": "City"}}),
         json!({"kind": "column_op", "op": "prefix", "text": "x-", "columns": ["City", "Product"], "add": false}),
         json!({"kind": "column_op", "op": "suffix", "text": "!", "columns": ["City"], "add": true, "name": "S"}),
         json!({"kind": "column_op", "op": "first_chars", "count": 2, "columns": ["City"], "add": false}),

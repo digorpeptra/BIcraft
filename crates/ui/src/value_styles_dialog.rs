@@ -671,7 +671,10 @@ fn image_slot(ui: &mut Ui, l: Lang, row: &mut Row, prefix: &str, can_pick: bool)
 /// docs/formats/value-styles.md).
 pub fn image_url(bytes: &[u8], l: Lang) -> Result<String, String> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return Ok(format!("data:image/png;base64,{}", crate::rich::base64(bytes)));
+        return Ok(format!(
+            "data:image/png;base64,{}",
+            bicraft_env::encode::base64(bytes)
+        ));
     }
     if let Ok(text) = std::str::from_utf8(bytes)
         && text.contains("<svg")
@@ -761,7 +764,7 @@ fn body(app: &mut App, ui: &mut Ui, d: &mut Dialog, l: Lang) {
     let kind = d.kind.clone();
     let mut remove: Option<usize> = None;
     let mut up: Option<usize> = None;
-    let can_pick = app.shell.pick_image.is_some();
+    let can_pick = app.picks_images();
     // Choose file clicked: a rule's row, or the fallback (`None`)
     let mut choose: Option<Option<usize>> = None;
     egui::ScrollArea::vertical()

@@ -8,7 +8,7 @@ mod fake_snowflake;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bicraft_data::connect::Connectors;
+use bicraft_data::connect::{Arg, Connector as _, Connectors};
 use bicraft_data::{CellValue, DataType, Error, SourceOptions, TableData, m::load_m_with};
 use bicraft_snowflake::{Settings, SnowflakeConnector, Token};
 use fake_snowflake::{Account, FakeServer, FakeTable};
@@ -390,6 +390,45 @@ fn sql_errors_are_catchable_data_source_errors() {
     assert!(matches!(&r, Err(Error::Evaluation { .. })), "{r:?}");
 }
 
+/// A service signs in with its user and a key file: the rows come, and a refusal shows no token.
+#[test]
+fn a_user_signs_in_with_a_private_key() {
+    use aws_lc_rs::encoding::{AsDer, Pkcs8V1Der};
+    let key = aws_lc_rs::rsa::KeyPair::generate(aws_lc_rs::rsa::KeySize::Rsa2048).unwrap();
+    let der: Pkcs8V1Der<'_> = key.as_der().unwrap();
+    let dir = tempdir::TempDir::new("snowflake-key");
+    let file = dir.join("etl.p8");
+    let pem = bicraft_env::encode::base64(der.as_ref());
+    std::fs::write(
+        &file,
+        format!("-----BEGIN PRIVATE KEY-----\n{pem}\n-----END PRIVATE KEY-----\n"),
+    )
+    .unwrap();
+    let account_name = HOST.split('.').next().unwrap().to_uppercase();
+    let server = FakeServer::start(Account {
+        key_user: Some(format!("{account_name}.ETL_USER")),
+        ..account()
+    });
+    let signs_in_as = |user: &'static str| {
+        let file = file.clone();
+        let c = SnowflakeConnector::new(Arc::new(move || Token::from_key_file(user, &file)), settings());
+        Arc::new(c.with_test_endpoint(HOST, &server.base).unwrap())
+    };
+    let rows = load_m_with(
+        &query("ORDERS", ",\n    R = T"),
+        &options(&signs_in_as("etl_user")),
+    );
+    assert!(!col(&rows.unwrap(), "ID").is_empty());
+    let refused = load_m_with(
+        &query("ORDERS", ",\n    R = T"),
+        &options(&signs_in_as("somebody")),
+    );
+    let Err(Error::Connector(m)) = &refused else {
+        panic!("{refused:?}")
+    };
+    assert!(m.contains("key pair") && !m.contains("eyJ"), "{m}");
+}
+
 #[test]
 fn credentials_are_never_shown() {
     let server = FakeServer::start(account());
@@ -716,6 +755,45 @@ fn odbc_get_data_lists_the_snowflake_tree() {
     assert_eq!(names, ["RAW"]);
 }
 
+/// Loads from `server`, cancelled once it has a request that `is` one of these; how long the load went on after
+/// that, and the number of cancellations the server was then sent.
+fn cancelled_once(server: &FakeServer, is: impl Fn(&fake_snowflake::Req) -> bool) -> (Duration, usize) {
+    let settings = Settings {
+        max_wait: Duration::from_secs(600),
+        ..settings()
+    };
+    let comes = |is: &dyn Fn(&fake_snowflake::Req) -> bool| {
+        let begun = std::time::Instant::now();
+        while !server.requests().iter().any(is) {
+            assert!(
+                begun.elapsed() < Duration::from_secs(20),
+                "left running: {:?}",
+                server.requests()
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    let c = connector(server, Some(TOKEN), settings);
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let raised = std::sync::Arc::clone(&flag);
+    let loading = std::thread::spawn(move || {
+        let _ends = bicraft_env::deadline::stop_with(vec![flag]);
+        let r = load_m_with(&query("ORDERS", ",\n    R = T"), &options(&c));
+        (r.is_err(), std::time::Instant::now())
+    });
+    comes(&is);
+    let at = std::time::Instant::now();
+    raised.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (failed, ended) = loading.join().unwrap();
+    assert!(failed);
+    let cancels = |r: &fake_snowflake::Req| r.method == "POST" && r.path.ends_with("/cancel");
+    comes(&cancels);
+    // (a second one would follow at once)
+    std::thread::sleep(Duration::from_millis(100));
+    let sent = server.requests().iter().filter(|r| cancels(r)).count();
+    (ended.saturating_duration_since(at), sent)
+}
+
 /// A statement whose command is cancelled is cancelled on its server, long before it would give it up.
 #[test]
 fn a_statement_of_a_cancelled_command_is_cancelled() {
@@ -723,35 +801,49 @@ fn a_statement_of_a_cancelled_command_is_cancelled() {
         never_finish: true,
         ..account()
     });
-    let settings = Settings {
-        max_wait: Duration::from_secs(600),
-        ..settings()
-    };
-    let c = connector(&server, Some(TOKEN), settings);
-    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let raised = std::sync::Arc::clone(&flag);
-    let (r, on) = std::thread::scope(|scope| {
-        let raises = scope.spawn(|| {
-            // once the server is asked how the statement goes: it has one to cancel
-            let asked = |r: &fake_snowflake::Req| r.method == "GET" && r.path.contains("/statements/");
-            let until = std::time::Instant::now() + Duration::from_secs(60);
-            while !server.requests().iter().any(asked) && std::time::Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            raised.store(true, std::sync::atomic::Ordering::SeqCst);
-            std::time::Instant::now()
-        });
-        let r = {
-            let _ends = bicraft_env::deadline::stop_with(vec![flag]);
-            load_m_with(&query("ORDERS", ",\n    R = T"), &options(&c))
-        };
-        (r, raises.join().unwrap().elapsed())
-    });
-    assert!(r.is_err(), "{r:?}");
+    // once the server is asked how the statement goes: it has one to cancel
+    let (on, cancels) = cancelled_once(&server, |r| r.method == "GET" && r.path.contains("/statements/"));
     assert!(on < Duration::from_secs(2), "{on:?}");
-    let sent = server.requests();
-    let cancels = sent
-        .iter()
-        .filter(|r| r.method == "POST" && r.path.ends_with("/cancel"));
-    assert_eq!(cancels.count(), 1);
+    assert_eq!(cancels, 1);
+}
+
+/// So is one whose server had not said its handle yet, for which nobody waits meanwhile.
+#[test]
+fn a_statement_cancelled_before_it_is_answered_is_cancelled() {
+    let server = FakeServer::start(Account {
+        never_finish: true,
+        submit_delay: Duration::from_secs(3),
+        ..account()
+    });
+    let (on, cancels) = cancelled_once(&server, |r| r.method == "POST");
+    assert!(on < Duration::from_secs(2), "{on:?}");
+    assert_eq!(cancels, 1);
+}
+
+#[path = "../../../testsupport/tempdir.rs"]
+mod tempdir;
+#[path = "../../../testsupport/told.rs"]
+mod told;
+
+/// Sources of one question, each with a connector of its own, ask the server for a table once between them.
+#[test]
+fn sources_of_a_question_ask_for_a_table_once() {
+    let server = FakeServer::start(account());
+    told::a_question_describes_a_table_once(
+        &|told, right| {
+            let password = "not-the-token";
+            let token = if right { TOKEN } else { password };
+            let c = Arc::try_unwrap(connector(&server, Some(token), settings()))
+                .ok()
+                .unwrap()
+                .with_told(told);
+            c.open(
+                "Snowflake.Databases",
+                &[Arg::Text(HOST.into()), Arg::Text("COMPUTE_WH".into())],
+            )
+            .unwrap()
+        },
+        &["SALES", "PUBLIC", "ORDERS"],
+        &|| server.statements().len(),
+    );
 }

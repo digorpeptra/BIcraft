@@ -704,3 +704,244 @@ fn a_server_keeps_macros_in_its_workspace() {
     assert!(files(&root).is_empty());
     fails(&mut s, "macro.remove", json!({"name": "House pages"}));
 }
+
+/// The values of a step are changed without recording again; the macro is checked whole, and what the
+/// step is run on stays the target's.
+#[test]
+fn the_values_of_a_step_are_changed() {
+    let tmp = TempDir::new("engine-macros-set");
+    let mut s = shop(tmp.path());
+    let m = record(&mut s, "Title", |s| {
+        let (p, v) = (page(s, 0), visuals(s, "clusteredColumnChart")[0].clone());
+        run(
+            s,
+            "visual.set_title",
+            json!({"page": p, "visual": v, "title": "Old", "font_size": 12}),
+        );
+    });
+    let values = m["steps"][0]["values"].as_array().unwrap();
+    assert!(
+        values.contains(&json!({"name": "title", "value": "Old"})),
+        "{values:?}"
+    );
+    let set = |s: &mut Session, set: Value| {
+        s.execute("macro.edit", &json!({"name": "Title", "step": 1, "set": set}))
+            .map_err(|e| e.to_string())
+    };
+    set(&mut s, json!({"title": "New", "font_size": null, "bold": true})).unwrap();
+    for (wrong, why) in [
+        (json!({"visual": "x"}), "run on"),
+        (json!({"nothing": 1}), "takes no"),
+        (json!({"title": "https://example.com"}), "address"),
+        (json!({"title": "{{who}}"}), "who"),
+    ] {
+        let e = set(&mut s, wrong).unwrap_err();
+        assert!(e.contains(why), "{e}");
+    }
+    let chart = visuals(&s, "clusteredColumnChart")[0].clone();
+    run(&mut s, "macro.run", json!({"name": "Title", "visuals": [chart]}));
+    let all = &s.report.as_ref().unwrap().pages[0].visuals;
+    let v = all.iter().find(|v| v.name == chart).unwrap();
+    let text = serde_json::to_string(v).unwrap();
+    assert!(text.contains("New") && !text.contains("Old"), "{text}");
+}
+
+/// The preview of a step that reads the rows of the file says what the run does.
+#[test]
+fn a_preview_reads_the_rows_of_the_file() {
+    let tmp = TempDir::new("engine-macros-rows");
+    let mut s = shop(tmp.path());
+    let csv = tmp.path().join("stock.csv");
+    std::fs::write(&csv, "Shelf,Boxes\nAbove,10\nBelow,20\n").unwrap();
+    let found = run(&mut s, "source.navigate", json!({"path": csv}));
+    run(
+        &mut s,
+        "source.load",
+        json!({"tables": [{"name": "Stock", "m": found["items"][0]["m"]}], "data_root": found["data_root"]}),
+    );
+    let p = page(&s, 0);
+    let chart =
+        json!([{"role": "Category", "field": "Stock[Shelf]"}, {"role": "Y", "field": "Sum(Stock[Boxes])"}]);
+    add_visual(&mut s, &p, "clusteredBarChart", chart);
+    let path = tmp.path().join("Shop.pbix");
+    run(&mut s, "file.save_as", json!({"path": path}));
+    // (only the file has them now)
+    std::fs::remove_file(&csv).unwrap();
+    let mut s = Session::new();
+    run(&mut s, "file.open", json!({"path": path}));
+    let m = json!({"bicraft_macro": 1, "name": "Styles", "steps": [
+        {"command": "column.set_value_styles", "params": {"table": "Stock", "column": "Shelf",
+            "styles": {"rules": [{"when": {"contains": "A"}, "style": {"color": "#AA3300"}}]}}}]});
+    let told = run(&mut s, "macro.check", json!({"macro": m}));
+    assert!(s.source.is_some(), "the file is still there");
+    assert!(!s.report_dirty && !s.dirty);
+    let before = s.report.clone();
+    let done = run(&mut s, "macro.run", json!({"macro": m}));
+    assert!(s.report != before, "{done:#}");
+    assert!(
+        told["changes"].to_string().contains("clusteredBarChart"),
+        "{told:#}"
+    );
+}
+
+/// A macro that pastes a visual asks for the fields the visual shows, those chosen right after the
+/// paste included, and the visual is one of the other report's when it is played.
+#[test]
+fn a_pasted_visual_asks_for_its_fields() {
+    let tmp = TempDir::new("engine-macros-paste");
+    let mut s = shop(tmp.path());
+    let chart = visuals(&s, "clusteredColumnChart")[0].clone();
+    let p = page(&s, 0);
+    let clip = run(&mut s, "visual.copy", json!({"page": p, "visual": chart}))["clip"].clone();
+    run(&mut s, "macro.record", json!({}));
+    run(&mut s, "visual.paste", json!({"page": p, "clip": clip}));
+    let m = run(&mut s, "macro.stop", json!({"name": "Paste"}));
+    let dir = tmp.path().join("there");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut there = clinic(&dir);
+    let play = |there: &mut Session, m: &Value| {
+        let had = visuals(there, "clusteredColumnChart");
+        let done = run(
+            there,
+            "macro.run",
+            json!({"macro": m["macro"], "values": answers(m)}),
+        );
+        assert_eq!(done["ran"], json!(1), "{done:#}");
+        let new = visuals(there, "clusteredColumnChart")
+            .into_iter()
+            .find(|v| !had.contains(v));
+        let all = &there.report.as_ref().unwrap().pages[0].visuals;
+        let v = all.iter().find(|v| Some(&v.name) == new.as_ref()).unwrap();
+        serde_json::to_string(v).unwrap()
+    };
+    let pasted = play(&mut there, &m);
+    assert!(
+        pasted.contains("Ward") && pasted.contains("Spend"),
+        "its fields are those of the clinic: {pasted}"
+    );
+    assert!(
+        !pasted.contains("Sales") && !pasted.contains("Revenue"),
+        "{pasted}"
+    );
+
+    // the fields chosen after the paste are the paste's
+    run(&mut s, "macro.record", json!({}));
+    let out = run(&mut s, "visual.paste", json!({"page": p, "clip": clip}));
+    run(
+        &mut s,
+        "visual.replace_fields",
+        json!({"page": p, "visuals": out["visuals"], "with_paste": true,
+               "fields": [{"from": "Sales[Product]", "to": "Sales[Day]"}]}),
+    );
+    let m = run(&mut s, "macro.stop", json!({"name": "Paste and choose"}));
+    assert_eq!(m["steps"].as_array().unwrap().len(), 1, "{m:#}");
+    let pasted = play(&mut there, &m);
+    assert!(
+        pasted.contains("Seen on") && pasted.contains("Spend") && !pasted.contains("Ward"),
+        "{pasted}"
+    );
+
+    // and both leave the recording with one Undo
+    run(&mut s, "macro.record", json!({}));
+    let out = run(&mut s, "visual.paste", json!({"page": p, "clip": clip}));
+    run(
+        &mut s,
+        "visual.replace_fields",
+        json!({"page": p, "visuals": out["visuals"], "with_paste": true,
+               "fields": [{"from": "Sales[Product]", "to": "Sales[Day]"}]}),
+    );
+    run(&mut s, "edit.undo", json!({}));
+    let m = run(&mut s, "macro.stop", json!({}));
+    assert_eq!(m["steps"], json!([]), "{m:#}");
+}
+
+/// The names inside hierarchies are asked, and those of a query expression kept as the file writes it:
+/// two columns read through one alias get one each, since they may be in two tables elsewhere.
+#[test]
+fn names_inside_hierarchies_and_queries_are_asked() {
+    let tmp = TempDir::new("engine-macros-levels");
+    let mut s = shop(tmp.path());
+    run(
+        &mut s,
+        "hierarchy.add",
+        json!({"table": "Sales", "name": "Range", "levels": ["Product", "Day"]}),
+    );
+    run(&mut s, "macro.record", json!({}));
+    let (p, v) = (page(&s, 0), visuals(&s, "tableEx")[0].clone());
+    run(
+        &mut s,
+        "visual.bind_hierarchy",
+        json!({"page": p, "visual": v, "role": "Values", "table": "Sales", "hierarchy": "Range", "levels": ["Product", "Day"]}),
+    );
+    let column = |source: Value, name: &str| json!({"Column": {"Expression": {"SourceRef": source}, "Property": name}});
+    let alias = json!({"Source": "s"});
+    let raw = json!({"properties": {"where": {
+        "From": [{"Name": "s", "Entity": "Sales", "Type": 0}],
+        "Where": [{"Condition": {"Comparison": {"ComparisonKind": 0,
+            "Left": column(alias.clone(), "Product"), "Right": {"Literal": {"Value": "'{{x}}'"}}}}},
+            {"Condition": {"Not": {"Expression": column(alias, "Day")}}}]},
+        "value": column(json!({"Entity": "Sales"}), "Amount")}});
+    run(
+        &mut s,
+        "visual.analytics",
+        json!({"page": p, "visual": v, "lines": [{"object": "y1AxisReferenceLine", "raw": raw}]}),
+    );
+    let m = run(&mut s, "macro.stop", json!({"name": "Levels"}));
+    let asked: Vec<(&str, &str)> = m["ask"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| (a["kind"].as_str().unwrap(), a["default"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        asked,
+        [
+            ("hierarchy", "Sales[Range]"),
+            ("column", "Sales[Product]"),
+            ("column", "Sales[Day]"),
+            ("column", "Sales[Amount]")
+        ],
+        "{m:#}"
+    );
+    let steps = &m["macro"]["steps"];
+    assert_eq!(steps[0]["params"].get("levels"), None, "all of them: {m:#}");
+    let text = steps[1]["params"].to_string();
+    assert!(!text.contains("Sales\""), "{text}");
+    assert!(text.contains("'{{{{x}}'"), "a value is a text: {text}");
+
+    let dir = tmp.path().join("there");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut there = clinic(&dir);
+    run(
+        &mut there,
+        "hierarchy.add",
+        json!({"table": "Hospital stays", "name": "Places", "levels": ["Ward", "Seen on"]}),
+    );
+    let values = json!({"sales_range": "'Hospital stays'[Places]", "sales_product": "'Hospital stays'[Ward]",
+        "sales_day": "'Dim Ward'[Label]", "sales_amount": "'Hospital stays'[Cost]"});
+    let v = visuals(&there, "tableEx")[0].clone();
+    run(
+        &mut there,
+        "macro.run",
+        json!({"macro": m["macro"], "values": values, "visuals": [v]}),
+    );
+    let all = &there.report.as_ref().unwrap().pages[0].visuals;
+    let x = serde_json::to_value(all.iter().find(|x| x.name == v).unwrap()).unwrap();
+    let text = x.to_string();
+    assert!(
+        text.contains("\"Places\"") && text.contains("\"Level\":\"Seen on\""),
+        "{text}"
+    );
+    assert!(text.contains("'{{x}}'") && !text.contains("Sales"), "{text}");
+    assert!(
+        text.contains(r#""From":[{"Name":"s","Entity":"Hospital stays","Type":0},{"Name":"s1","Entity":"Dim Ward","Type":0}]"#),
+        "{text}"
+    );
+    // a hierarchy this report lacks is said
+    let e = fails(
+        &mut there,
+        "macro.run",
+        json!({"macro": m["macro"], "visuals": [v]}),
+    );
+    assert!(e.contains("asks for"), "{e}");
+}

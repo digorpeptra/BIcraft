@@ -37,6 +37,9 @@ impl Source for Table {
     fn list(&mut self, _: &[String]) -> Result<Vec<NavEntry>, ConnectError> {
         Ok(Vec::new())
     }
+    fn fields(&self, _: &[String]) -> &'static [&'static str] {
+        &["Schema", "Item"]
+    }
     fn columns(&mut self, _: &[String]) -> Result<Vec<RemoteColumn>, ConnectError> {
         Ok(Vec::new())
     }
@@ -131,4 +134,12 @@ fn rows_whose_values_do_not_load_are_read_once() {
     assert_eq!(read(None, true).1, [rows(1)]);
     assert_eq!(read(None, false).1.len(), 2);
     assert_eq!(asked.load(Ordering::Relaxed), 3);
+}
+
+/// What a list without an entry says of its fields goes through: a key of it is looked for, and matches no row.
+#[test]
+fn the_fields_of_an_empty_list_are_those_of_the_source() {
+    let (_, _, all) = kept();
+    let source = all.find("x").unwrap().open("x", &[]).unwrap();
+    assert_eq!(source.fields(&[]), ["Schema", "Item"]);
 }

@@ -113,6 +113,9 @@ fn holds(p: &Pred, cols: &[RemoteColumn], row: &[RemoteValue]) -> bool {
                 row,
             )
         }),
+        // (the fake names no table within another's condition, and compares no two columns: `named_within`,
+        // `folds_columns`)
+        Pred::Among { .. } | Pred::Columns { .. } => false,
         Pred::NotNull(c) => cell(c) != RemoteValue::Null,
         Pred::Compare { column, op, value } => {
             let v = cell(column);

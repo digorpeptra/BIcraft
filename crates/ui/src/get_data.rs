@@ -281,6 +281,7 @@ pub enum Source {
     GoogleSheets,
     GoogleAnalytics,
     Kusto,
+    KqlDatabase,
     Dataverse,
     AzureBlob,
     AzureDataLake,
@@ -307,6 +308,8 @@ pub enum Source {
     OleDb,
     FabricSql,
     FabricSqlAnalytics,
+    FabricWarehouse,
+    FabricLakehouse,
     OneLake,
     AmazonAthena,
     DeltaSharing,
@@ -332,7 +335,7 @@ pub enum Source {
 }
 
 impl Source {
-    pub const ALL: [Source; 90] = [
+    pub const ALL: [Source; 93] = [
         Source::Excel,
         Source::Csv,
         Source::Json,
@@ -375,6 +378,7 @@ impl Source {
         Source::GoogleSheets,
         Source::GoogleAnalytics,
         Source::Kusto,
+        Source::KqlDatabase,
         Source::Dataverse,
         Source::AzureBlob,
         Source::AzureDataLake,
@@ -401,6 +405,8 @@ impl Source {
         Source::OleDb,
         Source::FabricSql,
         Source::FabricSqlAnalytics,
+        Source::FabricWarehouse,
+        Source::FabricLakehouse,
         Source::OneLake,
         Source::AmazonAthena,
         Source::DeltaSharing,
@@ -531,6 +537,7 @@ impl Source {
                 | Source::GoogleSheets
                 | Source::GoogleAnalytics
                 | Source::Kusto
+                | Source::KqlDatabase
                 | Source::Dataverse
                 | Source::CosmosDb
                 | Source::ResourceGraph
@@ -588,6 +595,8 @@ impl Source {
             self,
             Source::FabricSql
                 | Source::FabricSqlAnalytics
+                | Source::FabricWarehouse
+                | Source::FabricLakehouse
                 | Source::OneLake
                 | Source::AmazonAthena
                 | Source::DeltaSharing
@@ -620,10 +629,13 @@ impl Source {
                 | Source::OData
                 | Source::FabricSql
                 | Source::FabricSqlAnalytics
+                | Source::FabricWarehouse
+                | Source::FabricLakehouse
                 | Source::Dataverse
                 | Source::DataverseLegacy
                 | Source::BusinessCentral
                 | Source::Kusto
+                | Source::KqlDatabase
                 | Source::ResourceGraph
                 | Source::CostManagement
                 | Source::AzureBlob
@@ -700,6 +712,7 @@ impl Source {
             Source::GoogleSheets => "googlesheets",
             Source::GoogleAnalytics => "googleanalytics",
             Source::Kusto => "kusto",
+            Source::KqlDatabase => "kql_database",
             Source::Dataverse => "dataverse",
             Source::AzureBlob | Source::AzureDataLake | Source::AzureTable | Source::AzureHdInsight => {
                 "azurestorage"
@@ -723,6 +736,8 @@ impl Source {
             Source::AmazonS3 => "amazons3",
             Source::OleDb => "oledb",
             Source::FabricSql => "fabric_sql",
+            Source::FabricWarehouse => "fabric_warehouse",
+            Source::FabricLakehouse => "fabric_lakehouse",
             Source::FabricSqlAnalytics => "fabric_sql_analytics",
             Source::OneLake => "onelake",
             Source::AmazonAthena => "amazonathena",
@@ -812,6 +827,7 @@ impl Source {
             Source::GoogleSheets => "Google Sheets",
             Source::GoogleAnalytics => "Google Analytics",
             Source::Kusto => "Azure Data Explorer (Kusto)",
+            Source::KqlDatabase => l.t("KQL database in Fabric", "Base de données KQL dans Fabric"),
             Source::Dataverse => "Dataverse",
             Source::AzureBlob => "Azure Blob Storage",
             Source::AzureDataLake => "Azure Data Lake Storage Gen2",
@@ -840,6 +856,8 @@ impl Source {
             Source::AmazonS3 => "Amazon S3",
             Source::OleDb => "OLE DB",
             Source::FabricSql => l.t("SQL database in Fabric", "Base de données SQL dans Fabric"),
+            Source::FabricWarehouse => l.t("Warehouse in Fabric", "Entrepôt dans Fabric"),
+            Source::FabricLakehouse => l.t("Lakehouse in Fabric", "Lakehouse dans Fabric"),
             Source::FabricSqlAnalytics => l.t(
                 "Fabric SQL analytics endpoint",
                 "Point de terminaison d'analytique SQL Fabric",
@@ -894,28 +912,28 @@ impl Source {
                 "Un fichier XML : son élément racine et chaque élément imbriqué sous forme de table, nommés par leur chemin. Les documents qui déclarent une DTD ne sont pas lus.",
             ),
             Source::Parquet => l.t(
-                "A Parquet file: its columns, typed by the file. Nested and repeated columns are not read.",
-                "Un fichier Parquet : ses colonnes, typées par le fichier. Les colonnes imbriquées ou répétées ne sont pas lues.",
+                "A Parquet file: its columns, typed by the file. A nested column (a record or a list) is left out until a step of Transform data expands it.",
+                "Un fichier Parquet : ses colonnes, typées par le fichier. Une colonne imbriquée (un enregistrement ou une liste) est laissée de côté tant qu'une étape de Transformer les données ne la développe pas.",
             ),
             Source::Html => l.t(
                 "The tables of a web page saved on the disk (.html, .htm). A program's export named .xls that is a web page inside opens with Excel workbook.",
                 "Les tableaux d'une page Web enregistrée sur le disque (.html, .htm). L'export d'un programme nommé .xls qui est en fait une page Web s'ouvre avec Classeur Excel.",
             ),
             Source::Pdf => l.t(
-                "The pages of a PDF file, their text in rows and columns, then the tables found in them, read by BIcraft. Encrypted files and scanned pages (images only) are not read.",
-                "Les pages d'un fichier PDF, leur texte en lignes et colonnes, puis les tables qu'elles contiennent, lus par BIcraft. Les fichiers chiffrés et les pages numérisées (images seules) ne sont pas lus.",
+                "The pages of a PDF file, their text in rows and columns, then the tables found in them, read by BIcraft. Files that ask for a password and scanned pages (images only) are not read.",
+                "Les pages d'un fichier PDF, leur texte en lignes et colonnes, puis les tables qu'elles contiennent, lus par BIcraft. Les fichiers qui demandent un mot de passe et les pages numérisées (images seules) ne sont pas lus.",
             ),
             Source::Access => l.t(
                 "The tables and saved queries of an Access database (.accdb, .mdb), its columns typed by the file. Simple saved queries run (one table or a join, conditions, sorting, DISTINCT, TOP); the others are listed with the reason and their SQL; encrypted or password-protected databases are not read.",
                 "Les tables et requêtes enregistrées d'une base de données Access (.accdb, .mdb), ses colonnes typées par le fichier. Les requêtes enregistrées simples sont exécutées (une table ou une jointure, conditions, tri, DISTINCT, TOP) ; les autres sont listées avec la raison et leur SQL ; les bases chiffrées ou protégées par un mot de passe ne sont pas lues.",
             ),
             Source::Sqlite => l.t(
-                "The tables and views of a SQLite database file (.db, .sqlite, .sqlite3, .db3), read by BIcraft without a driver; columns typed by their declared types. Views other than SELECT * FROM a table are listed but not loadable.",
-                "Les tables et vues d'un fichier de base de données SQLite (.db, .sqlite, .sqlite3, .db3), lu par BIcraft sans pilote ; colonnes typées par leurs types déclarés. Les vues autres que SELECT * FROM une table sont listées mais ne se chargent pas.",
+                "The tables and views of a SQLite database file (.db, .sqlite, .sqlite3, .db3), read by BIcraft without a driver; columns typed by their declared types. A view runs when its SQL is among what BIcraft reads (joins, filters, groups, sorts, subqueries); another is listed with the reason.",
+                "Les tables et vues d'un fichier de base de données SQLite (.db, .sqlite, .sqlite3, .db3), lu par BIcraft sans pilote ; colonnes typées par leurs types déclarés. Une vue est exécutée quand son SQL fait partie de ce que BIcraft lit (jointures, filtres, groupes, tris, sous-requêtes) ; une autre est listée avec la raison.",
             ),
             Source::DuckDb => l.t(
-                "The tables and views of a DuckDB database file (.duckdb, .db), schema by schema, read by BIcraft without a driver; columns typed by the file. Views other than SELECT * FROM a table are listed but not loadable. Changes still in the database's .wal file are applied; one BIcraft does not apply (such as a column type changed with a USING expression) asks you to run CHECKPOINT in DuckDB first.",
-                "Les tables et vues d'un fichier de base de données DuckDB (.duckdb, .db), schéma par schéma, lu par BIcraft sans pilote ; colonnes typées par le fichier. Les vues autres que SELECT * FROM une table sont listées mais ne se chargent pas. Les modifications encore dans le fichier .wal de la base sont appliquées ; une modification que BIcraft n'applique pas (comme un changement de type de colonne avec une expression USING) demande d'exécuter d'abord CHECKPOINT dans DuckDB.",
+                "The tables and views of a DuckDB database file (.duckdb, .db), schema by schema, read by BIcraft without a driver; columns typed by the file. A view runs when its SQL is among what BIcraft reads (joins, filters, groups, sorts, subqueries); another is listed with the reason. Changes still in the database's .wal file are applied; one BIcraft does not apply (such as a column type changed with a USING expression) asks you to run CHECKPOINT in DuckDB first.",
+                "Les tables et vues d'un fichier de base de données DuckDB (.duckdb, .db), schéma par schéma, lu par BIcraft sans pilote ; colonnes typées par le fichier. Une vue est exécutée quand son SQL fait partie de ce que BIcraft lit (jointures, filtres, groupes, tris, sous-requêtes) ; une autre est listée avec la raison. Les modifications encore dans le fichier .wal de la base sont appliquées ; une modification que BIcraft n'applique pas (comme un changement de type de colonne avec une expression USING) demande d'exécuter d'abord CHECKPOINT dans DuckDB.",
             ),
             Source::Zip => l.t(
                 "The files of a ZIP archive (.zip): each file's items as if it were opened alone, and its CSV files appended when their headers are the same. Archives protected by a password are not read.",
@@ -1037,6 +1055,10 @@ impl Source {
                 "Reports on the Google Analytics 4 properties an OAuth access token can read (analytics.readonly), through Google's Analytics Data API. Connect without a property to list the accounts' properties; type a property's id to list its dimensions and measures; add their API names (comma-separated) to load one report. Universal Analytics properties are not supported. The token is kept in memory for this session only, never in the file.",
                 "Des rapports sur les propriétés Google Analytics 4 qu'un jeton d'accès OAuth peut lire (analytics.readonly), par l'API Analytics Data de Google. Connectez-vous sans propriété pour lister les propriétés des comptes ; saisissez l'identifiant d'une propriété pour lister ses dimensions et mesures ; ajoutez leurs noms d'API (séparés par des virgules) pour charger un rapport. Les propriétés Universal Analytics ne sont pas prises en charge. Le jeton n'est gardé qu'en mémoire, pour cette session, jamais dans le fichier.",
             ),
+            Source::KqlDatabase => l.t(
+                "The tables of a KQL database of Microsoft Fabric, read in KQL at the database's query URI with a Microsoft Entra access token: the token typed here, or the sign-in below. The token is kept in memory for this session only, never in the file.",
+                "Les tables d'une base de données KQL de Microsoft Fabric, lues en KQL à l'URI de requête de la base avec un jeton d'accès Microsoft Entra : le jeton saisi ici, ou la connexion ci-dessous. Le jeton n'est gardé qu'en mémoire, pour cette session, jamais dans le fichier.",
+            ),
             Source::Kusto => l.t(
                 "The tables of each database of an Azure Data Explorer cluster, read through its REST API in KQL with a Microsoft Entra access token: the token typed here, or the cluster's sign-in (Sign in with Microsoft Entra ID, below). The token is kept in memory for this session only, never in the file.",
                 "Les tables de chaque base d'un cluster Azure Data Explorer, lues par son API REST en KQL avec un jeton d'accès Microsoft Entra : le jeton saisi ici, ou la session ouverte pour le cluster (Se connecter avec Microsoft Entra ID, ci-dessous). Le jeton n'est gardé qu'en mémoire, pour cette session, jamais dans le fichier.",
@@ -1136,6 +1158,14 @@ impl Source {
             Source::OleDb => l.t(
                 "The tables and views of a database reached by an OLE DB connection string, by schema, or the result of a SQL statement. BIcraft loads no OLE DB provider: it reads through its own connector for the provider the string names (SQL Server's providers, or the provider for ODBC with a driver BIcraft stands in for); another provider, an Access file or an Analysis Services endpoint is refused.",
                 "Les tables et vues d'une base atteinte par une chaîne de connexion OLE DB, par schéma, ou le résultat d'une instruction SQL. BIcraft ne charge aucun fournisseur OLE DB : il lit par son propre connecteur pour le fournisseur que nomme la chaîne (les fournisseurs de SQL Server, ou le fournisseur pour ODBC avec un pilote que BIcraft remplace) ; un autre fournisseur, un fichier Access ou un point de terminaison Analysis Services est refusé.",
+            ),
+            Source::FabricWarehouse => l.t(
+                "The warehouses your organizational account reaches in Microsoft Fabric, listed by the Fabric REST API: open a workspace, then a warehouse, to load its tables and views, read by the SQL Server connector. Microsoft Entra ID only: sign in to api.fabric.microsoft.com and fabric.microsoft.com below.",
+                "Les entrepôts que votre compte professionnel atteint dans Microsoft Fabric, listés par l'API REST de Fabric : ouvrez un espace de travail, puis un entrepôt, pour charger ses tables et vues, lues par le connecteur SQL Server. Microsoft Entra ID seulement : connectez-vous ci-dessous à api.fabric.microsoft.com et à fabric.microsoft.com.",
+            ),
+            Source::FabricLakehouse => l.t(
+                "The lakehouses your organizational account reaches in Microsoft Fabric, listed by the Fabric REST API: open a workspace, then a lakehouse, to load the tables and views of its SQL analytics endpoint, read by the SQL Server connector. Microsoft Entra ID only: sign in to api.fabric.microsoft.com and fabric.microsoft.com below.",
+                "Les lakehouses que votre compte professionnel atteint dans Microsoft Fabric, listés par l'API REST de Fabric : ouvrez un espace de travail, puis un lakehouse, pour charger les tables et vues de son point de terminaison d'analytique SQL, lues par le connecteur SQL Server. Microsoft Entra ID seulement : connectez-vous ci-dessous à api.fabric.microsoft.com et à fabric.microsoft.com.",
             ),
             Source::FabricSql => l.t(
                 "The tables and views of a SQL database in a Microsoft Fabric workspace, found through the Fabric REST API and read by the SQL Server connector at the database's own SQL endpoint. It signs in with Microsoft Entra ID only: sign in to api.fabric.microsoft.com and fabric.microsoft.com first (Sign in with Microsoft Entra ID, below).",
@@ -1269,6 +1299,7 @@ impl Source {
             | Source::GoogleSheets
             | Source::GoogleAnalytics
             | Source::Kusto
+            | Source::KqlDatabase
             | Source::Dataverse
             | Source::CosmosDb
             | Source::ResourceGraph
@@ -1294,6 +1325,8 @@ impl Source {
             Source::AmazonS3 => Icon::Folder,
             Source::FabricSql
             | Source::FabricSqlAnalytics
+            | Source::FabricWarehouse
+            | Source::FabricLakehouse
             | Source::AmazonAthena
             | Source::DeltaSharing
             | Source::OpenSearch
@@ -1371,6 +1404,7 @@ impl Source {
             | Source::GoogleSheets
             | Source::GoogleAnalytics
             | Source::Kusto
+            | Source::KqlDatabase
             | Source::Dataverse
             | Source::AzureBlob
             | Source::AzureDataLake
@@ -1401,6 +1435,8 @@ impl Source {
             | Source::OleDb
             | Source::FabricSql
             | Source::FabricSqlAnalytics
+            | Source::FabricWarehouse
+            | Source::FabricLakehouse
             | Source::OneLake
             | Source::AmazonAthena
             | Source::DeltaSharing
@@ -1492,6 +1528,8 @@ pub struct Nav {
     pub cubes: BTreeMap<usize, crate::cube_tree::Cube>,
     /// A level was just opened (or left): the keyboard focus goes to its first item.
     pub focus_first: bool,
+    /// Load makes a column of each field of the records the items hold (`source.load {expand_records}`).
+    pub expand_records: bool,
 }
 
 /// A password typed in the dialog: never printed, emptied once sent.
@@ -1528,6 +1566,8 @@ pub struct SqlForm {
     /// Spark's protocol, Hive LLAP's Thrift transport: Thrift over HTTP (`SparkProtocol.HTTP`)
     /// rather than TCP.
     pub http: bool,
+    /// Spark's tables listed under their databases (`HierarchicalNavigation = true`).
+    pub by_database: bool,
     /// Impala's anonymous access instead of a login.
     pub anonymous: bool,
     /// Exasol without encryption (`Exasol.Database(server, "No")`); off: encrypted, `"Yes"`.
@@ -1901,14 +1941,17 @@ pub enum WebMethod {
     #[default]
     Anonymous,
     Basic,
+    /// A Windows account, by NTLM.
+    Windows,
     Key,
     Bearer,
 }
 
 impl WebMethod {
-    pub const ALL: [WebMethod; 4] = [
+    pub const ALL: [WebMethod; 5] = [
         WebMethod::Anonymous,
         WebMethod::Basic,
+        WebMethod::Windows,
         WebMethod::Key,
         WebMethod::Bearer,
     ];
@@ -1917,6 +1960,7 @@ impl WebMethod {
         match self {
             WebMethod::Anonymous => "anonymous",
             WebMethod::Basic => "basic",
+            WebMethod::Windows => "windows",
             WebMethod::Key => "key",
             WebMethod::Bearer => "bearer",
         }
@@ -1930,6 +1974,7 @@ impl WebMethod {
         match self {
             WebMethod::Anonymous => l.t("Anonymous", "Anonyme"),
             WebMethod::Basic => l.t("Basic", "De base"),
+            WebMethod::Windows => l.t("Windows account", "Compte Windows"),
             WebMethod::Key => l.t("Web API key", "Clé d'API web"),
             WebMethod::Bearer => l.t(
                 "Organizational account (access token)",
@@ -1964,7 +2009,7 @@ impl WebAuth {
         let mut p = json!({"kind": "web", "url": level, "authentication": self.method.name()});
         match self.method {
             WebMethod::Anonymous => {}
-            WebMethod::Basic => {
+            WebMethod::Basic | WebMethod::Windows => {
                 p["user"] = json!(self.user.trim());
                 p["password"] = json!(std::mem::take(&mut self.password).0);
             }
@@ -2359,6 +2404,16 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                         _ if v.get("domain").is_some() => s(&v, "domain"),
                         // an Amazon Athena DSN; a Fabric workspace's item
                         _ if v.get("dsn").is_some() => s(&v, "dsn"),
+                        // Fabric.Warehouse()'s or Lakehouse.Contents()'s workspaces, then one's items
+                        _ if matches!(s(&v, "kind").as_str(), "fabric_warehouse" | "fabric_lakehouse") => {
+                            let source = match s(&v, "kind").as_str() {
+                                "fabric_warehouse" => Source::FabricWarehouse,
+                                _ => Source::FabricLakehouse,
+                            };
+                            let names = [source.text(l).to_string(), s(&v, "workspace"), s(&v, "database")];
+                            let names: Vec<String> = names.into_iter().filter(|n| !n.is_empty()).collect();
+                            names.join(" › ")
+                        }
                         _ if v.get("workspace").is_some() => {
                             format!("{} › {}", s(&v, "workspace"), s(&v, "database"))
                         }
@@ -2402,6 +2457,7 @@ pub fn answer(app: &mut App, step: Step, r: Result<Value, String>) {
                         cube_source,
                         cubes: BTreeMap::new(),
                         focus_first,
+                        expand_records: false,
                     });
                     d.problem = None;
                     if one {
@@ -2622,7 +2678,10 @@ fn sign_in(app: &mut App) {
         Source::Dataverse if !d.cloud.server.trim().is_empty() => {
             json!({"kind": "sqlserver", "server": d.cloud.server.trim()})
         }
-        Source::FabricSql | Source::FabricSqlAnalytics => {
+        Source::FabricWarehouse
+        | Source::FabricLakehouse
+        | Source::FabricSql
+        | Source::FabricSqlAnalytics => {
             let server = if d.sign_in.fabric_sql {
                 FABRIC_SQL_HOST
             } else {
@@ -2630,7 +2689,7 @@ fn sign_in(app: &mut App) {
             };
             json!({"kind": "sqlserver", "server": server})
         }
-        Source::Kusto if !d.cloud.server.trim().is_empty() => {
+        Source::Kusto | Source::KqlDatabase if !d.cloud.server.trim().is_empty() => {
             json!({"kind": "kusto", "server": d.cloud.server.trim()})
         }
         // one sign-in to Azure Resource Manager, which both read with
@@ -3337,7 +3396,7 @@ fn connect_cloud(app: &mut App) {
     let bigquery =
         d.source == Source::BigQuery || d.source == Source::GoogleAnalytics || d.source.is_salesforce();
     let server = d.cloud.server.trim().to_string();
-    let kusto = d.source == Source::Kusto;
+    let kusto = matches!(d.source, Source::Kusto | Source::KqlDatabase);
     // a URL and a token, no warehouse
     let sheets = d.source == Source::GoogleSheets;
     // Azure Cosmos DB's URL and Azure Resource Graph's query: no warehouse either
@@ -3404,7 +3463,11 @@ fn connect_cloud(app: &mut App) {
     d.busy = true;
     d.problem = None;
     let g = d.generation;
-    let kind = d.source.kind();
+    // (a KQL database signs in as a cluster does)
+    let kind = match d.source {
+        Source::KqlDatabase => Source::Kusto.kind(),
+        s => s.kind(),
+    };
     let params = if d.source.is_salesforce() {
         let mut p = json!({"kind": kind, "token": token.trim()});
         if !server.is_empty() {
@@ -3559,6 +3622,9 @@ fn navigate(app: &mut App) {
         let f = &d.service;
         let location = f.location.trim();
         match d.source {
+            // the workspaces; a workspace's items, then an item's tables open from the Navigator
+            Source::FabricWarehouse => json!({"kind": "fabric_warehouse"}),
+            Source::FabricLakehouse => json!({"kind": "fabric_lakehouse"}),
             Source::FabricSql => {
                 json!({"kind": "fabric_sql", "workspace": f.workspace.trim(), "database": f.item.trim()})
             }
@@ -3743,6 +3809,9 @@ fn navigate(app: &mut App) {
         }
         if matches!(d.source, Source::Spark | Source::HiveLlap) {
             p["protocol"] = json!(if d.sql.http { "http" } else { "standard" });
+        }
+        if d.source == Source::Spark && d.sql.by_database {
+            p["hierarchical"] = json!(true);
         }
         if d.source == Source::Exasol {
             p["encrypted"] = json!(!d.sql.plain);
@@ -4004,6 +4073,9 @@ pub fn load_call(app: &App) -> Option<Call> {
         .collect();
     let mut params = json!({"tables": tables});
     source_params(&mut params, n);
+    if n.expand_records {
+        params["expand_records"] = json!(true);
+    }
     Some(Call { id: LOAD, params })
 }
 
@@ -4058,6 +4130,8 @@ enum Act {
     Select(usize),
     /// The marks for a missing value of item `i` are made blank, or kept as texts again.
     Marks(usize),
+    /// Load makes columns of the records' fields, or no longer.
+    ExpandRecords(bool),
     /// A field of cube item `i` was checked or unchecked.
     Fields(usize),
     Load,
@@ -4133,6 +4207,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             Act::Browse => browse_go = true,
             Act::BrowseAuthority => authority_go = true,
             Act::Select(i) => select(app, i),
+            Act::ExpandRecords(on) => {
+                if let Some(n) = app.cmd.get_data.as_mut().and_then(|d| d.nav.as_mut()) {
+                    n.expand_records = on;
+                }
+            }
             Act::Marks(i) => {
                 let nav = app.cmd.get_data.as_mut().and_then(|d| d.nav.as_mut());
                 if let Some(item) = nav.and_then(|n| n.items.get_mut(i)) {
@@ -4204,7 +4283,27 @@ fn rule(ui: &mut Ui, t: &Tokens, height: f32) {
 
 /// Whether `source.credentials` of `kind` takes a certificate authority's file.
 pub(crate) fn has_authority(kind: &str) -> bool {
-    matches!(kind, "sqlserver" | "postgresql" | "mysql" | "mariadb")
+    matches!(
+        kind,
+        "sqlserver"
+            | "postgresql"
+            | "mysql"
+            | "mariadb"
+            | "vertica"
+            | "datavirtuality"
+            | "netezza"
+            | "db2"
+            | "informix"
+            | "saphana"
+            | "clickhouse"
+            | "exasol"
+            | "oracle"
+            | "starburst"
+            | "spark"
+            | "impala"
+            | "hivellap"
+            | "azurehivellap"
+    )
 }
 
 /// The box of the file of a private certificate authority; true: Browse… was clicked.
@@ -4399,6 +4498,8 @@ fn ready(d: &GetData) -> bool {
         | Source::SalesforceReports
         | Source::GoogleAnalytics => true,
         Source::GoogleSheets => !d.cloud.server.trim().is_empty(),
+        // a KQL database's query URI serves one database
+        Source::KqlDatabase => !d.cloud.server.trim().is_empty() && !d.cloud.database.trim().is_empty(),
         Source::Kusto
         | Source::Dataverse
         | Source::DataverseLegacy
@@ -4423,7 +4524,11 @@ fn ready(d: &GetData) -> bool {
         }
         // the signed-in user's calendars, the token's sheets, the account's Synapse
         // workspaces: nothing to type
-        Source::OutlookCalendar | Source::Smartsheet | Source::SynapseWorkspace => true,
+        Source::OutlookCalendar
+        | Source::Smartsheet
+        | Source::SynapseWorkspace
+        | Source::FabricWarehouse
+        | Source::FabricLakehouse => true,
         s if s.is_service() => !d.service.location.trim().is_empty(),
         // a script runs only once the user allows it
         s if s.is_script() => !d.other.script.trim().is_empty() && d.other.allow_script,
@@ -4588,6 +4693,16 @@ fn sql_fields(
             ui.radio_value(&mut f.http, false, l.t("Standard (TCP)", "Standard (TCP)"));
             ui.radio_value(&mut f.http, true, "HTTP");
         });
+    }
+    if source == Source::Spark {
+        ui.checkbox(
+            &mut f.by_database,
+            l.t("Hierarchical navigation", "Navigation hiérarchique"),
+        )
+        .on_hover_text(l.t(
+            "The tables under their databases, instead of one list",
+            "Les tables sous leurs bases de données, au lieu d'une seule liste",
+        ));
     }
     if source == Source::Exasol {
         let mut encrypted = !f.plain;
@@ -4830,8 +4945,16 @@ fn cloud_fields(ui: &mut Ui, f: &mut CloudForm, source: Source, l: Lang, t: &Tok
         return;
     }
     let snow = source == Source::Snowflake;
-    let kusto = source == Source::Kusto;
-    let (server, hint) = if kusto {
+    let kusto = matches!(source, Source::Kusto | Source::KqlDatabase);
+    let (server, hint) = if source == Source::KqlDatabase {
+        (
+            l.t("Query URI", "URI de requête"),
+            l.t(
+                "The database's query URI, as its details in Fabric show it: https://<id>.kusto.fabric.microsoft.com",
+                "L'URI de requête de la base, tel que ses détails le montrent dans Fabric : https://<id>.kusto.fabric.microsoft.com",
+            ),
+        )
+    } else if kusto {
         (
             l.t("Cluster", "Cluster"),
             l.t(
@@ -6148,6 +6271,11 @@ fn service_fields(
                 "Microsoft Entra ID seulement (ni identifiant SQL Server, ni jeton saisi ici) : connectez-vous d'abord ci-dessous pour ce point de terminaison. Sans serveur, Power BI Desktop liste les datamarts du compte ; aucune API publique ne donne leurs points de terminaison, donc BIcraft a besoin du serveur.",
             )
         }
+        // the same of Fabric.Warehouse() and Lakehouse.Contents()
+        Source::FabricWarehouse | Source::FabricLakehouse => l.t(
+            "Nothing to type: Connect lists your workspaces. Sign in below twice, once to api.fabric.microsoft.com (it lists the workspaces and their items) and once to fabric.microsoft.com (their tables).",
+            "Rien à saisir : Se connecter liste vos espaces de travail. Connectez-vous ci-dessous deux fois, une fois à api.fabric.microsoft.com (il liste les espaces de travail et leurs éléments) et une fois à fabric.microsoft.com (leurs tables).",
+        ),
         // Synapse.Contents() takes no parameter: the sign-ins below are all it needs
         Source::SynapseWorkspace => l.t(
             "Nothing to type: Connect lists your workspaces. Sign in below twice, once to Azure Resource Manager (it lists the workspaces and pools; the Azure Resource Graph sign-in serves too) and once to sql.azuresynapse.net (the pools' databases and tables).",
@@ -6295,7 +6423,7 @@ fn entra_sign_in_fields(ui: &mut Ui, d: &mut GetData, l: Lang, t: &Tokens, acts:
             !d.service.location.trim().is_empty()
         }
         Source::BigQueryEntra => !d.service.scope.trim().is_empty(),
-        Source::Kusto => !d.cloud.server.trim().is_empty(),
+        Source::Kusto | Source::KqlDatabase => !d.cloud.server.trim().is_empty(),
         Source::AzureBlob | Source::AzureDataLake | Source::AzureTable => {
             !d.storage.account.trim().is_empty()
         }
@@ -6307,7 +6435,10 @@ fn entra_sign_in_fields(ui: &mut Ui, d: &mut GetData, l: Lang, t: &Tokens, acts:
     let s = &mut d.sign_in;
     ui.add_space(6.0);
     ui.label(RichText::new(l.t("Sign-in", "Connexion")).font(theme::bold(13.0)));
-    if matches!(source, Source::FabricSql | Source::FabricSqlAnalytics) {
+    if matches!(
+        source,
+        Source::FabricWarehouse | Source::FabricLakehouse | Source::FabricSql | Source::FabricSqlAnalytics
+    ) {
         ui.horizontal(|ui| {
             ui.add_sized(
                 [110.0, 20.0],
@@ -6417,7 +6548,10 @@ fn entra_sign_in_fields(ui: &mut Ui, d: &mut GetData, l: Lang, t: &Tokens, acts:
             "Signs in for this feed (a token for Intune, https://api.manage.microsoft.com/, when the feed is on an Intune host); the token is sent to this feed only.",
             "Se connecte pour ce flux (un jeton pour Intune, https://api.manage.microsoft.com/, quand le flux est sur un hôte Intune) ; le jeton n'est envoyé qu'à ce flux.",
         ),
-        Source::FabricSql | Source::FabricSqlAnalytics => l.t(
+        Source::FabricWarehouse
+        | Source::FabricLakehouse
+        | Source::FabricSql
+        | Source::FabricSqlAnalytics => l.t(
             "Sign in to both, one after the other: api.fabric.microsoft.com lists the workspace's items through the Fabric REST API, fabric.microsoft.com reads them at their SQL endpoints.",
             "Connectez-vous aux deux, l'un après l'autre : api.fabric.microsoft.com liste les éléments de l'espace de travail par l'API REST de Fabric, fabric.microsoft.com les lit à leurs points de terminaison SQL.",
         ),
@@ -6429,7 +6563,7 @@ fn entra_sign_in_fields(ui: &mut Ui, d: &mut GetData, l: Lang, t: &Tokens, acts:
             "Signs in to https://api.businesscentral.dynamics.com/, which serves every environment of the account's organization.",
             "Se connecte à https://api.businesscentral.dynamics.com/, qui sert tous les environnements de l'organisation du compte.",
         ),
-        Source::Kusto => l.t(
+        Source::Kusto | Source::KqlDatabase => l.t(
             "Signs in to this cluster (the scope its own URL, https://<cluster>/.default); the token is sent to this cluster only.",
             "Se connecte à ce cluster (l'étendue sa propre URL, https://<cluster>/.default) ; le jeton n'est envoyé qu'à ce cluster.",
         ),
@@ -6676,8 +6810,14 @@ pub fn auth_fields(ui: &mut Ui, a: &mut WebAuth, url: &str, salt: &str, l: Lang,
     };
     match a.method {
         WebMethod::Anonymous => {}
-        WebMethod::Basic => {
-            labelled_text(ui, l.t("User name", "Nom d'utilisateur"), &mut a.user, 330.0);
+        WebMethod::Basic | WebMethod::Windows => {
+            let r = labelled_text(ui, l.t("User name", "Nom d'utilisateur"), &mut a.user, 330.0);
+            if a.method == WebMethod::Windows {
+                r.on_hover_text(l.t(
+                    "DOMAIN\\user or user@domain.example",
+                    "DOMAINE\\utilisateur ou utilisateur@domaine.example",
+                ));
+            }
             secret(ui, l.t("Password", "Mot de passe"), &mut a.password);
         }
         WebMethod::Key => {
@@ -6724,9 +6864,13 @@ pub fn auth_fields(ui: &mut Ui, a: &mut WebAuth, url: &str, salt: &str, l: Lang,
                 "Paste an access token obtained elsewhere: BIcraft does not run the sign-in. Kept in memory for this session only, never in the file.",
                 "Collez un jeton d'accès obtenu ailleurs : BIcraft ne lance pas la connexion. Gardé en mémoire pour cette session seulement, jamais dans le fichier.",
             ),
+            WebMethod::Windows => l.t(
+                "Signs in with NTLM: the password is never sent. Kept in memory for this session only, never in the file. A server that takes Kerberos only refuses it.",
+                "Connexion par NTLM : le mot de passe n'est jamais envoyé. Gardé en mémoire pour cette session seulement, jamais dans le fichier. Un serveur qui n'accepte que Kerberos la refuse.",
+            ),
             _ => l.t(
-                "Kept in memory for this session only, never in the file. Windows authentication is not supported.",
-                "Gardé en mémoire pour cette session seulement, jamais dans le fichier. L'authentification Windows n'est pas prise en charge.",
+                "Kept in memory for this session only, never in the file.",
+                "Gardé en mémoire pour cette session seulement, jamais dans le fichier.",
             ),
         })
         .color(t.text_dim),
@@ -7016,7 +7160,7 @@ fn navigator(ui: &mut Ui, d: &mut GetData, l: Lang, t: &Tokens, acts: &mut Vec<A
             if labelled_text(ui, l.t("Search", "Rechercher"), &mut n.search, 120.0).changed() && tree {
                 crate::nav_tree::open_matches(n);
             }
-            let needle = n.search.trim().to_lowercase();
+            let needle = bicraft_env::letters::searched(n.search.trim());
             egui::ScrollArea::vertical()
                 .id_salt("bicraft-get-data-items")
                 .max_height(340.0)
@@ -7045,7 +7189,7 @@ fn navigator(ui: &mut Ui, d: &mut GetData, l: Lang, t: &Tokens, acts: &mut Vec<A
                         crate::keyboard::place(ui.ctx(), list, r.id, i, count);
                     };
                     for (i, it) in n.items.iter().enumerate() {
-                        if !needle.is_empty() && !it.name.to_lowercase().contains(&needle) {
+                        if !needle.is_empty() && !bicraft_env::letters::searched(&it.name).contains(&needle) {
                             continue;
                         }
                         ui.horizontal(|ui| {
@@ -7169,6 +7313,26 @@ fn navigator(ui: &mut Ui, d: &mut GetData, l: Lang, t: &Tokens, acts: &mut Vec<A
                                 if r.why(!busy, l.t("Loading…", "Chargement…")).on_hover_text(hint).clicked() {
                                     acts.push(Act::Marks(i));
                                 }
+                            }
+                            // (a record is no value of a table: left alone, its column is not loaded)
+                            let records = p.rows.iter().flatten().any(|v| v == "[Record]");
+                            let mut expand = n.expand_records;
+                            if records
+                                && ui
+                                    .checkbox(
+                                        &mut expand,
+                                        l.t(
+                                            "Load a column for each field of the records",
+                                            "Charger une colonne pour chaque champ des enregistrements",
+                                        ),
+                                    )
+                                    .on_hover_text(l.t(
+                                        "Without it, a column shown as [Record] is left out, or stops the load",
+                                        "Sans cela, une colonne affichée [Record] est laissée de côté, ou arrête le chargement",
+                                    ))
+                                    .changed()
+                            {
+                                acts.push(Act::ExpandRecords(expand));
                             }
                             preview_grid(ui, p, l, t);
                             // a FHIR type's records, lists and arrays of elements: said before Load

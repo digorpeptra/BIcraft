@@ -163,7 +163,7 @@ impl SignIns {
 
     fn hash(&self, text: &str) -> String {
         let d = digest(&SHA256, format!("{}\u{1}{text}", self.salt).as_bytes());
-        d.as_ref().iter().take(16).map(|b| format!("{b:02x}")).collect()
+        bicraft_env::encode::hex(d.as_ref().get(..16).unwrap_or_default())
     }
 
     /// `table` was just read through `families`.

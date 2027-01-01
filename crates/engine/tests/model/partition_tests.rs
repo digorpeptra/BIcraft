@@ -603,6 +603,11 @@ fn pbix_refuses_sources_it_cannot_reload() {
         json!({"table": table, "expression": "let Source = Sql.Database(\"srv\", \"db\") in Source"}),
     );
     assert!(e.contains("Sql.Database") && e.contains("PBIP"), "{e}");
+    // what loads the rows of a database, in BIcraft too
+    assert!(
+        e.contains("model.refresh {allow_connectors: [\"sqlserver\"]}"),
+        "{e}"
+    );
     // A source bicraft runs is accepted; file.save reloads the table.
     let v = run(
         &mut s,

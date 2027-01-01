@@ -219,6 +219,7 @@ It builds BIcraft, installs the three others at the versions of [run/scripts/req
 
 - `--quick` tries it all on 100,000 rows and the smallest real set.
 - `--rows 10000000 --seed 935102` asks the questions of this page again, over the same rows: two hours and a quarter here. Then `--rows 1000000 --threads 1`, in the same folder, for one core: two hours.
+- `--before BICRAFT-CLI` sets an earlier `bicraft-cli` beside this one, by turns over the same rows, in `report/since.md`; it is compared with no other engine.
 - Stopped, it goes on where it was. Its other options are at the top of [run/run.py](run/run.py).
 
 | File | What it does |
@@ -226,7 +227,7 @@ It builds BIcraft, installs the three others at the versions of [run/scripts/req
 | [run/run.py](run/run.py) | the one command |
 | [run/scripts/whole_report.py](run/scripts/whole_report.py), [run/scripts/reports/](run/scripts/reports) | the three reports, their visuals and their clicks |
 | [run/report.py](run/report.py) | the tables, from the results |
-| [run/since.py](run/since.py) | the table of two versions of BIcraft |
+| [run/since.py](run/since.py), [run/scripts/two_versions.py](run/scripts/two_versions.py) | two versions of BIcraft by turns, and their table |
 | [run/scripts/](run/scripts) | how the three other engines are opened, loaded and asked; the real sets and their questions |
 | `xtask/src/open_bench*`, `xtask/src/engine_unseen*` in the sources of BIcraft | the data and questions drawn from the seed, their SQL, the turns, the comparison of answers |
 

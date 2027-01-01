@@ -31,6 +31,36 @@ pub fn spill_dir() -> PathBuf {
     }
 }
 
+/// Whether the folder `dir` is itself in memory, as `/tmp` is on some Linux systems: what goes there leaves no room.
+/// `false` where nothing says so.
+pub fn is_in_memory(dir: &Path) -> bool {
+    if !cfg!(target_os = "linux") {
+        return false;
+    }
+    let mounts = std::fs::read_to_string("/proc/self/mounts").unwrap_or_default();
+    std::fs::canonicalize(dir).is_ok_and(|dir| in_memory_by(&mounts, &dir))
+}
+
+/// [`is_in_memory`] as `mounts`, the text of `/proc/self/mounts` (proc(5)), says: each line a device, a folder and the kind of
+/// its file system, the last line that has a folder being the one in use.
+fn in_memory_by(mounts: &str, dir: &Path) -> bool {
+    let mut found: Option<(usize, bool)> = None;
+    for line in mounts.lines() {
+        let mut words = line.split(' ').skip(1);
+        let (Some(at), Some(kind)) = (words.next(), words.next()) else {
+            continue;
+        };
+        let at = at
+            .replace("\\040", " ")
+            .replace("\\011", "\t")
+            .replace("\\134", "\\");
+        if dir.starts_with(&at) && found.is_none_or(|(len, _)| at.len() >= len) {
+            found = Some((at.len(), matches!(kind, "tmpfs" | "ramfs")));
+        }
+    }
+    found.is_some_and(|(_, memory)| memory)
+}
+
 /// A new temporary file in `dir`, `<stem>-<pid>-<n><end>`, open to its owner only, with its path: gone from
 /// the folder already on Unix, deleted when it closes on Windows (and marked temporary, so that the system
 /// keeps it in its cache rather than write it out). Elsewhere the caller removes it.
@@ -170,6 +200,8 @@ pub struct SetAside {
     left: Mutex<usize>,
     place: Mutex<Place>,
     end: AtomicU64,
+    /// Bytes that went to files of their own ([`SetAside::growing`]).
+    apart: Arc<AtomicU64>,
 }
 
 impl SetAside {
@@ -180,6 +212,7 @@ impl SetAside {
             left: Mutex::new(in_memory),
             place: Mutex::default(),
             end: AtomicU64::new(0),
+            apart: Arc::default(),
         }
     }
 
@@ -191,6 +224,18 @@ impl SetAside {
     /// Nothing more goes to the file: its room on the disk is free once nobody holds what it has.
     pub fn close(&self) {
         *self.place.lock().unwrap_or_else(PoisonError::into_inner) = Place::Refused;
+    }
+
+    /// What to tell when the bytes put in the file left the memory for a folder that is in memory too.
+    pub fn told(&self) -> Option<String> {
+        let bytes = self.bytes().saturating_add(self.apart.load(Ordering::Relaxed));
+        (bytes > 0 && is_in_memory(&self.dir)).then(|| {
+            format!(
+                "the temporary folder is in memory: {} MiB that were to leave the memory stayed in it. \
+                 BICRAFT_SPILL_DIR names a folder of a disk to use instead",
+                bytes.div_ceil(1 << 20)
+            )
+        })
     }
 
     /// Bytes in the file.
@@ -219,7 +264,10 @@ impl SetAside {
 
     /// Where one file more, of a size not known yet, may be written: in memory up to `in_memory` bytes.
     pub fn growing(&self, in_memory: usize) -> Growing {
-        Growing::new(self.dir.clone(), in_memory)
+        Growing {
+            written: Arc::clone(&self.apart),
+            ..Growing::new(self.dir.clone(), in_memory)
+        }
     }
 
     /// Where a file to [`keep`](SetAside::keep) is written as it is made.
@@ -263,6 +311,8 @@ pub struct Growing {
     file: Option<(Arc<Temporary>, usize, Vec<u32>)>,
     /// The file could not be written: they stay in memory.
     refused: bool,
+    /// Told the bytes that go to the file.
+    written: Arc<AtomicU64>,
 }
 
 impl Growing {
@@ -274,12 +324,18 @@ impl Growing {
             held: Vec::new(),
             file: None,
             refused: false,
+            written: Arc::default(),
         }
     }
 
     /// Bytes that stay in memory whatever comes.
     pub fn in_memory() -> Growing {
         Growing::new(PathBuf::new(), usize::MAX)
+    }
+
+    /// Whether the disk did not take them: they are in memory, and so is what follows.
+    pub fn is_refused(&self) -> bool {
+        self.refused
     }
 
     /// Whether `bytes` in all stay in memory.
@@ -359,6 +415,7 @@ impl Growing {
         if write_all_at(&file.file, *len as u64, bytes).is_ok() {
             sums.extend(bytes.chunks(SUMMED).map(crc32fast::hash));
             *len = len.saturating_add(bytes.len());
+            self.written.fetch_add(bytes.len() as u64, Ordering::Relaxed);
             return Ok(true);
         }
         self.refused = true;
@@ -535,6 +592,23 @@ mod tests {
 
     fn bytes(n: usize) -> Vec<u8> {
         (0..n).map(|i| (i * 31 % 251) as u8).collect()
+    }
+
+    #[test]
+    fn a_folder_in_memory_is_told_from_the_mounts() {
+        let mounts = "/dev/sda1 / ext4 rw 0 0\ntmpfs /tmp tmpfs rw 0 0\n/dev/sdb1 /tmp/a\\040disk xfs rw 0 0\n\
+                      tmpfs /run ramfs rw 0 0\n/dev/sdc1 /run ext4 rw 0 0\nshort\n";
+        for (dir, memory) in [
+            ("/tmp", true),
+            ("/tmp/x/y", true),
+            ("/tmpfile", false),
+            ("/tmp/a disk/x", false),
+            ("/home", false),
+            ("/run", false),
+        ] {
+            assert_eq!(in_memory_by(mounts, Path::new(dir)), memory, "{dir}");
+        }
+        assert!(!in_memory_by("", Path::new("/tmp")));
     }
 
     #[test]

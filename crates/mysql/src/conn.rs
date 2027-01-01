@@ -18,7 +18,7 @@ use rustls::{ClientConfig, ClientConnection, StreamOwned};
 use crate::auth;
 use bicraft_data::wire::{self, Timed, network};
 
-use crate::proto::{self, Column, PRODUCT, Param, ServerError, cap, io_error, protocol};
+use crate::proto::{self, Column, PRODUCT, Param, ServerError, cap, io_error, protocol, stopped};
 use crate::types::{self, Kind, ReadOptions};
 
 /// What [`open`] needs.
@@ -100,6 +100,8 @@ pub struct Conn {
     idle: bool,
     /// The server's number of this connection, which `KILL CONNECTION` names.
     id: u32,
+    /// [`Conn::has_windows`].
+    windows: bool,
 }
 
 /// The first result set of a statement.
@@ -224,6 +226,7 @@ pub fn open(t: &Target<'_>) -> Result<Conn, ConnectError> {
         buf: Vec::new(),
         idle: false,
         id: hs.connection_id,
+        windows: has_windows(&hs.server_version),
     };
     let plugin = if hs.plugin.is_empty() {
         auth::NATIVE.to_string()
@@ -268,6 +271,11 @@ pub struct Reading<'a> {
 }
 
 impl Conn {
+    /// Whether the server has window functions.
+    pub fn has_windows(&self) -> bool {
+        self.windows
+    }
+
     /// The server's number of this connection while it runs a statement given up; `None`: it runs none.
     pub fn given_up(&mut self) -> Option<u32> {
         (!self.idle && self.io.get_mut().timed().is_over()).then_some(self.id)
@@ -336,7 +344,7 @@ impl Conn {
                 _ => return Err(protocol("an unexpected packet during sign-in")),
             }
         }
-        Err(protocol("the sign-in did not finish"))
+        Err(stopped("the sign-in did not finish"))
     }
 
     /// Runs `sql` (one statement or several): the first result set, at most `max_rows` rows (more
@@ -528,7 +536,7 @@ impl Conn {
                     false
                 }
                 Some(0xFB) => {
-                    return Err(protocol(
+                    return Err(stopped(
                         "the server asked for a local file (LOAD DATA LOCAL), which bicraft never sends",
                     ));
                 }
@@ -722,6 +730,19 @@ fn decode_row(
         Rows::Each(_) => Some(kept),
         Rows::Columns(_) => None,
     }))
+}
+
+/// Whether a server of this version has window functions: MySQL from 8.0, MariaDB from 10.2 (which says
+/// `5.5.5-10.11.6-MariaDB`, or its own version alone).
+fn has_windows(version: &str) -> bool {
+    let maria = version.contains("MariaDB");
+    let own = version
+        .strip_prefix("5.5.5-")
+        .filter(|_| maria)
+        .unwrap_or(version);
+    let mut parts = own.split(['.', '-']).map_while(|p| p.parse::<u32>().ok());
+    let version = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
+    version >= if maria { (10, 2) } else { (8, 0) }
 }
 
 fn refused_method(plugin: &str, encrypted: bool) -> ConnectError {

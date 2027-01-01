@@ -9,12 +9,13 @@
 // crates/render/src/timeaxis.rs (`stepsOf` here is the twin of `steps_of` there).
 "use strict";
 
-import { MS_PER_DAY, Out, PAD, axisInk, gridLine, plotBack, fmtFixed, localNum, percentText, Prim, cellLabel, dressed, legendAside, legendPlace, legendTitle, shownOr, textIn, unitText, cellNum, cellText, circle, civilFromDays, compact, dashes, daysFromCivil, est, fit, highlighted, hlNum, langOf, legend, lookOfInput, line, optBool, optColor, optEnum, optNum, optNumOrNull, optText, optionsOf, otherInk, parseIso, placesOf, poly, r2, respelled, rowsOf, text, dateText, namesOf, titleAbove, titleBelow, titleRow, ownText, rect, legendFoot, legendRow } from "./kit";
+import { unitIn, MS_PER_DAY, Out, PAD, axisInk, gridLine, plotBack, fmtFixed, localNum, percentText, Prim, cellLabel, dressed, legendAside, legendPlace, legendTitle, shownOr, textIn, cellNum, cellText, circle, civilFromDays, compact, dashes, daysFromCivil, est, fit, highlighted, hlNum, langOf, legend, lookOfInput, line, optBool, optColor, optEnum, optNum, optNumOrNull, optText, optionsOf, otherInk, parseIso, placesOf, poly, r2, respelled, rowsOf, text, dateText, namesOf, titleAbove, titleBelow, titleRow, ownText, rect, legendFoot, legendRow } from "./kit";
 import { Domain, domain, inside, tickDecimals } from "./spec";
 import { Events, STRIP } from "./events";
 import { Note, changedMost, typedNotes, writeNotes } from "./story";
 import { Spans, spanNames, typed } from "./bands";
 import { Clear } from "./runtime/clear";
+import { namedInks } from "./runtime/named";
 import { Look, color, contrast, dim, dot, lineWidth, mix, pushCard, textW, valueLabel, valueWeight, ledAt, ledBy } from "./runtime/style";
 import { spot, wider } from "./runtime/identity";
 import { marked } from "./runtime/marks";
@@ -270,7 +271,7 @@ function pathP(points: number[][], stroke: string, width: number): Prim {
  * `a - b` keeps its sign is one polygon, split where the two cross, in `colorOf(sign)` (null: not
  * shaded).
  */
-function shade(p: Prim[], xs: number[], a: (number | null)[], b: (number | null)[], sy: (v: number) => number, colorOf: (sign: number) => string | null, opacity: number, signed?: boolean): void {
+function shade(p: Prim[], xs: number[], a: (number | null)[], b: (number | null)[], sy: (v: number) => number, colorOf: (sign: number) => string | null, opacity: number, inks: [number, number]): void {
     let top: number[][] = [];
     let bot: number[][] = [];
     let sign = 0;
@@ -279,7 +280,7 @@ function shade(p: Prim[], xs: number[], a: (number | null)[], b: (number | null)
         if (c !== null) {
             const m = poly(top.concat(bot.slice().reverse()), c, opacity);
             // `signed`: the two signs keep apart without their colours
-            p.push(signed ? inked(m, "veil", sign > 0 ? 1 : 2) : m);
+            p.push(inked(m, "veil", sign > 0 ? inks[0] : inks[1]));
         }
         top = [];
         bot = [];
@@ -326,6 +327,20 @@ function plate(k: Look, b: number[]): Prim {
     p.rx = 2;
     p.role = "pill";
     return p;
+}
+
+/** The places of `xs` half a pixel or more after the one kept before. */
+function apart(xs: number[][]): Set<number> {
+    const all = xs.reduce((a, l) => a.concat(l), [] as number[]).sort((a, b) => a - b);
+    const kept = new Set<number>();
+    let last = -Infinity;
+    for (const x of all) {
+        if (x === last || x - last >= 0.5) {
+            kept.add(x);
+            last = x;
+        }
+    }
+    return kept;
 }
 
 /** Lays out `{rows: [[axis, series, value, value2, note, events]], formats, options, today?}` in a `w`×`h` visual. */
@@ -600,6 +615,7 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
         vals.push(t.v);
     }
     // where a date, a number or a name typed in the format pane is on the axis
+    const modelLang = optText(o, "modelLanguage", 35);
     const keyOf = (s: string): number | null => {
         if (kind === "time") {
             return parseIso(s);
@@ -607,7 +623,7 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
         if (kind === "number") {
             return typed(s);
         }
-        const i = cats.indexOf(respelled([s], cats)[0]);
+        const i = cats.indexOf(respelled([s], cats, modelLang)[0]);
         return i >= 0 ? i : null;
     };
     const spans = new Spans(o, keyOf);
@@ -622,7 +638,7 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
     const chosen = emphasize !== "" || !story ? emphasize : k.focus;
     if (chosen !== "") {
         // a name typed in another case is the same series (a measure's name too)
-        hot = series.indexOf(respelled([chosen], series)[0]);
+        hot = series.indexOf(respelled([chosen], series, modelLang)[0]);
     }
     // one series in colour, the others in grey: the one named, else the one that changed most
     const valued = pts.map((l) => l.filter((q) => q.own !== null));
@@ -632,12 +648,13 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
     const atEnds = named && endLabels && showLegend;
     // the same colours as Bold's: one in colour among greys; the series emphasized is that one, unless another is named
     k = story ? ledAt(k, hero, !atEnds) : ledBy(k.focus !== "" ? k : Object.assign({}, k, { focus: emphasize }), series);
+    const byName = namedInks(k);
     // a series' own colour (`seriesColor1`…), else the line colour of one unnamed series, else the palette's
-    const colors = series.map((s, i) => (others[i] && !story ? otherInk(k) : optColor(o, "seriesColor" + (i + 1), lineColor !== "" && !named ? lineColor : color(k, i))));
+    const colors = series.map((s, i) => (others[i] && !story ? otherInk(k) : byName(s, optColor(o, "seriesColor" + (i + 1), lineColor !== "" && !named ? lineColor : color(k, i)))));
     pushCard(p, k, w, h);
     let top = PAD;
     // the legend at the left or right takes its column from the plot
-    const side = named && !endLabels && showLegend ? legendAside(out, k, place, lgTitle, series, colors, w, h, tg, "dash", 0, markers ? "dotted" : "line") : 0;
+    const side = named && !endLabels && showLegend ? legendAside(out, input, k, place, lgTitle, series, colors, w, h, tg, "dash", 0, markers ? "dotted" : "line") : 0;
     w -= side;
     // else its row: at the top, or at the bottom under the x labels
     const rowH = named && !endLabels && showLegend && side === 0 ? legendRow(k, tg) : 0;
@@ -646,7 +663,8 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
         top = PAD + rowH;
     }
     // a value as its label writes it
-    const written = (v: number, own: string | null) => (percent ? pctText(v, pctDecimals(v), lang) : unitText(tl, v, maxAbs, lang, own !== null ? own : compact(v, null, lang)));
+    const unit = unitIn(input, 2);
+    const written = (v: number, own: string | null) => (percent ? pctText(v, pctDecimals(v), lang) : unit.label(tl, v, maxAbs, own !== null ? own : unit.short(v)));
     // which series is in colour, and why when the author named none
     const why: string[] = [];
     if (story && emphasize !== "" && hot < 0) {
@@ -694,7 +712,7 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
         top += STRIP;
     }
     top += showLabels && !(labelMode === "last" && tails.every((t) => t !== null)) ? fontSize + 6 : 6;
-    const yLabels = yd.ticks.map((t) => (percent ? pctText(t, tickDecimals(yd.step), lang) : unitText(ty, t, maxAbs, lang, compact(t, tickDecimals(yd.step), lang))));
+    const yLabels = yd.ticks.map((t) => (percent ? pctText(t, tickDecimals(yd.step), lang) : unit.tick(ty, t, yd.step, maxAbs, true)));
     let lw = 0;
     for (const l of showY ? yLabels : []) {
         lw = Math.max(lw, est(l, ty.set.size));
@@ -849,14 +867,14 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
     // what happened, behind the lines
     events.draw(p, out.hits, clear, pts.length, k, input, lang, sx, [x0, y0, x1, y1], mid);
     // shading beyond the threshold and between the two measures
-    for (const t of thresholds) {
+    thresholds.forEach((t, at) => {
         for (let si = 0; si < pts.length; si++) {
-            shade(p, xs[si], pts[si].map((q) => q.v), pts[si].map(() => t.v), sy, (s) => ((t.side === "above" ? s > 0 : s < 0) ? t.color : null), 0.25);
+            shade(p, xs[si], pts[si].map((q) => q.v), pts[si].map(() => t.v), sy, (s) => ((t.side === "above" ? s > 0 : s < 0) ? t.color : null), 0.25, [5 + at, 5 + at]);
         }
-    }
+    });
     if (hasV2 && band) {
         for (let si = 0; si < pts.length; si++) {
-            shade(p, xs[si], pts[si].map((q) => q.v), pts[si].map((q) => q.v2), sy, (s) => (s > 0 ? bandUp : bandDown), bandOpacity, true);
+            shade(p, xs[si], pts[si].map((q) => q.v), pts[si].map((q) => q.v2), sy, (s) => (s > 0 ? bandUp : bandDown), bandOpacity, [1, 2]);
         }
     }
     // areas, under each run of the line
@@ -926,7 +944,8 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
             if (dashed) {
                 dashes(p, pp, stroke, wd, 6, 4);
             } else {
-                p.push(inked(pathP(pp, stroke, wd), "dash", dashOf(si)));
+                const m = pathP(pp, stroke, wd);
+                p.push(ruled >= 0 ? inked(m, "ruled", dashOf(si), ruled) : inked(m, "dash", dashOf(si)));
             }
         };
         let run: number[] = [];
@@ -1030,7 +1049,7 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
         if (t.v >= yd.lo && t.v <= yd.hi) {
             const ty = sy(t.v);
             dashes(p, [[x0, ty], [x1, ty]], t.color, 1.5, 6, 4);
-            const s = percent ? pctText(t.v, pctDecimals(t.v), lang) : compact(t.v, null, lang);
+            const s = percent ? pctText(t.v, pctDecimals(t.v), lang) : unit.short(t.v);
             // at the right over its line, else where no line crosses it
             const wd = est(s, k.tick);
             const half = k.tick / 2;
@@ -1105,6 +1124,22 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
             }
             out.hits.push(hit);
             p.push(fade ? dim(m) : m);
+        }
+    }
+    // what the pointer reads between them; past so many, one category every half pixel is enough
+    const seen = hitPoints ? null : apart(xs);
+    out.near = { area: [x0, y0, x1 - x0, y1 - y0], points: [] };
+    for (let si = 0; si < pts.length; si++) {
+        for (let i = 0; i < pts[si].length; i++) {
+            const q = pts[si][i];
+            if (q.v !== null && (seen === null || seen.has(xs[si][i]))) {
+                const hit: any = { row: q.row, prim: -1, series: si, point: i };
+                if (others[si]) {
+                    hit.other = true;
+                    hit.value = q.sum;
+                }
+                out.near.points.push({ x: xs[si][i] - x0, y: sy(q.v) - y0, color: colors[si], hit });
+            }
         }
     }
     // value labels: the series' own order, one that would run into a label written goes under its

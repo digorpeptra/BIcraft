@@ -46,20 +46,7 @@ pub struct Row {
 
 /// Lower case without accents (`Modèle` → `modele`), for matching.
 pub fn fold(s: &str) -> String {
-    s.chars()
-        .flat_map(char::to_lowercase)
-        .map(|c| match c {
-            'à' | 'â' | 'ä' | 'á' => 'a',
-            'é' | 'è' | 'ê' | 'ë' => 'e',
-            'î' | 'ï' | 'í' => 'i',
-            'ô' | 'ö' | 'ó' => 'o',
-            'ù' | 'û' | 'ü' | 'ú' => 'u',
-            'ç' => 'c',
-            'ÿ' => 'y',
-            '_' | '.' | '›' => ' ',
-            c => c,
-        })
-        .collect()
+    bicraft_env::letters::searched(s).replace(['_', '.', '›'], " ")
 }
 
 /// How well the folded word `q` matches the folded `text`: a substring (better at the start of a

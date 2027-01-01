@@ -1193,3 +1193,76 @@ fn usage_hook_reads_model_unused_measures() {
         crate::citest_rules::unused_measures(&json!({"unused": []}), crate::citest::Level::Error).is_empty()
     );
 }
+
+#[test]
+fn values_are_tested_when_the_file_asks_for_them() {
+    let dir = TempDir::new("ci-values");
+    let pbip = project(dir.path(), false);
+    let mut s = Session::new();
+    run(&mut s, "file.open", json!({"path": pbip}));
+    let add = |s: &mut Session, name: &str, dax: &str| {
+        run(
+            s,
+            "measure.add",
+            json!({"table": "Sales", "name": name, "expression": dax}),
+        );
+    };
+    add(&mut s, "Shown", "VALUE(\"x\") + 0");
+    add(&mut s, "Alone", "VALUE(\"y\") + 0");
+    // its table has no data here: that says nothing of the measure
+    add(&mut s, "Unread", "COUNTROWS(Raw)");
+    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    run(
+        &mut s,
+        "visual.add",
+        json!({"page": page, "visual_type": "card", "x": 10, "y": 400, "width": 200, "height": 100,
+               "fields": [{"role": "Values", "field": "[Shown]"}]}),
+    );
+    run(&mut s, "file.save", json!({}));
+    let said = |yaml: &str, id: &str| -> Option<String> {
+        let r = test_yaml(&pbip, yaml, json!({}));
+        let suites = r["suites"].as_array().unwrap();
+        let mut tests = suites.iter().flat_map(|s| s["tests"].as_array().unwrap());
+        tests.find(|t| t["id"] == id).map(ToString::to_string)
+    };
+    let (without, with) = (
+        "version: 1\nmodel: {}\nreport: {}\n",
+        "version: 1\nmodel:\n  validate: {values: true}\nreport:\n  validate: {values: true}\n",
+    );
+    assert_eq!(said(without, "model/validate-values"), None);
+    assert!(
+        !said(without, "report/validate-structure")
+            .unwrap()
+            .contains("give an error")
+    );
+    let alone = said(with, "model/validate-values").unwrap();
+    assert!(alone.contains("[Alone] gives an error"), "{alone}");
+    assert!(
+        !alone.contains("[Unread]") && !alone.contains("[Total Sales]"),
+        "{alone}"
+    );
+    let shown = said(with, "report/validate-structure").unwrap();
+    assert!(shown.contains("its values give an error"), "{shown}");
+}
+
+#[test]
+fn an_object_that_names_what_the_model_lacks_fails_the_references_test() {
+    let dir = TempDir::new("ci-references");
+    let pbip = project(dir.path(), false);
+    let found = |pbip: &Path| {
+        let r = test_yaml(pbip, "version: 1\nmodel: {}\n", json!({}));
+        case(&r, "model/validate-references").clone()
+    };
+    assert_eq!(found(&pbip)["status"], "passed");
+    let mut s = Session::new();
+    run(&mut s, "file.open", json!({"path": pbip}));
+    let hierarchy = json!({"name": "Places", "levels": [{"name": "Town", "column": "Gone"}]});
+    s.model.as_mut().unwrap().tables[0]
+        .extra
+        .insert("hierarchies".into(), json!([hierarchy]));
+    s.dirty = true;
+    run(&mut s, "file.save", json!({}));
+    let broken = found(&pbip);
+    assert_eq!(broken["status"], "failed", "{broken}");
+    assert!(broken.to_string().contains("Places"), "{broken}");
+}
