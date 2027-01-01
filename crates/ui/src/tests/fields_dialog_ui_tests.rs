@@ -43,7 +43,10 @@ fn session_of(table: &str, group: &str) -> Session {
 
 /// A chart of the other report, as its clipboard holds it.
 fn clip() -> Value {
-    let mut s = session_of("Sales", "Family");
+    clip_of(session_of("Sales", "Family"))
+}
+
+fn clip_of(mut s: Session) -> Value {
     let page = s.report.as_ref().unwrap().pages[0].name.clone();
     let v = run(
         &mut s,
@@ -133,4 +136,64 @@ fn the_menu_opens_the_window_on_the_fields_shown() {
     h.get_by_label("OK").click();
     steps(&mut h, 8);
     assert_eq!(fields(&h), ["Sales[Family]"]);
+}
+
+/// A measure this report lacks comes along with its formula; the column that one names is then asked, OK
+/// waits for it, and one Undo takes the paste and the choice back.
+#[test]
+fn a_measure_comes_along_with_the_column_it_names() {
+    let mut other = session_of("Sales", "Family");
+    run(
+        &mut other,
+        "measure.rename",
+        json!({"name": "Total", "new_name": "Turnover", "update_report": true}),
+    );
+    run(
+        &mut other,
+        "column.rename",
+        json!({"table": "Sales", "name": "People", "new_name": "Amount"}),
+    );
+    let mut s = other;
+    let c = {
+        let page = s.report.as_ref().unwrap().pages[0].name.clone();
+        let v = run(
+            &mut s,
+            "visual.add",
+            json!({"page": page, "visual_type": "card", "x": 0, "y": 0, "width": 200, "height": 100,
+                   "fields": [{"role": "Values", "field": "[Turnover]"}]}),
+        );
+        run(
+            &mut s,
+            "visual.copy",
+            json!({"page": page, "visual": v["visual"]}),
+        )["clip"]
+            .clone()
+    };
+    let mut h = app("en-US");
+    crate::canvas::paste(h.state_mut(), c);
+    steps(&mut h, 6);
+    let asked = |h: &Harness<'_, App>| {
+        let d = h.state().cmd.fields.as_ref().unwrap();
+        d.rows.iter().filter(|r| d.asked(r)).count()
+    };
+    assert_eq!(asked(&h), 1, "{:?}", h.state().cmd.fields);
+    choose(&mut h, "Field to show for [Turnover]", "Bring its formula here");
+    assert_eq!(asked(&h), 2, "the column its formula names");
+    assert!(!h.state().cmd.fields.as_ref().unwrap().ready());
+    choose(&mut h, "Field to show for Sales[Amount]", "Visits › People");
+    h.get_by_label("OK").click();
+    steps(&mut h, 8);
+    assert_eq!(fields(&h), ["[Turnover]"], "{:?}", h.state().error);
+    let measures = |h: &Harness<'_, App>| {
+        h.state().loaded.as_ref().unwrap().snap["model"]["tables"][0]["measures"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    assert_eq!(measures(&h), 2);
+    crate::ribbon::invoke(h.state_mut(), "edit.undo", json!({}));
+    steps(&mut h, 8);
+    assert_eq!(measures(&h), 1);
+    let snap = &h.state().loaded.as_ref().unwrap().snap;
+    assert_eq!(snap["report"]["pages"][0]["visuals"], json!([]));
 }

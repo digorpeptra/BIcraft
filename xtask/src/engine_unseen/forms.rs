@@ -59,6 +59,12 @@ pub enum Form {
     Either,
     /// The rows above the average of their own group.
     OverMean,
+    /// Members with rows in the facts and in the second ones, whose table is named, and with none there.
+    InBoth(String),
+    /// The rows of one identifier, every column of the facts.
+    WholeRows,
+    /// The least text of each group and the average length of its texts.
+    Lengths,
 }
 
 impl Form {
@@ -84,12 +90,15 @@ impl Form {
             Form::BestEach => "the three best of each group",
             Form::Either => "a condition on one table or another",
             Form::OverMean => "rows above the average of their group",
+            Form::InBoth(_) => "members of one fact that another has, or lacks",
+            Form::WholeRows => "one identifier, every column of its rows",
+            Form::Lengths => "the least text and the average length",
         }
     }
 
     /// Whether it lists rows of the facts themselves.
     pub fn lists(&self) -> bool {
-        matches!(self, Form::PageOfRows | Form::RowsOfId)
+        matches!(self, Form::PageOfRows | Form::RowsOfId | Form::WholeRows)
     }
 }
 
@@ -141,6 +150,9 @@ pub const LARGEST: u64 = 100;
 /// Decimals of an average of floating-point numbers: one equal to a value but for its last digits would put
 /// that value above it for one engine and not for another.
 pub const MEAN_DECIMALS: usize = 6;
+
+/// Most columns of facts whose whole rows are asked: everybody has to load every one of them for that question.
+pub const WHOLE: usize = 12;
 
 /// Most groups a question makes before it keeps some, as [`asks`] has.
 const MOST_GROUPS: u64 = 400_000;
@@ -229,6 +241,12 @@ pub fn queries(kind: &str, views: &[View], seed: u64) -> Vec<(usize, Added)> {
         // (the model made for joins is asked over them twice)
         all.extend(joins(&mut r, v));
     }
+    // (words of their own, and the last places: the others keep theirs)
+    all.extend(later(
+        &mut Rng::of(seed, &format!("{kind} later forms")),
+        v,
+        views.get(1),
+    ));
     all.into_iter().map(|a| (0, a)).collect()
 }
 
@@ -434,6 +452,70 @@ fn draw(r: &mut Rng, v: &View) -> Vec<Added> {
     all
 }
 
+/// The forms added last: two facts beside each other member by member, whole rows, texts measured. `second`: the
+/// view of the other facts.
+fn later(r: &mut Rng, v: &View, second: Option<&View>) -> Vec<Added> {
+    let new = |form: Form, by: Vec<Field>| Added {
+        form,
+        by,
+        num: 0,
+        slicers: Vec::new(),
+        past: 0,
+        values: Vec::new(),
+    };
+    let mut all = Vec::new();
+    let shared = v.other.iter().flat_map(|o| &o.shared);
+    let shared = shared.filter_map(|i| v.by.get(*i));
+    if let (Some(f), Some(second)) = (shared.max_by_key(|f| f.distinct), second) {
+        all.push(new(Form::InBoth(second.fact.clone()), vec![f.clone()]));
+    }
+    // (the number comes after the others: it stands beside them already)
+    let num = v.nums.len().saturating_sub(1);
+    let own = v.ids.iter().chain(v.by.iter().filter(|f| f.reach == Reach::Fact));
+    let mut columns: Vec<Field> = own.cloned().collect();
+    columns.extend(v.nums.iter().take(num).map(|n| Field {
+        name: n.column.clone(),
+        ..Field::default()
+    }));
+    let mut ids: Vec<&Field> = v.ids.iter().filter(|f| !moment(f) && !f.blanks).collect();
+    ids.sort_by_key(|f| std::cmp::Reverse(f.distinct));
+    if let Some(id) = ids.first()
+        && columns.len() < WHOLE
+        && !v.nums.is_empty()
+    {
+        let at = usize::try_from(r.below(id.samples.len() as u64)).unwrap_or(0);
+        let on = Where {
+            on: 0,
+            from: at,
+            to: at,
+        };
+        all.push(Added {
+            num,
+            slicers: vec![Slicer {
+                kind: Kind::List,
+                on: (*id).clone(),
+                from: on,
+            }],
+            ..new(Form::WholeRows, columns)
+        });
+    }
+    // (letters and digits alone: engines put marks and accents in orders of their own)
+    let plain = |f: &&Field| {
+        let bare = texts(f);
+        !bare.is_empty() && bare.iter().all(|t| t.chars().all(|c| c.is_ascii_alphanumeric()))
+    };
+    let own = v.ids.iter().chain(v.by.iter().filter(|f| f.reach == Reach::Fact));
+    let measured: Vec<&Field> = own.filter(plain).collect();
+    let few = |f: &&Field| f.reach != Reach::Many && (2..=5_000).contains(&f.distinct);
+    if let Some(text) = one(r, &measured) {
+        let by: Vec<&Field> = v.by.iter().filter(few).filter(|f| f.name != text.name).collect();
+        if let Some(by) = one(r, &by) {
+            all.push(new(Form::Lengths, vec![by.clone(), text.clone()]));
+        }
+    }
+    all
+}
+
 /// Two samples of a field, the first before the second.
 fn two(r: &mut Rng, f: &Field) -> Where {
     let n = (f.samples.len() as u64).max(2);
@@ -448,7 +530,7 @@ fn two(r: &mut Rng, f: &Field) -> Where {
 }
 
 /// A filter that leaves a good share of the rows, so that several of them leave some.
-fn slicer(r: &mut Rng, f: &Field) -> Option<Slicer> {
+pub(super) fn slicer(r: &mut Rng, f: &Field) -> Option<Slicer> {
     if f.samples.len() < 3 {
         return None;
     }
@@ -611,7 +693,7 @@ pub fn openings(kind: &str, views: &[View], seed: u64) -> Vec<(usize, Ask)> {
 }
 
 /// The DAX of a filter.
-fn filter_text(s: &Slicer) -> String {
+pub(super) fn filter_text(s: &Slicer) -> String {
     asks::table_of(s.kind, s.from, &s.on)
 }
 
@@ -621,7 +703,7 @@ fn sample(s: &Slicer) -> &str {
 }
 
 /// `TOPN(count, rows, order) ORDER BY order`.
-fn first_rows(count: u64, rows: &str, order: &[(String, &str)]) -> String {
+pub(super) fn first_rows(count: u64, rows: &str, order: &[(String, &str)]) -> String {
     let keys = |between: &str| {
         let all: Vec<String> = order
             .iter()
@@ -765,7 +847,7 @@ pub fn text(a: &Added, v: &View) -> String {
             }));
             grouped(&[], &values)
         }
-        Form::RowsOfId => {
+        Form::RowsOfId | Form::WholeRows => {
             let columns: String = names
                 .iter()
                 .enumerate()
@@ -835,6 +917,16 @@ pub fn text(a: &Added, v: &View) -> String {
             let all: Vec<String> = a.slicers.iter().map(|s| format!("ALL({})", s.on.name)).collect();
             let filter = format!("FILTER(CROSSJOIN({}), {})", all.join(", "), tests.join(" || "));
             grouped(&[filter], &[sum, rows])
+        }
+        Form::InBoth(second) => format!(
+            "DEFINE VAR __here = SUMMARIZE({fact}, {g}) VAR __there = SUMMARIZE({second}, {g}) \
+             EVALUATE ROW(\"a0\", COUNTROWS(INTERSECT(__here, __there)), \"a1\", COUNTROWS(EXCEPT(__here, __there)))"
+        ),
+        Form::Lengths => {
+            let t = a.by.get(1).map_or("", |f| f.name.as_str());
+            let table =
+                format!("SUMMARIZECOLUMNS({g}, \"a0\", MIN({t}), \"a1\", AVERAGEX({fact}, LEN({t})))");
+            first_rows(502, &table, &by_name(&[g]))
         }
         Form::OverMean => {
             let mean = format!("CALCULATE(AVERAGE({x}))");

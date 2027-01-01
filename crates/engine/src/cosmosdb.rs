@@ -9,53 +9,29 @@
 //!
 //! Role: connect connector
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use bicraft_cosmosdb::{AccountKey, CosmosDbConnector, Settings};
 use serde_json::{Value, json};
 
 use crate::Session;
+use crate::credentials_kept::{Kept, KeptBy};
 use crate::params::{allow, opt_bool, opt_str, str_param};
 
-/// Most accounts a session keeps a key for.
-const MAX_ACCOUNTS: usize = 1000;
-
 /// Account keys by account, shared by the connectors of the session.
-#[derive(Clone, Default)]
-pub struct CosmosDbCredentials(Arc<Mutex<HashMap<String, AccountKey>>>);
+pub type CosmosDbCredentials = Kept<Accounts>;
 
-impl std::fmt::Debug for CosmosDbCredentials {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let n = self.0.lock().map(|m| m.len()).unwrap_or(0);
-        write!(f, "CosmosDbCredentials({n} accounts)")
-    }
-}
+/// What [`CosmosDbCredentials`] are kept by.
+pub struct Accounts;
 
-impl CosmosDbCredentials {
-    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, AccountKey>> {
-        match self.0.lock() {
-            Ok(m) => m,
-            Err(p) => p.into_inner(),
-        }
-    }
+impl KeptBy for Accounts {
+    type Held = AccountKey;
+    const NAME: &'static str = "CosmosDbCredentials";
+    const WHAT: &'static str = "keys";
+    const SOURCES: &'static str = "accounts";
 
-    pub fn set(&self, url: &str, key: AccountKey) -> Result<(), String> {
-        let mut m = self.map();
-        let k = bicraft_cosmosdb::key(url);
-        if m.len() >= MAX_ACCOUNTS && !m.contains_key(&k) {
-            return Err(format!("keys are kept for {MAX_ACCOUNTS} accounts at most"));
-        }
-        m.insert(k, key);
-        Ok(())
-    }
-
-    pub fn clear(&self, url: &str) -> bool {
-        self.map().remove(&bicraft_cosmosdb::key(url)).is_some()
-    }
-
-    pub fn get(&self, url: &str) -> Option<AccountKey> {
-        self.map().get(&bicraft_cosmosdb::key(url)).cloned()
+    fn key(source: &str) -> String {
+        bicraft_cosmosdb::key(source)
     }
 }
 

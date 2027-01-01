@@ -36,6 +36,7 @@ pub const COMMANDS: &[&str] = &[
     "perf.clear",
     "perf.export",
     "perf.render",
+    "perf.measures",
 ];
 
 /// The file Export writes where the shell has no Save dialog (the browser: a workspace file,
@@ -49,6 +50,8 @@ pub struct PerfUi {
     pub open: bool,
     /// The last `perf.results` read.
     pub results: Option<Value>,
+    /// The measures timed last (`perf.measures`), the slowest first.
+    pub measures: Option<Value>,
     /// The last error of a `perf.*` command.
     pub error: Option<String>,
     /// The events unrolled, by `seq`.
@@ -196,6 +199,7 @@ pub fn answer(app: &mut App, id: &'static str, r: Result<Value, String>) {
     };
     match id {
         "perf.results" => app.cmd.perf.results = Some(v),
+        "perf.measures" => app.cmd.perf.measures = Some(v),
         "perf.refresh" => {
             awaiting_render(app, &v);
             fetch(app);
@@ -424,6 +428,18 @@ fn pane(app: &mut App, ui: &mut Ui) {
         }
         if widgets::small_button(
             ui,
+            Icon::Measure,
+            l.t("Time the measures", "Chronométrer les mesures"),
+            can(app, "perf.measures"),
+            false,
+        )
+        .why_state(l, &crate::ribbon::state(app, "perf.measures"))
+        .clicked()
+        {
+            run = Some("perf.measures");
+        }
+        if widgets::small_button(
+            ui,
             Icon::Delete,
             l.t("Clear", "Effacer"),
             can(app, "perf.clear"),
@@ -450,6 +466,10 @@ fn pane(app: &mut App, ui: &mut Ui) {
     match run {
         Some("perf.refresh") => refresh(app, json!({})),
         Some("perf.export") => export(app),
+        Some("perf.clear") => {
+            app.cmd.perf.measures = None;
+            send(app, "perf.clear", json!({}));
+        }
         Some(id) => send(app, id, json!({})),
         None => {}
     }
@@ -483,7 +503,14 @@ fn pane(app: &mut App, ui: &mut Ui) {
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    let measures = app.cmd.perf.measures.clone();
+    if let Some(v) = &measures {
+        measures_timed(ui, v, l, &t);
+    }
     if events.is_empty() {
+        if measures.is_some() {
+            return;
+        }
         ui.label(RichText::new(l.t(
             "Start recording, then refresh the visuals or use the report: each visual BIcraft evaluates is listed here.",
             "Démarrez l'enregistrement, puis actualisez les visuels ou utilisez le rapport : chaque visuel évalué par BIcraft s'affiche ici.",
@@ -510,6 +537,111 @@ fn pane(app: &mut App, ui: &mut Ui) {
                 row(app, ui, e, &t);
             }
         });
+}
+
+/// The measures timed, the slowest first: each unrolls to what it would gain by being written otherwise.
+fn measures_timed(ui: &mut Ui, v: &Value, l: Lang, t: &Tokens) {
+    ui.label(
+        RichText::new(l.t("Measures, the slowest first", "Mesures, la plus lente d'abord"))
+            .strong()
+            .color(t.text),
+    );
+    let list = |v: &Value, k: &str| v.get(k).and_then(Value::as_array).cloned().unwrap_or_default();
+    let measures = list(v, "measures");
+    if measures.is_empty() {
+        ui.label(
+            RichText::new(l.t("The model has no measure", "Le modèle n'a pas de mesure")).color(t.text_dim),
+        );
+    }
+    egui::ScrollArea::vertical()
+        .id_salt("bicraft-perf-measures")
+        .max_height(ui.available_height() * 0.5)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            for m in &measures {
+                let text = |k: &str| m.get(k).and_then(Value::as_str).unwrap_or_default();
+                let took = m.get("evaluation_ms").and_then(Value::as_f64).unwrap_or(0.0);
+                let advice = list(m, "advice");
+                // what has something to say is marked by a word too
+                let mark = match advice.is_empty() {
+                    true => String::new(),
+                    false => format!(" · {}", l.t("can be faster", "peut aller plus vite")),
+                };
+                let head = format!("{}  {} ms{mark}", clip(text("measure"), 60), ms_text(took, l));
+                egui::CollapsingHeader::new(RichText::new(head).color(t.text))
+                    .id_salt(("bicraft-perf-measure", text("table"), text("measure")))
+                    .show(ui, |ui| measure_details(ui, m, &advice, l, t));
+            }
+            if let Some(n) = v.get("not_evaluated").and_then(Value::as_u64).filter(|n| *n > 0) {
+                ui.label(
+                    RichText::new(crate::trn!(
+                        l,
+                        n,
+                        [
+                            "{n} measure was not reached in time",
+                            "{n} measures were not reached in time"
+                        ],
+                        [
+                            "{n} mesure n'a pas été atteinte à temps",
+                            "{n} mesures n'ont pas été atteintes à temps"
+                        ]
+                    ))
+                    .color(t.text_dim),
+                );
+            }
+        });
+    ui.separator();
+}
+
+fn measure_details(ui: &mut Ui, m: &Value, advice: &[Value], l: Lang, t: &Tokens) {
+    if let Some(why) = m.get("reason").and_then(Value::as_str) {
+        ui.label(
+            RichText::new(format!("⚠ {}", clip(&crate::engine_words::said(l, why), 300))).color(t.err_text),
+        );
+    }
+    if m.get("visuals").and_then(Value::as_u64) == Some(0) {
+        ui.label(RichText::new(l.t("No visual shows it", "Aucun visuel ne l'affiche")).color(t.text_dim));
+    }
+    if advice.is_empty() {
+        ui.label(
+            RichText::new(l.t(
+                "Nothing in its formula is known to be slow",
+                "Rien dans sa formule n'est connu pour être lent",
+            ))
+            .color(t.text_dim),
+        );
+    }
+    advice_lines(ui, advice, l, t);
+}
+
+/// Each piece of advice: why, what was found and what to write instead, which is copied.
+fn advice_lines(ui: &mut Ui, advice: &[Value], l: Lang, t: &Tokens) {
+    for a in advice {
+        let text = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or_default();
+        ui.label(RichText::new(crate::engine_words::said(l, text("message"))).color(t.text));
+        ui.label(
+            RichText::new(format!(
+                "[{}] {}",
+                clip(text("measure"), 60),
+                clip(text("found"), 300)
+            ))
+            .monospace()
+            .color(t.text_dim),
+        );
+        if let Some(instead) = a.get("instead").and_then(Value::as_str) {
+            ui.label(
+                RichText::new(format!("→ {}", clip(instead, 300)))
+                    .monospace()
+                    .color(t.text),
+            );
+            if ui
+                .button(l.t("Copy what to write instead", "Copier ce qu'il faut écrire"))
+                .clicked()
+            {
+                ui.ctx().copy_text(instead.to_string());
+            }
+        }
+    }
 }
 
 /// One visual's row: its name and total, unrolled to its parts and Copy query.
@@ -602,6 +734,7 @@ fn row(app: &mut App, ui: &mut Ui, e: &Value, t: &Tokens) {
             }
             let cause = match e.get("cause").and_then(Value::as_str) {
                 Some("refresh") => l.t("Refresh visuals", "Actualiser les visuels"),
+                Some("highlight") => l.t("Highlighted part", "Partie mise en évidence"),
                 Some("window") => l.t(
                     "Rows read past the first ones",
                     "Lignes lues au-delà des premières",
@@ -646,6 +779,12 @@ fn row(app: &mut App, ui: &mut Ui, e: &Value, t: &Tokens) {
                         .color(t.text_dim),
                 );
             }
+            let advice = e
+                .get("advice")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            advice_lines(ui, &advice, l, t);
             // where the evaluation spent its time: BIcraft's column-store requests and the rest
             if let Some(d) = e.get("detail").filter(|d| d.is_object()) {
                 egui::CollapsingHeader::new(l.t("Query detail", "Détail de la requête"))

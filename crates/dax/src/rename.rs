@@ -25,7 +25,7 @@
 
 use std::collections::HashSet;
 
-use bicraft_model::{SemanticModel, Table};
+use bicraft_model::{NameCase, SemanticModel, Table};
 
 use crate::ast::{Define, Expr};
 use crate::binder::{Resolved, Scope, collect_declared_columns, resolve};
@@ -115,7 +115,7 @@ impl Hit {
     fn denotes(&self, target: &ObjectRef) -> bool {
         match (&self.what, target, &self.object) {
             (HitKind::Table { .. }, ObjectRef::Table { name: old }, ObjectRef::Table { name }) => {
-                name.eq_ignore_ascii_case(old)
+                name.same_name(old)
             }
             (
                 HitKind::Bracket,
@@ -126,7 +126,7 @@ impl Hit {
                 HitKind::Bracket,
                 ObjectRef::Measure { table: tt, name: tn },
                 ObjectRef::Measure { table, name },
-            ) => table.eq_ignore_ascii_case(tt) && name.eq_ignore_ascii_case(tn),
+            ) => table.same_name(tt) && name.same_name(tn),
             _ => false,
         }
     }
@@ -159,7 +159,7 @@ impl<'m> Renamer<'m> {
         target: &ObjectRef,
         new_name: &str,
     ) -> Option<(Vec<(Span, String)>, usize)> {
-        let avoid = matches!(target, ObjectRef::Table { .. }).then(|| new_name.to_ascii_uppercase());
+        let avoid = matches!(target, ObjectRef::Table { .. }).then(|| new_name.name_key());
         let hits = self.hits(text, site, avoid.as_deref())?;
         let mut edits: Vec<(Span, String)> = Vec::new();
         let mut captured = 0usize;
@@ -215,12 +215,50 @@ impl<'m> Renamer<'m> {
         for h in &hits {
             if let (HitKind::Bracket, ObjectRef::Measure { table, name }, Some(q)) =
                 (&h.what, &h.object, h.qualifier)
-                && table.eq_ignore_ascii_case(tt)
-                && name.eq_ignore_ascii_case(tn)
+                && table.same_name(tt)
+                && name.same_name(tn)
             {
                 let quoted = text.get(q.start..).is_some_and(|s| s.starts_with('\''));
                 edits.push((q, table_reference(to_table, quoted, true)));
             }
+        }
+        splice(text, edits, 0)
+    }
+
+    /// Writes other objects in place of those `text` references, for a formula taken into another
+    /// model: `to` gives the object that stands for each one, `None` where it stays. A column is
+    /// written with its table, a measure alone.
+    pub fn replace(
+        &self,
+        text: &str,
+        site: Site<'_>,
+        to: &dyn Fn(&ObjectRef) -> Option<ObjectRef>,
+    ) -> Rewrite {
+        let Some(hits) = self.hits(text, site, None) else {
+            return Rewrite::Unparsable;
+        };
+        let mut edits: Vec<(Span, String)> = Vec::new();
+        for h in &hits {
+            // (a table that only qualifies a column goes with it)
+            if matches!(h.what, HitKind::Table { qualifier: true, .. })
+                // the column of a date hierarchy, after the column it belongs to
+                || (h.qualifier.is_none() && text.get(..h.span.start).is_some_and(|b| b.ends_with('.')))
+            {
+                continue;
+            }
+            let whole = Span {
+                start: h.qualifier.map_or(h.span.start, |q| q.start),
+                end: h.span.end,
+            };
+            let new = match to(&h.object) {
+                Some(ObjectRef::Column { table, name }) => {
+                    format!("{}{}", table_reference(&table, false, true), bracket(&name))
+                }
+                Some(ObjectRef::Measure { name, .. }) => bracket(&name),
+                Some(ObjectRef::Table { name }) => table_reference(&name, false, false),
+                _ => continue,
+            };
+            edits.push((whole, new));
         }
         splice(text, edits, 0)
     }
@@ -286,7 +324,7 @@ impl<'m> Renamer<'m> {
             if let Some(d) = &p.default {
                 w.visit(d, 0);
             }
-            w.vars.push(p.name.to_ascii_uppercase());
+            w.vars.push(p.name.name_key());
         }
         w.visit(body, 0);
         // Back to offsets in `text`; anything outside it (cannot happen) is dropped.
@@ -430,7 +468,7 @@ struct Walker<'w, 'm> {
 
 impl<'m> Walker<'_, 'm> {
     fn is_var(&self, name: &str) -> bool {
-        self.vars.iter().any(|v| v.eq_ignore_ascii_case(name))
+        self.vars.iter().any(|v| v.same_name(name))
     }
 
     fn shadowed(&self) -> bool {
@@ -487,7 +525,7 @@ impl<'m> Walker<'_, 'm> {
                 for b in bindings {
                     // A variable is visible only after its own definition.
                     self.visit(&b.value, d);
-                    self.vars.push(b.name.to_ascii_uppercase());
+                    self.vars.push(b.name.name_key());
                 }
                 self.visit(body, d);
                 self.vars.truncate(mark);
@@ -586,11 +624,7 @@ impl<'m> Walker<'_, 'm> {
         if let Some((t, m)) = self.names.measure(name) {
             return Resolved::Measure(t, m);
         }
-        if self
-            .scope
-            .declared
-            .is_some_and(|d| d.contains(&name.to_ascii_uppercase()))
-        {
+        if self.scope.declared.is_some_and(|d| d.contains(&name.name_key())) {
             return Resolved::Local;
         }
         if let Some((t, c)) = self.scope.home.and_then(|h| self.names.column(h, name)) {
@@ -602,7 +636,7 @@ impl<'m> Walker<'_, 'm> {
     }
 
     fn call(&mut self, name: &str, args: &[Option<Expr>], d: usize) {
-        let up = name.to_ascii_uppercase();
+        let up = name.name_key();
         let Some(sig) = signature(name) else {
             args.iter().flatten().for_each(|a| self.visit(a, d));
             return;
@@ -662,7 +696,7 @@ impl<'m> Walker<'_, 'm> {
                     return self.names.table(t).map(|t| t.name.clone());
                 }
                 Expr::Call { name, args, .. } => {
-                    let index = match name.to_ascii_uppercase().as_str() {
+                    let index = match name.name_key().as_str() {
                         "FILTER" | "CALCULATETABLE" | "ADDCOLUMNS" | "KEEPFILTERS" | "RELATEDTABLE"
                         | "ALL" | "ALLNOBLANKROW" | "ALLSELECTED" | "ALLEXCEPT" | "DISTINCT" | "VALUES"
                         | "ALLCROSSFILTERED" => 0,

@@ -1,5 +1,5 @@
 //! Scripts run by a real interpreter: Python with pandas when the machine has them (each test
-//! prints a note and passes without them, so CI machines without Python pass). No test runs R.
+//! prints a note and passes without them, so CI machines without Python pass), and R where it is found.
 //! How scripts are stopped is tested with a stand-in, everywhere (`stopped.rs`).
 
 #[path = "../../../../testsupport/script_stand_in.rs"]
@@ -30,6 +30,53 @@ fn python() -> bool {
         eprintln!("note: no Python with pandas on the PATH; the Python script test is skipped");
     }
     ok
+}
+
+/// Whether `Rscript` runs here; prints a note when not.
+fn r() -> bool {
+    let ok = bicraft_scripts::run::interpreter(Language::R, None).is_ok_and(|exe| {
+        let version = std::process::Command::new(exe).arg("--version").output();
+        version.is_ok_and(|o| o.status.success())
+    });
+    if !ok {
+        eprintln!("note: no Rscript on the PATH; the R script test is skipped");
+    }
+    ok
+}
+
+/// The times a script is given come back from it as they were: to 100 ns through pandas, to the microsecond, which is
+/// all their doubles hold, through R.
+#[test]
+fn times_come_back_from_a_script_as_they_were() {
+    // (the ticks that the values are whole numbers of)
+    let languages = [
+        (Language::Python, "Python.Execute", python(), 1),
+        (Language::R, "R.Execute", r(), 10),
+    ];
+    for (language, function, there, step) in languages {
+        if !there {
+            continue;
+        }
+        let rows = (0..500u16).map(|i| {
+            let day = RemoteValue::DateTime {
+                year: 2026,
+                month: 1,
+                day: 5,
+                millis: u32::from(i) * 172_799,
+            };
+            vec![day.finer(i * 13 / step * step)]
+        });
+        let input = RemoteRows {
+            columns: vec![column("at", RemoteType::DateTime)],
+            rows: rows.collect(),
+        };
+        let connector = ScriptConnector::new(language, Settings::default());
+        let given = [("dataset".to_string(), input.clone())];
+        let frames = connector
+            .run_script(function, "y = 1", &given, &caps(None))
+            .unwrap();
+        assert_eq!(frames[0].1, input, "{function}");
+    }
 }
 
 fn connector() -> ScriptConnector {

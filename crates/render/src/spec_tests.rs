@@ -157,6 +157,7 @@ fn hostile_layouts_are_bounded() {
             vec![Some(f64::NAN), None],
         ],
         highlights: Vec::new(),
+        tints: Vec::new(),
         ..SpecData::default()
     };
     for (w, h) in [
@@ -405,6 +406,28 @@ fn a_sorted_band_scale_orders_its_rows_and_keeps_their_points() {
     assert_eq!(rows, [3, 1, 2, 0]);
 }
 
+/// A colour by value of one category of 40 is the darkest, and of zeros alone the lightest: a grid without a risk looked like the
+/// worst one (G534).
+#[test]
+fn a_colour_scale_of_zeros_is_the_lightest() {
+    let s = json!({"marks": [{"type": "bar", "y": {"value": 1}, "color": {"field": "value", "range": ["#FFFFFF", "#000000"]}}]});
+    let s = parse(&s).unwrap();
+    let fills = |values: Value| -> Vec<String> {
+        let n = values.as_array().unwrap().len();
+        let d = json!({"categories": (0..n).collect::<Vec<_>>(), "values": [values]});
+        let p = layout(&s, &SpecData::from_json(&d), 300.0, 200.0);
+        let fill = |x: &Prim| x.json()["fill"].as_str().map(str::to_uppercase);
+        let fills = p.iter().filter_map(fill);
+        fills.filter(|f| f == "#FFFFFF" || f == "#000000").collect()
+    };
+    let (one, zeros) = (fills(json!([40])), fills(json!([0, 0, 0])));
+    assert!(one.contains(&"#000000".to_string()), "{one:?}");
+    assert!(
+        zeros.len() >= 3 && !zeros.contains(&"#000000".to_string()),
+        "{zeros:?}"
+    );
+}
+
 #[test]
 fn stacking_and_sorting_are_checked() {
     for (sp, want) in [
@@ -494,6 +517,78 @@ fn small_multiples_draw_a_panel_per_facet_value() {
     let s = parse(&json!({"facet": {"columns": 1}, "marks": [{"type": "bar"}]})).unwrap();
     let r = bar_rects(&layout_hits(&s, &d, 400.0, 300.0, &theme).0);
     assert!(r[2].1 > r[0].1 + r[0].3, "{r:?}");
+}
+
+/// A category keeps its colour from one panel to the next when each has its own scales, and so its own
+/// categories.
+#[test]
+fn a_category_has_one_colour_in_every_panel() {
+    let d = SpecData::from_json(
+        &json!({"categories": ["a", "b", "b", "c"], "values": [[1, 2, 3, 4]],
+        "facets": ["East", "East", "West", "West"]}),
+    );
+    let s = json!({"facet": {"scales": "independent"}, "marks": [{"type": "bar", "color": {"field": "category"}}]});
+    let (p, _) = layout_hits(
+        &parse(&s).unwrap(),
+        &d,
+        400.0,
+        200.0,
+        &crate::look::theme_json(&[]),
+    );
+    let fills: Vec<String> = p
+        .iter()
+        .filter_map(|x| match x {
+            Prim::Rect { fill, deco, .. } if deco.role.is_empty() => Some(fill.clone()),
+            _ => None,
+        })
+        .collect();
+    // (the four bars, then the legend's marks)
+    assert_eq!(fills.len(), 4 + 3, "{fills:?}");
+    assert_eq!(fills[1], fills[2], "b in both panels: {fills:?}");
+    assert!(
+        fills[0] != fills[1] && fills[3] != fills[2] && fills[0] != fills[3],
+        "{fills:?}"
+    );
+}
+
+/// A highlighted area, alone or stacked, draws its part over its dimmed whole.
+#[test]
+fn a_highlighted_area_draws_its_part_over_its_whole() {
+    let d = SpecData::from_json(
+        &json!({"categories": ["a", "b", "c"], "values": [[100, 200, 400], [50, 50, 50]],
+        "highlights": [[50, 100, 200], [null, null, null]]}),
+    );
+    for marks in [
+        json!([{"type": "area", "y": "value"}]),
+        json!([{"type": "area", "y": "value", "stack": true}, {"type": "area", "y": "value.1", "stack": true}]),
+    ] {
+        let s = parse(&json!({ "marks": marks })).unwrap();
+        // the height and the opacity of each area of the first value, whole then part
+        let tall: Vec<(f64, f64)> = layout(&s, &d, 300.0, 200.0)
+            .iter()
+            .filter_map(|x| match x {
+                Prim::Poly { points, opacity, .. } => {
+                    let ys = points.iter().map(|q| q.1);
+                    Some((
+                        ys.clone().fold(f64::MIN, f64::max) - ys.fold(f64::MAX, f64::min),
+                        *opacity,
+                    ))
+                }
+                _ => None,
+            })
+            .collect();
+        let (whole, part) = (tall[0], tall[1]);
+        assert!((part.0 * 2.0 - whole.0).abs() < 1.0, "{tall:?}");
+        assert!(whole.1 < part.1, "the whole is dimmed: {tall:?}");
+        // a report that holds a version before 2.6.0.0 draws it whole, as that version does in Power BI
+        let mut theme = crate::look::theme_json(&[]);
+        theme["whole_areas"] = json!(true);
+        let (before, _) = layout_hits(&s, &d, 300.0, 200.0, &theme);
+        let areas = |p: &[Prim]| p.iter().filter(|x| matches!(x, Prim::Poly { .. })).count();
+        assert!(areas(&before) < tall.len());
+        // the other value has no highlighted part: it is only dimmed
+        assert!(tall.iter().skip(2).all(|t| t.1 < part.1), "{tall:?}");
+    }
 }
 
 /// G105: a mark whose `y` names the right axis is drawn on a scale of its own, with its ticks on

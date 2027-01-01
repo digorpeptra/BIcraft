@@ -174,7 +174,7 @@ function once(cards: Card[], k: Look): Card[] {
  * `cards` with the settings of the drawing (docs/formats/visual-identity.md) after the visual's first,
  * then the others and the look settings, in the visual's own `style` card when it has one, else in a new one.
  */
-export function withLook(cards: Card[], locale: string, k: Look, palette: string, direction: any): Card[] {
+export function withLook(cards: Card[], locale: string, k: Look, palette: string, direction: any, lost: string[] = []): Card[] {
     const g = lookGroup(locale, k, palette, direction);
     const own = cards.filter((c) => c.uid === "style")[0];
     const style = own ? card(own.uid, own.displayName, own.groups.concat([g])) : card("style", word(locale, "Style"), [g]);
@@ -182,7 +182,7 @@ export function withLook(cards: Card[], locale: string, k: Look, palette: string
     const titled = setting(k.id, "title", "show", false) === true;
     const heads = cards.some((c) => c.uid === "heading");
     const mine = cards.filter((c) => c !== own && !(titled && c.uid === "heading"));
-    const drawing = drawingCards(locale, k).filter((c) => !(heads && !titled && c.uid === objectOf("title")));
+    const drawing = drawingCards(locale, k, lost).filter((c) => !(heads && !titled && c.uid === objectOf("title")));
     return once(mine.slice(0, 1).concat(drawing, mine.slice(1), [style]), k);
 }
 
@@ -193,16 +193,19 @@ function iconSetting(k: Look, key: string): any {
     return o && o[key] !== undefined && !(o[key] && o[key].solid) ? o[key] : def[key];
 }
 
-/** Whether setting `key` shows: those of an image of one's own only once one is chosen. */
+/** Whether setting `key` shows: those of an image of one's own, or of a small motif, only once one is chosen. */
 function ofImage(k: Look, section: string, key: string): boolean {
+    if (key.indexOf("motif") === 0) {
+        return section === "ground" ? setting(k.id, section, "motifs", "") !== "" : setting(k.id, section, "kind", "plain") === "motif";
+    }
     if (key.indexOf("image") !== 0 || key === "image") {
         return true;
     }
     return section === "ground" ? setting(k.id, section, "image", "") !== "" : setting(k.id, section, "kind", "plain") === "image";
 }
 
-/** The cards of the drawing's settings: those with a meaning in this visual, as look `k` draws with them. */
-function drawingCards(locale: string, k: Look): Card[] {
+/** The cards of the drawing's settings: those with a meaning in this visual, as look `k` draws with them; `lost` the zones that had no room, which their cards say. */
+function drawingCards(locale: string, k: Look, lost: string[]): Card[] {
     const L = (text: string) => word(locale, text);
     return Object.keys(KEYS).map((section) => {
         const object = objectOf(section);
@@ -227,7 +230,8 @@ function drawingCards(locale: string, k: Look): Card[] {
             }
             return kind === "flag" ? toggle(object, key, L(name), v === true) : kind === "family" ? slice("FontPicker", object, key, L(name), v || "") : textInput(object, key, L(name), v || "");
         });
-        const title = L(SECTIONS[section]);
+        const name = L(SECTIONS[section]);
+        const title = lost.some((part) => section === part + "Zone") ? word(locale, "{0} (not enough room)", name) : name;
         return card(object, title, [group(`${object}_group`, title, rows)]);
     });
 }

@@ -22,24 +22,27 @@ const OUTER: f32 = 0.4;
 /// The same for a continuous (date) axis.
 const OUTER_DATE: f32 = 0.25;
 /// Under the Fluent 2 base theme, Power BI Desktop 2.161.732.0 laid a ribbon chart's columns as
-/// a column chart's with an inner padding of 60 % (docs/dev/render.md "Third reading"): the centres
+/// a column chart's with an inner padding of 60 % (docs/dev/render.md "Ribbon and scatter charts"): the centres
 /// `plot / (n + 2 · OUTER − 0.6)` apart, each column `0.4 · plot / (n + 2 · OUTER)` wide, the
 /// first column's left edge `OUTER` step into the plot.
 const FLUENT2_INNER: f32 = 0.6;
 
 /// The columns along a plot of `len` px with `n` categories: the step between centres, the
-/// columns' width and the first centre's offset from the plot's start.
-fn columns(len: f32, n: usize, continuous: bool, fluent2: bool) -> (f32, f32, f32) {
+/// columns' width and the first centre's offset from the plot's start. `inner`: the space between two
+/// columns as the report sets it (`categoryAxis.innerPadding`), a share of the step.
+fn columns(len: f32, n: usize, continuous: bool, fluent2: bool, inner: Option<f32>) -> (f32, f32, f32) {
     let k = n.saturating_sub(1) as f32;
     if fluent2 && !continuous {
-        let step = len / (k + 1.0 + 2.0 * OUTER - FLUENT2_INNER).max(0.1);
-        let cw = len * (1.0 - FLUENT2_INNER) / (k + 1.0 + 2.0 * OUTER).max(0.1);
+        let inner = inner.unwrap_or(FLUENT2_INNER);
+        let step = len / (k + 1.0 + 2.0 * OUTER - inner).max(0.1);
+        let cw = len * (1.0 - inner) / (k + 1.0 + 2.0 * OUTER).max(0.1);
         return (step, cw, step * OUTER + cw / 2.0);
     }
     let outer = if continuous { OUTER_DATE } else { OUTER };
     // n - 1 steps between column centres, a column and the two outer spaces
-    let step = len / (k + COL_FILL + 2.0 * outer).max(0.1);
-    let cw = step * COL_FILL;
+    let fill = inner.map_or(COL_FILL, |i| 1.0 - i);
+    let step = len / (k + fill + 2.0 * outer).max(0.1);
+    let cw = step * fill;
     (step, cw, step * outer + cw / 2.0)
 }
 /// Ribbon opacity (Desktop's default ribbon transparency is 30 %).
@@ -265,7 +268,7 @@ pub fn ribbon_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
     let gap = tallest * rf.gap;
     let cols: Vec<Vec<(usize, f64, f64)>> = vals.iter().map(|v| stack_gap(v, gap)).collect();
     // Highlighted by another visual (Power BI Desktop 2.161.851.0, 2026-12-18, docs/dev/render.md
-    // "Highlights in ribbon charts, combo lines and pies"): each segment fades and its highlighted
+    // "Highlights and selections"): each segment fades and its highlighted
     // part is drawn opaque from the segment's axis side; ribbons join only the highlighted parts
     // of consecutive columns (both not blank), the full ribbons are not drawn.
     let lit = ser.iter().any(|s| s.hvals.is_some());
@@ -287,14 +290,13 @@ pub fn ribbon_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
     let nt = ((span / (px * 6.0)).floor() as usize).clamp(2, 8);
     // Desktop 2.158 hid the value axis of a ribbon chart (the plot spans the whole body); under
     // a Fluent 2 base theme Desktop 2.161.732.0 draws it, with its gridlines, as a column
-    // chart's (docs/dev/render.md "Desktop capture of the render test report")
+    // chart's (docs/dev/render.md "Ribbon and scatter charts")
     let vpx = f.y.px.unwrap_or(px);
     let axis = crate::charts::fluent2_bars(ctx) && f.y.show;
     // Desktop rounds the hidden axis up to the next nice tick (156K -> 200K), without the
     // column chart's tightening; explicit bounds and log scales go through the shared scale.
     // The drawn axis is a column chart's: Power BI Desktop 2.161.851.0 ended it at 2K over a
-    // tallest column of 2 020 (2026-12-18, docs/dev/render.md "Highlights in ribbon charts, combo
-    // lines and pies")
+    // tallest column of 2 020 (2026-12-18, docs/dev/render.md "Highlights and selections")
     let tk = if f.y.min.is_some() || f.y.max.is_some() || f.y.log {
         value_scale(lo, hi, nt, Some(&f.y))
     } else if axis {
@@ -313,7 +315,12 @@ pub fn ribbon_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
         Vec::new()
     };
     let mut l = if axis {
-        crate::axes::value_room(ctx, tl.iter().map(|t| tw(ctx, t, vpx)).fold(0.0f32, f32::max))
+        crate::axes::value_room(
+            ctx,
+            tl.iter()
+                .map(|t| ctx.in_font(&f.y.font, || tw(ctx, t, vpx)))
+                .fold(0.0f32, f32::max),
+        )
     } else {
         0.0
     };
@@ -330,21 +337,29 @@ pub fn ribbon_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
     let (pos, continuous) = positions(&cd.raw, n, cd.cat_date);
     // the columns in a plot starting at `l`, and the names under them
     let lay = |l: f32| {
-        let (step, cw, first) = columns(r - l, n, continuous, crate::charts::fluent2_bars(ctx));
+        let (step, cw, first) = columns(
+            r - l,
+            n,
+            continuous,
+            crate::charts::fluent2_bars(ctx),
+            f.x.inner_padding,
+        );
         let centre_span = step * (n.saturating_sub(1)) as f32;
         let band = if n > 1 { centre_span / (n - 1) as f32 } else { step };
-        let ax =
-            f.x.show
-                .then(|| cat_axis(ctx, &cd.cats, band, cpx, span * 0.35, continuous));
+        let ax = f.x.show.then(|| {
+            ctx.in_font(&f.x.font, || {
+                cat_axis(ctx, &cd.cats, band, cpx, span * 0.35, continuous)
+            })
+        });
         (cw, l + first, centre_span, band, ax)
     };
     let (mut cw, mut first, mut centre_span, mut band, mut ax) = lay(l);
     // in a narrow visual the plot moves right for the first turned name, as a column chart's
     for _ in 0..4 {
         let name = cd.cats.first().map_or("", String::as_str);
-        let over = ax
-            .as_ref()
-            .map_or(0.0, |a| first_name_over(ctx, a, name, cpx, first));
+        let over = ax.as_ref().map_or(0.0, |a| {
+            ctx.in_font(&f.x.font, || first_name_over(ctx, a, name, cpx, first))
+        });
         if over <= 0.0 {
             break;
         }
@@ -383,16 +398,18 @@ pub fn ribbon_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
                 cv.line(l, y(*t), r, y(*t), gc, gw, gd);
             }
             if let Some(s) = tl.get(k).filter(|s| !s.is_empty()) {
-                tx(
-                    cv,
-                    ctx,
-                    l - 10.0,
-                    y(*t),
-                    s,
-                    vpx,
-                    f.y.color.unwrap_or(ctx.muted),
-                    Anchor::End,
-                );
+                ctx.in_font(&f.y.font, || {
+                    tx(
+                        cv,
+                        ctx,
+                        l - 10.0,
+                        y(*t),
+                        s,
+                        vpx,
+                        f.y.color.unwrap_or(ctx.muted),
+                        Anchor::End,
+                    )
+                });
             }
         }
     }
@@ -450,6 +467,7 @@ pub fn ribbon_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
         }
     }
     let mut labels: Vec<(f32, f32, String, Rgb)> = Vec::new();
+    let inks = crate::axes::label_styles(f, &ser.iter().collect::<Vec<_>>(), ctx.identity);
     for (i, c) in cols.iter().enumerate() {
         let x0 = cx(i) - cw / 2.0;
         for (j, a, e) in c {
@@ -486,7 +504,8 @@ pub fn ribbon_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
                 };
                 // the label is in the segment's contrast colour: it must lie on it whole
                 if tw(ctx, &t, lpx) <= cw {
-                    labels.push((cx(i), (ya + ye) / 2.0, t, col.on()));
+                    let ink = inks.get(*j).and_then(|st| st.color).unwrap_or(col.on());
+                    labels.push((cx(i), (ya + ye) / 2.0, t, ink));
                 }
             }
         }
@@ -520,7 +539,10 @@ pub fn ribbon_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
         }
     }
     if let Some(ax) = &ax {
-        draw_cat_axis(cv, ctx, ax, &cd.cats, band, cpx, &cx, bb);
+        let ink = f.x.color.unwrap_or(ctx.muted);
+        ctx.in_font(&f.x.font, || {
+            draw_cat_axis(cv, ctx, ax, &cd.cats, (band, cpx, ink), &cx, bb)
+        });
     }
     if x_th > 0.0 {
         let t = fit(ctx, &ctitle, r - l, px);
@@ -531,7 +553,7 @@ pub fn ribbon_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
             b.h - lb - px * 0.55,
             &t,
             px,
-            ctx.fg2,
+            f.x.title_color.unwrap_or(ctx.fg2),
             Anchor::Middle,
         );
     }
@@ -657,7 +679,7 @@ mod tests {
         let f = |k: &str| rb[k].as_f64().unwrap() as f32;
         let n = rb["n"].as_u64().unwrap() as usize;
         for fluent2 in [true, false] {
-            let (step, cw, first) = columns(f("plot"), n, false, fluent2);
+            let (step, cw, first) = columns(f("plot"), n, false, fluent2, None);
             let as_desktop = (step - f("step")).abs() < 0.05
                 && (cw - f("bar")).abs() < 0.05
                 && ((first - cw / 2.0) - OUTER * step).abs() < 0.05;

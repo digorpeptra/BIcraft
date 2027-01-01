@@ -52,9 +52,24 @@ fn literal(v: &Literal) -> Result<String, String> {
     Ok(match v {
         Literal::Logical(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
         Literal::Int(n) => n.to_string(),
+        Literal::DateTime {
+            year,
+            month,
+            day,
+            millis,
+            offset_minutes: None,
+        } => {
+            let (s, ms) = (millis / 1000, millis % 1000);
+            let (h, mi, s) = (s / 3600, s / 60 % 60, s % 60);
+            format!("TIMESTAMP '{year:04}-{month:02}-{day:02} {h:02}:{mi:02}:{s:02}.{ms:03}'")
+        }
         Literal::DateTime { .. } | Literal::Time(_) | Literal::Duration(_) => {
             return Err(bicraft_data::connect::NO_DATETIME_LITERAL.into());
         }
+        // (a constant with an exponent is a double, one without a decimal)
+        Literal::Fraction { digits, float: true } if !digits.contains('e') => format!("{digits}e0"),
+        Literal::Fraction { digits, float } if *float || !digits.contains('e') => digits.clone(),
+        Literal::Fraction { .. } => return Err("MySQL: a decimal of so many digits is not written".into()),
         Literal::Text(t) => text_literal(t),
         Literal::Date { year, month, day } => {
             if !(1..=9999).contains(year) {
@@ -66,9 +81,9 @@ fn literal(v: &Literal) -> Result<String, String> {
 }
 
 /// The dialect of [`sql_text`]. A server without the mode `NO_ZERO_DATE`, or with tables from before
-/// it, may hold the zero date (`0000-00-00`), which M reads as null and MySQL counts, groups and
-/// compares as a value before every other (observed on MySQL 8.0 and 8.4, 2026-12-24): what reads a
-/// column of dates says so.
+/// it, may hold the zero date (`0000-00-00`), and one without `NO_ZERO_IN_DATE` a date whose month or day is zero
+/// (`2020-00-10`): M reads both as null, where MySQL counts, groups, compares and sorts them as values (observed on
+/// MySQL 8.0 and 8.4, 2026-12-24, and on MySQL 8.4 and MariaDB 11.8, 2027-01-01): what reads a column of dates says so.
 #[derive(Default)]
 struct MySql {
     /// The columns in scope that are dates or moments.
@@ -93,15 +108,18 @@ impl MySql {
     fn day(&self, column: &str) -> String {
         let c = ident(column);
         if self.is_day(column) {
-            format!("CASE WHEN {c} >= {FIRST_DAY} THEN {c} END")
+            format!("CASE WHEN {} THEN {c} END", is_date(&c))
         } else {
             c
         }
     }
 }
 
-/// The first day M reads.
-const FIRST_DAY: &str = "DATE '0001-01-01'";
+/// The condition that the column `c`, as it is written, is a date M reads, from 0001-01-01 on: `TO_DAYS` counts that one
+/// 366, a year zero before it, and gives null for a zero month or day.
+fn is_date(c: &str) -> String {
+    format!("TO_DAYS({c}) >= 366")
+}
 
 impl Dialect for MySql {
     fn scope(&mut self, columns: &[RemoteColumn]) {
@@ -109,9 +127,22 @@ impl Dialect for MySql {
         self.days = columns.iter().filter(day).map(|c| c.name.clone()).collect();
     }
 
+    fn scoped(
+        &mut self,
+        columns: &[RemoteColumn],
+        write: &mut dyn FnMut(&mut dyn Dialect) -> Result<String, String>,
+    ) -> Option<Result<String, String>> {
+        let before = std::mem::take(&mut self.days);
+        self.scope(columns);
+        let written = write(self);
+        self.days = before;
+        Some(written)
+    }
+
     fn ordered(&self, column: &str, op: CmpOp, comparison: String) -> String {
-        if self.is_day(column) && matches!(op, CmpOp::Lt | CmpOp::Le) {
-            format!("({comparison} AND {} >= {FIRST_DAY})", ident(column))
+        // (beside the comparison itself, which an index serves)
+        if self.is_day(column) && !matches!(op, CmpOp::Eq | CmpOp::Ne) {
+            format!("({comparison} AND {})", is_date(&ident(column)))
         } else {
             comparison
         }
@@ -120,8 +151,8 @@ impl Dialect for MySql {
     fn is_null(&self, column: &str, null: bool) -> String {
         let c = ident(column);
         match (self.is_day(column), null) {
-            (true, true) => format!("({c} IS NULL OR {c} < {FIRST_DAY})"),
-            (true, false) => format!("{c} >= {FIRST_DAY}"),
+            (true, true) => format!("COALESCE(TO_DAYS({c}), 0) < 366"),
+            (true, false) => is_date(&c),
             (false, true) => format!("{c} IS NULL"),
             (false, false) => format!("{c} IS NOT NULL"),
         }
@@ -133,6 +164,10 @@ impl Dialect for MySql {
 
     fn read(&self, column: &str) -> String {
         self.day(column)
+    }
+
+    fn sort_key(&self, column: &str, _descending: bool, word: &str) -> String {
+        format!("{} {word}", self.day(column))
     }
 
     /// The null-safe equality, which MySQL and MariaDB look up in an index as they do `=`.
@@ -188,6 +223,54 @@ pub fn select(
     columns: &[RemoteColumn],
     joined: &[(String, Vec<RemoteColumn>)],
 ) -> Result<String, String> {
+    select_distinct(q, table, columns, joined, None)
+}
+
+/// The number of rows of each group of the different rows of a query with one column more than the groups', as the number of
+/// different values of that column in each group of the query's own rows; and the column. MySQL and MariaDB write the
+/// different rows of a joined table to a temporary table before they count them, and count the values as they
+/// read them: over three million sales, the clients of twelve categories took 32 s one way and 4 s the other (MariaDB
+/// 10.11, 2026-12-31).
+pub fn one_level(q: &RemoteQuery) -> Option<(RemoteQuery, String)> {
+    let (g, r) = (q.group.as_ref()?, q.rows.as_ref()?);
+    let of = r.query.group.as_ref()?;
+    let whole =
+        |q: &RemoteQuery| q.having.is_empty() && q.sort.is_empty() && q.limit.is_none() && q.skip == 0;
+    let mut more = of.keys.iter().filter(|k| !g.keys.contains(k));
+    let (Some(column), None) = (more.next(), more.next()) else {
+        return None;
+    };
+    let counts = !g.aggregates.is_empty() && g.aggregates.iter().all(|a| a.function == AggFn::Rows);
+    if r.change.is_some()
+        || !counts
+        || !of.aggregates.is_empty()
+        || !whole(&r.query)
+        || !g.keys.iter().all(|k| of.keys.contains(k))
+        || !(q.filter.is_empty() && q.joins.is_empty() && q.union.is_empty())
+    {
+        return None;
+    }
+    let one = RemoteQuery {
+        group: Some(g.clone()),
+        having: q.having.clone(),
+        sort: q.sort.clone(),
+        limit: q.limit,
+        skip: q.skip,
+        wide_sums: q.wide_sums,
+        ..r.query.clone()
+    };
+    Some((one, column.clone()))
+}
+
+/// [`select`], where the rows a group counts are the different values of the column `distinct`, a null one of them
+/// ([`one_level`]).
+pub fn select_distinct(
+    q: &RemoteQuery,
+    table: &str,
+    columns: &[RemoteColumn],
+    joined: &[(String, Vec<RemoteColumn>)],
+    distinct: Option<&str>,
+) -> Result<String, String> {
     sql_text::select_limit(
         &mut MySql::of(q),
         q,
@@ -195,7 +278,7 @@ pub fn select(
         columns,
         joined,
         ("ASC", "DESC"),
-        |d, g, from, all| grouped(d, q, g, from, all),
+        |d, g, from, all| grouped(d, (q, distinct), g, from, all),
     )
 }
 
@@ -207,7 +290,7 @@ pub fn select(
 /// exact ([`bicraft_data::connect::RowExpr::sql`]).
 fn grouped(
     d: &mut MySql,
-    q: &RemoteQuery,
+    (q, distinct): (&RemoteQuery, Option<&str>),
     g: &Grouping,
     table: &str,
     columns: &[RemoteColumn],
@@ -230,9 +313,19 @@ fn grouped(
                 }
             }
             AggFn::Min(c) => format!("MIN({})", d.day(&find_column(columns, c)?.name)),
-            AggFn::Max(c) => format!("MAX({})", ident(&find_column(columns, c)?.name)),
+            AggFn::Max(c) => format!("MAX({})", d.day(&find_column(columns, c)?.name)),
             AggFn::Count(c) => format!("COUNT({})", d.day(&find_column(columns, c)?.name)),
-            AggFn::Rows => "COUNT(*)".to_string(),
+            AggFn::Rows => match distinct {
+                Some(c) => {
+                    let c = find_column(columns, c)?;
+                    let c = match d.is_day(&c.name) {
+                        true => d.day(&c.name),
+                        false => sql_text::key(d, c),
+                    };
+                    format!("COUNT(DISTINCT {c}) + MAX({c} IS NULL)")
+                }
+                None => "COUNT(*)".to_string(),
+            },
             AggFn::Row(f, e) => {
                 let kind = e
                     .kind(&|c| columns.iter().find(|x| x.name == c).map(|x| x.ty))
@@ -265,8 +358,11 @@ fn grouped(
                     function: &|f| f,
                     text: &text,
                     text_column: &|c: &RemoteColumn| sql_text::key(&*d, c),
+                    date: &literal,
+                    date_column: &|c: &RemoteColumn| d.read(&c.name),
                     nan: "",
                     wide_int: "",
+                    wide_decimal: "",
                 };
                 let e = e.sql(kind, columns, &w)?;
                 let e = match f {
@@ -355,7 +451,7 @@ pub const FOREIGN_KEYS_ONE: &str = "SELECT CONSTRAINT_NAME, TABLE_SCHEMA, TABLE_
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bicraft_data::connect::{Aggregate, Join, JoinKey, JoinKind, JoinRule, SortKey};
+    use bicraft_data::connect::{Aggregate, Join, JoinKey, JoinKind, JoinRule, Rows, SortKey};
 
     fn col(name: &str, ty: RemoteType) -> RemoteColumn {
         RemoteColumn {
@@ -419,9 +515,9 @@ mod tests {
         };
         assert_eq!(
             select(&q, "`shop`.`t`", &cols(), &[]).unwrap(),
-            "SELECT `day`, `id` FROM `shop`.`t` WHERE (`id` <> -3 OR `id` IS NULL) AND `day` >= DATE '0001-01-01' \
-             AND `day` >= DATE '2026-01-02' AND `na``me` IN (_utf8mb4 X'4F27425CC3A9', TRUE) \
-             ORDER BY CASE WHEN `day` >= DATE '0001-01-01' THEN `day` END DESC, `id` ASC LIMIT 10"
+            "SELECT `day`, `id` FROM `shop`.`t` WHERE (`id` <> -3 OR `id` IS NULL) AND TO_DAYS(`day`) >= 366 \
+             AND (`day` >= DATE '2026-01-02' AND TO_DAYS(`day`) >= 366) AND `na``me` IN (_utf8mb4 X'4F27425CC3A9', TRUE) \
+             ORDER BY CASE WHEN TO_DAYS(`day`) >= 366 THEN `day` END DESC, `id` ASC LIMIT 10"
         );
         let ancient = RemoteQuery {
             filter: vec![Pred::Compare {
@@ -444,6 +540,42 @@ mod tests {
         assert_eq!(path(&["a`", "b"]), "`a```.`b`");
     }
 
+    /// The different values of a column, by group, are counted in one pass over the rows, a null one of them; the different
+    /// combinations of two columns by their groups.
+    #[test]
+    fn different_values_are_counted_in_one_level() {
+        let grouping = |keys: &[&str], aggregates: Vec<Aggregate>| Grouping {
+            keys: keys.iter().map(|k| k.to_string()).collect(),
+            aggregates,
+        };
+        let count = Aggregate {
+            name: "n".into(),
+            function: AggFn::Rows,
+        };
+        let q = |of: &[&str]| RemoteQuery {
+            rows: Some(Box::new(Rows {
+                query: RemoteQuery {
+                    table: vec!["shop.t".into()],
+                    filter: vec![Pred::NotNull("id".into())],
+                    group: Some(grouping(of, Vec::new())),
+                    ..Default::default()
+                },
+                change: None,
+            })),
+            group: Some(grouping(&["id"], vec![count.clone()])),
+            ..Default::default()
+        };
+        let (one, column) = one_level(&q(&["day", "id"])).unwrap();
+        assert_eq!(
+            select_distinct(&one, "t", &cols(), &[], Some(&column)).unwrap(),
+            "SELECT `id`, COUNT(DISTINCT CASE WHEN TO_DAYS(`day`) >= 366 THEN `day` END) + \
+             MAX(CASE WHEN TO_DAYS(`day`) >= 366 THEN `day` END IS NULL) AS `n` \
+             FROM t WHERE `id` IS NOT NULL GROUP BY `id`"
+        );
+        assert!(one_level(&q(&["day", "na`me", "id"])).is_none());
+        assert!(one_level(&q(&["id"])).is_none());
+    }
+
     /// A text in any case, whatever is beyond ASCII with it, and the rows a condition does not keep.
     #[test]
     fn texts_in_any_case_and_contraries() {
@@ -457,6 +589,43 @@ mod tests {
             "CASE WHEN (UPPER(RTRIM(`c` COLLATE utf8mb4_bin)) COLLATE utf8mb4_bin IN (_utf8mb4 X'4F274E45494C') \
              OR (`c` COLLATE utf8mb4_bin) REGEXP '[^ -~]') THEN 0 ELSE 1 END = 1"
         );
+    }
+
+    /// The key of a row that a condition keeps of another table, a number that is not whole, a moment.
+    #[test]
+    fn keys_of_another_table_fractions_and_moments() {
+        let at = |column: &str, value| Pred::Compare {
+            column: column.into(),
+            op: CmpOp::Ge,
+            value,
+        };
+        let fraction = |digits: &str, float| Literal::Fraction {
+            digits: digits.into(),
+            float,
+        };
+        let among = Pred::Among {
+            column: "k".into(),
+            table: "T".into(),
+            key: "id".into(),
+            columns: Vec::new(),
+            filter: vec![Pred::NotNull("id".into()), at("w", fraction("2.5", true))],
+        };
+        let moment = Literal::DateTime {
+            year: 2024,
+            month: 2,
+            day: 29,
+            millis: 45_296_007,
+            offset_minutes: None,
+        };
+        let sql = sql_text::predicate(&mut MySql::default(), &among).unwrap();
+        assert_eq!(
+            sql,
+            "`k` IN (SELECT `id` FROM T WHERE `id` IS NOT NULL AND `w` >= 2.5e0)"
+        );
+        let sql = sql_text::predicate(&mut MySql::default(), &at("a", fraction("2.5", false))).unwrap();
+        assert_eq!(sql, "`a` >= 2.5");
+        let sql = sql_text::predicate(&mut MySql::default(), &at("m", moment)).unwrap();
+        assert_eq!(sql, "`m` >= TIMESTAMP '2024-02-29 12:34:56.007'");
     }
 
     /// A zero date is null for M: it counts for nothing, is no minimum and passes no condition a null
@@ -487,14 +656,13 @@ mod tests {
             wide_sums: true,
             ..Default::default()
         };
-        let kept = "COUNT(CASE WHEN `day` >= DATE '0001-01-01' THEN `day` END) AS `n` FROM t WHERE \
-             ((`day` IS NULL OR `day` < DATE '0001-01-01') OR (`day` < DATE '2026-01-02' AND `day` >= DATE \
-             '0001-01-01')) GROUP BY";
+        let kept = "COUNT(CASE WHEN TO_DAYS(`day`) >= 366 THEN `day` END) AS `n` FROM t WHERE \
+             (COALESCE(TO_DAYS(`day`), 0) < 366 OR (`day` < DATE '2026-01-02' AND TO_DAYS(`day`) >= 366)) GROUP BY";
         assert_eq!(
             select(&q, "t", &cols(), &[]).unwrap(),
             format!(
-                "SELECT CASE WHEN `day` >= DATE '0001-01-01' THEN `day` END AS `day`, {kept} CASE WHEN `day` >= \
-                 DATE '0001-01-01' THEN `day` END"
+                "SELECT CASE WHEN TO_DAYS(`day`) >= 366 THEN `day` END AS `day`, {kept} CASE WHEN TO_DAYS(`day`) \
+                 >= 366 THEN `day` END"
             )
         );
         // (a visual adds its blank groups up)
@@ -645,7 +813,7 @@ mod tests {
         let c = vec![col("cid", RemoteType::Int32), col("name", RemoteType::Text)];
         assert_eq!(
             select(&q, "`shop`.`t`", &cols(), &[("`shop`.`c`".into(), c)]).unwrap(),
-            "SELECT `cname`, CAST(SUM(`big`) AS SIGNED) AS `s`, MIN(CASE WHEN `day` >= DATE '0001-01-01' THEN `day` END) AS `lo`, COUNT(`id`) AS `n`, \
+            "SELECT `cname`, CAST(SUM(`big`) AS SIGNED) AS `s`, MIN(CASE WHEN TO_DAYS(`day`) >= 366 THEN `day` END) AS `lo`, COUNT(`id`) AS `n`, \
              COUNT(*) AS `r` FROM `shop`.`t` LEFT JOIN (SELECT `cid` AS `bicraft_join0_key0`, `name` AS \
              `cname` FROM `shop`.`c` WHERE `cid` IS NOT NULL) AS `bicraft_join0` ON `id` = \
              `bicraft_join0_key0` WHERE `id` IS NOT NULL GROUP BY `cname`"

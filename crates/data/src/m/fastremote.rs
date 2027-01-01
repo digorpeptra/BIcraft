@@ -800,6 +800,13 @@ pub(super) fn direct(
                 });
             }
         },
+        // (a model's datetime holds milliseconds)
+        RemoteValue::Ticks { .. } => match v.coarse() {
+            Some((whole @ RemoteValue::DateTime { .. }, _)) => {
+                return direct(whole, declared, max_text).map_err(|_| v);
+            }
+            _ => return Err(v),
+        },
         other => return Err(other),
     })
 }

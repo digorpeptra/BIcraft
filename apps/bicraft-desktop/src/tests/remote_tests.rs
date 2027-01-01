@@ -210,6 +210,29 @@ fn authentication_failures_are_shown() {
     assert!(h.state().error.clone().unwrap().contains("cannot reach"));
 }
 
+/// A server writes the words of its visuals in the language of the window that reads it, and in the new one when
+/// that changes.
+#[test]
+fn a_window_on_a_server_reads_in_its_own_language() {
+    let t = Tokens {
+        editor: tokens::generate().unwrap(),
+        reader: tokens::generate().unwrap(),
+    };
+    let (dir, _) = workspace("remote-language");
+    let server = start(dir.path(), &t, "127.0.0.1:0");
+    let addr = server.addr();
+    run(addr, &t.editor, "file.open", json!({"path": "shop.pbip"}));
+    let mut h = harness(app_for(addr, &t.reader), (900.0, 600.0));
+    let words = |a: &App| {
+        let snap = &a.loaded.as_ref()?.snap;
+        snap.pointer("/ui/language")?.as_str().map(str::to_string)
+    };
+    for tag in ["fr-FR", "de-DE"] {
+        h.state_mut().set_language(tag);
+        wait(&mut h, tag, |a| words(a).as_deref() == Some(tag));
+    }
+}
+
 /// Raising one command's flag closes its connection only: the server stops that preview, and
 /// another user's runs on.
 #[test]
@@ -261,4 +284,51 @@ fn a_stopped_command_stops_on_the_server_alone() {
     reader_stop.store(true, Ordering::SeqCst);
     assert_eq!(reader.join().unwrap(), Err(bicraft_engine::CANCELLED.to_string()));
     until("the reader's stopped", &cancelled(3));
+}
+
+/// Cancel of the DAX query view, in a window connected to a server: the query ends there and the window has
+/// its answer, where `dax.cancel` waited behind the query.
+#[test]
+fn cancel_ends_a_dax_query_that_runs_on_the_server() {
+    // far longer than the test: only a cancel ends it
+    let long = "EVALUATE ROW(\"x\", SUMX(GENERATESERIES(1, 1000000), VAR a = [Value] RETURN \
+                SUMX(GENERATESERIES(1, 1000000), MOD([Value] * a, 7))))";
+    let t = Tokens {
+        editor: tokens::generate().unwrap(),
+        reader: tokens::generate().unwrap(),
+    };
+    let (dir, _) = workspace("remote-dax-cancel");
+    let server = start(dir.path(), &t, "127.0.0.1:0");
+    let addr = server.addr();
+    run(addr, &t.editor, "file.open", json!({"path": "shop.pbip"}));
+    let mut h = harness(app_for(addr, &t.editor), (1280.0, 800.0));
+    wait(&mut h, "the snapshot", ready);
+    h.state_mut().tab = bicraft_ui::app::Tab::Query;
+    wait(&mut h, "a query tab", |a| a.cmd.dax_query.active_tab().is_some());
+    let active = h.state().cmd.dax_query.active;
+    let counted = |line: &str| server.metrics_text().lines().any(|l| l == line);
+    // what the tab asked for as it opened is answered: the next call is the query
+    let quiet = std::cell::Cell::new(0);
+    wait(&mut h, "a quiet server", |_| {
+        let none = counted("bicraft_tool_calls_running 0");
+        quiet.set(if none { quiet.get() + 1 } else { 0 });
+        quiet.get() > 40
+    });
+    h.state_mut().cmd.dax_query.tabs[active].text = long.into();
+    bicraft_ui::dax_query::run(h.state_mut());
+    wait(&mut h, "the query on the server", |_| {
+        counted("bicraft_tool_calls_running 1")
+    });
+    bicraft_ui::dax_query::cancel(h.state_mut());
+    wait(&mut h, "the answer", |a| {
+        a.cmd.dax_query.active_tab().is_some_and(|t| !t.running)
+    });
+    let said = h.state().cmd.dax_query.active_tab().unwrap().outcome.clone();
+    assert!(
+        matches!(&said, Some(bicraft_ui::dax_query::Outcome::Error(e)) if e == "The query was cancelled."),
+        "{said:?}"
+    );
+    wait(&mut h, "the end on the server", |_| {
+        counted("bicraft_commands_total{command=\"dax.evaluate\",outcome=\"cancelled\"} 1")
+    });
 }

@@ -3,14 +3,14 @@
 //! once per asked row, with that row as the row context and no filter, as a calculated column is
 //! defined (and as `preview_eval_struct.rs` computes one for a structural save).
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bicraft_model::DataType;
 use bicraft_vertipaq::CellValue;
 
 use super::super::store::ColData;
 use super::super::{Ctx, Fail};
-use super::{Engine, Env, FCtx, RowB, Scope};
+use super::Engine;
 
 /// `values` as a column of type `ty` holds them: a number in a date/time column is the date it
 /// stands for (Desktop's day, hour, minute and second bins compute serial numbers into a
@@ -95,60 +95,23 @@ fn rows_of(
         .table_id(table)
         .ok_or_else(|| format!("table '{table}' is not in the model"))?;
     let n = eng.rows(t).map_err(Fail::told)?;
-    let fc = FCtx::default();
-    let env = Env::new();
-    let start = Instant::now();
-    let mut out = Vec::with_capacity(rows.len());
+    eng.max_time = budget;
     let there: Vec<u32> = rows.iter().copied().filter(|r| (*r as usize) < n).collect();
-    if let Some(made) = eng.rows_by_plan(t, &expr, Some(&there)) {
-        let made = made.map_err(Fail::told)?;
-        let mut made = made.iter();
-        for &row in rows {
-            let own = if (row as usize) < n { made.next() } else { None };
-            out.push(match own {
-                Some(Ok(v)) => v
-                    .stored()
-                    .map_err(|f| format!("row {}: {}", u64::from(row).saturating_add(1), f.told()))?,
-                Some(Err(f)) => {
-                    let why = Fail::clone(&f).told();
-                    return Err(format!("row {}: {why}", u64::from(row).saturating_add(1)));
-                }
-                None => CellValue::Null,
-            });
-        }
-        super::super::whole::one_kind(&mut out);
-        return Ok(out);
-    }
+    let made = eng.rows_by_plan(t, &expr, Some(&there)).map_err(Fail::told)?;
+    let mut made = made.iter();
+    let mut out = Vec::with_capacity(rows.len());
     for &row in rows {
-        if usize::try_from(row).map_or(true, |r| r >= n) {
-            out.push(CellValue::Null);
-            continue;
-        }
-        if start.elapsed() > budget {
-            return Err(format!(
-                "computing the column takes more than {} s",
-                budget.as_secs()
-            ));
-        }
-        if crate::call_scope::cancelled() {
-            return Err("cancelled".into());
-        }
-        // the evaluator's per-expression budget applies to each row
-        eng.work = 0;
-        eng.start = Instant::now();
-        let rc = [RowB::Row { table: t, row }];
-        let scope = Scope {
-            fc: &fc,
-            rc: &rc,
-            env: &env,
-            depth: 0,
-            mdepth: 0,
-        };
-        let v = eng
-            .scalar(&expr, &scope)
-            .and_then(|v| v.stored())
-            .map_err(|f| format!("row {}: {}", u64::from(row).saturating_add(1), f.told()))?;
-        out.push(v);
+        let own = if (row as usize) < n { made.next() } else { None };
+        out.push(match own {
+            Some(Ok(v)) => v
+                .stored()
+                .map_err(|f| format!("row {}: {}", u64::from(row).saturating_add(1), f.told()))?,
+            Some(Err(f)) => {
+                let why = Fail::clone(&f).told();
+                return Err(format!("row {}: {why}", u64::from(row).saturating_add(1)));
+            }
+            None => CellValue::Null,
+        });
     }
     super::super::whole::one_kind(&mut out);
     Ok(out)

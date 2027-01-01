@@ -7,7 +7,7 @@
 //!
 //! A `harness = false` test, since eframe needs the main thread. It runs only on macOS with
 //! `BICRAFT_MACOS_GUI_TEST=1` (a session that can show a window: CI's macOS test job,
-//! docs/dev/ci.md "macOS"); anywhere else it prints a note and exits 0.
+//! docs/dev/checks.md "The desktop app in a real window"); anywhere else it prints a note and exits 0.
 //!
 //! The nested run needs AppKit calls that Rust reaches only through `unsafe`, which the workspace
 //! forbids. So the test writes a small Objective-C library ([`NESTED`]), builds it with `clang`
@@ -317,12 +317,12 @@ fn shell(case: Case, opened: &Arc<AtomicBool>) -> bicraft_ui::shell::Shell {
         }
     }));
     let (native, flag) = (shell.pick_save.take(), Arc::clone(opened));
-    shell.pick_save = Some(Box::new(move |lang, title, name, exts, slot| {
+    shell.pick_save = Some(Box::new(move |lang, title, name, folder, exts, slot| {
         up(&flag);
         if blocking {
             *slot.borrow_mut() = Some(rfd::FileDialog::new().save_file());
         } else if let Some(pick) = native.as_ref() {
-            pick(lang, title, name, exts, slot);
+            pick(lang, title, name, folder, exts, slot);
         }
     }));
     let (native, flag) = (shell.pick_folder.take(), Arc::clone(opened));

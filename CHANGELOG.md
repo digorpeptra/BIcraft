@@ -10,19 +10,413 @@ files.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Shares and running totals of what is selected, in a visual filtered by a measure**: with a filter such as "total above 80" on a visual by country and year, `ALLSELECTED` of the calendar or of the countries counted the years kept for another country too (316.5 where Power BI shows 276.5). The same under pairs clicked, included or excluded, in queries, and for two columns of one table (G1487).
+- **Two BIcraft in containers of their own, saving one file of a shared folder at once**: the one that had just saved could take away what the other had begun to write, and that save was refused with "no such file". No save was lost (G1299, G1372).
+- **A field dropped on a full box of a visual**, or on a card, takes the place of the one there, in one undo step; it was refused (G1345).
+- **A measure added with a mistake in its formula is told so**, where the window said "Measure added" in green (G1345).
+- **Inside `SUM(`, the columns are proposed before the functions**, in the app and in the language server (G1345).
+- **Save As is called so**, not "a copy", and the dialog starts in the report's folder (G1345).
+- **Escape closes a menu only**: the visual stays selected. A message no longer stays at the bottom of the window for ever (G1345, G618).
+- **In a browser, the rows come as soon as Get data's Load ends**, as in the desktop app, and a picture can come from your computer (G618, G52).
+- **The Sort and Filter buttons over a table work**: the sort menu, and the Filters pane on that table (G146).
+- **On a Linux desktop without a file dialog**, BIcraft says so and asks for the path; nothing happened (G84).
+- **A slicer of several fields opens**: the arrow beside a year shows its months, in a list, a dropdown and a phone's sheet, and a month is chosen alone, added to a year or left out of it. Its arrow did nothing, and only the first field could be chosen (G29, G1293).
+- **A search finds a name typed without its accents or vowel marks**: `evreux` finds Évreux, `lodz` Łódź, and an Arabic name its letters alone, in slicers, filters, the lists of fields and the other search boxes of the app (G517).
+- **The window says more of the engine's messages in its language**: the names of the best-practice rules and of the checks of a report and a model, and the errors of DAX written in a visual (G678, G1092).
+- **Key influencers say in the reader's language why there is no estimate** (G1227).
+- **A screen reader no longer hears the rows under a collapsed one of a matrix** (G162).
+- **A bookmark keeps the text typed in a slicer's search box** (G55), and a matrix saved after Collapse > All names both its levels, as Power BI Desktop writes it (G51).
+- **An undo past a save gives the rows back, whatever the size of the file**: a table removed from a `.pbix` of more than 2 MB of data, then saved, came back empty, and so did its rows at the next save. What a save drops is now kept on the disk while an undo may need it; where there is no room, the window says which tables are back without their rows (G478).
+- **A calculated column or table refused for want of memory is computed once there is some again**: the refusal stayed until the next edit of the model (G1445).
+- **A large `.pbix` saved as a project, or redacted, no longer ends the program on a small machine**: the conversion copies the data by way of the disk, and a redacted copy takes a third less memory (563 MB in place of 879 for 10 million rows) and is refused by name when it does not fit. What undo keeps counts in the memory limit (G506).
+- **A server says at the import of a table that its memory cannot hold it**, where only the first question was refused (G506).
+- **A question stopped for want of memory says so**, where a few named an error of the formula (G1369).
+- **Started from a menu, BIcraft says why it cannot open**: a missing library or graphics driver is told in a box, where nothing at all appeared (G163).
+- **The published programs no longer hold the folders of the machine that built them** (G1064).
+- **On Windows, a Python or R script that is stopped ends with every program it started**, also when the one that started it has ended, and when BIcraft itself is ended (G1240).
+- **The completions of `bicraft-cli` in PowerShell offer the files of the folder** before a letter is typed, beside the options (G512).
+- **A filter on a text finds its rows after the model's language is changed.** It kept none for a column already asked about, until the file was opened again (G1032).
+- **A total is no longer blank now and then on a server**, when two readers asked at the same moment for figures of one column; the blank stayed once shown (G1032).
+- **A table read from Impala is whole.** When the server had no row ready within 10 seconds, the reading ended there, with the rows that had come and no warning (G1032).
+- **A filter `>` or `>=` on Oracle, Snowflake and Databricks leaves out the values that are no number** (`NaN`), as it does for every other source (G1032).
+- **SQL Server**: after a value BIcraft cannot read, the next question no longer gets the rest of the answer before it (G1032).
+- **An amount past 922 thousand billion divided by an amount that is zero or blank** is the error "division by zero", as a smaller one is, where a number was shown (G1427).
+- **The least and the greatest of whole numbers or amounts very far apart** (more than 9.2 × 10^18 between them) are right (G1032).
+- **`PERCENTILE.EXC` and `PERCENTILEX.EXC` at the least place they take** are the first value for every number of rows; for some, such as 48 rows at 1/49, they were the second one. `List.Percentile` of Power Query, asked as Excel's, was null there (G1032).
+- **Rows that web sources held back come**: every company of Business Central, and more than 10,000 rows of OpenSearch where `FetchSize` is 0. ClickHouse meeting an error in the middle of an answer is an error, and no longer a last row of text (G1032).
+- **Azure Data Explorer gives the first rows by several columns**, where it refused the question; it and Amazon Athena no longer put the values that are no number (`NaN`) first (G1032).
+- **A date of 31 December 9999**, which services write for no end, is read from Azure Table storage, Delta Sharing, Azure Resource Graph and BigQuery; the table was refused (G1032).
+- **Amazon S3 lists the folders without a name**, which a key such as `/logs/a.csv` makes, with what they hold (G1032).
+- **Previewing a step of a query shows its own rows.** With several groups of one `Table.Group` taken as steps, one could show the rows of another (G640).
+- **Over a live database**, `==` between two columns of texts tells a blank from an empty text in long columns too, and the average of a column by combinations is not that of a measure of the same name (G640).
+- **Parquet files of more writers open**: a page of blanks alone, a flat column with repetition levels, a page without rows, and a type added to the format since, read as the number or bytes it is kept as. A tiny damaged file that
+  claims hundreds of millions of values is refused at once; it could end the program (G620).
+- **Whole numbers that are all multiples of 10^18** are saved in a PBIX, where the save was refused (G620).
+- **Arabic and Hebrew tables of a PDF file are read right**: the letters of each word came out in reverse. Numbers, dates, Latin names and brackets inside keep their order (G440).
+- **More PDF files give their tables**: those whose font says its letters only in itself, and those in the older encodings of Chinese, Japanese and Korean. Such a page was refused (G440).
+- **A code such as `00123` read as a number is told at the load**, with its column, however far down the file it is: `00123` became 123 without a word past the first 100,000 rows (G530).
+- **A date with a zero month or day in MySQL or MariaDB** (`2020-00-10`), which loads as a blank, is one in the counts, groups, sorts and filters the server answers too (G482).
+- **Texts of a PostgreSQL query of your own** are grouped, joined and compared as they are, where the database has a collation that takes `a` for `A` (G482).
+- **A filter by a list of numbers over a ClickHouse decimal column** is answered; it was an error. `-0` and `0` are one group there (G482).
+- **Spark, Hive and Impala answer filters, groups and joins on texts** instead of sending every row, and a sum of whole numbers past 64 bits, which Spark and Databricks refused (G1307).
+- **Impala stops a query that is given up** or past its time: it went on for up to a quarter of an hour. Signed in with a password, a long answer is read, and a wrong password is told (G1307).
+- **A key looked for in an empty list** of schemas or tables says that no row matches, whatever the database; some said that a column was missing (G1307).
+- **A visual over BigQuery, Amazon Athena, Azure Data Explorer or a SQL endpoint of Fabric or Synapse** asks for the description of each table once, not at each statement (G1261).
+- **A table related many-to-many, used as a filter, no longer gives each group the figure of all of them.** `CALCULATE([Sales], Team)`, by a column of the sales that the relationship is made on, had the total in every row where
+  the teams filter the sales one way and no column of theirs tells their rows apart (G285).
+- **Under `USERELATIONSHIP`, rows of a fact table kept as a filter have their groups**: `SUMMARIZECOLUMNS` by a column of that table had none, and `FILTERS` no value (G285).
+- **Where memory is short, a visual has its figures or says that there is no memory for them.** A server's limit could draw a top N, or a total over the members of a column, from columns it had no room to read; add a blank member to a list
+  filtered by a measure; and leave out, under a role, facts that match no row of a table (G285).
+- **A visual too small for the words that say why it is empty** says them in its tooltip, and shows a warning sign (G1108).
+- **Rows of a matrix refused because a filter on a measure keeps too many groups** say so, and a calculation item that cannot be computed gives its own reason (G560, G919).
+- **A group keeps its row when its figure comes from another period**: under a slicer of this month, a product sold only the month before was missing beside a measure of the month before. So were the rows of `[Total] + 0`, of a total of everything and of a constant, where a filter on another table left no sale (G1328).
+- **A card, a gauge or a chart without a category, filtered by a measure, shows its share, its rank or its running total**: it was refused (G1328).
+- **What a click lights up in a chart is what Power BI's query says**: a bar that the chart's own filter on a measure keeps is lit although its part alone would not pass it, and a total of everything is lit in every bar (G1328).
+- **A decomposition tree filtered to its first N** keeps them at every level: under a month, a country outside them could take the place of one of them (G1328).
+- **Exclude, on marks of two tables, leaves right the measures of another period** (the month before, the year to date) (G1328).
+- **Data exported from a combo chart with a legend** has the points shown, without those that only its line has (G1328).
+- **Over a database read live, pairs clicked** (a month and a country) beside a slicer that leaves one of the countries out keep its month where a constant is shown, as over imported rows (G1328).
+- **A table or a chart filtered by a measure shows only what the filter keeps** when it has columns of two tables and a measure that reads `ALLSELECTED`, such as a running share: rows that the filter leaves out came back (G1328).
+- **A pie, a donut, a funnel, a treemap or a ribbon chart of more than 1,000 parts** shows the others as one part, *Other (4,000)*, with its own figure: the shares are of the whole, where they were of the first thousand (G1404).
+- **A histogram, a box plot, a Marimekko chart and a Line / Area+ count every row**, not the first 30,000; a click on a bar of the histogram selects all its rows. In Power BI, which gives a visual 30,000 rows, they say so as before (G546).
+- **A measure kept in the report is shown** by the visuals that read it, or are filtered, sorted or coloured by it, and is exported: these visuals were empty (G1399).
+- **See records lists the rows of the point clicked** when a filter on a measure reads a table that the rows do not reach: it listed more, and said so (G49).
+- **An export of underlying data says how many rows it wrote once**, as rows equal in every column are, in the window and in the answer (G53).
+- **An incremental refresh that would load a row twice, or not at all**, because its query compares with both ends of a period by the same sign, is refused with the sign to change (G10).
+- **A histogram of more than 200 bars has no false peaks** (G1407), **and a colour scale of zeros is light**: the risk grid of the Project portfolio report with no risk left was dark everywhere (G534). Both come with version 2.6.1.0 of these visuals: *Update visuals* brings it to a report.
+- **Two ready-made reports turned from right to left** keep the headings of their grids over the right columns (Care, Project portfolio; G463).
+- **A table renamed since its refresh** still says that its rows are older than another's (G1331).
+- **An amount past nine million billion that is a whole number** is written with its last digit (G1389).
+- **An agent or a script that drives the window is answered when nobody sees it**: a window covered by another, or minimized, left `app.open`, `ui.wait` and a page turned without an answer until their time ran out (G426).
+- **The older HTML page (`--ui html`) can be read in high contrast and in the dark theme**: the counts on its tabs, the line under the page, and the buttons and menus of its exports (G73).
+- **A Linux desktop whose portal is of the first version starts the app in high contrast** when the system asks for it (G73).
+- **The titles of the Inspiration report and of the French annual letter are whole** again: with the true widths of Georgia's bold letters, seven of them were cut (G534).
+- **A cell of hundreds of thousands of parentheses or signs no longer ends the program**: read as a number, from a CSV or a JSON file, each took more of the stack (G494).
+- **In a visual identity, the tiles of a page line up**: BIcraft's visuals and Power BI's own have the same background, outline, corners and shadow, where each of ours drew a card of its own, smaller when it has a shadow; and the texts of Power BI's visuals take the whole list of fonts of the
+  identity, for a computer without the first (G1265).
+- **A PBIX kept as a TMDL project with its data comes back whole**: the ids of role members, the sets of tables and the line ends of queries, for which TMDL has no place, are taken from the project's data. A PBIX that holds a picture whose name no folder can hold (`a?b.png`) is converted to a project, where it was refused (G480).
+- **`bicraft-cli diff`, and the comparison in the app, tell** a field renamed in a visual, "Show value as", its format, "Show items with no data", a visual's angle, the filter pane's settings, and formatting BIcraft does not know (G480).
+- **Files of other programs load what the Power Query editor shows**, in rare forms: `0001-01-01T00:00:00Z`, which .NET and Go write for no date, in a column of dates with a time zone; a JSON file with a number that is none, refused also where no column reads it; a Parquet decimal of over 28 digits,
+  a small integer given its own type again, and a list whose item repeats (G494).
+- **JSON of one record a line, parsed by a query written by hand**, loads as fast as the one the editor writes (G494).
+- **The month before or the year to date, asked after the last day of each month**, no longer reads the rows again: they are added up from the days read for it (G948).
+- **An error at a late row of a large file** is told without reading the file a second time, when a later step was refused on an earlier row (G1074).
+- **A table of columns of two tables, under a filter on a measure of a third**, such as the years and categories whose stock is 6 or more, shows all its rows over a live database: it showed the empty one at most, without a warning, where the same rows imported gave 7. Sales related the years and the categories, and only the stock was asked for.
+- **A photo stands upright** in images and org charts: the way its camera was held was not read (G109).
+- **A map of BIcraft on a dark land of your own** under a light theme has names and shades that read on it, and a name takes the side of its bubble where it cannot be taken for a neighbour's (G1263).
+- **A globe follows the pointer to its edge**, dragged or brought nearer; no thin line shows any more where Russia is cut at the 180th meridian (G1279).
+- **The hard shadow of a bar stops at its value** (G1265).
+- **The HTML page of a served workspace shows its maps and BIcraft's visuals**, which were labelled boxes (G92).
+- **BIcraft's visuals write a number in Power BI as they do in BIcraft**, whatever its format string: one past 10^21 had an exponent, `Currency` and `Yes/No` were written as letters, a value rounded to zero kept its minus section. In a visual read from
+  right to left, the minus of an amount in Arabic or Hebrew stays at the left of its digits (G274).
+- **Arial, Times New Roman, Courier New, Cambria and Georgia keep their widths and their look** where they are not installed, and in the app's pages everywhere: a serif
+  title was drawn in the sans-serif font of the page. On Linux, text in Segoe UI whose list of fonts ends with Arial was drawn in Arial's stand-in (G101).
+- **A report read on a phone shows what its phone layout says**: the smaller or shorter words of a text box, the size of a button, the title and the settings of BIcraft's own visuals. The computer's were drawn instead, so the large titles of the showcase reports lost most of their words (G1450).
+- **No title is cut in the ready-made reports** in the fonts they name, in English and French, on a page and on a phone; the live viewer cuts a title, a card and a button where the images and PDFs do, in their own font (G1449).
+- **Bold Chinese, Japanese, Korean, Arabic, Hebrew or Hindi text is bold** in the app and the browser when the font found has a bold (G43).
+- **An image or a PDF writes Chinese characters as the model's language does**: a Japanese report took the shapes of simplified Chinese where the computer has both (G43).
+- **Thai needs no font any more**: BIcraft holds one, regular and bold (G258).
+- **A bookmark keeps the drill of both axes of a matrix.** With rows and columns drilled together, one of the two was lost (G51).
+- **The templates read right with any data**: "1 person" instead of "1 people", large amounts in millions or billions instead of cut, long names shortened inside a sentence; the table of Cash and receivables no longer covers
+  its slicer (G534, G680).
+- **A picture of the window taken without a screen** no longer stops the program on the phone layout of a page (G1030).
+- **Arabic and Thai text copied from a PDF is the text**, and a search finds it: with Noto fonts, as on most Linux computers, its letters came out doubled, wrong or in the wrong order (G254).
+- **An amount keeps the sign of its currency in thousands and millions**, whatever the currency: `1.2M zł` was `1.2M`, and `R$` became `$` (G517).
+- **Japanese, Chinese and Korean text in a report is cut between its letters, where it may be**: no line of a text box starts with `。` or `」` any more, and notes and titles without a space go to the next line (G552).
+- **A formula with Arabic or Hebrew names is in the order of its editor** wherever it is shown, in a list or a tooltip too (G254).
+- **Words in a wide font** (Verdana, Courier New, Georgia), chosen in the format pane of BIcraft's visuals, no longer run into their neighbours or out of the visual (G119, G1216).
+- **A name is found whatever the case of its letters, in every script**: `[été]` is the measure `Été`, as `[sales]` was `Sales`, in the checks, the results and the renames (G674).
+- **The hidden date table of a column goes with the column's need for it**: related to a date table, retyped or removed, the column gives it back, unless a formula or the report still reads it, which is said; a refresh that takes the queries' columns does the same, and gives one to a column that became a date (G106).
+- **A field re-bound to another table is followed inside filters that name their table once for several fields**; that was refused. A broken reference in any saved property has its fix (G102).
+- **A licence stated in the files of a custom visual stays in its script**; only those of its libraries did (G80).
+- **`view.interact` refuses a parameter that belongs to another action**, which did nothing without a word (G476).
+- **Times keep their digits below the millisecond** in a query: a Parquet or Arrow file, an R file, every database and web source that gives them, and the tables a Python script takes and gives (`12:00:00.1234567` was `12:00:00.123`), so two moments less than a
+  millisecond apart are two keys, and a duration between them is exact. A time that came back from an R script was one millisecond short about once in two. A column of the model holds milliseconds, as before (G330).
+- **`BICRAFT_SCAN_THREADS` holds the loading and the saving too**, not the answers alone: told one thread, an import kept up to four processors at work (G811).
+- **A PBIX with an incremental refresh policy saved as a project keeps its archive** at the next refresh. Those rows were read again from the source, which may no longer have them (G590).
+- **A refresh says what it warns of**: its window opened for a warning and did not show it (G590).
+- **DAX query tabs of a report over a published model** are read from the report's folder and saved there; a save of such a report whose tabs had changed was refused (G81).
+- **A TMDL script tells everything it cannot apply**, each at its line, not the first alone; a `ref` to a perspective or a role, which did nothing without a word, is applied (G98).
+- **Two people who edit one report on a server lose nothing of each other's.** What a dialog writes back (the filters of a role, a format by rules, a TMDL script) was the whole list as it stood when the dialog opened: the other's change since then went without a word.
+  It stays now, and where both changed the same thing nothing is done and the answer says what (G542).
+- **The text of a query or script tab** that its file cannot keep is no longer lost when a server closes an idle report or a file is uploaded over it (G436).
+- **A report open on a server is there again after a restart**, before an editor comes, when the server was given a folder to keep what it must (`--viewer-logins-dir` or `--recovery-dir`, G518).
+- **A question that waits for another ends with its time**, whatever the other does, and the log of a server names the one that does not come back (G879).
+- A Databricks result that comes as several JSON files is read four files at a time and no longer held whole; a small Arrow file that repeats one long text in every row is stopped at the limit instead of filling the memory (G856). A
+  Snowflake query cancelled as it starts no longer goes on in the warehouse (G1103).
+- **A query you cancel ends on the server too** for ClickHouse, Exasol and Azure Data Explorer, which went on with it; and a visual over ClickHouse, Trino, Db2, SAP HANA, Oracle, Exasol, Spark, Hive, Impala, Snowflake or Databricks asks once for the columns of a table, where
+  it asked at each statement (G1103, G1261).
+- **A recovery that meets an edit it cannot make again goes on without it.** The window names that edit and offers to leave it out, and the ones after it come back; nothing is made twice, also when you save in between.
+  It offered the whole list again, and after a save only to throw it away (G1050).
+- **A `.pbix` refreshed by ranges takes a new column, or a column of another type.** Its save was refused (G620).
+- **The source of a DirectQuery table of a `.pbix` can be changed**: its query, a query it reads, the server or the database of all of them. It was refused as if the file held its rows (G479).
+- **Renaming what a calculated table reads no longer computes it again** at the save of a `.pbix`, nor moves it to the end of the tables (G479).
+- **The language of a `.pbix` can be changed.** Its texts are stored again in the order of the new one, and what is computed in it (a formatted number, the first of a list) follows. The save refused it (G479).
+- **Undo keeps more steps on a large model**: a step holds what its edit changed, not a copy of the model. The best practices of 5,000 measures take 4 s instead of 8, and searching the Data pane of such a model draws only the rows in view (G540).
+- **An edit that an older `.pbix` has no place for is told as you make it**, not an hour later by a save that refuses it; Save As then takes it, with the report converted (G508).
+- **Power BI's visuals are drawn as their settings say**, in the window, pictures, PDF and the browser, where a setting was accepted and not shown:
+  - the colour of the labels of one value of a legend or one category, pies, donuts, funnels, treemaps, ribbons and areas included; the values of a stacked area; the background of a title;
+  - the colours and sizes of scatter, funnel and ribbon axes, the font of axes and figures, a logarithmic horizontal axis, the gap of a ribbon chart;
+  - a KPI's goal, distance and trend line; a map's theme and the names on its points;
+  - a button's icon above, below or where you put it, at its size and within its margins; the turned text of a shape (G146, G1220, G54, G52).
+- **Under a dark theme**, key influencers, the names of a treemap, gridlines and the frames of visuals follow the theme; older themes that name their colours by level are read (G146, G1220).
+- **Waterfalls, donuts and deep axes as Power BI Desktop draws them**: a step of 0 has its place, a donut's legend names a negative member and a long number is cut rather than left out, an axis of five levels has
+  a row of names for each ("Concatenate labels" off: from two). A scrolled chart keeps the part lit by a click past its first categories (G1180).
+- **The title BIcraft gives a visual names every level shown**, not the first two (G51).
+- **A blank member of a decomposition tree** is lit by its own part under a click elsewhere, not by the whole (G34).
+- **What a visual leaves out is said under it**: levels past the 16th of a decomposition tree, the end of a very long text box, conditional rules past 500, areas of a map past 10,000. A combo chart with a legend draws all its lines, where
+  it stopped at four (G546).
+- **A page navigator shows the pages its settings name**, and takes the style of the report's theme (G55).
+- **BIcraft Spec**: a category keeps its colour from one independent small multiple to the next, and a highlighted area shows its lit part. Reports keep the version they hold (G105).
+- **Small multiples of lines and areas over more than 400 points** share the scale of all their points: the axis, written once for a row of panels, was not that of a panel whose peak comes after its 400th point (G1340).
+- **A measure's colour on the parts of a BIcraft Ring** is drawn in BIcraft as in Power BI (G151).
+- **BIcraft's visuals ask for fields only when they have none.** While a question runs, or after one failed, they say that there is no data yet (G1016).
+- A BIcraft Matrix too low for its rows and its total shows its rows first; a small box plot counts its boxes, not their values; a Venn diagram counts the rows without an item or a set (G1016, G534).
+- A click on a bullet, a dumbbell, a box plot or a gauge gives it the keyboard: End goes to its last item (G1017).
+- **In high contrast**, the part of a bullet's bar or of a Sankey's link that another visual highlights stands out from the whole (G367).
+- A legend's title gives way to its entries where both have no room (G151). An organization chart dims a box with its texts, and the Spec visual's line and combo templates name the measures they draw (G114).
+- The scroll bars of a chart on a dark ground are dark (G534).
+- **A rule that ignores capitals** colours a chart as it colours a table, in every language, and a colour BIcraft gave is known again when the report spells the value otherwise.
+  In Power BI, a saved choice of BIcraft's list slicer is found in the model's language: in Turkish, `ILIK` is `ılık` (G420).
+- **Columns of times** (`10:30`) load as times, not as texts, from a file, a sheet typed in or Detect data type; so do `1:45 p. m.` in a culture that writes it and `2026年1月5日` in Chinese and Japanese ones (G530).
+- **Going back to an older version keeps the settings of the newer one**: what a version does not know in the settings is written back as it was (G1050).
+- **"Visual queries are paused" is read in every theme**, and the bands over a report go to a second line in a narrow window instead of losing their end. The search button of the browser app names Alt+Q in a browser that keeps
+  Ctrl+Shift+P for itself, and *Save and recover* no longer says that a portable copy keeps its cache in its folder (G502, G1030).
+- **A menu used in a dialog leaves the keyboard where it was**; it was lost (G84).
+- **A long step name in the Power Query editor** no longer lies over the word that says whether the step is folded (G470).
+- **A distinct list of texts under little memory.** Two halves of a column of repeated texts put together are held by their numbers, not by the text of every row, so a question that was refused for want of memory is answered; and a question left
+  before the columns of a file just opened are read no longer reads them for nobody (G960).
+- A flow of a BIcraft Map that a selection dims no longer shows a string of darker beads.
+- A double click counts on a window that is late, and a page tab or a visual moved by somebody else during your click is still the one you clicked (G1225).
+- The desktop app connected to a server shows the report in the language of its window, not in the server's (G1227).
+- A slicer that must have a value opens at once on the one it had (G936).
+- **A bookmark applied while you edit gives back its sorts, its spotlight and its focus mode**, which it left aside; focus mode is kept in the bookmarks you make (G46).
+- **Cancel stops at once a DAX query that runs on a server**; it waited behind the query (G81).
+- **A visual enlarged, or a page opened as on a phone, no longer shows the page before stretched to its shape** while it is drawn, nor takes a click meant for it; a visual's buttons stay off the panes beside a page zoomed (G1275).
+- **The icons of Edit interactions sit above the visual** and leave its title in sight (G47).
+- **The Filters pane has the width its report gives it** (G41).
+- **Find in a formula scrolls to the match** (G45).
+- **In a model that discourages implicit measures, the wells offer no total made on the spot**; a column dropped there is refused, with the reason (G106).
+- **Long formulas and models of hundreds of tables weigh less on each frame**: a formula's layout is kept while its text stays the same, and an edit lays out the lines it changed; the list of tables lays out the rows in view (G514).
+- **Over a live database**, two figures in rare forms: the total of a table with a first N and a filter on a measure could be that of other items, where the database told the first N (G10); a number of different values moved by a day, or by days, could be that of the period not moved, where each day has as many rows (G1096).
+- **Titles in Georgia of the Inspiration report and of the Annual letter template are whole**: eight of them lost their end, on every computer that has Georgia (G101).
+- **Ctrl+C stops a long command of `bicraft-cli` cleanly**: a refresh, a conversion or a save ends by itself, leaves your files as they were and says so, with exit code 130 (G1103).
+- **Saving rows held from a database no longer takes their size in memory a second time**: they are made into the file's columns a few at a time (G854).
+- **A column of millions of long texts that start alike**, as links do, no longer holds up a save or an import: 3 million of them are put in order in 1.3 s instead of 25 (G838).
+- **The data of a refreshed project is written and read on every core**, and opening one reads only the tables it needs. An earlier version does not read this file and asks for a refresh (G438).
+- **Saving a PBIX after one table changed size compresses that table alone**: what follows it in the file is copied to its new place (G438).
+- **A temporary folder that is itself in memory is told** by a save or a refresh that needs the disk, with the setting that chooses another one (G438).
+- **A visual by columns of several tables, filtered by a measure, has the rows and the figures of its query** whatever measure it shows. Beside one that reads `ALLSELECTED`, or that has a value without a row, the groups left out came back: 11 rows for 4, and running totals of
+  other rows. The same of a click on several marks of two tables. Every kind of group, filter and measure is now compared with its query in the tests (G1328).
+- **A filter "more than" over Databricks, Snowflake or Oracle leaves out the values that are no number** (`NaN`), as the same rows imported do (G1307).
+- **Four titles of the Inspiration report and one of the French annual letter are whole** on a computer that has Georgia, where they ended in "…".
+- **Two BIcraft in containers of their own, saving one file of a shared folder at once**: the one that had just saved could take away what the other had begun to write, and that save was refused with "no such file". No save was lost (G1299).
+- **A total under a filter on a measure that the visual does not show counts every group that the filter keeps**, those where the visual shows nothing too: in one table of the tests, 174 where it said 127 (G1328).
+
 ### Added
 
+- **A date with its time on an axis can be shown by month or by day**, in one click under the field, or by year or hour in its menu; agents have `visual.group_dates` (G1345).
+- **The proxy set in Windows or macOS is used** when no other is named, and a configuration script is told in the error of a connection that fails (G636).
+- **A conditional column can give another column, or compare with one** (G67).
+- **M has colours** in the formula bar and the Advanced editor of the query editor, and the step under the cursor is marked wherever it is used (G67).
+- **The file of your company's certificate authority** is asked for with every database that takes a user name, in Get data and in Data source settings (G1331).
+- **A Databricks preview too large for the query editor** has the button that allows large results (G856).
+- **BIcraft is an application on the Mac**: `BIcraft.app`, with its icon, in Applications, the Dock and Launchpad, where it was a program started from Terminal; `install.sh` puts it there. It follows "Increase contrast" of the system's settings. Not
+  seen on a Mac by a person yet, and a report double-clicked in Finder does not open in it (G133).
+- **The Linux programs run on Red Hat Enterprise Linux 9** and the systems made from it (glibc 2.34; 2.35 was needed) (G536).
+- **Two versions of BIcraft can be timed side by side** by the program of the [comparison](docs/comparison/README.md): `run.py --before` takes an earlier `bicraft-cli` and writes what became faster or slower (G1166).
+- **A Gantt chart's columns scroll** under the list when they are wider than it, by mouse or keyboard, and a Gantt is sorted by its start date as soon as you give it one (G155).
+- **Key influencers by impact or by count**: the reader chooses under the list, when the counts are on (G33).
+- **Print in high contrast**, by a box in the Print window or `report.print {high_contrast: true}` (G73).
+- **Conditional formatting of a new card**: its value, label, fill, outline and accent bar take a colour by rule, scale or field; and a table's icons may be chosen by a field that holds the picture (G54).
+- **A visual pasted into another report leaves nothing behind.** Its measures can come along with their formulas, the levels of a hierarchy are asked like the other fields, its visual calculations and its bookmarks follow
+  the fields you choose, and one Undo takes it all back. Colours given to a value of the old report are listed ([docs/inspiration.md](docs/inspiration.md), G1221).
+- **A macro asks for every name it uses**, those of a pasted visual and of a hierarchy included; what a step gives (a title, a size, a colour) is changed in the Macros window without recording again, and the preview reads your rows
+  ([docs/macros.md](docs/macros.md), G1229).
+- **Every measure of the report templates says what it computes**, in English and in French (G153).
+- **What each DAX function does is said in your language** as you type a formula, in the seven languages of the window (G257).
+- **Emoji in colours**, every one of them, on the pages, in pictures, PDFs and the browser: flags, families, colours of skin and keys too. `🟢 🟡 🔴` in a measure are green, yellow and red, as in Power BI Desktop, whatever the colour of the text (G43).
+- **A report read from right to left is turned whole for Power BI Desktop**: the phone layout and what bookmarks keep of a visual are turned with it, and a measure that gives words is aligned as words. A Gantt chart is drawn from right to left, and
+  `report.extract` and `report.apply` carry the option (`turn_for_desktop`) ([right to left](docs/dev/right-to-left.md), G256).
+- **BIcraft's visuals follow the region, not the language alone**: `1,234.5` in Mexico, 5 Mar in Britain. In the app, their options are named in all seven languages (G311).
+- **Time the measures**, in the Performance analyzer: each measure calculated on its own, those no visual shows too, the slowest first, with the part of the formula that takes the time and what to write instead, which gives the same figures. `perf.measures` for a script or an agent (G602).
+- **More is said before you find it**: a measure that gives an error though no visual shows it (`model.validate {values: true}`), a number or a date in a formula that no row holds, a visual sorted by a field it does not show, a level of a date hierarchy bound so that Power BI Desktop draws nothing, a Gantt's start or end that is no date, a field a custom visual cannot read,
+  and the settings of a PBIX that this version does not know (G681, G14, G99, G80, G16).
+- **The tests of a project** can calculate the values (`validate: {values: true}`), and fail when an object names what the model lacks (G681).
+- **A damaged file says what to do**, whatever its kind, and so does a database whose answer cannot be read (G678).
+- **The contrast check** judges the points of a chart drawn half transparent, in a gradient or by a colour scale, and in a theme its links and the texts of its styles; what it did not judge is said in the window's language (G343).
+- **Maps place 62,000 towns instead of 7,300, and postal codes.** Towns of more than 5,000 people everywhere (2,000 in France, where there were 71), and the codes of 23 countries, from `75001` to `SW1A 1AA`, on the native maps and in BIcraft Map, still without the
+  network. The data is that of GeoNames, which the map names. A name that many places have is marked to check, as before (G92).
+- **BIcraft Map says why a place is missing**: a name that several places have, or a department's number alone, is told apart from a name nobody knows, with what to add (G1263).
+- **BIcraft Map takes the country and the region of a place** in a well of their own, up to three fields, the widest first: two towns of one name are two bubbles (G1263).
+- **BIcraft Map draws the areas of a file of yours**: sales areas, communes, any TopoJSON or GeoJSON, from Format pane › Outlines of your own… or `shape_map.set_map` (G1263).
+- **A button takes a picture of yours**, behind its text or as its icon, for each of its states: Format pane › Fill or Icon › Image, and `image.set` for agents (G52).
+- **BMP pictures are read** wherever a picture is (G52).
+- **What stands out, in more visuals**: the largest flow of a Sankey, the last day of a calendar or the one you name; and a measure's rule may choose it on the map, the ring, the org chart, the Sankey and the calendar (G1265).
+- **An identity gives eight colours**, where it gave four (G1265).
+- **The scale of a Calendar, and of a Scatter+ drawn as a density, is placed like a legend**: at a side, with a size, or freely (G1273).
+- **More done by hand, without a form.** A filter card is dragged to another section and may **require a single selection**; several relationships are selected, changed and deleted together; a table's menu in the diagram selects its columns or its
+  measures and adds its neighbours; a hierarchy dropped on the page makes a table; a culture is renamed; a role is duplicated, and what you typed for a role is kept while you look at another ([docs/desktop.md](docs/desktop.md), G41, G46, G61, G65).
+- **Blocks fold in the formula bar and the DAX query view**, from a chevron or with Ctrl+Shift+[; formulas can be formatted as they are saved, if you turn it on (G45).
+- **Show as a table** has the menu of a value on each row and, if you ask, one column per series; in focus mode the points of a visual are reached from the keyboard (G46).
+- **Theme from visual**: the look you gave one visual becomes that of its type in the theme (G128).
+- **The phone layout** has Ctrl+X, a tab order and conditional formats of its own (G72).
+- **The language server finds and renames a function's parameters**, with their line in the comment above (G97).
+- **Incremental refresh with the latest data in real time**: a table with that setting was left out of a refresh. Its periods are held as for the others, and the rows after them are read at each refresh. A new column of the query
+  reaches such tables too, and a refresh that left a policy aside has a button that applies it (G590).
+- **TMDL scripts apply one nested object alone**: an annotation of a partition or of a level, a table of a perspective, the row filter of a role, under `ref` (G98).
+- **A name looked for in a large table, in every language.** In a report whose language is not American English, a slicer on one name among five million is answered in some 4 ms instead of 0.4 to 1.1 s once its column is ready, and in under 0.1 s instead of 0.9 to 1.7 s just after the import.
+  The list of the rows of one name takes 2 to 4 ms instead of half a second and more. Conditions on dates nearly all different take half the time, and names nearly all different are grouped a fifth to a third sooner (G1128, G1253, G1122, G1126).
+  Two questions wait longer: the second search for a piece of a name just after an import (0.15 to 0.3 s for 0.02; the first one waits less), and the first name of each group asked again under another filter (0.2 to 0.4 s for 0.01, where the first question took 1.1 to 3.7 s and takes 0.6 to 0.9).
+- **A page over a live database refreshes by itself.** *View › Preview › Live refresh* says how often a page asks its sources again while it is shown, or how old the live values of the report may be; it is kept with the report. It works in the app, in a browser and on a server, where one reading serves everybody.
+  A sign-in that ends, a source that was down or too slow is asked again without a click (G1004). BIcraft follows an interval set in Power BI Desktop's Page refresh card, and does not write that card.
+- **On a server, nobody waits for a long question.** An editor's gives way to an edit after a quarter of a second and goes on beside it; so do the drawing of a page, an export and a file uploaded. While a report is refreshed, its editors go on reading it as it was (G1066, G518). Long questions leave one processor to the short ones (G1104).
+- **How full a server's workspace is**, in *File › Info* and, nearly full, in the status bar (G568).
+- **Merging two people's work follows their renames.** One renames a measure, a table, a column or a query, or moves a measure to another table, and the other's new formulas and visuals use the new name.
+  Three `.pbix` or `.pbit` files merge too, into a file that keeps your data or into a project ([docs/diff.md](docs/diff.md#merge-two-branches), G486). Not opened in Power BI Desktop yet.
+- **Kept on this computer, before any file is open**, with what else is on the disk: unsaved edits, the rows of the open project, sign-ins (G976).
+- **Long bookmarks are found by the checks.** A bookmark saved with the state of every page, as older versions did, is told, and its fix keeps its own page's: `bookmark.set {own_page_only: true}` (G594).
+- **Update BIcraft's visuals.** Power BI draws with the visuals a report carries, so an option of a newer version did nothing and nothing said so. The Format pane now names it, and one button
+  (also `report.update_visuals`) brings the report's visuals to this version; your settings stay ([docs/visuals.md](docs/visuals.md#bring-a-reports-visuals-to-the-newest-version), G1212, G1219).
+- **A colour for each name** in ten of BIcraft's visuals: `North = #D9820B; South = #117568`, kept whatever the filter or the order (G151, G113).
+- **Legends in a column, or on several rows, scroll** in BIcraft's visuals, by the wheel, the bar and the keys. A zone that has not enough room says so in Power BI's Format pane (G1273).
+- **BIcraft Matrix**: the values one under the other in each row, and a width for the columns of each value. **BIcraft Card**: a colour, or a measure that gives one, for the value (G274, G151).
 - **A `.pbix` opened again refreshes only the tables whose files changed**, as it did within one session, also after a save of
   the report alone. Which files each table was read from is kept in your own cache folder, never in the report: File › Options ›
   Kept on this computer, or `view.kept {kind: "refreshes"}`, says so, turns it off and removes it. After a save that
-  changes the model, every query runs once more. Databases and web sources are read each time, as before (G126, #63, #64, by Dhruv Patel).
+  changes the model, every query runs once more. Databases and web sources are read each time, as before (G126, #63, #64).
+- **The query editor does more of what one asks it.** Combine files names the columns that only some files have, and keeps them if you tick a box; it reads archives, SQLite and DuckDB files too.
+  A column splits into rows, once from the left or the right, or from the end. **Using locale…** changes a type for texts written in another country. A query pasted keeps its name,
+  and a table made only of the ranges of an incremental refresh is a query like the others ([docs/guide/files.md](docs/guide/files.md), G67, G530, G190, G620).
+- **Warehouses, lakehouses and KQL databases of Microsoft Fabric in Get data**: open a workspace, then an item, and tick its tables. Spark's tables can be listed under their databases, and a load can make a column of each field
+  of the records a source gives, an Outlook calendar's or a Cosmos DB's (G58). Tried on simulated servers only.
+- **Query diagnostics tell a refresh**: each query it runs, with its time, its rows and what it asked its source (G67).
+- **The code explains itself to who wants to change it.** [Ten facts and seven pages](docs/dev/README.md) say how a question is answered, what is held in memory, how the window and the pages are drawn and how a change is checked, in place of twenty pages and
+  twenty thousand lines; [one page](docs/standing.md) says how near BIcraft is to Power BI Desktop, feature by feature (G1335).
+- **A small motif on a plain colour.** Bars, parts, tiles, areas and bubbles keep their colour, and an icon or your logo is repeated over it: a sun on Solar, a cup on Coffee. One for each colour, or one for each value, which BIcraft proposes from its words.
+  The ink is the one that reads best on each colour and just strong enough to be seen, or the one you choose, with its size, space, turn and rows. A motif stops around the figures written on it.
+  The ground of a visual, its chart alone and a page's background take one too ([docs/visuals.md](docs/visuals.md#a-small-motif-on-a-colour), G1367). Not opened in Power BI Desktop yet.
+- **The words still in English are in your language.** The lists of a relative date slicer, the notes of a map, the key influencers and the decomposition tree, what an analysis says it cannot show,
+  and the 324 fields of the forms the command palette opens, which had the name an agent uses (`timeout_ms`). No phrase of the window is missing in the seven languages
+  (G84, G56, G552, G1227).
+- **More of the window without a mouse.** A field goes to another well from its menu (Shift+F10, **Move to**), a table of the Model view is reached by Tab and moved with the arrows, Ctrl+F6 enters the formula bar on its text, and
+  the arrows follow a BIcraft visual that reads from right to left. A screen reader hears tabs as tabs ([docs/desktop.md](docs/desktop.md), G84, G274).
+- **A report embedded in a page, read in words, does more of what its page does**: set a what-if slider, expand or collapse one row of a matrix, go to the points a chart has scrolled past (G162).
+- **BIcraft's list slicer in Sync slicers**, beside Power BI's own (G274).
+- **The language of an embedded report** is asked in the window that makes its token, and the Helm charts have a value for the server's (`server.language`, [docs/server/kubernetes-values.md](docs/server/kubernetes-values.md), G1227).
+- **Open and Export in a small window** fold their list in a drop-down instead of scrolling sideways (G470).
+- **Several servers, one sign-in.** Servers that share a folder (`--viewer-logins-dir`) now share who is signed in: a reader sent to another one stays signed in, and a sign-out, at one server or at your provider, holds at all of them within about a second and after a restart.
+  On Kubernetes, reading pods can share it too, and the charts let your provider's sign-out through, also in front of the workspace controller ([docs/server/identity-providers.md](docs/server/identity-providers.md#when-someone-signs-out), G162, G435). The chart has a value for the readers in line, `server.maxWaitingReads` (G485).
+- **More company proxies.** BIcraft signs in on a proxy that asks for Digest or NTLM (`DOMAIN\user`), goes through SOCKS 5 ones (`socks5://`), and the app sets the proxy before any file is open. Kerberos alone is still refused by name
+  ([docs/guide/proxy.md](docs/guide/proxy.md), G636). On Kubernetes, the pods the controller makes trust your company's certificates too, and its chart takes `auth.ownerGrants`, which it ignored.
+- **More of OData.** `OData.Feed` lists the overloads of a function as one with `FunctionOverloads = false` (the usual form for v3), calls the functions a v3 service binds to its entities, gives records and lists to v4 functions, and follows `OmitValues`. A web address, a feed or a SharePoint site of your company's own servers takes a Windows account (`DOMAIN\user`), without the password being sent
+  ([docs/formats/odata.md](docs/formats/odata.md), G69).
+- **An embedded report finds its state again after a server restart**: the page, the slicers and the selections of its reader, not the page alone. What a reader does goes in its order, however fast, and a line under a visual reached with the keyboard says how to go inside (G162).
+- **A page left open behind a sign-in proxy says that the session ended**, where it said that the server was out of reach, and takes the report off the screen (G436).
+- **Five reports to open, copy and show**, first in File › Home: coffee, a city's air, a marathon, a museum's season and a letter to
+  shareholders. BIcraft's own visuals lead, each report has a look of its own, and every page has a phone layout.
+- **A text box can have smaller words on the phone** (`visual.mobile_format {paragraphs}`).
+- **A slicer clicked again answers without reading the table again.** From the second or third choice on, sums, counts and averages come from what the first choices made: on 3 million rows a click on a page of six visuals goes from 16 ms to 7,
+  on a card from 2 to 0.1. Distinct counts still read the rows (G960, G810). Readers of a served report share what each one's slicers have found (G730).
+- **A picture, a PDF or a contrast check of one page computes that page alone**, no longer the whole report (G776, G1333).
+- **Saving no longer has every visual computed again** when the save changes no figure (G1178), and an edit computes again only the calculated columns not yet saved that read what it changes (G1124).
+- **Answers sent over HTTP arrive in half the time, for half the memory.** The rows of a query asked of a server, alone or in a batch, are written as they are read: 200,000 rows go from 468 to 206 ms (G31).
+- **Measures that compare each product with the others no longer slow down with their square.** A list that depends on the family of the row, or on what the visual shows, goes from 1.9 s to 31 ms for 9,000 products, and the sum of what the better ones sell more from 3.5 s to 6 ms (G805).
+- **Periods by day are quicker on long calendars**: a year to date beside 41 years of days goes from 43 to 9 ms (G760). `CALCULATE(DISTINCTCOUNT(Customer[City]), Sales)` by month goes from 163 to 23 ms on a million rows (G492).
+- **Several readers of a small report wait half as long** when they ask at the same moment: forty questions at once over 100,000 rows are answered in 27 ms instead of 59 (G836).
+- **`dax.clear_cache` waits for nobody**, and empties what is kept for the roles of readers too (G836, G285).
+- **Readers held to roles over a live database (DirectQuery) wait for less.** A visual under a role asks the database for its groups in more cases, where every row that the role keeps was read before (G1152, G1116):
+  - a role that uses a function or an order of a column: `LEFT(Sales[Channel], 1) = "W"`, `YEAR(…) = 2024`, `CONTAINSSTRING`, `< "n"`;
+  - a role on a decimal number, or on a date with a time;
+  - a role that keeps more than 10,000 customers, products or other keys: the database looks them up itself;
+  - a role on an imported table, beside sales read live;
+  - a role that finds the reader's own row in the same table: `Staff[Team] = LOOKUPVALUE(Staff[Team], Staff[Mail], USERPRINCIPALNAME())`.
+- **View as uses the aggregation tables** when the role filters them as it filters the table they summarize (G190). A server's readers are still answered from the detail table.
+- **Two people who look at a report under one role at different dates** no longer wait for each other, and the role is not worked out again each time they take turns (G640, G1104).
+- **A file whose data is compressed as one long piece**, as Power BI Desktop compresses it, answers its first questions sooner: on a synthetic model of 5 million rows written so, thirty first answers take 20 s instead of 34 in all, and a list of the rows past a number 1.2 s instead of 8.5 (G852).
+- **What BIcraft knows of a whole column** (its sum, average, median) is kept with the rows that Power Query loaded, so the next session has it at once. `bicraft-cli dax-query`, `run` and `render` keep what they found too (G952).
+- **The phone, smoother under the thumb.** A page thrown with the finger glides on until it stops or is touched. The drill icons of the visual you touch are at its foot, large enough for a thumb.
+  A slicer of several fields, a single value one slides and a text to look for have their pill and their control in the sheet; several choices change the page once, and the wide button says the first figure of a KPI, a multi-row card or a BIcraft Card too.
+  The names under a chart keep only the height they take: the drawing has the rest ([docs/dev/desktop.md](docs/history/desktop.md#on-a-phone-2026-12-30), G1281, G1283, G1293).
+- **Several reports in one browser, left open for days.** A page nobody looks at no longer keeps a connection, so that a seventh tab opens like the first. A report saved by somebody else is read again at once in the tabs behind, and unsaved edits whose page went are offered again where the server keeps them
+  ([docs/browser.md](docs/browser.md#several-tabs-and-a-page-left-open), G649).
+- **The first page sooner in `bicraft-cli view`**, before the others are worked out: 1.0 s instead of 4.5 for a report of 44 pages; a click there no longer waits for them. A page is not drawn again for what another page brings, and one brought nearer is drawn where you look at it alone (G271, G936, G1091).
+- **Ranks in a measure** by `RANK` or `ROWNUMBER`, by group or over what is shown, no longer stop on long lists: 100,000 customers over a million rows in 0.05 s, where the visual gave up after 30 s (G1168, G846).
+- **Row-by-row measures with functions in them take a half to a thirtieth of the time.** `SUMX`, `AVERAGEX`, `MINX`, `MAXX`, `STDEVX` and `VARX` of an expression that rounds, takes a remainder or a power, subtracts or compares two dates, reads an hour or a year, or takes the lesser of two values: over 5 million rows,
+  the hours between two moments by category come in 12 ms instead of 418, `ROUND` in 18 instead of 101, a standard deviation in 18 instead of 133 (G744, G1122).
+- **Such a sum under two lists at once** (last year, and the categories up to this one) goes from 0.7 s to 17 ms, and one that reads a text, to date, takes a third or less of the time (G1178).
+- **`NETWORKDAYS` with a list of holidays, in each row**: 0.05 to 0.12 s over 3 to 5 million rows, where it took 20 s and more (G925).
+- **Tables that a measure makes** are joined, ranked and grouped sooner: a join on texts in half the time, a rank among millions of values or the first rows by a computed amount in half, a key made by `DATE` or `ROUND` in 0.4 to 0.9 of it, a sum over members of a multiple of their sales in 2 ms instead of 40 (G868, G925, G1003).
+- **What each member asks of the others** answers over 100,000 members: distinct counts and medians of a sliding stretch, those before it that also sold more, limits on texts, decimal numbers between two limits (G643, G1094).
+- **Measures that made a visual wait cell by cell** are computed together: a ratio, a distinct count or decimal numbers under the ten best pairs of a category and a month, `SUMMARIZECOLUMNS` inside a measure, `DATEADD` by a number that each row gives (G923).
+- A visual filtered by a measure of two columns it does not show takes a third less time on a million rows (G686).
+- **Other, in BIcraft Ring, opens**: a click selects every category it adds up, and its tooltip names the five largest (G1287).
+- **The zones of BIcraft Scatter+ are named and coloured by measures** (wells Zone names and Zone colors), and their legend stands on the side you choose; where it does not hold every name, it scrolls (G1301).
+- **BIcraft's visuals write the currency, the unit or the percent sign of a measure on their axes and in their short labels** (`$100K`, `1.2M €`, `40%`), and display units no longer turn a percentage into 0.0M (G1220, G117).
+- **A heat grid follows its size**: made larger or smaller, its columns, rows and texts share the new room (G1231).
+- **Narrow charts**: the value axis of a combo chart is never cut at the left, and in a BIcraft Sankey the name of a middle step stands along its node when it has no room beside it (G1220).
+- **The lines of BIcraft's visuals are read from anywhere in their chart**, in Power BI as in BIcraft: BIcraft Line / Area+, also past 3,000 points, and BIcraft Spec show the values nearest to the pointer, with a line and a dot on each.
+  Over a page in high contrast the tooltip is white on black (G332).
+- **An event on a curve is corrected or removed from its mark** (right-click it), and its table is named in the model's language; the axis can be a level of a hierarchy (G1241).
+- **BIcraft Ring takes a second ring and small multiples**: a field in Around splits each part in a ring around the first, one in Small multiples gives a ring for each of its values, with the same colours; a ring of one part has no line across it any more (G1287).
+- **BIcraft Scatter+: a trend line for each group**, the cells of its heat map coloured by the average of a measure (well Cell colors), and the names of the points you select, in BIcraft as in Power BI (G115).
+- **High contrast tells without colour what only a colour told**: the stretches of a line under a rule, the side beyond a threshold, the steps of a waterfall by category or by rule, and the points a selection leaves out (G312).
+- **Logarithmic and reversed axes in BIcraft Scatter+**, each axis apart: the trend line, the zones, the quadrants, the histograms and the heat map follow them, and the points of zero or less are counted under the chart (G1301).
+- **BIcraft Gauge / KPI+: one scale for all small multiples**, so that their dials and bars compare (**Gauge** card, Same scale in all small multiples, G118).
+- **Scatter charts of any number of points.** Power BI's scatter chart was drawn from its first 1,000 rows, BIcraft Scatter+ from its first 10,000. Up to 10,000 points are now drawn one by one, and past them the chart turns into a heat map of every row by itself:
+  each cell says how many points it holds and where, a click selects them all, points far from the others stay points. **Show the points** under the chart, or Format › Drawing, draws up to 100,000 of them, with a warning; past that a sample that keeps the shape and the outliers, the same each time.
+  Averages, thresholds, shares and trend lines are those of every point, whatever is drawn. Power BI's own chart shows 3,500 points until it is asked for more, as in Power BI, and says so. In the window, the browser, on a phone, in pictures and PDF
+  ([docs/visuals.md](docs/visuals.md#bicraft-scatter), G1403).
+- **Tables of millions of rows that were refused show their first rows**: last year's value, a change since last year or a total to date by day, customer and product (0.3 to 0.9 s over 10 million sales, where the table was refused or cut at 145 rows after 4 to 10 s). Through a many-to-many relationship they open in 4.8 s instead of 6.8 (G1176).
+- **The first scroll of a long table no longer waits for every row**: 0.01 to 0.26 s over 10 million sales, where it took 0.4 to 5.4. It still does for a table sorted by a value or through a many-to-many relationship (1.8 and 2.4 s). The table opens sooner too with a share, a sum computed row by row or a word told by `IF` beside its columns: 0.5 to 1.3 s instead of 4 to 10 (G1078, G1114). Every row is made when you scroll past the first 8,000, or search.
+- A table whose result is too large to be kept scrolls past row 1,000,000 with measures too, and each page costs its own rows, not those before it (G850, G1068).
+- `TOPN` by the largest average or distinct count, and the first rows of words told by `IF` or `SWITCH` and of rounded numbers, no longer make every group (G992).
+- **More questions of a live database are answered by the database**, where every row came to BIcraft before, or the visual was refused:
+  - a filter on a measure and a first N, on SQL Server, ClickHouse, Trino, Db2, BigQuery, Snowflake, Databricks and Amazon Redshift, as on PostgreSQL, MySQL and MariaDB (G10);
+  - last year's value by client, and any value moved by a month, a quarter or a year: the database groups by year or month instead of by day (G238);
+  - last year's number of clients in the total of several years, the number of combinations of two columns, the average by client, and a field's own Count (Distinct) (G1096);
+  - a first N by a value on a column that the visual does not show, whichever the database and the value (G1096);
+  - tables related by a date with its time (G10);
+  - on MySQL and MariaDB, the number of different clients by a column of another table in one pass: 4 s over three million sales, where it took 32 (G1096);
+  - `dax.evaluate`, where the query is one a visual could ask: `SUMMARIZECOLUMNS`, `TOPN` of it, `ROW` (G1005);
+  - `SUMX` and its like with a condition on a date, `IF` and `SWITCH` that mix an amount with other numbers, conditions on up to 1,000 texts, two text columns compared, and whole numbers too wide for 64 bits in Snowflake (G141, G585).
+  Over three million sales in PostgreSQL, four visuals that were refused at the default limit of a million rows now answer: last year's sales by client in 3.4 s, their growth in a year in 3.6, last year's clients by year in 1.6, the pairs of a store and a product in 2.2.
+  In MariaDB, last year's clients answer in 6.3 s and the years of the ten best clients in 4.1, both refused before; the clients by category and year in 13.9 s instead of 49.9 ([the table](docs/dev/directquery-visuals.md#refused-before-answered-now)).
+- **SQL over SQLite and DuckDB files** runs `RIGHT`, `FULL` and `NATURAL` joins, named windows, `GROUPS` frames and `EXCLUDE` (G161); over DuckDB, `UNION BY NAME`, `* REPLACE` and `* RENAME`, and a window or a subquery without `AS` has DuckDB's name (G164).
+- **The generated columns of DuckDB tables are computed**; their cells were errors. Tables with a VARIANT column, refused before, load (G164).
+- **Tables that a measure makes** are joined, ranked and grouped sooner: a join on texts in half the time, a key made by `DATE` or `ROUND` in 0.4 to 0.9 of it, a sum over members of a multiple of their sales in 2 ms instead of 40 (G868, G925, G1003).
+
+### Changed
+
+- **One engine computes every figure.** The former one, off since 0.16.0 unless `BICRAFT_BATCH=0` asked for it, is no longer in the programs, and the variable does nothing. The program is 3.3 MB smaller (127.3 → 124.0 MB on Linux). Answers are the same (G1010).
+- **The median or a percentile of a large column under a filter comes up to nine times sooner**: over 4 million rows, on four processors, 11 ms instead of 95 on numbers nearly all different, 11 instead of 26 on others (G734).
+- **A top N over a table of several columns, ordered by a least, a greatest or a ratio, takes a third to four fifths of its time**: the hundred best of 3 million groups by a ratio in 66 ms instead of 181. Where nearly all the groups tie and a long list of names tells them apart, 107 ms instead of 662 (G1072).
+- **The first `MIN` or `MAX` of decimal numbers nearly all different comes up to two fifths sooner**: 135 ms instead of 203, over 4 million rows; the next ones take half the time on such numbers, 5 ms instead of 11 (G804).
+- **Amounts stored as decimal numbers take half the memory beside their column** when nearly each row has its own: 4 bytes a row instead of 8 (G1054).
+- **Importing several tables one after the other reads each file once**: a table already loaded stays so when another comes or changes, and the rows of a query that sorts, pivots or replaces are kept for the first question instead of being computed a second time (G834).
+- **Saving a new model of several large tables reads none of their files again** when the memory allows: the rows the imports read are written, not those of the largest table alone (G838).
+- **`DeltaLake.Table` reads the tables it refused**: those with deleted rows kept in their files (deletion vectors), columns mapped by id, columns whose type was widened, and nested columns, given as records and lists (G108).
+- **Delta tables load up to 40 times faster**: 4 million rows in 0.07 s instead of 3.6. A filter on a partition, a date or a number opens only the files that can hold its rows, and a preview only the first ones (G108).
+- **Text files with several delimiters, fixed positions, white space or quotes anywhere** load two to seven times faster (G108).
+- **Large files take a third of the memory to load** when a step asks for the names of the columns (`Table.ColumnNames`) or promotes headers found under a few rows to skip: 40 million cells in 0.46 GB instead of 1.4 to 1.9, a quarter sooner (G490).
+- **Many small files put together load about three times faster**: 200 CSV or Parquet files of a `Table.Combine` in 0.14 to 0.18 s instead of 0.45 to 0.57, on four processors (G774).
+- **Changing the type of columns read from Parquet, SQLite and DuckDB files is 1.5 to 12 times faster**: a text made a number or a date, a number made a whole one or a text. Four such steps over 2 million rows take 0.12 s instead of 0.31 (G262).
+- **A query on SQL Server reads fewer rows.** Merge as its window writes it (left, right, inner, full, left anti), Remove duplicates, Count distinct rows, Keep bottom rows or a range, Remove top rows, Unpivot, Replace a value, an average in Group By,
+  and a filter, a sort or the first rows after a Group By are now one statement the server answers; before, BIcraft read every row and did these steps itself. The rows are the same ([what each window sends](docs/formats/data-sources.md#what-each-window-of-the-editor-folds), G660).
+- **Times keep their fraction of a second** in visuals, CSV and Excel files, copies and See records: 23:59:59.500 was 23:59:59. Two moments of one second are two points, and a click on one of them, which filtered the page by nothing, filters by it. In a slicer, clicking a
+  time of a day already selected no longer takes away another time of that day (G532).
+- **Three kinds of export that were refused are written**, past 20,000 combinations of the visual's columns: sorted by two values, sorted by columns that come back to a table whose names are sorted by another column, and tables of so many detailed columns that a measure of other days could not be put beside them (G159, G1114).
+- **A PDF says more to a screen reader.** Each chart says its average, trend and other lines, its forecast and its anomalies; a chart with a legend gives its values as a table with a column for each series. Decomposition trees, key influencers and Gantt charts, which were read as loose labels, are told with their values (G604, G315).
+- **More links work in a PDF**: buttons and navigators that apply a bookmark, and drillthrough buttons, go to the page they lead to, and what is so dense that it is placed as a picture keeps its links (G532).
+- **A PDF exported from the command line or by an agent has its automatic titles in the report's language**: "Total par Région" in a French report, where it was "Total by Région". `--lang` or `ui_language` chooses another (G604).
+- The workbook that documents a model has columns as wide as what they hold (G532).
 
 ## [0.16.2] - 2027-01-01
 
 ### Fixed: figures that were wrong, or shown without a warning
 
-- **A visual by columns of several tables, filtered by a measure, has the rows and the figures of its query** whatever measure it shows. Beside one that reads `ALLSELECTED`, or that has a value without a row, the groups left out came back: 11 rows for 4, and running totals of
-  other rows. The same of a click on several marks of two tables. Every kind of group, filter and measure is now compared with its query in the tests (G1328).
 - **A column of merged tables changed by a formula** in Power Query (`Table.TransformColumns` with a function of one's own) could give the formula a blank in place of the table, in the forms that are not compiled (G1044).
 - **The first load of a table says what it left blank**, as a refresh does, and both name a column where `1,5` was read as 15, whichever row it is in. A refresh that empties a table says so, with the rows it had (G632, G530, G518).
 - **Importing a CSV text or file** reads the encoding and the culture it was written in instead of refusing or taking 5 January for 1 May: the model's culture when it reads as many columns. A column that `NA` or `-` turned into text is told (G632, G530).
@@ -116,19 +510,19 @@ files.
   ([docs/visuals.md](docs/visuals.md#bicraft-scatter), G1301). Not opened in Power BI Desktop yet.
 - **A served report opens in about a second on a phone.** The server draws the page for you, with your roles, filters and language, and you read and scroll it while the app loads; a touch made meanwhile is answered once the app is there, and nothing moves when it takes over. An embedded report too.
   Measured on a slowed processor and a phone's network, three reports: read after 0.8 to 1.0 s instead of 19 to 20, 0.6 to 0.8 s when opened again instead of 11 to 12; a touch is answered after 8 s instead of 20, 3 instead of 12.
-  Every browser gains from the rest: the app is a quarter lighter to download over HTTPS and not asked for again on the next visit ([docs/dev/webui.md](docs/dev/webui.md#the-first-page-on-a-phone-2026-12-31), G1309).
+  Every browser gains from the rest: the app is a quarter lighter to download over HTTPS and not asked for again on the next visit ([docs/dev/webui.md](docs/history/webui.md#the-first-page-on-a-phone-2026-12-31), G1309).
 - **Any page reads on a phone, without preparing it.** A page without a mobile layout is laid out again by itself in one column: the first figure in large, the small ones side by side, each chart as high as it needs, on the report's own colours. Nothing is written in the file, a layout made by the author is shown in its place, and the page as on the computer is one touch away.
   Touch a visual and it opens over the whole screen: slide a finger along it to read each value in large above the drawing, beside the other line when it has one, show it as a table, drill. The arrow, a swipe from the edge or the browser's back button give the page again where you were.
-  Turn the phone and the drawing takes the width, its value at its side ([docs/dev/desktop.md](docs/dev/desktop.md#a-page-laid-out-again-for-a-phone-2026-12-30), G1283).
+  Turn the phone and the drawing takes the width, its value at its side ([docs/dev/desktop.md](docs/history/desktop.md#a-page-laid-out-again-for-a-phone-2026-12-30), G1283).
 - **A report filtered with the thumb, on a phone.** Under the first figure, a row of pills one slides sideways: each filter in use with its value and a cross, then those you may set. A touch opens a sheet from the foot of the screen, with what fits each filter: month, quarter, year or free dates, a search and pills for names, switches for a few values, a slider for numbers.
   While you choose, the wide button already says the page's first figure ("See 802 K€"), and the page changes when you touch it. A bar under the thumb holds the pages, the filters with how many are in use, and Share. Months under a chart lie flat, one in two or three, instead of standing upright.
-  What the author hid or locked stays so ([docs/dev/desktop.md](docs/dev/desktop.md#the-filters-under-the-thumb-2026-12-31), G1293).
+  What the author hid or locked stays so ([docs/dev/desktop.md](docs/history/desktop.md#the-filters-under-the-thumb-2026-12-31), G1293).
 - **From one report of a server to another, on a phone.** A **Reports** button under the thumb opens a home: the reports you may open and no other, each with when its data was read and a small picture of its page made with your own rights. Pinned ones come first, then the last you opened, and there is a search past seven.
   A touch opens one in the same page. The phone's own back brings you to the home again, and each report opens where you had left it, slicers included. Turning the phone keeps your place in the list. A server where nobody has opened anything yet starts on that home instead of "Nothing open".
-  Somebody with other rights is told nothing of your reports, by the list or by the address, and an embedded report never shows it ([docs/dev/desktop.md](docs/dev/desktop.md#the-reports-of-a-server-2026-12-31), G1311).
+  Somebody with other rights is told nothing of your reports, by the list or by the address, and an embedded report never shows it ([docs/dev/desktop.md](docs/history/desktop.md#the-reports-of-a-server-2026-12-31), G1311).
 - **A served report read on a phone.** In a window narrower than 600 points nothing is drawn on anything else any more: one bar with the filters, the bookmarks and Fit width, and one menu for the rest (exports, theme, download, who you are, Sign out).
   A page with a mobile layout opens on it by itself; two fingers bring it nearer, a finger moves it, two taps bring it near and back, a swipe turns the page. The filters, the bookmarks and the values of a slicer open in sheets made for a thumb.
-  On its side, the phone leaves the page all its height but one line, and turning it keeps the page, what you picked and where you were. In the editor of a window that narrow, the bars no longer overlap either ([docs/dev/desktop.md](docs/dev/desktop.md#on-a-phone-2026-12-30), G1281).
+  On its side, the phone leaves the page all its height but one line, and turning it keeps the page, what you picked and where you were. In the editor of a window that narrow, the bars no longer overlap either ([docs/dev/desktop.md](docs/history/desktop.md#on-a-phone-2026-12-30), G1281).
 - **The parts of a BIcraft visual exactly where you want them**, in all nineteen. Its title (with a line under it now), its legend, its chart, the room of its axes and its notice each have a zone: by itself as before, or at a side, with a size in percent or pixels, an alignment and a margin, or placed freely, over the chart if you ask.
   By numbers in the Format pane, or by hand: Format › Lay out by hand shows the zones on the page, moved and sized with the mouse, a finger or the arrows, snapping to one another; one gesture is one undo. Same chart zone gives the charts selected the same edges, so that their axes line up, and Same zones as copies a layout.
   What has no room is said, not cut. Without a setting every visual draws as before (`zones.*`, [docs/formats/visual-zones.md](docs/formats/visual-zones.md), G1273). Not opened in Power BI Desktop yet.
@@ -159,7 +553,7 @@ files.
   One colour, or two around 0 when the values have both signs; blank cells stay empty; the figures keep a contrast of 4.5:1. Days, months and hours written as texts follow the calendar, and what that changes in the model is said (G1231).
 - **A report turns its pages by itself on a wall screen**: View › Play pages, Ctrl+Shift+F, `bicraft FILE --play 20s`, `bicraft-cli view FILE --play 20s`, or `?play=20s` on the address of a served or embedded report. The report alone, full screen where the system lets it, its pages in a loop, each for the time chosen (5 s to 1 h);
   hidden, tooltip and drillthrough pages never. A click, a key or a touch pauses, Space or a minute without anything goes on, the arrows turn the page, Escape ends. New figures come on the page shown, a lost connection is said and tried again, and the screen stays on meanwhile. In the desktop app and the browser app
-  ([docs/dev/desktop.md](docs/dev/desktop.md#pages-that-turn-by-themselves-2026-12-30)) (G1233).
+  ([docs/dev/desktop.md](docs/history/desktop.md#pages-that-turn-by-themselves-2026-12-30)) (G1233).
 - **A PostgreSQL, MySQL, MariaDB or SQL Server with a certificate of its own is read from the app.** Its connection takes the file of the authority that signed it, or of the certificate; the certificate and the server's name are checked as before (`ca_file` of `source.credentials`, for the session).
 - **A ranking finds its previous period.** Without a previous value, the Ranking card of BIcraft Card offers *Compare with a previous period…*: the measure is made and the places won and lost appear. It is a quick measure too (`previous_period`).
 - **Share, on a phone, copies the address of the report**, without any token: whoever opens it signs in first.
@@ -207,7 +601,7 @@ In what follows the figures are the same; each time is BIcraft's own, before and
 ### Sooner
 
 - **A Scatter+ told to draw each of its 10,000 points** is drawn in 0.07 s instead of 0.19, and answers a filter in 0.03 ([docs/dev/visuals-speed.md](docs/dev/visuals-speed.md), G1361). What a click on a mark selects is kept once, whatever the pieces the mark is drawn in (a bar and its label, a node and its links, a line and its dots): what a visual keeps grows as its points, no faster.
-- The app in the browser is a smaller download: 7.7 MB instead of 8.2, with everything it had ([docs/dev/webui.md](docs/dev/webui.md#size)).
+- The app in the browser is a smaller download: 7.7 MB instead of 8.2, with everything it had ([docs/dev/webui.md](docs/history/webui.md#size)).
 
 ### Changed
 
@@ -364,7 +758,7 @@ Reports already made keep the drawing they have: a visual takes the new look whe
 
 - **BIcraft beside DuckDB, Polars and DataFusion**: a page on the time of the calculations behind a report, with every question, the lines where BIcraft is slower, and the program that measures it again ([docs/comparison](docs/comparison/README.md)).
 - **A new logo, and the choice of its style**: Options › Appearance (or the theme's menu › Logo…) shows nine, the former one among them ("Classic"). The style picked shows at once in the app, on the window's icon and on the browser tab, and is kept.
-  Shortcuts, menus and pinned buttons have the new main logo ([where it changes](docs/dev/desktop.md#the-logos-style)).
+  Shortcuts, menus and pinned buttons have the new main logo ([where it changes](docs/history/desktop.md#the-logos-style)).
 
 ### Changed
 
@@ -401,7 +795,7 @@ Reports already made keep the drawing they have: a visual takes the new look whe
   ("no application is associated"). Run `bicraft --register` once more to replace it.
 - **A report served by `bicraft-cli serve`, or embedded in another site, speaks its reader's language**: the titles, "(Blank)", "Total" and the slicers' words inside the visuals, the exports and the report in words stayed in English
   while the page's menus followed the browser. Two readers of one report each read theirs at the same time, and the numbers stay as the report's culture writes them. The site gives it (`lang` in the embed token, `?lang=` in the address), else the reader in
-  the page, else their browser, else the new `serve --lang TAG`. A renewed token can turn an open frame to another language ([docs/dev/server-mode.md](docs/dev/server-mode.md#the-readers-language-2026-12-30), G1227).
+  the page, else their browser, else the new `serve --lang TAG`. A renewed token can turn an open frame to another language ([docs/dev/server-mode.md](docs/dev/server-mode.md#the-readers-language), G1227).
 - **An embedded report handed the token of another reader** (other model roles, another user) kept the first reader's figures on the screen, and refused every click. They leave at once now,
   and the report opens for the new reader on the same page (G162).
 - The band "Model roles applied by the server" over an embedded report can be read in the light theme: it was dark on dark brown. In a narrow frame its words go to a second line instead of being cut (G502).

@@ -25,6 +25,7 @@ mod block;
 mod catalog;
 mod chimp;
 mod compress;
+mod expr;
 mod fsst;
 mod geometry;
 mod groups;
@@ -32,6 +33,7 @@ mod roaring;
 mod serial;
 mod table;
 mod value;
+mod variant;
 mod wal;
 mod zstd;
 

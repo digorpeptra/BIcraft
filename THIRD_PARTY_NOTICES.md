@@ -94,6 +94,11 @@ The files are vendored unmodified under `crates/pbir/schemas/`, next to the upst
 The file is vendored unmodified under `crates/pbip/schemas/`, next to the upstream license
 (`crates/pbip/schemas/LICENSE`) and a `SOURCE.txt`; see `docs/formats/pbip.md`.
 
+Beside it, from the same repository at commit `9466033818aa238128c918ea1082d5421a2d92d8` and under the same license, unmodified:
+`fabric/pbip/pbipProperties`, `fabric/item/report/definitionProperties`, `fabric/item/semanticModel/definitionProperties` and
+`fabric/gitIntegration/platformProperties`. Used by the tests of `crates/engine/tests/report/schemas_tests.rs` only, which check the project
+files BIcraft writes against them; not embedded in the binary.
+
 ## Microsoft powerbi-visuals-api capabilities schema (MIT)
 
 | | |
@@ -139,7 +144,7 @@ Noto fallback faces below) holding the glyphs the document uses, with each font'
 table (its copyright and licence notices) kept. The SIL OFL allows embedding fonts in
 documents; the OFL FAQ treats a document embedding a font subset as a document, not a Modified Version
 of the Font Software, so the subsets keep their font names. System fonts are embedded only when their `OS/2` `fsType`
-allows it ([docs/dev/render.md](docs/dev/render.md), "PDF").
+allows it ([docs/dev/render.md](docs/dev/render.md#pdf-and-printing), "PDF").
 
 ## Carlito (SIL Open Font License 1.1)
 
@@ -158,6 +163,33 @@ they do not use the Reserved Font Name: their `name` table calls them "BIcraft M
 keeps the font's copyright, version, designer and licence strings. They ship with the full
 licence text (`crates/render/fonts/carlito/OFL-Carlito.txt`, the upstream `OFL.txt`
 unmodified; `licenses/carlito/`) and are not sold by themselves.
+
+## Arimo, Tinos, Cousine, Caladea, Gelasio and Noto Sans Thai (SIL Open Font License 1.1)
+
+| | |
+|---|---|
+| Component | Glyph subsets of Arimo, Tinos, Cousine, Caladea and Gelasio in regular, bold, italic and bold italic (`crates/render/fonts/office/*-subset.ttf`), and Noto Sans Thai Regular and Bold, unmodified (`crates/render/fonts/thai/`) |
+| Upstream | <https://github.com/google/fonts>, `ofl/arimo`, `ofl/tinos`, `ofl/cousine`, `ofl/caladea`, `ofl/gelasio` and `ofl/notosansthai`, as static files in the npm packages `@expo-google-fonts/*` (their releases and SHA-256 are in each folder's `SOURCE.txt`) |
+| License | SIL Open Font License 1.1, no Reserved Font Name. Copyright 2020 and 2026 The Arimo Project Authors; 2026 The Tinos Project Authors; 2026 The Cousine Project Authors; 2012 The Caladea Project Authors; 2022 The Gelasio Project Authors; 2022 The Noto Project Authors. |
+| Used in | `crates/render` (`bicraft-render`): text set in Arial, Times New Roman, Courier New, Cambria or Georgia where that font is not installed (the same advance widths), and Thai text |
+
+The subsets were made by `cargo xtask font-subset office`. They are Modified Versions under the OFL: each keeps
+the font's copyright and licence in its `name` table, ships with the full licence text
+(`licenses/arimo/`, `licenses/tinos/`, `licenses/cousine/`, `licenses/caladea/`, `licenses/gelasio/`,
+`licenses/noto-sans-thai/`) and is not sold by itself.
+
+## Noto Color Emoji (SIL Open Font License 1.1)
+
+| | |
+|---|---|
+| Component | Noto Color Emoji Regular, every glyph, without its `SVG ` table and its tables of vertical text, packed with zlib (`crates/render/fonts/emoji/NotoColorEmoji-Regular.ttf.zz`) |
+| Upstream | <https://github.com/googlefonts/noto-emoji>, as a static file in the npm package `@expo-google-fonts/noto-color-emoji` (its release and SHA-256 are in the folder's `SOURCE.txt`) |
+| License | SIL Open Font License 1.1, no Reserved Font Name. Copyright 2021 Google Inc. |
+| Used in | `crates/render` (`bicraft-render`): the emoji of a report's texts |
+
+Made by `cargo xtask font-subset emoji`. It is a Modified Version under the OFL: it keeps the font's copyright and
+licence in its `name` table, ships with the full licence text (`licenses/noto-color-emoji/`) and is not sold by
+itself.
 
 ## Noto Sans Symbols 2 (SIL Open Font License 1.1)
 
@@ -200,7 +232,7 @@ copyright and licence in its `name` table, ships with the full licence text
 | Component | The design tokens, widgets and icon drawing toolkit of BIcraft's UI (`crates/ui/src/theme.rs`, `widgets.rs`, `icons.rs`); the File view (Backstage: side menu, recent-file rows, place rows, task buttons) in `crates/ui/src/backstage.rs` |
 | Upstream | <https://github.com/storytold/deckcraft>, `crates/ui-egui/src/` at `0ec0cc5e815caea982a7deec51bc437f3ba187ad`; `backstage.rs` and `backstage/files.rs` at `c252a681a0e219b8a12ca4568822411e90b01a39` |
 | License | MIT OR Apache-2.0. Copyright (c) 2026 ArtCraft Team and the DeckCraft contributors. |
-| Used in | `crates/ui`: the look of the desktop and browser app ([docs/dev/design.md](docs/dev/design.md)) |
+| Used in | `crates/ui`: the look of the desktop and browser app ([docs/dev/interface.md](docs/dev/interface.md#the-look)) |
 
 DeckCraft is a sibling project under the same licences as BIcraft; its MIT licence text is in
 [`crates/ui/LICENSE-MIT-deckcraft`](crates/ui/LICENSE-MIT-deckcraft) and under `licenses/deckcraft/`. Each ported file names its upstream file and commit in its
@@ -356,6 +388,15 @@ translated to safe Rust and adapted (guards against non-finite input, bounded lo
 | License | BSD-3-Clause. Copyright 2002-2019 Adobe. |
 | Used in | `crates/data/src/pdf/symbol.rs` (docs/formats/pdf.md): the character each name stands for. Only these facts are used; no code is copied. |
 
+## Adobe CMap resources (BSD-3-Clause, facts only)
+
+| | |
+|---|---|
+| Component | The character numbers that the predefined CMaps of Chinese, Japanese and Korean give their one-byte codes, about twenty ranges, as `cid2code_Adobe_*.txt` in pdfminer.six 20221105 carries them |
+| Upstream | <https://github.com/adobe-type-tools/cmap-resources> |
+| License | BSD-3-Clause. Copyright 1990-2019 Adobe. |
+| Used in | `crates/data/src/pdf/cjk.rs` (docs/formats/pdf.md): the widths of these codes. Only these facts are used; no file of it is copied. |
+
 ## Liberation fonts (SIL Open Font License 1.1, measurements only)
 
 | | |
@@ -376,13 +417,14 @@ image-webp (MIT OR Apache-2.0), all pure Rust, through Cargo.
 
 ## Crates of the desktop app
 
-`bicraft` (`apps/bicraft-desktop`, docs/dev/desktop.md) also links, from crates.io and
+`bicraft` (`apps/bicraft-desktop`, docs/dev/interface.md) also links, from crates.io and
 unmodified: egui, eframe, egui-wgpu, egui-winit, epaint, emath, ecolor and wgpu (MIT OR
 Apache-2.0), eframe's OpenGL renderer: egui_glow (MIT OR Apache-2.0), glow (MIT OR Apache-2.0
 OR Zlib), glutin and its platform crates (Apache-2.0, MIT OR Apache-2.0) and glutin-winit (MIT),
 winit and its platform crates (Apache-2.0 and MIT), accesskit (MIT OR Apache-2.0),
 rfd (MIT), sys-locale (MIT OR Apache-2.0), keepawake (MIT), windows-registry (MIT OR Apache-2.0, Windows only),
 zbus (MIT, Linux only: the desktop portal's contrast setting; already linked through accesskit),
+objc2-app-kit (Zlib OR Apache-2.0 OR MIT, macOS only: its contrast setting; already linked through rfd),
 the same HTTPS client as the Databricks connector (below), and at build time resvg, tiny-skia and
 winresource (MIT) for its icon. egui embeds its default fonts (`epaint_default_fonts`): Ubuntu
 Light (Ubuntu Font Licence 1.0), Hack (MIT and Bitstream Vera licence), Noto Emoji (OFL-1.1) and
@@ -421,6 +463,16 @@ license text is in `crates/locale/LICENSE-UNICODE` and the provenance in
 `crates/env` links ICU4X's `icu_normalizer` and `icu_properties` (<https://github.com/unicode-org/icu4x>) from
 crates.io, unmodified, with the Unicode data they carry, under the same licence: which file names are one on macOS, and
 which characters it refuses (`src/names.rs`).
+
+## GeoNames towns and postal codes (CC BY 4.0)
+
+| | |
+|---|---|
+| Component | 55,023 towns of more than 5,000 people and 152,959 postal codes of GeoNames |
+| Upstream | <https://www.geonames.org/>, read from the packages and versions in `crates/render/geo/SOURCE-geonames.txt` |
+| License | Creative Commons Attribution 4.0 International, <https://creativecommons.org/licenses/by/4.0/> |
+| Changes | Towns Natural Earth has too left out; positions rounded to 0.01°, one for each postal code; some codes cut to their start |
+| Used in | `crates/render/geo/geonames.bin` (`crates/render`), and the text BIcraft Map's package carries |
 
 ## Lucide icons (ISC; Feather icons, MIT)
 
@@ -495,7 +547,7 @@ licence file, shipped with them, is `licenses/aws-lc/LICENSE`.
 On Linux, `bicraft-cli` and the desktop app link `mimalloc` and `libmimalloc-sys` (MIT, from crates.io),
 which compile mimalloc, the C library of Microsoft Corporation and Daan Leijen (MIT, its licence file, shipped with
 the programs: `licenses/mimalloc/LICENSE-MIT-mimalloc`), into them: it gives back to the system the memory that
-queries free ([docs/dev/beyond-ram.md](docs/dev/beyond-ram.md#memory-while-questions-are-answered)). No source was copied.
+queries free ([docs/dev/memory-and-files.md](docs/dev/memory-and-files.md#what-the-allocator-keeps)). No source was copied.
 
 ## Connector sign-in: Windows authentication and the credential store
 
@@ -513,6 +565,7 @@ copied; [docs/dev/sign-in.md](docs/dev/sign-in.md)):
 | `winsafe` (Windows only: the machine's memory) | MIT |
 | `sysinfo`, `objc2-io-kit` (macOS only: the machine's memory) | MIT; Zlib OR Apache-2.0 OR MIT |
 | `rustix` (Linux and macOS only) | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
+| `win32job` (Windows only: a script's programs ended with it) | MIT OR Apache-2.0 |
 
 ## TypeScript compiler of custom visual projects (swc)
 
@@ -608,12 +661,13 @@ system lacks one; no BIcraft program contains them. `cargo xtask dist` checks ea
 | `libXext.so.6` | `libxext6` 2:1.3.4-1build1 | <https://www.x.org/> | The Open Group; Digital Equipment Corporation and others |
 | `libwayland-egl.so.1` | `libwayland-egl1` 1.20.0-1 | <https://wayland.freedesktop.org/> | Kristian Høgsberg; Intel; Collabora and others |
 
-`cargo xtask dist` (xtask only, not shipped) writes the AppImage's SquashFS image with this crate
-from crates.io, under its own permissive licence (no source was copied):
+`cargo xtask dist` (xtask only, not shipped) writes the AppImage's SquashFS image and its `.zsync` file with these
+crates from crates.io, under their own permissive licences (no source was copied):
 
 | Crate | Licence |
 |---|---|
 | `backhand` and the crates it pulls in (`deku`, `bitvec`, `xxhash-rust`, …) | MIT OR Apache-2.0, MIT or BSL-1.0 |
+| `md4`, `sha1` (the sums of the AppImage's `.zsync` file) | MIT OR Apache-2.0 |
 
 `cargo xtask webui` (xtask only, not shipped) compresses the browser app with this crate from crates.io, under
 its own permissive licence (no source was copied):

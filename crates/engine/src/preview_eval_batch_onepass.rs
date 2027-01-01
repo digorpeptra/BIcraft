@@ -1,4 +1,5 @@
-//! One pass over the rows of a table (`docs/dev/batch-evaluation.md`, "One pass"): its rows filtered, dealt out to the
+//! One pass over the rows of a table (`docs/dev/engine.md`, "One pass over the rows"): its rows filtered, dealt out
+//! to the
 //! groups of an expression and added up a block at a time, by the kernel [`scan::OnePass`]. An expression is made of
 //! parts that read one column each; each different value of such a column gives its part a small number, by a table,
 //! and the parts' numbers together are a cell. What a cell groups by is then computed once, at its first row, and
@@ -1441,6 +1442,22 @@ impl Run<'_, '_, '_> {
             {
                 if !l.keep_all() {
                     within.push(l);
+                }
+                continue;
+            }
+            // (dates, or decimal numbers, of many: compared where they are stored)
+            if u.rows_of_table(*k)
+                && let Some((_, c)) = self.reads_one(u.t, u.own(*k), x)
+                && let Some(own) = self.values_compared(u.own(*k), c, x, &u.f)?
+            {
+                let data = self.eng.col_values(c)?;
+                let certain = data.codes.known_blank() == Some(false);
+                if !own
+                    .iter()
+                    .enumerate()
+                    .all(|(i, holds)| *holds || certain && i == 0)
+                {
+                    kept.push((By::Column(data), own));
                 }
                 continue;
             }

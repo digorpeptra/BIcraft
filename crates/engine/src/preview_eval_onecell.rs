@@ -1,4 +1,4 @@
-//! A query of one value reads its rows through its filters (`docs/dev/storage-engine.md`, "One value").
+//! A query of one value reads its rows through its filters (`docs/dev/engine.md`, "Requests for an aggregation").
 //! Role: filter column row (fast-path)
 //!
 //! `CALCULATE([Sales], Sales[Quantity] >= 8)` in each cell of a visual is one scan that sums for
@@ -8,7 +8,8 @@
 //! ([`Engine::one_cell`]), and a condition on the scanned table's own column is then left to the scan: a
 //! measure writes it, so it is the same in the next query. When it is not, the second one has the sums by the
 //! column made and kept. A filter on another table's column, a slicer's most often, is a grouping from the
-//! first: the next value picked is then read from the sums kept.
+//! first: the next value picked is then read from the sums kept. Not where the rows lead to that table by many keys:
+//! the grouping looks each row's member up in a table past the processor's cache, where the filter is a bit for each.
 
 use std::collections::HashMap;
 
@@ -22,6 +23,9 @@ use crate::preview::limit;
 /// Fewest rows of the table for the filter to be left to the scan: over fewer, every sum is made in
 /// less time than the rest of a query takes.
 const FEWEST_ROWS: usize = limit(1 << 17, 64);
+
+/// Keys of another table from which its filter is left to the scan too ([`Engine::filters_alone`]).
+const MANY_KEYS: usize = limit(1 << 17, 1 << 10);
 
 /// Bytes of bitmaps a worker marks without waiting for memory.
 const CACHED_BYTES: usize = limit(4 << 20, 64);
@@ -129,8 +133,8 @@ impl Engine<'_, '_> {
         }
     }
 
-    /// In a query of one value over the `rows` rows of `t`, moves the filters of `keys` on a column of `t`
-    /// that had no other to `base`.
+    /// In a query of one value over the `rows` rows of `t`, moves the filters of `keys` on a column of `t`, or of a table
+    /// of [`MANY_KEYS`], that had no other to `base`.
     pub(super) fn filters_alone(
         &mut self,
         t: TabId,
@@ -142,8 +146,8 @@ impl Engine<'_, '_> {
             return Ok(());
         }
         for key in std::mem::take(keys) {
-            let (column, _, _, filters) = &key;
-            if self.col_table(*column)? != t {
+            let (column, _, lut, filters) = &key;
+            if self.col_table(*column)? != t && lut.keys() < MANY_KEYS {
                 keys.push(key);
                 continue;
             }
@@ -206,23 +210,10 @@ impl Engine<'_, '_> {
             let filters = keys.get(i).map(|k| k.3.clone()).unwrap_or_default();
             if self.filter_as_before(column, &filters)? {
                 base.extend(keys.remove(i).3);
-                #[cfg(test)]
-                APART.with(|c| c.set(c.get().saturating_add(1)));
             }
         }
         Ok(())
     }
-}
-
-#[cfg(test)]
-thread_local! {
-    /// Conditions [`Engine::conditions_apart`] left to the scan in this thread.
-    static APART: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(test)]
-pub(in crate::preview::general) fn conditions_left() -> usize {
-    APART.with(std::cell::Cell::get)
 }
 
 #[cfg(test)]

@@ -11,6 +11,7 @@ import IVisual = powerbi.extensibility.visual.IVisual;
 import { Point, RoleColumn, cellOf, formatsOf, roleColumn, rowsOf } from "./base";
 import { TableVisual } from "./host";
 import { Hit, respelled } from "./kit";
+import { modelLanguage } from "./runtime/data";
 import { Drawn } from "./parts";
 import { MAX_SEARCH, itemKey, layoutSlicer } from "./slicer";
 import { Contrast } from "./runtime/contrast";
@@ -124,6 +125,7 @@ export class Visual extends TableVisual implements IVisual {
             inverted: this.inverted,
             query: this.value("search", "show", false) ? this.query : "",
             options: {
+                modelLanguage: modelLanguage(dv),
                 slicerMode: this.value("items", "mode", "list"),
                 slicerColumns: this.value("items", "columns", 0),
                 ...this.font("item", "items"),
@@ -181,7 +183,7 @@ export class Visual extends TableVisual implements IVisual {
         const v = this.column ? this.column.values[hit.row] : undefined;
         // the choice as the items spell it: a click takes a value away whatever its spelling
         const items = this.column ? Array.from(this.column.values).map((x) => this.identity(x)) : [];
-        const at = respelled(this.chosen.map((x) => this.identity(x)), items).indexOf(this.identity(v));
+        const at = respelled(this.chosen.map((x) => this.identity(x)), items, modelLanguage(this.dataView)).indexOf(this.identity(v));
         if (this.single()) {
             this.apply([v], false);
         } else if (multi || !this.value("selection", "singleSelect", true)) {

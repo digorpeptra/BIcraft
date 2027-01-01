@@ -1,6 +1,5 @@
-//! `cargo xtask parity [--check]`: recompute the parity summary of `docs/parity-checklist.md`
-//! from its rows, and the headline of `docs/target-app-parity.md` (M11.7, the Crafting Apps'
-//! form: DeckCraft's and GridCraft's `xtask parity`).
+//! `cargo xtask parity [--check]`: recompute the headline and the summary of `docs/standing.md`
+//! from its rows (M11.7, the Crafting Apps' form: DeckCraft's and GridCraft's `xtask parity`).
 //!
 //! Two axes. **Authoring rows** `| Area | Feature | P0–P2 | D/P/M/O | Commands | Button |`:
 //! one status per Power BI Desktop authoring feature, and whether the BIcraft app has a button
@@ -13,13 +12,12 @@
 //! group, pane, menu or dialog, with the number of controls counted in Desktop and BIcraft's
 //! status for the group. Coverage weights each group by its controls (D 1, P 0.5, M 0, O left out).
 //!
-//! Without `--check` both docs are rewritten between their markers. With `--check` nothing is
+//! Without `--check` the page is rewritten between its markers. With `--check` nothing is
 //! written and a stale summary or headline is an error; `cargo xtask docs` runs the same check.
 
 use std::path::Path;
 
-pub const CHECKLIST: &str = "docs/parity-checklist.md";
-pub const ASSESSMENT: &str = "docs/target-app-parity.md";
+pub const PAGE: &str = "docs/standing.md";
 const COMMANDS: &str = "crates/engine/src/commands.rs";
 
 const SUMMARY: (&str, &str) = ("<!-- SUMMARY -->", "<!-- /SUMMARY -->");
@@ -132,7 +130,7 @@ fn parse(text: &str) -> Result<Checklist, String> {
             };
             if cells.len() != 5 {
                 return Err(format!(
-                    "{CHECKLIST}:{}: an inventory row has 5 cells, found {}",
+                    "{PAGE}:{}: an inventory row has 5 cells, found {}",
                     n + 1,
                     cells.len()
                 ));
@@ -142,7 +140,7 @@ fn parse(text: &str) -> Result<Checklist, String> {
                 Some(s) if cell != "–" && cell != "-" => s,
                 _ => {
                     return Err(format!(
-                        "{CHECKLIST}:{}: an inventory status is D, P, M or O, found `{cell}`",
+                        "{PAGE}:{}: an inventory status is D, P, M or O, found `{cell}`",
                         n + 1
                     ));
                 }
@@ -159,7 +157,7 @@ fn parse(text: &str) -> Result<Checklist, String> {
         };
         if cells.len() != 6 {
             return Err(format!(
-                "{CHECKLIST}:{}: expected 6 cells, found {}",
+                "{PAGE}:{}: expected 6 cells, found {}",
                 n + 1,
                 cells.len()
             ));
@@ -170,13 +168,10 @@ fn parse(text: &str) -> Result<Checklist, String> {
             let cell = cells.get(c).copied().unwrap_or("");
             match St::parse(cell) {
                 Some(s) if section == 1 && cell != "O" && s == St::Out => {
-                    return Err(format!(
-                        "{CHECKLIST}:{}: an authoring status is D, P, M or O",
-                        n + 1
-                    ));
+                    return Err(format!("{PAGE}:{}: an authoring status is D, P, M or O", n + 1));
                 }
                 Some(s) => st.push(s),
-                None => return Err(format!("{CHECKLIST}:{}: unknown status `{cell}`", n + 1)),
+                None => return Err(format!("{PAGE}:{}: unknown status `{cell}`", n + 1)),
             }
         }
         let button = section == 1 && cells.get(5).is_some_and(|b| b.starts_with("yes"));
@@ -194,9 +189,7 @@ fn parse(text: &str) -> Result<Checklist, String> {
         }
     }
     if out.authoring.is_empty() || out.viewer.is_empty() {
-        return Err(format!(
-            "{CHECKLIST}: needs rows under `{AUTHORING}` and `{VIEWER}`"
-        ));
+        return Err(format!("{PAGE}: needs rows under `{AUTHORING}` and `{VIEWER}`"));
     }
     Ok(out)
 }
@@ -451,9 +444,8 @@ fn summary(c: &Checklist) -> String {
 fn headline(c: &Checklist, commands: usize) -> String {
     let a = Tally::of(c.authoring.iter(), 0);
     let (with_button, have) = buttons(c);
-    let how = "**measured**: `cargo xtask parity` over [parity-checklist.md](parity-checklist.md) \
-               (each row's status is a judgement against the evidence below)";
-    let mut s = String::from("| Number | Value | Kind |\n|---|---|---|\n");
+    let how = "counted from the [authoring](#authoring-rows) and [viewer rows](#viewer-rows)";
+    let mut s = String::from("| Number | Value | From |\n|---|---|---|\n");
     s += &format!(
         "| **Authoring features done** | **{} of {} ({:.0}%)**; {} partial, {} missing | {how} |\n",
         a.done,
@@ -484,9 +476,8 @@ fn headline(c: &Checklist, commands: usize) -> String {
         let l = Ledger::of(c.inventory.iter());
         s += &format!(
             "| **Desktop UI controls covered** | **{:.0}%** of {} in-scope controls ({} done, {} \
-             partial, {} missing; {} groups, {} controls read, {} out of scope) | **measured**: \
-             `cargo xtask parity` over the inventory of [parity-checklist.md](parity-checklist.md) \
-             (controls counted in Desktop as a black box; each group's status a judgement) |\n",
+             partial, {} missing; {} groups, {} controls read, {} out of scope) | counted from the \
+             [inventory](#desktop-ui-inventory) |\n",
             l.coverage(),
             l.in_scope(),
             l.done,
@@ -498,8 +489,8 @@ fn headline(c: &Checklist, commands: usize) -> String {
         );
     }
     s += &format!(
-        "| Engine commands | **{commands}** | **measured**: `cargo xtask parity` counts the `COMMANDS` \
-         table of `crates/engine/src/commands.rs` |\n"
+        "| Engine commands | **{commands}** | counted from the `COMMANDS` table of \
+         `crates/engine/src/commands.rs` |\n"
     );
     s
 }
@@ -517,32 +508,21 @@ fn splice(text: &str, file: &str, (start, end): (&str, &str), content: &str) -> 
     Ok(format!("{head}\n{content}{tail}"))
 }
 
-/// The two docs as `cargo xtask parity` writes them: `[(path, current, wanted)]`.
-fn plan(root: &Path) -> Result<Vec<(String, String, String)>, String> {
-    let read = |rel: &str| {
-        let p = root.join(rel);
-        std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))
-    };
-    let list = read(CHECKLIST)?;
-    let doc = read(ASSESSMENT)?;
-    let c = parse(&list)?;
-    let commands = command_count(root)?;
-    let new_list = splice(&list, CHECKLIST, SUMMARY, &summary(&c))?;
-    let new_doc = splice(&doc, ASSESSMENT, HEADLINE, &headline(&c, commands))?;
-    Ok(vec![
-        (CHECKLIST.into(), list, new_list),
-        (ASSESSMENT.into(), doc, new_doc),
-    ])
+/// The page as it is and as `cargo xtask parity` writes it.
+fn plan(root: &Path) -> Result<(String, String), String> {
+    let p = root.join(PAGE);
+    let page = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+    let c = parse(&page)?;
+    let wanted = splice(&page, PAGE, SUMMARY, &summary(&c))?;
+    let wanted = splice(&wanted, PAGE, HEADLINE, &headline(&c, command_count(root)?))?;
+    Ok((page, wanted))
 }
 
-/// Stale summaries, for `cargo xtask docs`.
+/// A stale summary or headline, for `cargo xtask docs`.
 pub fn check(root: &Path) -> Vec<String> {
     match plan(root) {
-        Ok(files) => files
-            .into_iter()
-            .filter(|(_, cur, new)| cur.replace("\r\n", "\n") != new.replace("\r\n", "\n"))
-            .map(|(f, _, _)| format!("{f}: parity summary is stale (run `cargo xtask parity`)"))
-            .collect(),
+        Ok((cur, new)) if cur.replace("\r\n", "\n") == new.replace("\r\n", "\n") => Vec::new(),
+        Ok(_) => vec![format!("{PAGE}: its counts are stale (run `cargo xtask parity`)")],
         Err(e) => vec![e],
     }
 }
@@ -563,19 +543,17 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
     if check_only {
         let problems = check(&root);
         if problems.is_empty() {
-            eprintln!("parity: {CHECKLIST} and {ASSESSMENT} are up to date");
+            eprintln!("parity: {PAGE} is up to date");
             return Ok(());
         }
         return Err(problems.join("\n"));
     }
-    for (f, cur, new) in plan(&root)? {
-        if cur != new {
-            std::fs::write(root.join(&f), &new).map_err(|e| format!("{f}: {e}"))?;
-            eprintln!("parity: wrote {f}");
-        }
+    let (cur, new) = plan(&root)?;
+    if cur != new {
+        std::fs::write(root.join(PAGE), &new).map_err(|e| format!("{PAGE}: {e}"))?;
+        eprintln!("parity: wrote {PAGE}");
     }
-    let list = std::fs::read_to_string(root.join(CHECKLIST)).map_err(|e| e.to_string())?;
-    print!("{}", summary(&parse(&list)?));
+    print!("{}", summary(&parse(&new)?));
     Ok(())
 }
 

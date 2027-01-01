@@ -574,3 +574,81 @@ fn copilot_containers_survive_conversions() {
         "1.36"
     );
 }
+
+/// Found by the generated projects (`generated_tests.rs`): the rules Desktop follows when it upgrades a
+/// legacy report were applied to one that is PBIR already. Its groups were dissolved, its settings
+/// and its fields changed.
+#[test]
+fn a_pbir_report_is_carried_over_as_it_is() {
+    let dir = temp("pbir-as-it-is");
+    let src = pbir_pbix(&dir);
+    let package = bicraft_opc::Package::open(&src).unwrap();
+    let mut report = bicraft_pbix::read_report(&package).unwrap();
+    report
+        .extra
+        .insert("settings".into(), json!({"exportDataMode": "None"}));
+    let visuals = &mut report.pages[0].visuals;
+    let mut group = bicraft_report::Visual {
+        name: "group".into(),
+        ..Default::default()
+    };
+    group
+        .extra
+        .insert("visualGroup".into(), json!({"displayName": "G"}));
+    visuals[0].parent_group = Some("group".into());
+    visuals.push(group);
+    let (mut package, _) = bicraft_pbix::write_report(&package, &report).unwrap();
+    // a part whose name stands for no file keeps it, once
+    let odd = "StaticResources/RegisteredResources/a%3Fb.png";
+    package.put(&format!("Report/{odd}"), vec![1], false);
+    write_pkg(&src, &package);
+    let to = dir.join("out").join("P.pbip");
+    run(
+        &mut Session::new(),
+        "file.convert",
+        json!({"from": src, "to": to}),
+    );
+    let project = bicraft_pbip::locate(&to).unwrap();
+    let back = bicraft_pbip::read_report(&project).unwrap();
+    assert_eq!(back.extra["settings"], json!({"exportDataMode": "None"}));
+    let grouped: Vec<_> = back.pages[0]
+        .visuals
+        .iter()
+        .map(|v| v.parent_group.as_deref())
+        .collect();
+    assert!(grouped.contains(&Some("group")), "{grouped:?}");
+    let files = bicraft_pbip::read_report_files(&project).unwrap();
+    let odd_files = files.iter().filter(|(p, _)| p.ends_with("b.png"));
+    assert_eq!(odd_files.map(|(p, _)| p.as_str()).collect::<Vec<_>>(), [odd]);
+}
+
+/// Found by the generated PBIX files: TMDL has no place for the id of a role member, which a PBIX lost,
+/// without a word, by its way through a project that kept its data; a query with carriage returns
+/// could not come back at all.
+#[test]
+fn what_tmdl_cannot_hold_survives_a_project_with_its_data() {
+    let dir = temp("member-ids");
+    let src = pbir_pbix(&dir);
+    let package = bicraft_opc::Package::open(&src).unwrap();
+    let mut model = bicraft_pbix::read_model(&package).unwrap();
+    let id = json!("5a3c0d5e-0000-4000-8000-000000000001");
+    model.roles[0].extra["members"][0]["memberId"] = id.clone();
+    // nor for a carriage return, which made the project's query another one than its data's
+    let query = "let\r\n    Source = 1\r\nin\r\n    Source";
+    let queries = [("Sales".to_string(), query.to_string())];
+    let mut package = bicraft_pbix::write_model(&package, &model).unwrap();
+    let data = package.get("DataModel").unwrap().data.clone();
+    let data = bicraft_pbix::fresh::set_partition_queries(&data, &queries).unwrap();
+    package.put("DataModel", data, true);
+    write_pkg(&src, &package);
+    let (project, back) = (dir.join("out").join("P.pbip"), dir.join("Back.pbix"));
+    let mut s = Session::new();
+    let out = run(&mut s, "file.convert", json!({"from": src, "to": project}));
+    let warnings = out["warnings"].to_string();
+    assert!(warnings.contains("the memberId of 1 role member"), "{warnings}");
+    run(&mut s, "file.convert", json!({"from": project, "to": back}));
+    let model = bicraft_pbix::read_model(&bicraft_opc::Package::open(&back).unwrap()).unwrap();
+    assert_eq!(model.roles[0].extra["members"][0]["memberId"], id);
+    let sales = model.table("Sales").unwrap();
+    assert_eq!(sales.partitions[0].expression.as_deref(), Some(query));
+}

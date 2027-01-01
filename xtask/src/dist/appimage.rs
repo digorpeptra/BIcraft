@@ -21,7 +21,7 @@ use backhand::kind::Kind;
 use backhand::{BackhandError, FilesystemCompressor, FilesystemWriter, NodeHeader, SuperBlock};
 
 use super::archive::Entry;
-use super::{APP_ID, libs, sha256};
+use super::{APP_ID, libs, sha256, updates};
 
 /// The AppImage type 2 runtime release (github.com/AppImage/type2-runtime, MIT, tag `20251108`,
 /// commit dd6cebedcbddde9c82f89b011e8e1d40b6e43868), its x86_64 file and that file's SHA-256.
@@ -265,10 +265,31 @@ pub(super) fn fetch(cache: &Path, name: &str, urls: &[String], expected: &str) -
 }
 
 /// Writes `bicraft-<version>-x86_64.AppImage` into `out` from the Linux archive's `entries`, with
-/// the runtime and the libraries' packages cached under `cache`; returns its path.
-pub fn write(entries: &[Entry], version: &str, out: &Path, cache: &Path) -> Result<PathBuf, String> {
-    let bytes = assemble(&runtime(cache)?, &appdir(entries, libs::entries(cache)?)?)?;
+/// the runtime and the libraries' packages cached under `cache`; returns its path. With `updates`, it says
+/// where its next version is, and the file that describes this one is written beside it ([`updates`]).
+pub fn write(
+    entries: &[Entry],
+    version: &str,
+    out: &Path,
+    cache: &Path,
+    updates: bool,
+) -> Result<PathBuf, String> {
+    let mut runtime = runtime(cache)?;
+    if updates {
+        updates::inform(&mut runtime, &updates::information()?)?;
+    }
+    let bytes = assemble(&runtime, &appdir(entries, libs::entries(cache)?)?)?;
     let name = file_name(version);
+    // one of an earlier run would describe another file
+    let beside = out.join(format!("{name}.zsync"));
+    let described = if updates {
+        std::fs::write(&beside, updates::zsync(&name, &bytes))
+    } else if beside.exists() {
+        std::fs::remove_file(&beside)
+    } else {
+        Ok(())
+    };
+    described.map_err(|e| format!("dist: {}: {e}", beside.display()))?;
     let path = out.join(&name);
     let tmp = out.join(format!("{name}.part"));
     std::fs::write(&tmp, &bytes).map_err(|e| format!("dist: {}: {e}", tmp.display()))?;

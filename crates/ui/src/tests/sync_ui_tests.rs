@@ -286,6 +286,23 @@ fn a_field_change_on_a_synced_slicer_reaches_the_group() {
     assert_eq!(fields(&h, 1).as_array().map(Vec::len), Some(1), "one undo step");
 }
 
+/// G274: BIcraft's own list slicer is in the pane with the built-in ones.
+#[test]
+fn the_pane_lists_bicrafts_slicer_too() {
+    let mut h = open();
+    let page = h.state().loaded.as_ref().unwrap().snap["report"]["pages"][1]["name"].clone();
+    crate::panes::exec(
+        h.state_mut(),
+        "visual.add",
+        json!({"page": page, "visual_type": "bicraftListSlicer", "x": 500, "y": 20, "width": 200,
+               "height": 200, "fields": [{"role": "field", "field": "Sales[Category]"}]}),
+    );
+    steps(&mut h, 6);
+    h.get_by_label("BIcraft List slicer: Category").click();
+    steps(&mut h, 2);
+    assert_eq!(h.state().sync.selected.len(), 1);
+}
+
 #[test]
 fn the_sync_pane_groups_slicers_and_unsyncs_them() {
     let mut h = open();

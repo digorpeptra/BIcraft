@@ -1078,3 +1078,241 @@ fn reading_stops_at_the_deadline() {
     ));
     assert!(pages(&file, &Caps::default(), &Options::default()).is_ok());
 }
+
+/// A page of texts drawn from the left of the paper, at 10 points, by a font whose codes are UTF-16.
+fn utf16_page(texts: &[(f64, f64, &str)]) -> Vec<u8> {
+    let mut w = Writer::new();
+    let map = b"1 begincodespacerange <0000> <FFFF> endcodespacerange\n1 beginbfrange <0000> <FFFF> <0000> endbfrange";
+    let map = w.add(Writer::stream("", map));
+    let descendant = w.add("<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Sans /DW 500 >>");
+    let font = format!(
+        "<< /Type /Font /Subtype /Type0 /BaseFont /Sans /Encoding /Identity-H /DescendantFonts [{descendant} 0 R] \
+         /ToUnicode {map} 0 R >>"
+    );
+    let content: String = texts
+        .iter()
+        .map(|(x, y, t)| {
+            let codes: String = t.encode_utf16().map(|u| format!("{u:04X}")).collect();
+            format!("BT /F1 10 Tf {x} {y} Td <{codes}> Tj ET\n")
+        })
+        .collect();
+    let root = document(&mut w, &[content.into_bytes()], &font, false);
+    w.finish(root, "")
+}
+
+/// A table in Hebrew or Arabic, whose letters a page draws from the left: each cell, in a page's rows and in the table
+/// found, is the text as it is read; the columns are those of the paper.
+#[test]
+fn text_from_right_to_left_is_read_in_its_order() {
+    let back = |t: &str| t.chars().rev().collect::<String>();
+    let sum = format!("1,250 {}", back("סכום"));
+    let (name, city, apple) = (back("שם"), back("תל אביב"), back("תפוח ירוק"));
+    let page = utf16_page(&[
+        (72.0, 700.0, &sum),
+        (250.0, 700.0, &name),
+        (72.0, 686.0, "12"),
+        (250.0, 686.0, &apple),
+        (72.0, 672.0, "3-"),
+        (250.0, 672.0, &city),
+    ]);
+    let wanted = vec![
+        vec![s("סכום 1,250"), s("שם")],
+        vec![s("12"), s("תפוח ירוק")],
+        vec![s("-3"), s("תל אביב")],
+    ];
+    let p = read(&page);
+    assert_eq!(p[0].rows, Ok(wanted.clone()));
+    let found: Vec<_> = p[0].tables.iter().map(|t| t.rows.clone()).collect();
+    assert_eq!(found, [wanted]);
+    // the joined forms of Arabic letters, from the left: meem final, lam-alef, seen initial
+    let page = utf16_page(&[(72.0, 700.0, "\u{FEE2}\u{FEFC}\u{FEB3}")]);
+    assert_eq!(read(&page)[0].rows, Ok(vec![vec![s("سلام")]]));
+}
+
+/// A TrueType program of the tables given, each a name and its bytes.
+fn sfnt(tables: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+    let mut out = vec![0, 1, 0, 0];
+    out.extend((tables.len() as u16).to_be_bytes());
+    out.extend([0; 6]);
+    let mut at = 12 + 16 * tables.len() as u32;
+    for (tag, data) in tables {
+        out.extend(*tag);
+        out.extend([0; 4]);
+        out.extend(at.to_be_bytes());
+        out.extend((data.len() as u32).to_be_bytes());
+        at += data.len() as u32;
+    }
+    for (_, data) in tables {
+        out.extend(data);
+    }
+    out
+}
+
+fn words(w: &[u16]) -> Vec<u8> {
+    w.iter().flat_map(|w| w.to_be_bytes()).collect()
+}
+
+/// A `cmap` of one subtable.
+fn cmap_table(platform: u16, encoding: u16, subtable: &[u8]) -> (&'static [u8; 4], Vec<u8>) {
+    let mut t = words(&[0, 1, platform, encoding, 0, 12]);
+    t.extend(subtable);
+    (b"cmap", t)
+}
+
+/// A `post` table that names the glyphs after 0: `A` by its number of the Macintosh set, the others by text.
+fn post_table(own: &[&str]) -> (&'static [u8; 4], Vec<u8>) {
+    let mut t = vec![0, 2, 0, 0];
+    t.extend([0; 28]);
+    t.extend(words(&[2 + own.len() as u16, 0, 36]));
+    t.extend((258u16..).take(own.len()).flat_map(u16::to_be_bytes));
+    for name in own {
+        t.push(name.len() as u8);
+        t.extend(name.as_bytes());
+    }
+    (b"post", t)
+}
+
+/// What a page that shows `shown` reads in a TrueType font without `Encoding` nor `ToUnicode`.
+fn shown_by_truetype(program: &[u8], shown: &str) -> Result<Vec<Vec<Option<String>>>, String> {
+    let mut w = Writer::new();
+    let file = w.add(Writer::flate("", program));
+    let descriptor = w.add(format!(
+        "<< /Type /FontDescriptor /FontName /Own /Flags 4 /FontFile2 {file} 0 R >>"
+    ));
+    let font = format!(
+        "<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Own /FirstChar 0 /LastChar 255 /Widths [{}] \
+         /FontDescriptor {descriptor} 0 R >>",
+        "500 ".repeat(256)
+    );
+    let content = format!("BT /F1 10 Tf 72 700 Td {shown} Tj ET").into_bytes();
+    let root = document(&mut w, &[content], &font, false);
+    read(&w.finish(root, ""))[0].rows.clone()
+}
+
+#[test]
+fn a_symbolic_truetype_font_reads_by_its_own_tables() {
+    // codes 0x21 to 0x23 at 0xf021: glyphs 1 to 3
+    let symbol = words(&[
+        4, 32, 0, 4, 0, 0, 0, 0xf023, 0xffff, 0, 0xf021, 0xffff, 0x0fe0, 1, 0, 0,
+    ]);
+    let named = post_table(&["eacute", "uni4E2D"]);
+    let file = sfnt(&[cmap_table(3, 0, &symbol), named.clone()]);
+    assert_eq!(shown_by_truetype(&file, "<212223>"), Ok(cells(&["Aé中"])));
+    // the Macintosh subtable, its codes as they are
+    let mac = words(&[6, 16, 0, 1, 3, 1, 2, 3]);
+    let file = sfnt(&[cmap_table(1, 0, &mac), named]);
+    assert_eq!(shown_by_truetype(&file, "<010203>"), Ok(cells(&["Aé中"])));
+    // a glyph nothing names keeps the page's reason
+    let odd = sfnt(&[cmap_table(1, 0, &mac), post_table(&["eacute", "glyph3"])]);
+    assert_eq!(shown_by_truetype(&odd, "<0102>"), Ok(cells(&["Aé"])));
+    assert!(shown_by_truetype(&odd, "<0103>").is_err_and(|e| e.contains("number 3")));
+    let silent = sfnt(&[cmap_table(1, 0, &mac)]);
+    assert!(shown_by_truetype(&silent, "<01>").is_err_and(|e| e.contains("built-in encoding")));
+    for n in 0..file.len() {
+        let mut damaged = file.clone();
+        damaged[n] = damaged[n].wrapping_mul(7).wrapping_add(113);
+        let _ = super::builtin::truetype(&damaged);
+        let _ = super::builtin::glyph_texts(&file[..n]);
+    }
+}
+
+/// What a page that shows `shown` reads in a composite font: its encoding, what its descendant has more, and
+/// the objects both may name, numbered from 1.
+fn shown_by_composite(
+    encoding: &str,
+    descendant: &str,
+    objects: &[Vec<u8>],
+    shown: &str,
+) -> Result<Vec<Vec<Option<String>>>, String> {
+    let mut w = Writer::new();
+    for object in objects {
+        w.add(object.clone());
+    }
+    let descendant = w.add(format!(
+        "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Own {descendant} >>"
+    ));
+    let font = format!(
+        "<< /Type /Font /Subtype /Type0 /BaseFont /Own /Encoding {encoding} /DescendantFonts [{descendant} 0 R] >>"
+    );
+    let content = format!("BT /F1 10 Tf 72 700 Td {shown} ET").into_bytes();
+    let root = document(&mut w, &[content], &font, false);
+    read(&w.finish(root, ""))[0].rows.clone()
+}
+
+#[test]
+fn a_composite_font_without_a_map_reads_by_its_program() {
+    let unicode = words(&[6, 16, 0, 0x41, 3, 1, 2, 3]);
+    let program = sfnt(&[cmap_table(3, 1, &unicode)]);
+    let objects = [
+        Writer::flate("", &program),
+        b"<< /Type /FontDescriptor /FontName /Own /FontFile2 1 0 R >>".to_vec(),
+        // CID 7 is glyph 3
+        Writer::stream("", &words(&[0, 0, 0, 0, 0, 0, 0, 3])),
+    ];
+    let read = |more: &str, shown: &str| {
+        let descendant = format!("/FontDescriptor 2 0 R {more}");
+        shown_by_composite("/Identity-H", &descendant, &objects, shown)
+    };
+    assert_eq!(read("", "<000100020003> Tj"), Ok(cells(&["ABC"])));
+    assert_eq!(read("/CIDToGIDMap 3 0 R", "<0007> Tj"), Ok(cells(&["C"])));
+    assert!(read("", "<0004> Tj").is_err_and(|e| e.contains("ToUnicode")));
+}
+
+#[test]
+fn the_predefined_maps_of_east_asia_read_by_their_character_set() {
+    for (encoding, shown, want) in [
+        ("90ms-RKSJ-H", "<93FA967B41B1>", "日本Aｱ"),
+        ("H", "<467C4B5C>", "日本"),
+        ("EUC-H", "<C6FCCBDC>", "日本"),
+        ("UniJIS-UTF16-H", "<65E5672CD842DFB7>", "日本\u{20bb7}"),
+        ("GBK-EUC-H", "<D6D0CEC441>", "中文A"),
+        ("GBK2K-H", "<D6D08139EE39>", "中㐀"),
+        ("ETen-B5-H", "<A4A4A4E5>", "中文"),
+        ("KSCms-UHC-H", "<C7D1B1DB>", "한글"),
+        ("UniKS-UCS2-H", "<D55CAE00>", "한글"),
+    ] {
+        let read = shown_by_composite(&format!("/{encoding}"), "", &[], &format!("{shown} Tj"));
+        let read = read.map(|r| r.into_iter().flatten().flatten().collect::<String>());
+        assert_eq!(read.as_deref(), Ok(want), "{encoding}");
+    }
+    // a half-width letter takes its own width: the second word starts far enough to be another cell
+    let apart = "(AAAAAAAA) Tj 52 0 Td (B) Tj";
+    let widths = "/W [231 389 500]";
+    assert_eq!(
+        shown_by_composite("/90ms-RKSJ-H", widths, &[], apart),
+        Ok(cells(&["AAAAAAAA|B"]))
+    );
+    // a set BIcraft has no table of keeps its reason
+    let cns = shown_by_composite("/CNS-EUC-H", "", &[], "<A4A4> Tj");
+    assert!(cns.is_err_and(|e| e.contains("ToUnicode")));
+}
+
+#[test]
+fn a_map_built_on_another_reads_both() {
+    let own = b"/90ms-RKSJ-H usecmap 1 begincidchar <8140> 7000 endcidchar endcmap".to_vec();
+    let objects = [Writer::stream("", &own)];
+    assert_eq!(
+        shown_by_composite("1 0 R", "", &objects, "<93FA> Tj"),
+        Ok(cells(&["日"]))
+    );
+    // what the file maps itself is a character of its own
+    assert!(shown_by_composite("1 0 R", "", &objects, "<8140> Tj").is_err());
+    // maps that are streams, and one that builds on itself
+    let program = sfnt(&[cmap_table(3, 1, &words(&[6, 16, 0, 0x41, 3, 1, 2, 3]))]);
+    let objects = [
+        Writer::flate("", &program),
+        b"<< /Type /FontDescriptor /FontName /Own /FontFile2 1 0 R >>".to_vec(),
+        Writer::stream(
+            "",
+            b"1 begincodespacerange <00> <FF> endcodespacerange 2 begincidchar <61> 1 <62> 2 endcidchar",
+        ),
+        Writer::stream("/UseCMap 3 0 R", b"1 begincidchar <62> 3 endcidchar"),
+        Writer::stream("/UseCMap 5 0 R", b"1 begincidchar <62> 3 endcidchar"),
+    ];
+    let descendant = "/FontDescriptor 2 0 R";
+    assert_eq!(
+        shown_by_composite("4 0 R", descendant, &objects, "(ab) Tj"),
+        Ok(cells(&["AC"]))
+    );
+    assert!(shown_by_composite("5 0 R", descendant, &objects, "(ab) Tj").is_err());
+}

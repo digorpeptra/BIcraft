@@ -3,7 +3,7 @@
 //!
 //! What a bookmark document holds is read as `bookmark.apply` reads it (`bookmarks.rs`):
 //! `explorationState.activeSection`, each section's `visualContainers[<visual>]` display mode
-//! (`singleVisual.display.mode`: hidden, spotlight), its `singleVisual.orderBy` (the reader's
+//! (`singleVisual.display.mode`: hidden, spotlight, maximize), its `singleVisual.orderBy` (the reader's
 //! sort, under the data options) and the `filters` of the report, of each page and of each
 //! visual, within the bookmark's `options` (`suppressActiveSection`, `suppressDisplay`,
 //! `suppressData`, `applyOnlyToTargetVisuals` with `targetVisualNames`). Here they become
@@ -25,7 +25,8 @@
 //! is the bookmark schema's `DataViewObjectDefinitionUpdates`: `merge.general[0].properties.filter`
 //! (the selection, the same `{filter}` a slicer stores in `objects.general`), `merge.data[0]`
 //! (the range and relative-date properties a slicer shows), and `remove: [{object: "general",
-//! property: "filter"}]` for a slicer with nothing selected. [`capture_slicer`] writes it,
+//! property: "filter"}]` for a slicer with nothing selected; a slicer's own search, `selfFilter`, goes the
+//! same way (BIcraft's reading of the schema: Desktop's was not observed). [`capture_slicer`] writes it,
 //! [`slicer_state`] reads it; a container without them leaves the slicer alone.
 //!
 //! The last bookmark applied is kept (`interaction.bookmark`): a bookmark navigator shows it
@@ -115,8 +116,6 @@ pub(super) fn apply(
     let mut restored: Vec<(String, String)> = Vec::new();
     let mut states: Vec<SlicerState> = Vec::new();
     let filters_before = view.filters.clone();
-    // the visuals the bookmark puts in spotlight (the page shown first)
-    let mut spotlights: Vec<(String, String)> = Vec::new();
     for (page_name, sec) in sections.iter().take(MAX_ITEMS) {
         let Some(page) = r.pages.iter().find(|p| &p.name == page_name) else {
             warnings.push(format!(
@@ -131,9 +130,6 @@ pub(super) fn apply(
         {
             for v in page.visuals.iter().filter(|v| in_targets(&v.name)) {
                 let mode = containers.get(&v.name).and_then(crate::bookmarks::display_mode);
-                if mode == Some("spotlight") {
-                    spotlights.push((page.name.clone(), v.name.clone()));
-                }
                 let want = mode == Some("hidden");
                 let k = (page.name.clone(), v.name.clone());
                 let now = view.hidden.get(&k).copied().unwrap_or(v.is_hidden);
@@ -153,21 +149,7 @@ pub(super) fn apply(
             }
             if let Some(containers) = containers {
                 for v in page.visuals.iter().filter(|v| in_targets(&v.name)) {
-                    // the sort the bookmark holds (`singleVisual.orderBy`), else the report's
-                    let k = (page.name.clone(), v.name.clone());
-                    match containers
-                        .get(&v.name)
-                        .and_then(|c| c.pointer("/singleVisual/orderBy"))
-                        .and_then(crate::visual_props::sorts_from_order_by)
-                    {
-                        Some(sorts) if !matches!(crate::visual_props::current_sort(v), Some(Ok(cur)) if cur == sorts) =>
-                        {
-                            view.sorts.insert(k, sorts);
-                        }
-                        _ => {
-                            view.sorts.remove(&k);
-                        }
-                    }
+                    restore_sort(view, page, v, containers.get(&v.name));
                     if let Some(f) = containers.get(&v.name).and_then(|c| c.get("filters")) {
                         set_filters(
                             view,
@@ -220,19 +202,8 @@ pub(super) fn apply(
     {
         set_filters(view, Scope::Report, &r.filter_config, f);
     }
-    // the spotlight: the bookmark's (on the page shown when it has several), else none; a
-    // bookmark of some visuals keeps a spotlight outside them
     if !flag("suppressDisplay") {
-        let shown = view.page.clone().or_else(|| r.active_page.clone());
-        let pick = spotlights
-            .iter()
-            .find(|(p, _)| Some(p) == shown.as_ref())
-            .or_else(|| spotlights.first())
-            .cloned();
-        let keep = pick.is_none() && view.spotlight.as_ref().is_some_and(|(_, v)| !in_targets(v));
-        if !keep {
-            view.spotlight = pick;
-        }
+        restore_display(view, r, sections, in_targets);
     }
     view.bookmark = Some(b.name.clone());
     out.insert("bookmark".into(), json!(b.name));
@@ -241,6 +212,69 @@ pub(super) fn apply(
     out.insert("slicers".into(), Value::Array(slicers));
     out.insert("warnings".into(), json!(warnings));
     Ok(out)
+}
+
+/// Gives visual `v` the sort its bookmark container holds (`singleVisual.orderBy`), else the report's.
+pub(crate) fn restore_sort(view: &mut Interactions, page: &Page, v: &Visual, container: Option<&Value>) {
+    let k = (page.name.clone(), v.name.clone());
+    match container
+        .and_then(|c| c.pointer("/singleVisual/orderBy"))
+        .and_then(crate::visual_props::sorts_from_order_by)
+    {
+        Some(sorts) if !matches!(crate::visual_props::current_sort(v), Some(Ok(cur)) if cur == sorts) => {
+            view.sorts.insert(k, sorts);
+        }
+        _ => {
+            view.sorts.remove(&k);
+        }
+    }
+}
+
+/// The spotlight and the focus mode of a bookmark's `sections` (on the page shown when it has several), else
+/// none; a bookmark of some visuals keeps those outside them.
+pub(crate) fn restore_display(
+    view: &mut Interactions,
+    r: &Report,
+    sections: &Map<String, Value>,
+    in_targets: impl Fn(&str) -> bool,
+) {
+    let shown = view.page.clone().or_else(|| r.active_page.clone());
+    let (mut spotlight, mut focus) = (None, None);
+    let mut pages: Vec<&Page> = r
+        .pages
+        .iter()
+        .filter(|p| sections.contains_key(&p.name))
+        .take(MAX_ITEMS)
+        .collect();
+    pages.sort_by_key(|p| Some(&p.name) != shown.as_ref());
+    for page in pages {
+        let containers = sections.get(&page.name).and_then(|s| s.get("visualContainers"));
+        for v in page.visuals.iter().filter(|v| in_targets(&v.name)) {
+            let Some(c) = containers.and_then(|c| c.get(&v.name)) else {
+                continue;
+            };
+            match crate::bookmarks::display_mode(c) {
+                Some("spotlight") if spotlight.is_none() => {
+                    spotlight = Some((page.name.clone(), v.name.clone()));
+                }
+                Some("maximize") if focus.is_none() && v.visual_type.is_some() => {
+                    let table = c.pointer("/singleVisual/display/maximizedOptions/dataTable");
+                    focus = Some(super::Focus {
+                        page: page.name.clone(),
+                        visual: v.name.clone(),
+                        table: table.is_some_and(Value::is_string),
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    if spotlight.is_some() || view.spotlight.as_ref().is_none_or(|(_, v)| in_targets(v)) {
+        view.spotlight = spotlight;
+    }
+    if focus.is_some() || view.focus.as_ref().is_none_or(|f| in_targets(&f.visual)) {
+        view.focus = focus;
+    }
 }
 
 /// Gives slicer `v` the selection `st` a bookmark holds; whether that changed what it shows.
@@ -301,6 +335,23 @@ pub(crate) fn capture_slicer(v: &Visual) -> Option<Value> {
         }
         None => remove.push(json!({"object": "general", "property": "filter"})),
     }
+    // the slicer's own search, which narrows the items it lists; said to be empty only where the slicer has
+    // a search box
+    match filters::slicer_self_filter(v) {
+        Some(f) => {
+            let general = merge
+                .entry("general")
+                .or_insert_with(|| json!([{"properties": {}}]));
+            if let Some(p) = general
+                .pointer_mut("/0/properties")
+                .and_then(Value::as_object_mut)
+            {
+                p.insert("selfFilter".into(), json!({"filter": f}));
+            }
+        }
+        None if searches(v) => remove.push(json!({"object": "general", "property": "selfFilter"})),
+        None => {}
+    }
     let mut data = Map::new();
     if let Some(props) = plain_props(v.visual_extra.get("objects"), "data") {
         for k in data_props() {
@@ -327,6 +378,15 @@ pub(crate) fn capture_slicer(v: &Visual) -> Option<Value> {
     Some(Value::Object(sv))
 }
 
+/// Whether slicer `v` has a search box (`general.selfFilterEnabled`).
+fn searches(v: &Visual) -> bool {
+    plain_props(v.visual_extra.get("objects"), "general").and_then(|p| {
+        p.get("selfFilterEnabled")?
+            .pointer("/expr/Literal/Value")?
+            .as_str()
+    }) == Some("true")
+}
+
 /// The slicer selection bookmark container `c` holds for slicer `v`: `None` when `v` is not a
 /// slicer or the container says nothing of its selection (no `general.filter` merged or
 /// removed). A removed filter also clears the range and relative-date properties, as Clear
@@ -337,15 +397,13 @@ pub(super) fn slicer_state(v: &Visual, c: &Value) -> Option<SlicerState> {
     }
     let objects = c.pointer("/singleVisual/objects")?;
     let merged = objects.get("merge");
-    let filter = merged
-        .and_then(|m| m.get("general"))
-        .and_then(Value::as_array)
-        .and_then(|l| {
-            l.iter()
-                .take(MAX_ITEMS)
-                .find_map(|e| e.pointer("/properties/filter/filter"))
-        })
-        .cloned();
+    let general = |property: &str| {
+        let list = merged.and_then(|m| m.get("general")).and_then(Value::as_array);
+        let at = format!("/properties/{property}/filter");
+        list.and_then(|l| l.iter().take(MAX_ITEMS).find_map(|e| e.pointer(&at)))
+            .cloned()
+    };
+    let (filter, search) = (general("filter"), general("selfFilter"));
     let removed = |object: &str, property: &str| {
         objects.get("remove").and_then(Value::as_array).is_some_and(|l| {
             l.iter().take(MAX_ITEMS).any(|r| {
@@ -372,6 +430,10 @@ pub(super) fn slicer_state(v: &Visual, c: &Value) -> Option<SlicerState> {
         data,
         values: Vec::new(),
         inverted: false,
+        search: match search {
+            Some(f) => Some(Some(f)),
+            None => removed("general", "selfFilter").then_some(None),
+        },
     };
     // the values and their sense, as a click reads them from the stored selection
     let mut shown = v.clone();
@@ -385,6 +447,11 @@ pub(super) fn slicer_state(v: &Visual, c: &Value) -> Option<SlicerState> {
 /// Whether `st` is the selection `v` already stores (filter and range properties).
 fn same_selection(v: &Visual, st: &SlicerState) -> bool {
     if filters::slicer_filter(v) != st.filter.as_ref() {
+        return false;
+    }
+    if let Some(search) = &st.search
+        && filters::slicer_self_filter(v) != search.as_ref()
+    {
         return false;
     }
     let current = plain_props(v.visual_extra.get("objects"), "data");

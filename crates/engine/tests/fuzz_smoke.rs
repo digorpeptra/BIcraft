@@ -1,7 +1,7 @@
 //! Stable-Rust fuzz smoke tests of the engine's own file readers (M11.36): `.vpax`, `.pbids`,
 //! M text, `.pqt`, the CDM `model.json` and a Dataflow's `queryMetadata.json` with its
 //! `mashup.pq` (`bicraft_engine::readers`), and the `import_readers` cargo-fuzz target's
-//! framing (docs/dev/fuzzing.md). Seeds are the synthetic fixtures under
+//! framing (docs/dev/checks.md, "The smoke tests"). Seeds are the synthetic fixtures under
 //! `tests/fixtures/import-sources/` and ZIPs built here. Also the `zip_extract` target: an
 //! uploaded archive as `bicraft-cli serve` extracts it (the extractor under small caps, every
 //! name through the workspace sandbox), `redact_files` (`file.redact` on damaged

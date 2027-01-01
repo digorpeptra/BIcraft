@@ -22,10 +22,12 @@ pub const MAX_LINE: usize = 64 << 20;
 pub const MAX_COLUMNS: usize = 10_000;
 
 fn protocol(message: impl Into<String>) -> ConnectError {
-    ConnectError::new(
-        ConnectErrorKind::Network,
-        format!("ClickHouse: {}", message.into()),
-    )
+    bicraft_data::wire::protocol("ClickHouse", message)
+}
+
+/// A limit met on this side, or what the connector does not do: `message` says it whole.
+fn stopped(message: impl Into<String>) -> ConnectError {
+    bicraft_data::wire::stopped("ClickHouse", message)
 }
 
 /// The error code of a ClickHouse error text (`Code: 60. DB::Exception: …`).
@@ -110,7 +112,7 @@ fn io_error(e: &std::io::Error) -> ConnectError {
     let text = e.to_string();
     let lower = text.to_ascii_lowercase();
     if lower.contains("timeout") || lower.contains("timed out") {
-        protocol("the query did not finish within its CommandTimeout")
+        stopped("the query did not finish within its CommandTimeout")
     } else if lower.contains("limit") {
         ConnectError::new(
             ConnectErrorKind::Limit,
@@ -142,7 +144,7 @@ fn array(buf: &[u8], what: &str) -> Result<Vec<Value>, ConnectError> {
 fn texts(buf: &[u8], what: &str) -> Result<Vec<String>, ConnectError> {
     let a = array(buf, what)?;
     if a.len() > MAX_COLUMNS {
-        return Err(protocol(format!("more than {MAX_COLUMNS} columns")));
+        return Err(stopped(format!("more than {MAX_COLUMNS} columns")));
     }
     a.into_iter()
         .map(|v| match v {

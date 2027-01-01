@@ -1,5 +1,5 @@
 //! Part-of-whole and indicator charts: pie, donut, gauge, KPI, funnel and treemap, laid out like
-//! Power BI Desktop 2.158 (measured with `cargo xtask oracle-gen parts`; docs/dev/render.md).
+//! Power BI Desktop 2.158 (measured with `cargo xtask oracle-gen parts`; docs/dev/render.md, "The other visuals").
 
 use serde_json::{Value, json};
 
@@ -18,7 +18,7 @@ use crate::nothing::{self, Why};
 /// label in the theme's font.
 const LABEL_PX: f32 = 12.0;
 /// Pie and donut labels under the Fluent 2 base theme: 9.5 pt (12.67 px; Power BI Desktop
-/// 2.161.732.0, docs/dev/render.md "Pie and donut labels").
+/// 2.161.732.0, docs/dev/render.md "Pie and donut, and their labels").
 const FLUENT2_LABEL_PT: f32 = 9.5;
 
 fn label_face(ctx: &Ctx<'_>, px: f32) -> crate::fonts::Font {
@@ -123,7 +123,7 @@ fn slice_text(
 
 /// The total in a donut's hole under a Fluent 2 base theme: Power BI Desktop 2.161.732.0 wrote
 /// it in the labels' units ("910K"), 28 px Segoe UI Semibold in the theme's foreground, centred
-/// in the hole (docs/dev/render.md "Donut total and legends"). Left out when the hole is too narrow
+/// in the hole (docs/dev/render.md "Pie and donut, and their labels"). Left out when the hole is too narrow
 /// for it.
 const DONUT_TOTAL_PX: f32 = 28.0;
 
@@ -138,9 +138,11 @@ fn donut_total(
     let (cx, cy, ri) = hole;
     let t = lbl(total, col, f, ctx);
     let face = font(ctx, DONUT_TOTAL_PX).weight(600);
-    if t.is_empty() || ctx.fonts.measure(&face, &t) > ri * 1.8 || DONUT_TOTAL_PX > ri {
+    if t.is_empty() || DONUT_TOTAL_PX > ri {
         return;
     }
+    // too wide for the hole: cut, as Power BI Desktop 2.161.851.0 cuts it (G1180)
+    let t = ctx.fonts.fit(&face, &t, ri * 1.8);
     tx_w(cv, ctx, cx, cy, &t, DONUT_TOTAL_PX, ctx.fg, Anchor::Middle, 600);
 }
 
@@ -153,6 +155,7 @@ struct PieLabel {
     y: f32,
     h: f32,
     v: f64,
+    color: Option<Rgb>,
 }
 
 /// The width at the edge of the pie, in pixels, from which a slice is parted from another of its colour.
@@ -179,7 +182,7 @@ pub fn pie_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, d
     } else if let Some(s0) = cd.series.first() {
         // Desktop colours slices in the categories' own order (its query order), whatever the
         // sort that lays them out
-        let mut order: Vec<usize> = (0..cd.cats.len()).collect();
+        let mut order: Vec<usize> = (0..cd.rest.unwrap_or(cd.cats.len())).collect();
         order.sort_by(|a, b| match (cd.raw.get(*a), cd.raw.get(*b)) {
             (Some(x), Some(y)) => crate::data::cmp_raw(ctx.order, x, y),
             _ => a.cmp(b),
@@ -197,7 +200,7 @@ pub fn pie_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, d
                 let color = s0.pts.get(i).copied().flatten();
                 let color = color.unwrap_or_else(|| ctx.color(rank.get(i).copied().unwrap_or(i)));
                 let of = move |j: usize, s: &crate::data::Series| Slice {
-                    name: if detailed {
+                    name: if detailed && cd.rest != Some(i) {
                         format!("{c} {}", s.name)
                     } else {
                         c.clone()
@@ -219,6 +222,21 @@ pub fn pie_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, d
     } else {
         Vec::new()
     };
+    // the legend keeps a negative member, whose slice is not drawn (Power BI Desktop 2.161.851.0, G1180)
+    let mut its: Vec<(String, Rgb)> = sl
+        .iter()
+        .filter(|x| x.v.is_finite() && x.v != 0.0)
+        .map(|x| (x.name.clone(), x.color))
+        .collect();
+    if detailed {
+        let given = |i: &usize| {
+            sl.iter()
+                .any(|x| x.i == Some(*i) && x.v.is_finite() && x.v != 0.0)
+        };
+        let color = |i: usize| sl.iter().find(|x| x.i == Some(i)).map(|x| x.color);
+        let named = |i: usize| Some((cd.cats.get(i)?.clone(), color(i)?));
+        its = (0..cd.cats.len()).filter(given).filter_map(named).collect();
+    }
     sl.retain(|x| x.v.is_finite() && x.v > 0.0);
     if sl.is_empty() {
         let why = if cd.series.is_empty() {
@@ -229,13 +247,6 @@ pub fn pie_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, d
         return nothing::draw(cv, ctx, b, "pie", why);
     }
     let lab = get(&f.raw, "labels");
-    let mut its: Vec<(String, Rgb)> = sl.iter().map(|x| (x.name.clone(), x.color)).collect();
-    if detailed {
-        let drawn = |i: &usize| sl.iter().any(|x| x.i == Some(*i));
-        let first = |i: usize| sl.iter().find(|x| x.i == Some(i)).map(|x| x.color);
-        let named = |i: usize| Some((cd.cats.get(i)?.clone(), first(i)?));
-        its = (0..cd.cats.len()).filter(drawn).filter_map(named).collect();
-    }
     tell_apart(its.iter().map(|x| x.1), Kind::Fill);
     // Desktop 2.158: no legend unless the report turns it on; the labels name the slices
     if f.legend_show == Some(true)
@@ -256,7 +267,8 @@ pub fn pie_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, d
     let vh = (vy0 + vh0 - lb - vy).max(1.0);
     let show_lab = f.labels != Some(false) && vw > 40.0 && vh > 30.0;
     // radius: 80 % of min(w, h) / 2, or with labels / (2 + a logistic of the aspect): BIcraft's
-    // empirical formula, checked against the parts render oracle's pie captures (docs/dev/render.md)
+    // empirical formula, checked against the parts render oracle's pie captures (docs/dev/render.md, "Pie and donut,
+    // and their labels")
     let small = vw.min(vh);
     let denom = if show_lab {
         let hw = vh / vw.max(1.0);
@@ -323,7 +335,7 @@ pub fn pie_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, d
                 let measure = s.j.and_then(|j| cd.series.get(j)).and_then(|x| x.src);
                 let action = match measure.filter(|_| pt.is_empty()) {
                     // (a slice of a value of the whole visual selects nothing: its menu is about it)
-                    Some(m) if ctx.ix.scope.borrow().panel.is_none() => {
+                    Some(m) if s.i.is_none() && ctx.ix.scope.borrow().panel.is_none() => {
                         ctx.ix.menu("value", json!({"measure": m}))
                     }
                     _ => ctx.ix.select_value(&pt, measure),
@@ -406,7 +418,7 @@ pub fn pie_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, d
     };
     // the value a label shows: under a highlight its highlighted part (blank: none) and that
     // part's share of the whole pie (Power BI Desktop 2.161.851.0, 2026-12-18, docs/dev/render.md
-    // "Highlights in ribbon charts, combo lines and pies")
+    // "Highlights and selections")
     let shown = |s: &Slice| -> (Option<f64>, f64) {
         match s.i.and_then(|i| hits::hv(&cd, i, s.j.unwrap_or(0))) {
             Some(h) => {
@@ -421,6 +433,11 @@ pub fn pie_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, d
         .map(|s| s.v.abs())
         .filter(|v| v.is_finite())
         .fold(0.0, f64::max);
+    // a label's own colour: a rule's, or the one given to its category
+    let own = |s: &Slice| {
+        let of = cd.series.get(s.j.unwrap_or(0))?;
+        of.lpts.get(s.i?).copied().flatten()
+    };
     let slice_labels = || -> Vec<crate::pie_labels::SliceLabel> {
         sl.iter()
             .zip(&arcs)
@@ -431,6 +448,7 @@ pub fn pie_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, d
                     l2,
                     a0: *a0,
                     da: *da,
+                    color: own(s),
                 }
             })
             .collect()
@@ -496,7 +514,7 @@ pub fn pie_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, d
                 let ly = y - h / 2.0 + 1.0 + (k as f32 + 0.5) * lpx * 1.1;
                 cv.text(
                     ctx.fonts,
-                    &Text::new(t, bold.clone(), Rgb(255, 255, 255))
+                    &Text::new(t, bold.clone(), own(s).unwrap_or(Rgb(255, 255, 255)))
                         .anchor(Anchor::Middle)
                         .base(Base::Central),
                     x,
@@ -556,6 +574,7 @@ pub fn pie_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, d
             y: p2.1,
             h,
             v: s.v,
+            color: own(s),
         });
     }
     // collision avoidance per side: drop the smallest slices' labels until they fit, then spread
@@ -629,7 +648,7 @@ pub fn pie_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, d
             }
             cv.text(
                 ctx.fonts,
-                &Text::new(t, lf.clone(), lcolor)
+                &Text::new(t, lf.clone(), l.color.unwrap_or(lcolor))
                     .anchor(if l.right { Anchor::Start } else { Anchor::End })
                     .base(Base::Central),
                 x,
@@ -890,12 +909,39 @@ const KPI_VALUE_PX: f32 = 59.7;
 /// `253.46K` cut on both sides reads `53.46` (G1087).
 const KPI_SEEN_W: f32 = 180.0;
 
-/// A KPI under a Fluent 2 base theme (Power BI Desktop 2.161.732.0, docs/dev/render.md "KPI and
-/// treemap"): the value 28 px Segoe UI Semibold, the goal and distance 16.8 px regular, their
+/// A KPI under a Fluent 2 base theme (Power BI Desktop 2.161.732.0, docs/dev/render.md "KPI"): the value 28 px Segoe
+/// UI Semibold, the goal and distance 16.8 px regular, their
 /// centre 23 px under the value's.
 const KPI_FLUENT2_VALUE_PX: f32 = 28.0;
 const KPI_FLUENT2_GOAL_PX: f32 = 16.8;
 const KPI_FLUENT2_GOAL_DY: f32 = 23.0;
+
+/// The indicator's words of a KPI whose value series is `se` ([`kpi_chart`]): its last value, in the display
+/// units and precision of the visual (Desktop's rule).
+fn kpi_words(se: &crate::data::Series, f: &Fmt, ctx: &Ctx<'_>) -> String {
+    let at = se.vals.iter().rposition(Option::is_some);
+    let ind = f.raw.get("kpi");
+    let units = ind.and_then(|k| k.get("display_units")).and_then(Value::as_f64);
+    let precision = ind
+        .and_then(|k| k.get("precision"))
+        .and_then(Value::as_f64)
+        .filter(|p| p.is_finite() && *p >= 0.0)
+        .map(|p| p.min(10.0) as usize);
+    match at.and_then(|i| se.vals.get(i).copied().flatten()) {
+        Some(v) => fmt_kpi(v, Some(&se.cf(at.unwrap_or(0))), &ctx.loc, units, precision),
+        None => ctx.blank(),
+    }
+}
+
+/// The figure a KPI shows; `None`: it lacks a field.
+pub(crate) fn kpi_figure(ds: &Dataset, f: &Fmt, ctx: &Ctx<'_>) -> Option<String> {
+    let cd = plot_data(ds, ctx, Some(f), crate::cuts::MAX_ROWS);
+    ds.cols
+        .iter()
+        .any(|c| c.rc == Rc::Cat)
+        .then(|| cd.series.first().map(|se| kpi_words(se, f, ctx)))
+        .flatten()
+}
 
 pub fn kpi_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
     // (every step it is given: its value is that of the last one)
@@ -932,6 +978,11 @@ pub fn kpi_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
         Some(false) => (bad, 0.2),
         None => (ctx.fg, 0.15),
     };
+    // the trend, off or at the transparency the report gives it (`trendline`)
+    let set = |k: &str| f.raw.get("kpi").and_then(|x| x.get(k)).unwrap_or(&Value::Null);
+    let trend = set("trend") != &Value::Bool(false);
+    let area_alpha =
+        fin(set("trend_transparency")).map_or(area_alpha, |t| 1.0 - t.clamp(0.0, 100.0) as f32 / 100.0);
     let px = 10.67;
     let n = se.vals.len();
     let pts: Vec<(usize, f64)> = se
@@ -944,7 +995,7 @@ pub fn kpi_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
     let lo = pts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
     let hi = pts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
     // a flat trend draws no area (Desktop 2.158 on `oracle-gen kpis`, constant measures)
-    if pts.len() > 1 && hi > lo {
+    if trend && pts.len() > 1 && hi > lo {
         // Desktop's trend area fills the plot under the indicator, the maximum at the top
         let bottom = vy + vh;
         let y = |x: f64| {
@@ -970,18 +1021,8 @@ pub fn kpi_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
         }
         cv.polygon(&area, color, area_alpha);
     }
-    // the indicator's display units and precision (`indicator` object), Desktop's rule
     let ind = f.raw.get("kpi");
-    let units = ind.and_then(|k| k.get("display_units")).and_then(Value::as_f64);
-    let precision = ind
-        .and_then(|k| k.get("precision"))
-        .and_then(Value::as_f64)
-        .filter(|p| p.is_finite() && *p >= 0.0)
-        .map(|p| p.min(10.0) as usize);
-    let text = match value {
-        Some(v) => fmt_kpi(v, Some(&se.cf(at.unwrap_or(0))), &ctx.loc, units, precision),
-        None => ctx.blank(),
-    };
+    let text = kpi_words(se, f, ctx);
     let weight = if ctx.classic { 300 } else { 600 };
     let fluent2 = crate::charts::fluent2_bars(ctx);
     // classic: a fixed 45 pt (Desktop 2.158 draws 59.7 page px in 200 x 165 to 400 x 330 KPIs
@@ -1050,7 +1091,13 @@ pub fn kpi_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
     } else {
         (px, 600, vpx * 0.57)
     };
-    if let Some(g) = goal
+    let px = fin(set("goal_font_size")).map_or(px, |s| clampf(s as f32, 5.0, 60.0) * PT);
+    let named = set("goal_text").as_str().map(str::trim).filter(|t| !t.is_empty());
+    let (goal_on, distance_on) = (
+        set("goal") != &Value::Bool(false),
+        set("distance") != &Value::Bool(false),
+    );
+    if let Some(g) = goal.filter(|_| goal_on || distance_on)
         && vh > vpx + px * 2.4
     {
         // the goal in its own format string ("Goal: 74 360" for a `#,0` goal beside a `#,0.00`
@@ -1058,16 +1105,34 @@ pub fn kpi_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
         let gcf = gi
             .and_then(|gi| ds.cf(goal_at?, gi))
             .unwrap_or_else(|| se.col.cf());
-        let head = format!(
-            "{}: {}",
-            ctx.t("goal", "Goal"),
-            fmt_val(g, Some(&gcf), &ctx.loc, gcf.fmt.is_empty())
-        );
-        let mut dist = String::new();
-        if let Some(v) = value.filter(|v| v.is_finite())
-            && g != 0.0
-        {
-            let d = (v - g) / g.abs();
+        let head = match goal_on {
+            true => format!(
+                "{}: {}",
+                named.map_or_else(
+                    || ctx.t("goal", "Goal").to_string(),
+                    |t| crate::data::clip(t, 200)
+                ),
+                fmt_val(g, Some(&gcf), &ctx.loc, gcf.fmt.is_empty())
+            ),
+            false => String::new(),
+        };
+        // `goals.distanceLabel`: the difference, its percent of the goal (the default), or both
+        let (as_value, as_percent) = match set("distance_label").as_str().unwrap_or("") {
+            "value" => (true, false),
+            "value, percent" => (true, true),
+            _ => (false, true),
+        };
+        let apart = value.filter(|v| v.is_finite() && distance_on).map(|v| v - g);
+        let sign = |d: f64| if d >= 0.0 { "+" } else { "" };
+        let difference = apart.filter(|_| as_value).map(|d| {
+            let t = fmt_val(d, Some(&gcf), &ctx.loc, gcf.fmt.is_empty());
+            // a format with a plus sign of its own keeps it
+            let plus = if t.starts_with('+') { "" } else { sign(d) };
+            format!("{plus}{t}")
+        });
+        let mut percent = None;
+        if let Some(d) = apart.filter(|_| as_percent && g != 0.0) {
+            let d = d / g.abs();
             // the distance: the culture's digits; the percent pattern of the UI language: French
             // UI "(+5,26 %)", English UI "(+5,26%)" on the same fr-FR report (Desktop 2.158)
             let p = &ctx.loc.culture.display.percent;
@@ -1076,21 +1141,20 @@ pub fn kpi_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
             } else {
                 (p.prefix, p.suffix)
             };
-            dist = format!(
-                "({}{}{}{})",
-                if d >= 0.0 { "+" } else { "" },
-                pre,
-                ctx.loc.number(d * 100.0, 2, 2, true),
-                suf
-            );
+            percent = Some(format!(
+                "{}{pre}{}{suf}",
+                sign(d),
+                ctx.loc.number(d * 100.0, 2, 2, true)
+            ));
         }
+        let shown: Vec<String> = difference.into_iter().chain(percent).collect();
+        let dist = match shown.is_empty() {
+            true => String::new(),
+            false => format!("({})", shown.join("; ")),
+        };
         // two runs, "Goal: …" and "(±x %)", centred together (Desktop's two text nodes)
         let gf = font(ctx, px).weight(gweight);
-        let whole = if dist.is_empty() {
-            head.clone()
-        } else {
-            format!("{head} {dist}")
-        };
+        let whole = [head.as_str(), dist.as_str()].join(" ").trim().to_string();
         // Fluent 2: 23 px under the centre of the value's line box (its baseline, drawn at
         // `vc + 0.35 vpx`, less half its ascent over its descent), as Desktop 2.161.732.0 drew
         // it on three sizes
@@ -1104,9 +1168,10 @@ pub fn kpi_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
         // the goal's and distance's colours (`goals.goalFontColor` / `distanceFontColor`)
         let gcolor = kpi_color("goal_color").unwrap_or(ctx.fg);
         let dcolor = kpi_color("distance_color").unwrap_or(ctx.fg);
-        if dist.is_empty() || full_w > b.w - 4.0 {
+        if dist.is_empty() || head.is_empty() || full_w > b.w - 4.0 {
             let t = ctx.fonts.fit(&gf, &whole, b.w - 4.0);
-            tx_w(cv, ctx, b.w / 2.0, y, &t, px, gcolor, Anchor::Middle, gweight);
+            let ink = if head.is_empty() { dcolor } else { gcolor };
+            tx_w(cv, ctx, b.w / 2.0, y, &t, px, ink, Anchor::Middle, gweight);
         } else {
             let x0 = b.w / 2.0 - full_w / 2.0;
             let dx = ctx.fonts.measure(&gf, &format!("{head} "));
@@ -1254,12 +1319,15 @@ pub fn funnel_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
     crate::charts::tell_series_apart(ds, &cd.series);
     let px = 12.0;
     let (vx, vy, vw, vh) = viewport(f, ctx, b);
-    let cpx = LABEL_PX;
+    // the figures, then the stages' names: their sizes and colours as the report sets them
+    let (cpx, ink, weight) = label_font(f, LABEL_PX, ctx.muted);
+    let own_ink = Rgb::from_value(get(get(&f.raw, "labels"), "color"));
+    let (npx, name_ink) = (f.x.px.unwrap_or(LABEL_PX), f.x.color.unwrap_or(ctx.muted));
     let lbg = crate::axes::label_background(f);
     let cat_w = (vw * 0.3).min(
         cd.cats
             .iter()
-            .map(|c| ctx.fonts.measure(&label_face(ctx, cpx), c))
+            .map(|c| ctx.fonts.measure(&label_face(ctx, npx), c))
             .fold(0.0f32, f32::max)
             + 18.0,
     );
@@ -1274,6 +1342,10 @@ pub fn funnel_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
     let style = sk(get(&f.raw, "labels"), "label_style").to_ascii_lowercase();
     let pp = fin(get(get(&f.raw, "labels"), "percent_precision")).map_or(1, |p| p.clamp(0.0, 6.0) as usize);
     let share = |i: usize| {
+        // (the others are no stage)
+        if cd.rest == Some(i) {
+            return None;
+        }
         let at = |k: usize| se.vals.get(k).copied().flatten().unwrap_or(0.0);
         let base = if style.contains("previous") {
             if i == 0 { at(0) } else { at(i - 1) }
@@ -1303,7 +1375,7 @@ pub fn funnel_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
     let width =
         |i: usize| ((se.vals.get(i).copied().flatten().unwrap_or(0.0).abs() / max) as f32 * w_all).max(1.0);
     // value labels at the label weight (Desktop 2.158: 400 unless `labels.bold`)
-    let bold = label_face(ctx, cpx).weight(label_font(f, cpx, ctx.muted).2);
+    let bold = label_face(ctx, cpx).weight(weight);
     for (i, c) in cd.cats.iter().enumerate().skip(from).take(shown) {
         let x = se.vals.get(i).copied().flatten().unwrap_or(0.0);
         let w = if x < 0.0 { 0.0 } else { width(i) };
@@ -1326,9 +1398,9 @@ pub fn funnel_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
                 part,
             );
         }
-        if band > cpx * 0.8 {
-            let t = ctx.fonts.fit(&label_face(ctx, cpx), c, (cat_w - 4.0).max(0.0));
-            label_tx(cv, ctx, vx, y + gh / 2.0, &t, cpx, ctx.muted, Anchor::Start);
+        if band > npx * 0.8 {
+            let t = ctx.fonts.fit(&label_face(ctx, npx), c, (cat_w - 4.0).max(0.0));
+            label_tx(cv, ctx, vx, y + gh / 2.0, &t, npx, name_ink, Anchor::Start);
         }
         if f.labels == Some(false) {
             continue;
@@ -1350,6 +1422,7 @@ pub fn funnel_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
             _ => t,
         };
         let tw_ = ctx.fonts.measure(&bold, &t);
+        let of_rule = se.lpts.get(i).copied().flatten();
         if gh >= digits && tw_ + 6.0 < w {
             if let Some(bg) = lbg {
                 crate::axes::label_box(
@@ -1365,9 +1438,13 @@ pub fn funnel_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
             }
             cv.text(
                 ctx.fonts,
-                &Text::new(&t, bold.clone(), lbg.map_or(ctx.bg, |b| b.0.on()))
-                    .anchor(Anchor::Middle)
-                    .base(Base::Central),
+                &Text::new(
+                    &t,
+                    bold.clone(),
+                    of_rule.or(own_ink).unwrap_or(lbg.map_or(ctx.bg, |b| b.0.on())),
+                )
+                .anchor(Anchor::Middle)
+                .base(Base::Central),
                 x0 + w_all / 2.0,
                 y + gh / 2.0,
             );
@@ -1385,9 +1462,11 @@ pub fn funnel_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
                     bg,
                 );
             }
-            // on a chip, the author's label colour (the chip is its backdrop, not the page)
-            let ink = if lbg.is_some() {
-                label_font(f, cpx, ctx.muted).1
+            // a colour chosen for the bars is kept off the page where it does not read on it
+            let ink = if let Some(c) = of_rule {
+                c
+            } else if lbg.is_some() || ink.contrast(ctx.bg) >= 3.0 {
+                ink
             } else {
                 ctx.muted
             };
@@ -1405,6 +1484,8 @@ pub fn funnel_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
     }
     if rates {
         let first = se.vals.first().copied().flatten().unwrap_or(0.0);
+        // (the last stage is among the others: its rate is not told)
+        let whole = cd.rest.is_none();
         let last = se.vals.get(n - 1).copied().flatten().unwrap_or(0.0);
         let cx = x0 + w_all / 2.0;
         let tick = (reg * 0.2).min(13.3);
@@ -1428,8 +1509,10 @@ pub fn funnel_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
             Anchor::Middle,
         );
         let bottom = vy + vh;
-        bracket(cv, end_w(n - 1, last), bottom - reg * 0.62);
-        if first != 0.0 {
+        if whole {
+            bracket(cv, end_w(n - 1, last), bottom - reg * 0.62);
+        }
+        if whole && first != 0.0 {
             label_tx(
                 cv,
                 ctx,
@@ -1450,10 +1533,10 @@ pub fn funnel_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
 /// largest first), which matches the parts render oracle's treemap captures; colours follow the
 /// data's order.
 /// A treemap's tile labels under a Fluent 2 base theme: 14 px regular (Power BI Desktop
-/// 2.161.732.0, docs/dev/render.md "KPI and treemap").
+/// 2.161.732.0, docs/dev/render.md "Funnel and treemap").
 const TREEMAP_FLUENT2_PX: f32 = 14.0;
 /// The name of a treemap's detail at its tile's bottom left under a Fluent 2 base theme: 12.67 px
-/// (Power BI Desktop 2.161.732.0, docs/dev/render.md "Second reading").
+/// (Power BI Desktop 2.161.732.0, docs/dev/render.md "Funnel and treemap").
 const TREEMAP_DETAIL_FLUENT2_PX: f32 = 12.67;
 
 pub fn treemap_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) {
@@ -1486,7 +1569,7 @@ pub fn treemap_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
     items.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
     // with details (a second category column), each tile sits in its group's block, coloured by
     // its group, the groups in descending order of their totals and the legend listing them
-    // (Power BI Desktop 2.161.732.0, docs/dev/render.md "Second reading")
+    // (Power BI Desktop 2.161.732.0, docs/dev/render.md "Funnel and treemap")
     let groups = treemap_groups(ds, &cd, &items, ctx);
     // a group's colour: the one the report gives it, else the theme's
     let group_colors: Vec<Rgb> = groups
@@ -1537,9 +1620,9 @@ pub fn treemap_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
     for it in &mut items {
         it.3 = it.1 / total * area;
     }
-    // the tiles (item, x, y, w, h) and, with details, the groups' blocks (label, x, y, w, h)
+    // the tiles (item, x, y, w, h) and, with details, the groups' blocks (label, colour, x, y, w, h)
     let mut rects: Vec<(usize, f64, f64, f64, f64)> = Vec::new();
-    let mut blocks: Vec<(String, f64, f64, f64, f64)> = Vec::new();
+    let mut blocks: Vec<(String, Rgb, f64, f64, f64, f64)> = Vec::new();
     // the details whose tile starts at its block's top, under the group's name
     let mut under_name: Vec<usize> = Vec::new();
     match &groups {
@@ -1562,7 +1645,7 @@ pub fn treemap_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
                         }
                     }
                 }
-                blocks.push((g.0.clone(), gx, gy, gw, gh));
+                blocks.push((g.0.clone(), group_color(gk), gx, gy, gw, gh));
             }
         }
         None => {
@@ -1580,7 +1663,14 @@ pub fn treemap_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
     let vsize = size(lab);
     let vcolor = Rgb::from_value(get(lab, "color"));
     // the theme's background colour, as the inside labels of bars (`axes::inside_color`)
-    let fg = ctx.bg;
+    // In a dark theme, whose background does not read on a dark tile, its text colour there
+    let (back, text) = (ctx.bg, ctx.fg);
+    let on = move |tile: Rgb| match back.lum() < text.lum() && back.contrast(tile) < text.contrast(tile) {
+        true => text,
+        false => back,
+    };
+    let given = Rgb::from_value(get(get(&f.raw, "category_labels"), "color"));
+    let name_on = |tile: Rgb| given.unwrap_or_else(|| on(tile));
     let lw = if ctx.classic {
         500
     } else if fluent2 {
@@ -1600,7 +1690,7 @@ pub fn treemap_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
             (f > 0.0).then_some((rx, ry + th_ - th_ * f, tw_, th_ * f))
         });
         hits::bar_mark(cv, ctx, &cd, it.4, None, (rx, ry, tw_, th_), it.2, part);
-        if groups.is_some() {
+        if groups.is_some() && cd.rest != Some(it.4) {
             // a detail's name at its tile's bottom left, its value above it, both under the
             // group's name in the block's top tiles
             let room = rh - if under_name.contains(&k) { px * 2.1 } else { 0.0 };
@@ -1622,7 +1712,16 @@ pub fn treemap_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
                 });
                 let t = fit(ctx, &name, rw - dpx * 1.1, dpx);
                 let base = ry + rh - dpx * 0.9;
-                tx(cv, ctx, rx + px * 0.55, base, &t, dpx, fg, Anchor::Start);
+                tx(
+                    cv,
+                    ctx,
+                    rx + px * 0.55,
+                    base,
+                    &t,
+                    dpx,
+                    name_on(it.2),
+                    Anchor::Start,
+                );
                 if room > dpx * 4.0 && f.labels == Some(true) {
                     let vpx = vsize.unwrap_or(dpx * 0.85);
                     let t = fit(ctx, &lbl(it.1, Some(&se.cf(it.4)), f, ctx), rw - dpx * 1.1, vpx);
@@ -1633,14 +1732,20 @@ pub fn treemap_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
                         base - dpx * 1.2,
                         &t,
                         vpx,
-                        vcolor.unwrap_or(fg),
+                        se.lpts
+                            .get(it.4)
+                            .copied()
+                            .flatten()
+                            .or(vcolor)
+                            .unwrap_or_else(|| on(it.2)),
                         Anchor::Start,
                     );
                 }
             }
             continue;
         }
-        if rw > px * 3.0 && rh > px * 1.6 {
+        // (its block has the name)
+        if groups.is_none() && rw > px * 3.0 && rh > px * 1.6 {
             let t = ctx.fonts.fit(&font(ctx, px).weight(lw), &it.0, rw - px * 1.1);
             tx_w(
                 cv,
@@ -1649,7 +1754,7 @@ pub fn treemap_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
                 ry + px * 1.05,
                 &t,
                 px,
-                fg,
+                name_on(it.2),
                 Anchor::Start,
                 lw,
             );
@@ -1664,14 +1769,19 @@ pub fn treemap_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
                     ry + rh - (vpx * 0.7).max(9.0),
                     &t,
                     vpx,
-                    vcolor.unwrap_or(fg),
+                    se.lpts
+                        .get(it.4)
+                        .copied()
+                        .flatten()
+                        .or(vcolor)
+                        .unwrap_or_else(|| on(it.2)),
                     Anchor::Start,
                 );
             }
         }
     }
     // each group's name at its block's top left; under Fluent 2 where Desktop 2.161.732.0 put it
-    // (docs/dev/render.md "Third reading"): its line box 5 px in and 3.66 px down, the line box 4/3
+    // (docs/dev/render.md "Funnel and treemap"): its line box 5 px in and 3.66 px down, the line box 4/3
     // of the size tall
     let fluent2 = crate::charts::fluent2_bars(ctx);
     let (dx, dy) = if fluent2 {
@@ -1679,11 +1789,21 @@ pub fn treemap_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
     } else {
         (px * 0.55, px * 1.05)
     };
-    for (name, gx, gy, gw, gh) in blocks {
+    for (name, tile, gx, gy, gw, gh) in blocks {
         let (gx, gy, gw, gh) = (gx as f32, gy as f32, gw as f32, gh as f32);
         if gw > px * 3.0 && gh > px * 1.6 {
             let t = ctx.fonts.fit(&font(ctx, px).weight(lw), &name, gw - px * 1.1);
-            tx_w(cv, ctx, gx + dx, gy + dy, &t, px, fg, Anchor::Start, lw);
+            tx_w(
+                cv,
+                ctx,
+                gx + dx,
+                gy + dy,
+                &t,
+                px,
+                name_on(tile),
+                Anchor::Start,
+                lw,
+            );
         }
     }
 }
@@ -1708,9 +1828,19 @@ fn treemap_groups(
     let mut groups: Vec<(String, f64, Vec<usize>, String)> = Vec::new();
     for (k, it) in items.iter().enumerate() {
         let raw = cd.raw.get(it.4).unwrap_or(&Value::Null);
-        let key = crate::data::key_of(raw);
+        let other = cd.rest == Some(it.4);
+        // (the others are a group of their own, no blank one)
+        let key = if other {
+            "{rest}".into()
+        } else {
+            crate::data::key_of(raw)
+        };
         let at = match groups.iter().position(|g| g.3 == key) {
             Some(at) => at,
+            None if other => {
+                groups.push((it.0.clone(), 0.0, Vec::new(), key));
+                groups.len() - 1
+            }
             None => {
                 let t = crate::fmt::fmt_cell(raw, col.as_ref(), &ctx.loc, false);
                 let t = if t.is_empty() { ctx.blank() } else { t };

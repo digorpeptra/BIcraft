@@ -18,7 +18,9 @@
 //!
 //! What Learn does not say, and is chosen here: a stretch of the archive nobody read (refreshes
 //! missed, a longer archive, finer periods than those held) is read once, alone, beside the rows
-//! held for the rest of its partition.
+//! held for the rest of its partition. With *Get the latest data in real time* (`mode: hybrid`), the service keeps a
+//! DirectQuery partition for every row after the refresh period; BIcraft, which has no live partition beside
+//! imported ones, reads these rows at each refresh, the last partition, and says so.
 //!
 //! A PBIX keeps the ranges as the table's `policyRange` partitions. A project keeps them with the
 //! rows, in a note of its data file ([`State::note`]): its definition files do not change, and rows
@@ -208,6 +210,19 @@ struct Policy {
     refresh: (i64, Unit),
     offset: i64,
     polling: Option<String>,
+    /// The rows after the refresh period too (the service queries them live).
+    latest: bool,
+}
+
+/// Where the days a model holds end: the end of the partition of the latest rows.
+fn last_day() -> i64 {
+    days_from_civil(9999, 1, 1)
+}
+
+fn is_live(p: &Partition) -> bool {
+    p.mode
+        .as_deref()
+        .is_some_and(|m| m.eq_ignore_ascii_case("directQuery"))
 }
 
 fn is_range(p: &Partition) -> bool {
@@ -239,6 +254,10 @@ impl Policy {
                 .and_then(Value::as_i64)
                 .unwrap_or(0),
             polling: text_of(p.get("pollingExpression")),
+            latest: p
+                .get("mode")
+                .and_then(Value::as_str)
+                .is_some_and(|m| m.eq_ignore_ascii_case("hybrid")),
         }))
     }
 
@@ -249,7 +268,7 @@ impl Policy {
         let first = last.saturating_sub(count).saturating_add(1);
         // a date M and a model can hold
         let floor = days_from_civil(1, 1, 1);
-        let ceiling = days_from_civil(9999, 1, 1);
+        let ceiling = last_day();
         let refresh_start = unit.start(first);
         let (n, largest) = self.store;
         let mut at = largest.start(largest.index(today).saturating_sub(n)).max(floor);
@@ -288,6 +307,9 @@ impl Policy {
         }
         for i in first..=last {
             add(unit.start(i), unit.start(i.saturating_add(1)), unit, true)?;
+        }
+        if self.latest {
+            add(unit.start(last.saturating_add(1)), ceiling, unit, true)?;
         }
         Ok(out)
     }
@@ -373,7 +395,9 @@ pub(crate) fn declared(
         .map(|p| {
             let text = |k: &str| p.source_extra.get(k).and_then(Value::as_str);
             let day = |k: &str| text(k).and_then(day_of);
-            let (Some(start), Some(end)) = (day("start"), day("end")) else {
+            // (the live partition of the service has no end of its own)
+            let end = day("end").or_else(|| is_live(p).then(last_day));
+            let (Some(start), Some(end)) = (day("start"), end) else {
                 return Err(format!(
                     "partition `{}` has no `start` and `end` that are whole days",
                     p.name
@@ -434,21 +458,10 @@ pub(crate) fn decide(
             Some(_) => Decision::Plain,
         });
     }
-    if t.partitions.iter().any(|p| {
-        p.mode
-            .as_deref()
-            .is_some_and(|m| m.eq_ignore_ascii_case("directQuery"))
-    }) || t
-        .extra
-        .get("refreshPolicy")
-        .and_then(|p| p.get("mode"))
-        .and_then(Value::as_str)
-        .is_some_and(|m| m.eq_ignore_ascii_case("hybrid"))
-    {
+    // (a range the service queries live is one BIcraft reads; a table that is all live holds no rows)
+    if t.partitions.iter().any(|p| is_live(p) && !is_range(p)) {
         return Ok(Decision::Skip(
-            "its refresh policy gets the latest data in real time (a DirectQuery partition), which bicraft \
-             does not apply"
-                .into(),
+            "it is queried live (DirectQuery): its refresh policy has no rows to load".into(),
         ));
     }
     let Some(source) = query_of(t) else {
@@ -456,6 +469,9 @@ pub(crate) fn decide(
             "its refresh policy has no `sourceExpression` to run".into(),
         ));
     };
+    if let Some(why) = crate::refresh_policy::wrong_signs(&source) {
+        return Ok(Decision::Skip(why));
+    }
     let held = held.unwrap_or_default();
     let polled = |start: i64, end: i64| -> Result<Option<String>, String> {
         policy
@@ -531,7 +547,21 @@ pub(crate) fn decide(
                 .zip(&firsts)
                 .find(|(h, _)| h.start == target.start && h.end == target.end);
             if target.refresh {
-                let bookmark = polled(target.start, target.end)?;
+                let latest = policy.latest && target.end == last_day();
+                if latest {
+                    warnings.push(format!(
+                        "table '{}': its refresh policy gets the latest data in real time, which Power BI queries \
+                         live; bicraft read the rows from {} on now, and reads them again at the next refresh",
+                        t.name,
+                        date_text(target.start)
+                    ));
+                }
+                // (the latest rows are read each time: nothing says that none was added)
+                let bookmark = if latest {
+                    None
+                } else {
+                    polled(target.start, target.end)?
+                };
                 let unchanged = same.filter(|(h, _)| bookmark.is_some() && h.bookmark == bookmark);
                 let (piece, refreshed) = match unchanged {
                     Some((h, f)) => (Piece::Held(*f, h.rows), Some(h.refreshed.clone())),
@@ -639,6 +669,33 @@ pub(crate) struct State {
 }
 
 impl Job {
+    /// Every declared range of `t` read again from its source, the partitions as they are.
+    pub(crate) fn whole(t: &Table) -> Result<Self, String> {
+        let source =
+            query_of(t).ok_or_else(|| "its refresh policy has no `sourceExpression` to run".to_string())?;
+        let held = declared(t, |_| 0, |_| String::new())?;
+        let steps = held.iter().map(|h| Step {
+            target: Target {
+                name: h.name.clone(),
+                start: h.start,
+                end: h.end,
+                unit: h.unit,
+                refresh: true,
+            },
+            pieces: vec![Piece::Read(h.start, h.end)],
+            bookmark: h.bookmark.clone(),
+            refreshed: None,
+        });
+        Ok(Self {
+            source,
+            steps: steps.collect(),
+            removed: Vec::new(),
+            held,
+            effective: None,
+            warnings: Vec::new(),
+        })
+    }
+
     /// Whether the table is as it was: the same partitions, nothing read.
     pub(crate) fn nothing_new(&self) -> bool {
         self.removed.is_empty()
@@ -747,6 +804,8 @@ fn range_partition(
         }
         p
     });
+    // (its rows are held here, whatever the service made of it)
+    out.mode = Some("import".into());
     let x = &mut out.source_extra;
     x.insert("start".into(), json!(format!("{}T00:00:00", date_text(start))));
     x.insert("end".into(), json!(format!("{}T00:00:00", date_text(end))));

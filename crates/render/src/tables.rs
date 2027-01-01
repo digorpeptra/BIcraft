@@ -972,7 +972,8 @@ pub fn grid_table(
     // Desktop 2.158: a report without a theme gets compact tables (columns sized to their
     // content, accent rules); themed reports get taller rows, a shaded header and banded rows
     let classic = ctx.classic;
-    // Fluent 2 (Power BI Desktop 2.160.1233.0, docs/dev/render.md "Fluent 2 base theme"): rows of the
+    // Fluent 2 (Power BI Desktop 2.160.1233.0, docs/dev/render.md "Line shapes, tables and slicers under Fluent 2"):
+    // rows of the
     // text's line and 4 px above and below, a header with 14 px below its text and a rule under
     // it, a total row 1 px taller under a rule, columns at their natural width
     let fluent = ctx.fluent2 && !classic;
@@ -2107,7 +2108,7 @@ pub fn table_body(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>) 
 }
 
 /// The action buttons Power BI Desktop drew over a table or matrix visual in the Fluent 2 base
-/// theme (docs/dev/render.md, "Line shapes, tables and slicers"): at the right of a 40 px band, each
+/// theme (docs/dev/render.md, "Line shapes, tables and slicers under Fluent 2"): at the right of a 40 px band, each
 /// a 24 px button 8.7 px down (a 1 px #C7C7C7 outline, 4 px corners, a 16 px icon and 12 px
 /// text, 8.7 px inside; filled with the theme's `background` class, as Learn ties button fills:
 /// white in Fluent 2), 8 px apart: "Filter (n)", n the visual's own filters that hold a
@@ -2205,6 +2206,17 @@ fn action_band(cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx, f: &Fmt, table: bool) -> f
             ix + BUTTON_ICON + 4.0,
             cy,
         );
+        // the front end opens the visual's sort menu, or the Filters pane on it
+        let shape = crate::hits::HitShape::Rect {
+            x: bx,
+            y: by,
+            w: bw,
+            h: bh,
+        };
+        let opens = ctx
+            .ix
+            .popup(if sort { "sort" } else { "filters" }, serde_json::Value::Null);
+        cv.hit(ctx.ix.hit(shape, opens, Vec::new()));
         right = bx - BUTTON_GAP;
     }
     (BAND + GAP).min(b.h)
@@ -2638,6 +2650,30 @@ impl TotalsShown {
     }
 }
 
+/// Of each row of matrix data `ds`, whether it stands under a member that is not expanded, on its rows or its
+/// columns: the matrix draws the member's own values in its place.
+pub(crate) fn folded_rows(ds: &Dataset) -> Vec<bool> {
+    let of = |rc: Rc| -> Vec<usize> {
+        let all = ds.cols.iter().enumerate();
+        all.filter(|(_, c)| c.rc == rc)
+            .map(|(i, _)| i)
+            .take(MAX_MATRIX_LEVELS)
+            .collect()
+    };
+    let (r_i, c_i) = (of(Rc::Cat), of(Rc::Col));
+    let (nr, nc) = (r_i.len(), c_i.len());
+    let row_shut =
+        |row: &[Value], r: usize| !row_open(ds.row_exp.as_ref(), ds.row_levels, nr, &prefix(row, &r_i, r));
+    let col_shut = |row: &[Value], c: usize| {
+        let exp = ds.col_exp.as_ref();
+        !exp.is_some_and(|e| e.expanded(&prefix(row, &c_i, c), nc))
+    };
+    ds.rows
+        .iter()
+        .map(|row| (1..nr).any(|r| row_shut(row, r)) || (1..nc).any(|c| col_shut(row, c)))
+        .collect()
+}
+
 /// The subtotals and totals that a matrix draws for the members of rows `given` of its data, and its grand total
 /// last, as rows of texts beside those of `ds`: the total's name stands in the first column it adds up.
 pub(crate) fn matrix_totals(
@@ -2689,6 +2725,10 @@ pub(crate) fn matrix_totals(
             let mut seen = std::collections::HashSet::new();
             for row in given {
                 if !(rows_on || row_shut(row, r)) || !(cols_on || col_shut(row, c)) {
+                    continue;
+                }
+                // (nothing under a member that is not expanded)
+                if (1..r).any(|up| row_shut(row, up)) || (1..c).any(|up| col_shut(row, up)) {
                     continue;
                 }
                 let at: Vec<usize> = r_i.iter().take(r).chain(c_i.iter().take(c)).copied().collect();

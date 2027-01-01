@@ -1,7 +1,7 @@
 //! The HTML viewer's page against the renderer (G315): the built-in report templates drawn by both, text by text,
 //! and the format strings each writes a value with.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
@@ -12,7 +12,7 @@ const KNOWN: [(&str, &str, &str); 0] = [];
 
 /// Template `id`'s snapshot once its data is in, with its images and the pictures of the visuals the
 /// page does not draw, as `bicraft-cli view` publishes it.
-fn snapshot_of(id: &str, lang: &str) -> (Value, HashMap<String, Arc<[u8]>>) {
+pub(crate) fn snapshot_of(id: &str, lang: &str) -> (Value, HashMap<String, Arc<[u8]>>) {
     let mut s = bicraft_engine::Session::new();
     s.execute("template.new", &json!({"id": id, "lang": lang}))
         .unwrap();
@@ -35,21 +35,65 @@ fn snapshot_of(id: &str, lang: &str) -> (Value, HashMap<String, Arc<[u8]>>) {
     (snap, assets)
 }
 
-/// The renderer's character widths by weight (one em), which the page measures its texts with here.
-fn widths(fonts: &bicraft_render::FontBook) -> Value {
+/// The renderer's character widths by weight (one em), which the page measures its texts with here: those
+/// of Segoe UI and, in `faces`, those of each other font the report names, with what its pairs add.
+fn widths(fonts: &bicraft_render::FontBook, snap: &Value) -> Value {
     let other = "\u{2009}\u{202f}–—‘’“”…€−×▲▼●■·÷≥≤";
-    let of = |w: u16| -> Map<String, Value> {
-        let f = bicraft_render::Font::new("Segoe UI", 100.0).weight(w);
-        (' '..='\u{24f}')
+    let mut pairs: BTreeSet<[char; 2]> = BTreeSet::new();
+    let mut families: BTreeSet<String> = BTreeSet::new();
+    written_in(snap, &mut pairs, &mut families);
+    let of = |family: &str, italic: bool, w: u16| -> Map<String, Value> {
+        let f = bicraft_render::Font::new(family, 100.0).weight(w).italic(italic);
+        let em = |t: &str| fonts.measure(&f, t) / 100.0;
+        let mut out: Map<String, Value> = (' '..='\u{24f}')
             .chain(other.chars())
-            .map(|c| {
-                let c = c.to_string();
-                let em = fonts.measure(&f, &c) / 100.0;
-                (c, json!(em))
-            })
-            .collect()
+            .map(|c| (c.to_string(), json!(em(&c.to_string()))))
+            .collect();
+        for [a, b] in pairs.iter().filter(|_| family != "Segoe UI") {
+            let both = format!("{a}{b}");
+            let added = em(&both) - em(&a.to_string()) - em(&b.to_string());
+            if added.abs() > 1e-4 {
+                out.insert(both, json!(added));
+            }
+        }
+        out
     };
-    json!({"400": of(400), "600": of(600), "700": of(700)})
+    let weights = |family: &str, italic: bool| {
+        let [a, b, c] = [400, 600, 700].map(|w| of(family, italic, w));
+        json!({"400": a, "600": b, "700": c})
+    };
+    let mut out = weights("Segoe UI", false);
+    let mut faces = Map::new();
+    for list in &families {
+        let first = list.split(',').next().unwrap_or("").trim().trim_matches('\'');
+        // the weights of Segoe UI are its faces, which the page asks for by weight
+        if !first.starts_with("Segoe UI") {
+            faces.insert(first.to_string(), weights(list, false));
+            faces.insert(format!("italic {first}"), weights(list, true));
+        }
+    }
+    out["faces"] = Value::Object(faces);
+    out
+}
+
+/// The pairs of characters of every text of `v`, and the lists of fonts it names.
+fn written_in(v: &Value, pairs: &mut BTreeSet<[char; 2]>, families: &mut BTreeSet<String>) {
+    match v {
+        Value::String(t) if t.len() < 400 => {
+            let all: Vec<char> = t.chars().chain(['…']).collect();
+            pairs.extend(all.array_windows::<2>().copied());
+        }
+        Value::Array(a) => a.iter().for_each(|x| written_in(x, pairs, families)),
+        Value::Object(o) => {
+            for (k, x) in o {
+                if let (true, Some(f)) = (["font_family", "font_face"].contains(&k.as_str()), x.as_str()) {
+                    families.insert(f.to_string());
+                }
+                written_in(x, pairs, families);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The words of a drawing as `word size colour weight`, sorted: lines may break elsewhere.
@@ -94,7 +138,7 @@ fn compare_pages(
 ) -> (Vec<String>, usize) {
     let fonts = bicraft_render::FontBook::bundled_only();
     let Some(out) =
-        crate::viewer_page::draw_with_node(&json!([{"snapshot": snap, "widths": widths(&fonts)}]))
+        crate::viewer_page::draw_with_node(&json!([{"snapshot": snap, "widths": widths(&fonts, snap)}]))
     else {
         return (Vec::new(), 0);
     };
@@ -189,6 +233,80 @@ fn the_page_writes_the_templates_as_the_renderer_does() {
     assert!(diffs.is_empty(), "{} differ:\n{}", diffs.len(), diffs.join("\n"));
     // nothing drawn at all without node
     assert!(n == 0 || n > all * 10, "{n} visuals compared");
+}
+
+/// A text too long for its place is cut by the page at the letter where the renderer cuts it, in its own
+/// font: a title and a subtitle, the figure and the name of a card, a button.
+#[test]
+fn the_page_cuts_a_text_in_its_font_where_the_renderer_does() {
+    let mut s = bicraft_engine::Session::new();
+    let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+    run("model.new", json!({"name": "Long"}));
+    run(
+        "table.enter_data",
+        json!({"name": "T", "columns": [{"name": "G", "type": "text"}, {"name": "X", "type": "whole"}],
+               "rows": [["Amsterdam", 3], ["Wolverhampton", 5]]}),
+    );
+    let long = "A wide word that no narrow card can hold in one line, whatever its font may be";
+    run(
+        "measure.add",
+        json!({"table": "T", "name": "Something said at length", "expression": format!("\"{long}\"")}),
+    );
+    run(
+        "measure.add",
+        json!({"table": "T", "name": "Total", "expression": "SUM(T[X])"}),
+    );
+    run("report.new", json!({"base_theme": "none"}));
+    let fonts = [
+        "Georgia",
+        "Arial",
+        "Times New Roman",
+        "Courier New",
+        "Cambria",
+        "Calibri",
+    ];
+    let chart = json!([{"role": "Category", "field": "T[G]"}, {"role": "Y", "field": "[Total]"}]);
+    let card = json!([{"role": "Data", "field": "[Something said at length]"}]);
+    for font in fonts {
+        run("page.add", json!({"display_name": font}));
+        for k in 0..3 {
+            for (y, kind, fields) in [(20, "columnChart", &chart), (220, "cardVisual", &card)] {
+                run(
+                    "visual.add",
+                    json!({"page": font, "visual_type": kind, "x": 20 + k * 400, "y": y,
+                           "width": 300 + k * 17, "height": 180, "fields": fields}),
+                );
+            }
+            run(
+                "button.add",
+                json!({"page": font, "kind": "blank", "x": 20 + k * 400, "y": 420, "width": 200 + k * 17, "height": 40}),
+            );
+        }
+    }
+    let mut snap = s.snapshot();
+    for p in snap["report"]["pages"].as_array_mut().unwrap() {
+        let font = p["display_name"].clone();
+        let Some(all) = p["visuals"].as_array_mut() else {
+            continue;
+        };
+        for (i, v) in all.iter_mut().enumerate() {
+            let (bold, italic) = (i / 3 == 1, i / 3 == 2);
+            let of = |size: f64| json!({"show": true, "text": long, "font_family": font, "font_size": size, "bold": bold, "italic": italic});
+            v["format"]["title"] = of(14.0);
+            v["format"]["subtitle"] = of(11.5);
+            if v["type"] == "cardVisual" {
+                v["format"]["card"] = json!({"value": of(16.0), "label": of(22.0)});
+            }
+            if v["type"] == "actionButton" {
+                v["format"]["title"] = json!({"show": false});
+                v["format"]["button_text"] = of(13.0);
+                v["button"] = json!({"text": long, "show_text": true});
+            }
+        }
+    }
+    let (diffs, n) = compare_pages(("long texts", "en"), &snap, &HashMap::new());
+    assert!(diffs.is_empty(), "{} differ:\n{}", diffs.len(), diffs.join("\n"));
+    assert!(n == 0 || n >= fonts.len() * 9, "{n} visuals compared");
 }
 
 /// G646: a table and a matrix are written by the page as the renderer writes them: long identifiers with
@@ -330,91 +448,36 @@ fn format_strings_are_written_as_the_renderer_does() {
             }
         }
     }
-    // the names each culture's snapshot gives the page
-    let mut names: HashMap<String, Value> = HashMap::new();
+    // the names and the marks each culture's snapshot gives the page: it writes as the renderer whatever
+    // release of CLDR its browser follows (G841)
+    let mut models: HashMap<String, Value> = HashMap::new();
     for (culture, ..) in &cases {
-        names.entry(culture.clone()).or_insert_with(|| {
+        models.entry(culture.clone()).or_insert_with(|| {
             let mut s = bicraft_engine::Session::new();
             s.execute("model.new", &json!({"name": "M", "culture": culture}))
                 .unwrap();
-            s.snapshot()["model"]["date_names"].clone()
+            s.snapshot()["model"].clone()
         });
     }
     let input: Vec<Value> = cases
         .iter()
         .map(|(c, f, x, kind, ty)| {
-            json!({"culture": c, "format": f, "value": x, "kind": kind, "type": ty, "date_names": names[c]})
+            json!({"culture": c, "format": f, "value": x, "kind": kind, "type": ty, "model": models[c]})
         })
         .collect();
     let Some(out) = crate::viewer_page::draw_with_node(&json!([{"formats": input}])) else {
         return;
     };
-    let groups = groups_of_another_cldr(&month_cultures());
     let mut diffs = Vec::new();
     for ((culture, f, x, kind, ty), page) in cases.iter().zip(out[0].as_array().unwrap()) {
         // the page writes a narrow no-break space as a plain one
         let plain = |t: &str| t.replace('\u{202f}', "\u{a0}");
-        let mut ours = plain(&bicraft_render::value_text(x, f, kind, ty, culture));
-        if let Some((from, to)) = groups.get(culture) {
-            ours = regrouped(&ours, *from, &plain(to));
-        }
+        let ours = plain(&bicraft_render::value_text(x, f, kind, ty, culture));
         if plain(page.as_str().unwrap_or("")) != ours {
             diffs.push(format!("{culture} {f:?} of {x}: {ours:?}, the page {page}"));
         }
     }
     assert!(diffs.is_empty(), "{} differ:\n{}", diffs.len(), diffs.join("\n"));
-}
-
-/// The page writes a number with its browser's own CLDR, BIcraft with CLDR 48. A release may change a
-/// culture's separator of thousands: CLDR 49 (October 2026) writes Galician's as a no-break space,
-/// a dot before (`common/main/gl.xml` of unicode-org/cldr, tags `release-48` and `release-49`). By
-/// culture, BIcraft's and the browser's where they differ: none may with the same release.
-fn groups_of_another_cldr(cultures: &[String]) -> HashMap<String, (char, String)> {
-    let js = format!(
-        "JSON.stringify([process.versions.cldr, {}.map(c => new Intl.NumberFormat(c, {{ useGrouping: \
-         'always', numberingSystem: 'latn' }}).formatToParts(1234567).find(p => p.type === 'group').value)])",
-        json!(cultures)
-    );
-    let o = std::process::Command::new("node")
-        .args(["-p", &js])
-        .output()
-        .unwrap();
-    let out: Value = serde_json::from_slice(&o.stdout)
-        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&o.stderr)));
-    let same_release = out[0].as_str().is_some_and(|v| v.split('.').next() == Some("48"));
-    let mut found = HashMap::new();
-    for (culture, theirs) in cultures.iter().zip(out[1].as_array().unwrap()) {
-        // the page takes these from another culture, whatever its browser writes (`nf` of page.html)
-        if ["ar-MA", "ar-DZ", "ar-TN", "en-IN", "hi-IN"].contains(&culture.as_str()) {
-            continue;
-        }
-        let text = bicraft_render::value_text(&json!(1_234_567), "#,0", "measure", "double", culture);
-        let Some(ours) = text.chars().find(|c| !c.is_ascii_digit()) else {
-            continue;
-        };
-        let theirs = theirs.as_str().unwrap();
-        // the page writes a narrow no-break space as a plain one
-        let plain = |t: &str| t.replace('\u{202f}', "\u{a0}");
-        if plain(theirs) != plain(&ours.to_string()) && !same_release {
-            found.insert(culture.clone(), (ours, theirs.to_string()));
-        }
-    }
-    found
-}
-
-/// `text` with the separator `from` before three digits, after another, written as `to`.
-fn regrouped(text: &str, from: char, to: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    let digit = |i: usize| chars.get(i).is_some_and(char::is_ascii_digit);
-    let mut out = String::new();
-    for (i, c) in chars.iter().enumerate() {
-        if *c == from && i > 0 && (i - 1..i + 4).all(|j| j == i || digit(j)) {
-            out.push_str(to);
-        } else {
-            out.push(*c);
-        }
-    }
-    out
 }
 
 /// The cultures of the page's table of short month names.

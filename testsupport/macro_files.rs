@@ -1,5 +1,5 @@
 //! Damaged macro files: the body of the `macro_files` cargo-fuzz target and of its smoke test
-//! (docs/dev/fuzzing.md), and its seeds: macros of ours that reach every kind of target and question.
+//! (docs/dev/checks.md, "Fuzzing"), and its seeds: macros of ours that reach every kind of target and question.
 
 use bicraft_engine::Session;
 use serde_json::{Value, json};

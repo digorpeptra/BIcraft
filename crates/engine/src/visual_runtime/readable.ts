@@ -6,6 +6,8 @@
 
 import { dress, pictured } from "./identity";
 import { hasOwnInk, setting } from "./marks";
+import { groundOf, motifsOf, plateOn } from "./motifs";
+import { isMotif } from "./pictures";
 import { Look, contrast, estW, mix, onColor, r2 } from "./style";
 
 /** The contrast a text keeps on what is under it. */
@@ -184,25 +186,29 @@ function inks(prims: any[], k: Look): void {
     const grounded = setting(k.id, "ground", "color", "") !== "";
     // over an image of one's own every text stands on a plate, whatever its ink
     const image = pictured(k);
+    // over a small motif on the ground a text stands on one where it would not read
+    const motifs = image ? null : motifsOf(k.id, "ground");
+    const ground = groundOf(k);
     const isMine = (p: any) => mine.indexOf(p.fill) >= 0 || (grounded && !hasOwnInk(p));
     prims.forEach((p, i) => {
         if (p.t === "rect" || p.t === "circle" || p.t === "poly") {
             if (p.opacity > 0) {
                 fills.push(i);
             }
-        } else if (p.t === "text" && !p.halo && (image || isMine(p))) {
+        } else if (p.t === "text" && !p.halo && (image || motifs || isMine(p))) {
             texts.push(i);
         }
     });
-    if ((fills.length === 0 && !grounded && !image) || fills.length * texts.length > MOST) {
+    if ((fills.length === 0 && !grounded && !image && !motifs) || fills.length * texts.length > MOST) {
         return;
     }
     for (const i of texts) {
         const b = textBox(prims[i]);
         if (!b) {
             // (one that leans: nothing is known of what is under it but the ground)
-            if (image) {
-                prims[i] = Object.assign({}, prims[i], { plate: k.surface });
+            const plate = image ? k.surface : motifs ? plateOn(motifs, k, prims[i].fill, ground) : "";
+            if (plate !== "") {
+                prims[i] = Object.assign({}, prims[i], { plate });
             }
             continue;
         }
@@ -211,22 +217,36 @@ function inks(prims: any[], k: Look): void {
         const y = (b[1] + b[3]) / 2;
         let below = k.back;
         let busy = image;
+        // what lies last under it: a small motif on its mark, or that of the ground, which is still seen through a pale shape
+        let last: any = null;
+        let through = !!motifs;
         for (let f = 0; f < fills.length && fills[f] < i; f++) {
             const p = prims[fills[f]];
             if (k.id) {
                 // no ink reads on a pattern: the text stands on a plate of the page's colour
                 // (an image is still seen through a pale shape)
-                busy = covers(p, x, y) ? !!p.pat || !!p.pic || (image && busy && p.opacity < 0.9) : busy;
+                if (covers(p, x, y)) {
+                    busy = !!p.pat || (!!p.pic && !isMotif(p.pic)) || (image && busy && p.opacity < 0.9 && !p.pic);
+                    last = p;
+                    through = through && p.opacity < 0.9;
+                }
             }
             below = over(p, x, y, below);
         }
         if (busy) {
             below = k.surface;
             prims[i] = Object.assign({}, prims[i], { plate: below });
+        } else if (last && (isMotif(last.pic) || through)) {
+            // the mark's own colour behind the letters
+            prims[i] = Object.assign({}, prims[i], { plate: below });
         }
         if (!own && contrast(prims[i].fill, below) < READ) {
             // the look's own ink first
             prims[i] = Object.assign({}, prims[i], { fill: contrast(k.label, below) >= READ ? k.label : onColor(k, below, below) });
+        }
+        const plate = motifs && !last ? plateOn(motifs, k, prims[i].fill, ground) : "";
+        if (plate !== "") {
+            prims[i] = Object.assign({}, prims[i], { plate });
         }
     }
 }

@@ -236,7 +236,7 @@ fn arrow_file(columns: &[Column], rows: &[Row]) -> Vec<u8> {
                     unit: Unit::Micro,
                     zoned: true,
                 },
-                |t| Cell::Timestamp(millis(t)),
+                |t| Cell::Timestamp(millis(t) * 10_000),
             ),
             _ => (ArrowType::Utf8 { large: false }, |t| Cell::Text(t.into())),
         };

@@ -1,17 +1,9 @@
-# Language server
+# Language server: how
 
-`bicraft-cli lsp` runs a Language Server Protocol server on stdio (JSON-RPC 2.0 with
-`Content-Length` framing). Any editor that speaks the protocol gets BIcraft's checks while it edits
-the text files of a Power BI project, before the project is opened anywhere: the problems the app
-shows in its formula bar, its Advanced editor and its TMDL view, at the same places, with
-completion, hover, signature help, go to definition, references, rename, document symbols, quick
-fixes and formatting. The code is the crate `crates/lsp` (`bicraft-lsp`, layer 6 beside the MCP
-server).
+How to set an editor up, which files it reads and what it gives: [checks and completion in your text editor](../agents/lsp.md). What this page was before: [the history](../history/lsp.md).
 
-```sh
-bicraft-cli lsp                     # the model of each file: the project around it
-bicraft-cli lsp --model Sales.pbip  # the model of files outside any *.SemanticModel folder
-```
+`bicraft-cli lsp` speaks the Language Server Protocol on stdio (JSON-RPC 2.0, `Content-Length` framing). The crate is `crates/lsp` (`bicraft-lsp`), in layer 6 beside the MCP server: it runs the checks
+that the formula bar, the Advanced editor and the TMDL view run, so an editor shows the same problems at the same places.
 
 Logs go to stderr; stdout carries only the protocol. The process exits with 0 after `shutdown`
 then `exit`, with 1 when the client exits without `shutdown`.
@@ -104,6 +96,9 @@ not open is read again the same way.
   of the model). In a query, a function its `DEFINE FUNCTION` declares hides the model's of the same
   name: its definition, references and rename stay in that file. A new name the query already uses
   for a function is refused. Report-level measures, which live in the report, are not followed.
+  A parameter, at its declaration or at a use in the body, goes to its declaration, is found and is
+  renamed within its function, in a TMDL file and in a query, with its `@param` line in the comment
+  above; the refusals are those of `function.rename_parameter`.
 - **Document symbols**: a TMDL file's tables with their columns, measures, hierarchies and
   partitions, its shared expressions, functions and roles, each over all its lines; a `.m` file's
   queries (a section document's `shared` members) and `let` steps; a `.dax` query's `DEFINE`
@@ -134,75 +129,6 @@ not parse, no edit is returned and the reason is written to the log (stderr). Fo
 twice changes nothing the second time, and a file BIcraft saved changes only where its DAX or M is
 laid out differently.
 
-## Setup
-
-The server needs no settings. Point the editor at `bicraft-cli lsp` for the kinds of file above;
-use the full path of the binary if `bicraft-cli` is not on `PATH`.
-
-**VS Code** (or any editor with a generic language client extension): with an extension that
-starts a language server for given file patterns, declare one server:
-
-```json
-{
-  "command": "bicraft-cli",
-  "args": ["lsp"],
-  "filetypes": ["dax", "powerquery", "tmdl", "bim"],
-  "documentSelector": [
-    { "pattern": "**/*.dax" },
-    { "pattern": "**/*.{m,pq,pqm}" },
-    { "pattern": "**/*.tmdl" },
-    { "pattern": "**/model.bim" }
-  ]
-}
-```
-
-The exact keys depend on the extension; what matters is the command, its argument and the file
-patterns.
-
-**Neovim** (0.11 or later, built-in client):
-
-```lua
-vim.filetype.add({ extension = { dax = "dax", tmdl = "tmdl", bim = "bim", pq = "powerquery", m = "powerquery" } })
-vim.lsp.config("bicraft", {
-  cmd = { "bicraft-cli", "lsp" },
-  filetypes = { "dax", "powerquery", "tmdl", "bim" },
-  root_markers = { ".pbip", ".git" },
-})
-vim.lsp.enable("bicraft")
-```
-
-**Helix** (`languages.toml`):
-
-```toml
-[language-server.bicraft]
-command = "bicraft-cli"
-args = ["lsp"]
-
-[[language]]
-name = "dax"
-scope = "source.dax"
-file-types = ["dax"]
-language-servers = ["bicraft"]
-
-[[language]]
-name = "tmdl"
-scope = "source.tmdl"
-file-types = ["tmdl"]
-language-servers = ["bicraft"]
-
-[[language]]
-name = "powerquery"
-scope = "source.powerquery"
-file-types = ["m", "pq", "pqm"]
-language-servers = ["bicraft"]
-
-[[language]]
-name = "bim"
-scope = "source.bim"
-file-types = ["bim"]
-language-servers = ["bicraft"]
-```
-
 ## Safety
 
 - It reads only the model folder of the files the client opens (its `definition/` files or its
@@ -217,15 +143,8 @@ language-servers = ["bicraft"]
 
 ## Limits
 
-- Quick fixes cover the fixes of `model.analyze`'s model rules that are written in one entry (a
-  sort-by cycle, two active relationships); report rules need a report, which the server does not
-  read.
+- Report rules need a report, which the server does not read.
 - Rename and quick fixes need a TMDL model. In a `model.bim` model, references are those of the
   open `.dax` files and, with the declaration, its line in `model.bim`; the `model.bim` file itself
   gets diagnostics only (no completion, hover or formatting of the JSON).
-- The parameters of a user-defined function have no references or rename here
-  (`function.references` and `function.rename_parameter` do it).
 - TMDL formatting does not lay out the DAX of a user-defined function.
-- Without a client that reports changed files (`workspace/didChangeWatchedFiles`), changes to the
-  model's files made outside the editor are read at the next save of an open file of that
-  project.

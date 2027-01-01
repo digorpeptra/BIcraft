@@ -135,7 +135,8 @@ back to the report as saved. It is theirs alone, and does not follow them under 
 this too. A report whose settings forbid saved filters opens as its author left it.
 
 A restart forgets it, and signs every browser out, unless `--viewer-logins-dir DIR` names a folder outside `--root`. What is
-written there holds no usable secret: the sign-ins as SHA-256, and the values picked, without a name.
+written there holds no usable secret: the sign-ins as SHA-256, and the values picked, without a name. Several servers given the
+same folder share the sign-ins: who signs in or out at one does at all of them, within about a second.
 
 ## When a right ends
 

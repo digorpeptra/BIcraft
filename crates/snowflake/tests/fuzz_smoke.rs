@@ -1,7 +1,7 @@
 //! Fuzz smoke test: mutated Snowflake SQL API answers (a statement's HTTP 200 answer, then its
 //! result partitions, plain or gzip-compressed JSON) must give `Err` or rows, never a panic, a
 //! hang or an unbounded allocation. Mirrors the `snowflake_answers` cargo-fuzz target
-//! (docs/dev/fuzzing.md).
+//! (docs/dev/checks.md, "The smoke tests").
 
 use std::io::Write as _;
 

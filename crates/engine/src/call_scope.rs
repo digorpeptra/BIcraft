@@ -9,7 +9,7 @@
 //! - the **reader's language**: the language a server's reader sees the report's words in
 //!   ([`reader_language`], `docs/dev/server-mode.md` "The reader's language"), under a render's own;
 //! - the **served roles**: the model roles a server gives the caller ([`ServedRoles`],
-//!   `docs/dev/auth.md` "Model roles"), which every evaluation of the call applies and View as can
+//!   `docs/dev/auth.md` "How roles reach the engine"), which every evaluation of the call applies and View as can
 //!   only narrow ([`Session::security_now`]);
 //! - the **scripts run**: what each Python or R script the command started left
 //!   ([`scripts_kept`]), so that its evaluations start a script once (`scripting.rs`);
@@ -66,7 +66,7 @@ struct Scope {
     live: bool,
 }
 
-/// The model roles a server gives a signed-in reader (`docs/dev/auth.md`, "Model roles"), and the
+/// The model roles a server gives a signed-in reader (`docs/dev/auth.md`, "How roles reach the engine"), and the
 /// user `USERPRINCIPALNAME()` and `USERNAME()` return for it. Every evaluation of a call made
 /// under them ([`served_roles`]) reads the data through those roles' row filters and object
 /// security, as View as does; View as can only narrow them, and cannot change the user.

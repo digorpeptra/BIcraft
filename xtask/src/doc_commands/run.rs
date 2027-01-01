@@ -105,6 +105,32 @@ impl Runner {
         })
     }
 
+    /// Starts it until a line says `ready`, and leaves it running: the child, and what it said.
+    pub fn serve(&self, dir: &Path, args: &[&str], ready: &str) -> Result<(Child, String), String> {
+        let mut child = self
+            .command(dir, args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("{}: {e}", self.bin.display()))?;
+        let (tx, rx) = mpsc::channel();
+        if let Some(s) = child.stderr.take() {
+            read(s, false, tx);
+        }
+        let (mut said, start) = (String::new(), Instant::now());
+        while let Ok((_, line)) = rx.recv_timeout(PATIENCE.saturating_sub(start.elapsed())) {
+            said.push_str(&line);
+            said.push('\n');
+            if line.contains(ready) {
+                // (its later lines are read, or it would wait for room to write them)
+                std::thread::spawn(move || rx.iter().for_each(drop));
+                return Ok((child, said));
+            }
+        }
+        stop(&mut child);
+        Err(format!("the server did not start: {}", said.trim()))
+    }
+
     /// Runs it; its standard output, or its error when it does not exit with 0.
     pub fn ok(&self, dir: &Path, args: &[&str]) -> Result<String, String> {
         let r = self.run(dir, args, false)?;
@@ -116,7 +142,7 @@ impl Runner {
 }
 
 /// Our own child, by its handle.
-fn stop(child: &mut Child) {
+pub fn stop(child: &mut Child) {
     let _ = child.kill();
     let _ = child.wait();
 }

@@ -29,7 +29,7 @@
 //! row and page caps of [`crate::Settings`]. See docs/formats/dynamics.md.
 //! Role: connect connector
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -41,6 +41,7 @@ use serde_json::Value;
 use crate::auth::Credential;
 use crate::http::{self, Client, net, source, unsupported};
 use crate::odata::{self, Annotated, Feed};
+use crate::odata_nav;
 
 /// `Cds.Entities`.
 pub const CDS: &str = "Cds.Entities";
@@ -124,6 +125,8 @@ fn feed_options(url: String, headers: Vec<(String, String)>, timeout: Option<Dur
         query: Vec::new(),
         timeout,
         more_columns: false,
+        function_overloads: None,
+        omit_nulls: false,
     }
 }
 
@@ -329,6 +332,14 @@ impl Source for Cds {
                 })
                 .collect()),
             _ => Err(source(format!("{CDS}: nothing to list at {}", path.join(" › ")))),
+        }
+    }
+
+    fn fields(&self, path: &[String]) -> &'static [&'static str] {
+        if path.is_empty() {
+            &["Group"]
+        } else {
+            &["EntitySetName"]
         }
     }
 
@@ -582,31 +593,47 @@ impl BusinessCentral {
                 "https://api.businesscentral.dynamics.com/",
             )?;
             let opts = feed_options(api.clone(), self.opts.headers.clone(), self.opts.timeout);
-            let doc = odata::get_json(&self.client, &opts, &http::join_path(&api, "companies"))?;
-            let list = doc
-                .get("value")
-                .and_then(Value::as_array)
-                .ok_or_else(|| net(format!("{BUSINESS_CENTRAL}: the companies answer holds no list")))?;
             let mut out = Vec::new();
-            for c in list.iter().take(MAX_LIST) {
-                let (Some(name), Some(id)) = (
-                    c.get("name").and_then(Value::as_str),
-                    c.get("id").and_then(Value::as_str),
-                ) else {
-                    continue;
+            let mut at = http::join_path(&api, "companies");
+            let mut seen = HashSet::from([at.clone()]);
+            loop {
+                let doc = odata::get_json(&self.client, &opts, &at)?;
+                odata::stopped(&doc, &at)?;
+                let list = doc
+                    .get("value")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| net(format!("{BUSINESS_CENTRAL}: the companies answer holds no list")))?;
+                for c in list {
+                    let (Some(name), Some(id)) = (
+                        c.get("name").and_then(Value::as_str),
+                        c.get("id").and_then(Value::as_str),
+                    ) else {
+                        continue;
+                    };
+                    if !id_ok(id) {
+                        return Err(net(format!(
+                            "{BUSINESS_CENTRAL}: the company `{}` has the id `{}`, not a GUID",
+                            http::clip(name),
+                            http::clip(id)
+                        )));
+                    }
+                    out.push(Company {
+                        name: name.to_string(),
+                        id: id.to_string(),
+                    });
+                }
+                let next = odata_nav::next_page(odata::next_link(&doc), &at, &api, "the companies")?;
+                let Some(next) = next.filter(|_| out.len() < MAX_LIST) else {
+                    break;
                 };
-                if !id_ok(id) {
+                if !seen.insert(next.clone()) {
                     return Err(net(format!(
-                        "{BUSINESS_CENTRAL}: the company `{}` has the id `{}`, not a GUID",
-                        http::clip(name),
-                        http::clip(id)
+                        "{BUSINESS_CENTRAL}: the list of companies does not end"
                     )));
                 }
-                out.push(Company {
-                    name: name.to_string(),
-                    id: id.to_string(),
-                });
+                at = next;
             }
+            out.truncate(MAX_LIST);
             self.companies = Some(out);
         }
         Ok(self.companies.as_deref().unwrap_or_default())
@@ -694,6 +721,14 @@ impl Source for BusinessCentral {
                 "{BUSINESS_CENTRAL}: nothing to list at {}",
                 path.join(" › ")
             ))),
+        }
+    }
+
+    fn fields(&self, path: &[String]) -> &'static [&'static str] {
+        if matches!(self.at(path), Ok(At::Sets { .. })) {
+            &["Signature"]
+        } else {
+            &[]
         }
     }
 
@@ -875,6 +910,10 @@ impl Source for Nav {
                 fields: vec![("Signature".into(), "table".into())],
             })
             .collect())
+    }
+
+    fn fields(&self, _: &[String]) -> &'static [&'static str] {
+        &["Signature"]
     }
 
     fn columns(&mut self, path: &[String]) -> Result<Vec<RemoteColumn>, ConnectError> {

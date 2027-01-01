@@ -119,7 +119,7 @@ const VISUALS: &[(&str, &[(&str, &str)])] = &[
     ),
 ];
 
-/// A setting of a visual: its object, property and value.
+/// A setting of a visual: its object, property and value (without an object, a parameter of `visual.format`).
 type Setting = (&'static str, &'static str, &'static str);
 
 /// Visuals drawn in another of their ways too: what the table calls it, the visual, its settings.
@@ -128,6 +128,16 @@ const WAYS: &[(&str, &str, &[Setting])] = &[
         "bicraftScatterPlus, every point",
         "bicraftScatterPlus",
         &[("density", "mode", "off")],
+    ),
+    (
+        "scatterChart, every point",
+        "scatterChart",
+        &[("", "drawing", "points")],
+    ),
+    (
+        "scatterChart, heat map",
+        "scatterChart",
+        &[("", "drawing", "heat")],
     ),
     (
         "bicraftDumbbell, as a slope",
@@ -378,12 +388,13 @@ fn one(s: &mut Session, name: &str, n: usize, opts: &Opts, fonts: &FontBook) -> 
             "true" => json!(true),
             v => json!(v),
         };
-        let one = json!({"object": object, "property": property, "value": value});
-        exec(
-            s,
-            "visual.format",
-            json!({"page": page, "visual": id, "objects": [one]}),
-        )?;
+        let mut p = json!({"page": page, "visual": id});
+        if object.is_empty() {
+            p[*property] = value;
+        } else {
+            p["objects"] = json!([{"object": object, "property": property, "value": value}]);
+        }
+        exec(s, "visual.format", p)?;
     }
     exec(
         s,
@@ -439,6 +450,21 @@ fn one(s: &mut Session, name: &str, n: usize, opts: &Opts, fonts: &FontBook) -> 
             &format!("{file}-{n}.png"),
             &png(&snap, fonts)?,
         )?;
+    }
+    // Power BI gives a packaged visual its rows, not the cells the engine made of them
+    let mut snap = snap;
+    if visual_of(&mut snap)["data"]["scatter"].is_object() && visual.starts_with("bicraft") {
+        let off = json!([{"object": "density", "property": "mode", "value": "off"}]);
+        exec(
+            s,
+            "visual.format",
+            json!({"page": page, "visual": id, "objects": off}),
+        )?;
+        let mut data = visual_of(&mut s.snapshot())["data"].take();
+        if let Some(d) = data.as_object_mut() {
+            d.shift_remove("scatter");
+        }
+        visual_of(&mut snap)["data"] = data;
     }
     exec(s, "visual.remove", json!({"page": page, "visual": id}))?;
     Ok((row, snap))

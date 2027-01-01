@@ -2,7 +2,7 @@
 //! authentication (embed tokens, JWTs, key sets, access lists, token files, proxy ranges) must be
 //! read or refused, never a panic or a hang. The payload of an embed token is signed again after
 //! its mutation, so that mutations reach what is read behind the signature. Mirrors the
-//! `auth_tokens` cargo-fuzz target (docs/dev/fuzzing.md).
+//! `auth_tokens` cargo-fuzz target (docs/dev/checks.md, "The smoke tests").
 
 #[path = "../../../testsupport/smoke.rs"]
 mod smoke;

@@ -116,8 +116,8 @@ impl Plot {
     }
 }
 
-/// A page's plots as the live viewer's page reads them (`plots`, docs/dev/view-snapshot.md "BIcraft
-/// visuals"), up to [`MAX_JSON_STOPS`] categories.
+/// A page's plots as the live viewer's page reads them (`plots`, docs/dev/interface.md "The older HTML page"), up to
+/// [`MAX_JSON_STOPS`] categories.
 pub fn plots_json(plots: &[Plot]) -> Vec<Value> {
     let mut left = MAX_JSON_STOPS;
     plots
@@ -255,6 +255,83 @@ pub(crate) fn record(
     });
     at
 }
+
+/// A value of a line drawn by one of BIcraft's own visuals: its place, its line's colour, and which tooltip says it.
+pub(crate) struct LinePoint {
+    pub x: f32,
+    pub y: f32,
+    pub color: Rgb,
+    pub of: usize,
+}
+
+/// Records the plot `area` of lines drawn as primitives: the category nearest in x is read at any height. `tip`
+/// gives the lines of a point's tooltip; the first is the category with `headed`, and the next one is then the name
+/// of its series with `named`. Returns the stop of each `of`, as [`Hit::stop`] names it.
+pub(crate) fn record_points<'a>(
+    cv: &mut Canvas,
+    ctx: &Ctx<'_>,
+    area: (f32, f32, f32, f32),
+    mut points: Vec<LinePoint>,
+    tip: &dyn Fn(usize) -> &'a [(String, String)],
+    (headed, named): (bool, bool),
+) -> Vec<(usize, (u32, u32))> {
+    let mut at = Vec::new();
+    let Ok(plot) = u32::try_from(cv.plots.len()) else {
+        return at;
+    };
+    points.sort_by(|a, b| a.x.total_cmp(&b.x));
+    let mut stops: Vec<Stop> = Vec::new();
+    // the tooltips already in the last stop
+    let mut said: Vec<usize> = Vec::new();
+    for p in points {
+        let lines = tip(p.of);
+        if stops.last().is_none_or(|s| (s.x - p.x).abs() > 0.05) {
+            stops.push(Stop {
+                x: p.x,
+                head: lines.first().filter(|_| headed).map(|l| l.1.clone()),
+                ..Stop::default()
+            });
+            said.clear();
+        }
+        let k = stops.len().saturating_sub(1);
+        let Some(stop) = stops.get_mut(k) else { continue };
+        let painted = p.color.shown();
+        if p.y >= area.1 - 1.0 && p.y <= area.1 + area.3 + 1.0 {
+            stop.dots.push((p.y, [painted.0, painted.1, painted.2]));
+        }
+        if said.contains(&p.of) {
+            continue;
+        }
+        said.push(p.of);
+        if let Ok(k) = u32::try_from(k) {
+            at.push((p.of, (plot, k)));
+        }
+        let mut lines = lines.get(usize::from(headed)..).unwrap_or_default();
+        let mut name = None;
+        if let ([first, rest @ ..], true) = (lines, named && lines.len() > 1) {
+            (name, lines) = (Some(&first.1), rest);
+        }
+        for (n, l) in lines.iter().enumerate() {
+            if stop.rows.len() >= MAX_ROWS {
+                break;
+            }
+            let label = name.filter(|_| n == 0).unwrap_or(&l.0);
+            stop.rows.push((label.clone(), l.1.clone()));
+            stop.marks
+                .push((n == 0).then_some([painted.0, painted.1, painted.2]));
+        }
+    }
+    cv.plot(Plot {
+        visual: ctx.ix.page_visual().1,
+        area,
+        guide: [0; 3],
+        stops,
+    });
+    at
+}
+
+/// The stop of a whole line, which is no category's: its plot is read, not the line.
+pub(crate) const LINE: u32 = u32::MAX;
 
 /// Adds to `to` the plots of a canvas `size` large drawn on it at (`dx`, `dy`). Returns what a
 /// hit's plot number there grows by; `None` when the page keeps no more of them.
@@ -488,7 +565,9 @@ impl Index {
         {
             return Some(Hover {
                 visual: &plot.visual,
-                hit: self.point_of(hits, (k, s), y),
+                hit: self
+                    .point_of(hits, (k, s), y)
+                    .or(top.filter(|t| t.stop.is_some())),
                 stop: Some((plot, stop)),
             });
         }

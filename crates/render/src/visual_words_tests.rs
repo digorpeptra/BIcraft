@@ -52,9 +52,11 @@ fn every_language_has_every_phrase() {
 #[test]
 fn a_tag_gives_its_language() {
     for (tag, lang) in [
-        ("fr-CA", "fr"),
-        ("DE_at", "de"),
-        ("pt-PT", "pt"),
+        ("fr", "fr"),
+        ("fr-FR", "fr"),
+        ("fr-SN", "fr"),
+        ("DE_at", "de+de-AT"),
+        ("pt-PT", "pt+pt-PT"),
         ("zh-Hans", "zh"),
         ("zh-CN", "zh"),
         ("zh-TW", "en"),
@@ -65,6 +67,62 @@ fn a_tag_gives_its_language() {
     ] {
         assert_eq!(lang_of(tag), lang, "{tag}");
     }
+}
+
+/// A region writes the words of its language and its own marks, names and dates.
+#[test]
+fn a_region_keeps_its_own_marks() {
+    for (tag, words, number) in [
+        ("es-MX", "es", "1,234.5"),
+        ("pt-PT", "pt", "1234,5"),
+        ("en-GB", "en", "1,234.5"),
+        ("de-CH", "de", "1'234.5"),
+    ] {
+        assert_eq!(word(tag, "(Blank)"), word(words, "(Blank)"), "{tag}");
+        assert_eq!(local_marks("1,234.5", tag), number, "{tag}");
+        assert_eq!(lang_of(lang_of(tag)), lang_of(tag));
+    }
+    // the day comes first in Britain
+    let day = |tag: &str| month_with(tag, 3, 5, false);
+    assert_eq!((day("en-GB"), day("en-US")), ("5 Mar".into(), "Mar 5".into()));
+}
+
+/// A phrase of the format pane comes from the catalogue by its English and its French: two meanings of one
+/// English word stay apart, and a numbered name keeps its number.
+#[test]
+fn a_format_panes_phrase_is_found_by_its_meaning() {
+    for l in ["de", "es", "pt-PT", "ja", "zh-Hans"] {
+        for (key, fr) in super::phrases("fr").unwrap() {
+            if key.contains(['{', '|']) {
+                continue;
+            }
+            assert_eq!(
+                super::translated(l, key, fr).as_ref(),
+                super::phrases(l).unwrap().get(key),
+                "{l} {key}"
+            );
+        }
+        for (key, fr) in super::phrases("fr")
+            .unwrap()
+            .iter()
+            .filter(|(k, _)| k.contains('|'))
+        {
+            let given = super::translated(l, super::english(key), fr);
+            let meant = super::phrases(l)
+                .unwrap()
+                .iter()
+                .filter(|(k, _)| super::english(k) == super::english(key));
+            assert!(
+                meant.map(|(_, t)| Some(t.clone())).any(|t| t == given),
+                "{l} {key} {given:?}"
+            );
+        }
+        assert_ne!(
+            super::translated(l, "Series 12", "Série 12"),
+            Some("Series 12".into())
+        );
+    }
+    assert_eq!(super::translated("de", "no such phrase", ""), None);
 }
 
 #[test]

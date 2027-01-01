@@ -256,7 +256,7 @@ pub struct ErrorContext {
     pub expression: String,
     /// 1-based line of the step's M in the query.
     pub line: Option<u64>,
-    /// `type_change`, `missing_column`, `missing_file`, `key_not_found`, or empty.
+    /// `type_change`, `missing_column`, `missing_file`, `damaged_file`, `key_not_found`, or empty.
     pub kind: String,
     /// The type a type change wanted, the missing column or key, the path: as the cause has.
     pub what: Option<String>,
@@ -314,6 +314,12 @@ impl ErrorContext {
                 )
                 .to_string(),
             "missing_file" => crate::tr!(l, "The file or folder “{what}” cannot be read: check that it exists and that the path is right, or change the source.", "Le fichier ou dossier “{what}” est illisible : vérifiez qu'il existe et que le chemin est juste, ou changez la source.", what),
+            "damaged_file" => l
+                .t(
+                    "The file is damaged, cut short or of another kind than its name says: copy it again from where it comes, or write it again with the program that made it, then refresh.",
+                    "Le fichier est abîmé, incomplet ou d'une autre sorte que son nom ne le dit : recopiez-le depuis son origine, ou réécrivez-le avec le programme qui l'a fait, puis actualisez."
+                )
+                .to_string(),
             _ => String::new(),
         }
     }
@@ -328,7 +334,11 @@ fn explained_preview(r: Result<Value, String>, l: Lang) -> Explained {
     match r {
         Ok(v) => match v.get("error").filter(|x| x.is_object()) {
             Some(err) => (
-                Err(clip(&crate::engine_words::said(l, &s(err, "message")), 800)),
+                Err(match s(err, "message") {
+                    // (its button looks for the workspace in the engine's own words)
+                    m if crate::large_results::too_large(&m) => clip(&m, 800),
+                    m => clip(&crate::engine_words::said(l, &m), 800),
+                }),
                 err.get("context").and_then(ErrorContext::of),
                 Vec::new(),
             ),
@@ -506,8 +516,10 @@ pub enum Form {
         column: String,
         new_name: String,
     },
+    /// `culture`: the one the texts are written in (Using locale); none, the model's.
     ChangeType {
         ty: usize,
+        culture: Option<String>,
     },
     Replace {
         find: String,
@@ -538,10 +550,6 @@ pub enum Form {
         /// The column has more values than were read: the list may be incomplete.
         incomplete: bool,
     },
-    Split {
-        delimiter: String,
-        parts: String,
-    },
     Pivot {
         values: String,
         agg: usize,
@@ -568,7 +576,7 @@ pub enum Form {
     Conditional {
         name: String,
         rules: Vec<CondRule>,
-        otherwise: String,
+        otherwise: Operand,
     },
     /// Add column › Column from examples.
     Examples(pq_forms::Examples),
@@ -636,6 +644,8 @@ pub enum FieldKind {
     Positions,
     /// A value of the first picked column's type ([`typed_value`]).
     Value,
+    /// One of these: (command value, English, French). `true` and `false` are sent as such.
+    Choice(&'static [(&'static str, &'static str, &'static str)]),
 }
 
 /// One rule of a conditional column (`op` indexes [`OPS`]).
@@ -643,8 +653,26 @@ pub enum FieldKind {
 pub struct CondRule {
     pub column: String,
     pub op: usize,
-    pub value: String,
-    pub output: String,
+    pub value: Operand,
+    pub output: Operand,
+}
+
+/// A value typed, or the column chosen in its place: what a conditional column gives or compares with.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Operand {
+    pub text: String,
+    /// `text` is a column's name.
+    pub column: bool,
+}
+
+impl Operand {
+    /// As the step has it, the value read as type `ty`.
+    fn json(&self, ty: &str) -> Value {
+        match self.column {
+            true => json!({"column": self.text}),
+            false => typed_value(&self.text, ty),
+        }
+    }
 }
 
 /// The open window's state (pure view state).
@@ -2104,8 +2132,31 @@ pub fn step_props_ok(app: &mut App) {
     }
 }
 
-/// Paste in the queries list: a new query whose M is the text pasted (a query's Copy), named
-/// Query1, Query2… (`query.new` `blank` with its `expression`, which must be M).
+/// The longest first line of a text pasted that is taken for its query's name.
+const MAX_NAME_LINE: usize = 200;
+
+/// A query as its Copy writes it: its name in a comment, then its M.
+pub(crate) fn copied_query(name: &str, m: &str) -> String {
+    match name.contains(['\n', '\r']) || name.len() > MAX_NAME_LINE {
+        true => m.to_string(),
+        false => format!("// {name}\n{m}"),
+    }
+}
+
+/// The name a copied query starts with ([`copied_query`]), when it has one, and its M.
+fn pasted_query(text: &str) -> (Option<&str>, &str) {
+    let named = || {
+        let (line, m) = text.strip_prefix("// ")?.split_once('\n')?;
+        let (name, m) = (line.trim(), m.trim_start());
+        let ok = !name.is_empty() && name.len() <= MAX_NAME_LINE && !m.is_empty();
+        // (a comment of several lines, or before another, is the query's own)
+        (ok && !m.starts_with("//") && !m.starts_with("/*")).then_some((name, m))
+    };
+    named().map_or((None, text), |(name, m)| (Some(name), m))
+}
+
+/// Paste in the queries list: a new query whose M is the text pasted, under the name a query's Copy
+/// writes before it, else Query1, Query2… (`query.new` `blank` with its `expression`, which must be M).
 pub fn paste_query(app: &mut App, text: &str) {
     let l = app.lang;
     let Some(e) = app.cmd.pq.as_mut() else { return };
@@ -2120,7 +2171,11 @@ pub fn paste_query(app: &mut App, text: &str) {
         );
         return;
     }
-    let p = json!({"kind": "blank", "expression": text, "names": names(e)});
+    let (name, m) = pasted_query(text);
+    let mut p = json!({"kind": "blank", "expression": m, "names": names(e)});
+    if let Some(name) = name {
+        p["new_name"] = json!(name);
+    }
     e.generation = e.generation.wrapping_add(1);
     e.busy = true;
     e.problem = None;
@@ -2474,6 +2529,12 @@ fn read_folding(app: &mut App, qi: usize) {
         },
         Then::Pq(Step::Folding(g, qi)),
     );
+}
+
+/// Whether the source runs a part of the query at one of its steps. Where it runs none (a file), the indicators have
+/// nothing to tell and are not shown.
+fn some_fold(f: &[Fold]) -> bool {
+    f.iter().any(|x| x.folding != "not_folded")
 }
 
 /// The folding indicators of a `query.folding` answer.
@@ -3092,6 +3153,14 @@ pub fn allow_folder(app: &mut App, folder: String) {
     }
 }
 
+/// Says `error` in the window, when it is open.
+pub(crate) fn problem(app: &mut App, error: &str) {
+    let l = app.lang;
+    if let Some(e) = app.cmd.pq.as_mut() {
+        e.problem = Some(clip(&crate::engine_words::said(l, error), 800));
+    }
+}
+
 /// Shows the preview of the step shown: the one already read when its key is kept, else read,
 /// once the preview being read answers ([`Editor::queued`]).
 pub(crate) fn read_preview(app: &mut App) {
@@ -3356,7 +3425,8 @@ fn retyped(e: &Editor, step: &Value) -> Option<Value> {
     let name = e.step.as_deref()?;
     let rows = e.queries.get(e.selected?)?.steps.as_ref()?;
     let shown = rows.iter().find(|r| r.name == name)?.settings.as_ref()?;
-    if !types(step) || !types(shown) {
+    // (texts of another country are read by a step of their own)
+    if !types(step) || !types(shown) || step.get("culture") != shown.get("culture") {
         return None;
     }
     let (new, mut all) = (columns(step)?, columns(shown)?);
@@ -3571,6 +3641,8 @@ enum Act {
     Add(Value),
     /// The folder of the report's files is allowed.
     AllowFiles,
+    /// Large results of the workspace that the preview's error names.
+    AllowLarge(String),
     /// View › Go to column: the column picked and scrolled to.
     GoTo(String),
     /// Copy these columns of the rows shown, with their names.
@@ -3745,10 +3817,14 @@ fn form_step(e: &Editor, f: &Form) -> Result<Value, String> {
         Form::Rename { column, new_name } => {
             json!({"kind": "rename_columns", "renames": [{"column": column, "new_name": new_name}]})
         }
-        Form::ChangeType { ty } => {
+        Form::ChangeType { ty, culture } => {
             let (ty, _, _) = TYPES.get(*ty).copied().unwrap_or(TYPES[0]);
             let c: Vec<Value> = cols.iter().map(|c| json!({"column": c, "type": ty})).collect();
-            json!({"kind": "change_type", "columns": c})
+            let mut step = json!({"kind": "change_type", "columns": c});
+            if let Some(culture) = culture {
+                step["culture"] = json!(culture);
+            }
+            step
         }
         Form::Replace { find, replace } => {
             let ty = column_type(e, &first);
@@ -3795,10 +3871,6 @@ fn form_step(e: &Editor, f: &Form) -> Result<Value, String> {
             json!({"kind": "expand", "column": column, "columns": picked, "prefix": prefix,
                 "record": record})
         }
-        Form::Split { delimiter, parts } => {
-            let n: u64 = parts.trim().parse().map_err(|_| "parts".to_string())?;
-            json!({"kind": "split_column", "column": first, "delimiter": delimiter, "parts": n})
-        }
         Form::Pivot { values, agg } => {
             let agg = if *agg == 0 {
                 "none"
@@ -3844,6 +3916,11 @@ fn form_step(e: &Editor, f: &Form) -> Result<Value, String> {
                         json!(crate::pq_columns::positions(t).ok_or_else(|| f.en.to_string())?)
                     }
                     FieldKind::Value => typed_value(&f.value, &ty),
+                    FieldKind::Choice(_) => match f.value.as_str() {
+                        "true" => json!(true),
+                        "false" => json!(false),
+                        x => json!(x),
+                    },
                 };
                 step[f.key] = v;
             }
@@ -3862,14 +3939,14 @@ fn form_step(e: &Editor, f: &Form) -> Result<Value, String> {
             for r in rules {
                 let (op, _, _) = OPS.get(r.op).copied().unwrap_or(OPS[0]);
                 let ty = column_type(e, &r.column);
-                let mut rule = json!({"column": r.column, "op": op, "output": typed_value(&r.output, "")});
+                let mut rule = json!({"column": r.column, "op": op, "output": r.output.json("")});
                 if !op.starts_with("is_") {
-                    rule["value"] = typed_value(&r.value, &ty);
+                    rule["value"] = r.value.json(&ty);
                 }
                 out.push(rule);
             }
             json!({"kind": "conditional_column", "name": name, "rules": out,
-                "otherwise": typed_value(otherwise, "")})
+                "otherwise": otherwise.json("")})
         }
     })
 }
@@ -4225,6 +4302,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             }
             Act::RefreshPreview => refresh_preview(app),
             Act::AllowFiles => crate::file_access::ask_for_query(app),
+            Act::AllowLarge(error) => crate::large_results::ask_for_query(app, &error),
         }
     }
     export_results(app, export);
@@ -4690,7 +4768,7 @@ fn filter_ui(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, acts: &mut Vec<Ac
                             .desired_width(200.0),
                     )
                     .labelled_by(r.id);
-                    let q = f.search.to_lowercase();
+                    let q = bicraft_env::letters::searched(&f.search);
                     let mut all = values.iter().all(|x| x.1);
                     if ui
                         .checkbox(&mut all, l.t("(Select all)", "(Sélectionner tout)"))
@@ -4710,7 +4788,7 @@ fn filter_ui(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, acts: &mut Vec<Ac
                                 } else {
                                     cell(v, l)
                                 };
-                                if !q.is_empty() && !text.to_lowercase().contains(&q) {
+                                if !q.is_empty() && !bicraft_env::letters::searched(&text).contains(&q) {
                                     continue;
                                 }
                                 ui.checkbox(on, text);
@@ -4935,7 +5013,7 @@ fn ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<Act>) {
                     col_ok,
                     pick1,
                 ) {
-                    acts.push(Act::Form(Form::ChangeType { ty: 0 }));
+                    acts.push(Act::Form(Form::ChangeType { ty: 0, culture: None }));
                 }
             });
             if tbutton(
@@ -5123,10 +5201,7 @@ fn ribbon(ui: &mut Ui, e: &Editor, l: Lang, acts: &mut Vec<Act>) {
                 if col_ok {
                     egui::Popup::menu(&split).show(|ui| {
                         if ui.button(l.t("By delimiter", "Par délimiteur")).clicked() {
-                            acts.push(Act::Form(Form::Split {
-                                delimiter: ",".into(),
-                                parts: "2".into(),
-                            }));
+                            acts.push(Act::of(crate::pq_tabs::split_delimiter(&first, l)));
                         }
                         if ui
                             .button(l.t("By number of characters", "Par nombre de caractères"))
@@ -5510,7 +5585,7 @@ fn formula_bar(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, acts: &mut Vec<
         let enabled = has && !e.busy;
         let id = egui::Id::unique("bicraft-pq-formula-text");
         let rows = if e.formula_open { BAR_ROWS_OPEN } else { BAR_ROWS };
-        let h = ui.text_style_height(&egui::TextStyle::Monospace) * rows as f32;
+        let h = ui.fonts_mut(|f| f.row_height(&crate::formula::mono())) * rows as f32;
         let focused = ui.memory(|m| m.has_focus(id));
         egui::Frame::NONE
             .fill(t.field_bg)
@@ -5638,6 +5713,43 @@ pub(crate) fn field(ui: &mut Ui, label: &str, value: &mut String, width: f32) {
             .desired_width(width),
     )
     .labelled_by(r.id);
+}
+
+/// A box for a value, or the list of the columns once its button asks for a column in its place.
+fn operand(ui: &mut Ui, id: &str, label: &str, columns: &[String], v: &mut Operand, l: Lang) {
+    if v.column {
+        names_combo(ui, id, label, columns, &mut v.text);
+    } else {
+        field(ui, label, &mut v.text, 90.0);
+    }
+    let (words, name) = match v.column {
+        true => (
+            l.t("a value", "une valeur"),
+            crate::tr!(l, "{label}: a value", "{label} : une valeur", label),
+        ),
+        false => (
+            l.t("a column", "une colonne"),
+            crate::tr!(l, "{label}: a column", "{label} : une colonne", label),
+        ),
+    };
+    let r = ui.small_button(words).on_hover_text(match v.column {
+        true => l.t(
+            "Type a value in place of the column",
+            "Saisir une valeur à la place de la colonne",
+        ),
+        false => l.t(
+            "Take the row's value of a column in place of a value typed",
+            "Prendre la valeur d'une colonne de la ligne à la place d'une valeur saisie",
+        ),
+    });
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
+    if r.clicked() {
+        v.column = !v.column;
+        v.text = match v.column {
+            true => columns.first().cloned().unwrap_or_default(),
+            false => String::new(),
+        };
+    }
 }
 
 /// Expand's list of the nested columns read from the data, each with its check box, "(Select all
@@ -5804,13 +5916,19 @@ fn form_ui(ui: &mut Ui, e: &Editor, f: &mut Form, l: Lang, t: &Tokens, acts: &mu
                         ui.label(clip(column, 60));
                         field(ui, l.t("New name", "Nouveau nom"), new_name, 200.0);
                     }
-                    Form::ChangeType { ty } => {
+                    Form::ChangeType { ty, culture } => {
                         ui.label(
                             RichText::new(l.t("Change type", "Modifier le type")).font(theme::bold(13.0)),
                         );
                         ui.label(picked.clone());
                         let types: Vec<&str> = TYPES.iter().map(|x| pick(l, *x)).collect();
                         combo(ui, "pq-type", l.t("Type", "Type##data type"), &types, ty);
+                        let model = l.t("The model's", "Celle du modèle").to_string();
+                        let known = bicraft_locale::Locale::all().iter().map(|c| c.name.to_string());
+                        let all: Vec<String> = std::iter::once(model.clone()).chain(known).collect();
+                        let mut at = culture.take().unwrap_or_else(|| model.clone());
+                        names_combo(ui, "pq-culture", l.t("Culture", "Culture"), &all, &mut at);
+                        *culture = (at != model).then_some(at);
                     }
                     Form::Replace { find, replace } => {
                         ui.label(
@@ -5946,15 +6064,6 @@ fn form_ui(ui: &mut Ui, e: &Editor, f: &mut Form, l: Lang, t: &Tokens, acts: &mu
                             ),
                         );
                     }
-                    Form::Split { delimiter, parts } => {
-                        ui.label(
-                            RichText::new(l.t("Split column", "Fractionner la colonne"))
-                                .font(theme::bold(13.0)),
-                        );
-                        ui.label(picked.clone());
-                        field(ui, l.t("Delimiter", "Délimiteur"), delimiter, 50.0);
-                        field(ui, l.t("Number of columns", "Nombre de colonnes"), parts, 50.0);
-                    }
                     Form::Pivot { values, agg } => {
                         ui.label(
                             RichText::new(l.t("Pivot column", "Pivoter la colonne")).font(theme::bold(13.0)),
@@ -6015,7 +6124,18 @@ fn form_ui(ui: &mut Ui, e: &Editor, f: &mut Form, l: Lang, t: &Tokens, acts: &mu
                         if !picked.is_empty() {
                             ui.label(picked.clone());
                         }
-                        for x in fields.iter_mut() {
+                        // (rows for the parts: how many columns is not asked)
+                        let rows = fields.iter().any(|x| x.key == "rows" && x.value == "true");
+                        for x in fields.iter_mut().filter(|x| !(rows && x.key == "parts")) {
+                            if let FieldKind::Choice(all) = x.kind {
+                                let words: Vec<&str> = all.iter().map(|c| pick(l, *c)).collect();
+                                let mut at = all.iter().position(|c| c.0 == x.value).unwrap_or(0);
+                                combo(ui, x.key, l.t(x.en, x.fr), &words, &mut at);
+                                if let Some(c) = all.get(at) {
+                                    x.value = c.0.to_string();
+                                }
+                                continue;
+                            }
                             let w = match x.kind {
                                 FieldKind::Text | FieldKind::Positions => 140.0,
                                 _ => 70.0,
@@ -6074,9 +6194,23 @@ fn form_ui(ui: &mut Ui, e: &Editor, f: &mut Form, l: Lang, t: &Tokens, acts: &mu
                                 &mut r.op,
                             );
                             if OPS.get(r.op).is_some_and(|o| !o.0.starts_with("is_")) {
-                                field(ui, l.t("Value", "Valeur"), &mut r.value, 90.0);
+                                operand(
+                                    ui,
+                                    &format!("pq-cond-value-{i}"),
+                                    l.t("Value", "Valeur"),
+                                    &columns,
+                                    &mut r.value,
+                                    l,
+                                );
                             }
-                            field(ui, l.t("Output", "Sortie"), &mut r.output, 90.0);
+                            operand(
+                                ui,
+                                &format!("pq-cond-output-{i}"),
+                                l.t("Output", "Sortie"),
+                                &columns,
+                                &mut r.output,
+                                l,
+                            );
                             if n > 1 && ui.button(l.t("Remove clause", "Supprimer la clause")).clicked() {
                                 drop = Some(i);
                             }
@@ -6091,11 +6225,11 @@ fn form_ui(ui: &mut Ui, e: &Editor, f: &mut Form, l: Lang, t: &Tokens, acts: &mu
                             rules.push(CondRule {
                                 column: columns.first().cloned().unwrap_or_default(),
                                 op: 0,
-                                value: String::new(),
-                                output: String::new(),
+                                value: Operand::default(),
+                                output: Operand::default(),
                             });
                         }
-                        field(ui, l.t("Else", "Sinon"), otherwise, 90.0);
+                        operand(ui, "pq-cond-else", l.t("Else", "Sinon"), &columns, otherwise, l);
                     }
                 }
                 // a formula is added once it is found and shown
@@ -6808,10 +6942,10 @@ fn query_props_item(ui: &mut Ui, e: &Editor, i: usize, l: Lang, acts: &mut Vec<A
     }
 }
 
-/// A query's Copy: its M (the window's draft) on the clipboard.
+/// A query's Copy: its name and its M (the window's draft) on the clipboard.
 fn query_copy(ui: &mut Ui, q: &Query, l: Lang) {
     if widgets::small_button(ui, Icon::Copy, l.t("Copy", "Copier"), true, false).clicked() {
-        ui.ctx().copy_text(q.draft.clone());
+        ui.ctx().copy_text(copied_query(&q.name, &q.draft));
         ui.close();
     }
 }
@@ -6952,12 +7086,20 @@ fn steps_pane(ui: &mut Ui, e: &mut Editor, l: Lang, t: &Tokens, h: f32, acts: &m
                         .map(|d| clip(d, 400))
                         .unwrap_or_default();
                     let fold = match &folding {
-                        Some(Ok(f)) => f.iter().find(|x| x.name == r.name).cloned(),
+                        Some(Ok(f)) if some_fold(f) => f.iter().find(|x| x.name == r.name).cloned(),
                         _ => None,
                     };
                     let resp = ui
                         .horizontal(|ui| {
-                            let resp = ui.selectable_label(on, clip(&r.name, 32));
+                            // a long name takes a second line rather than pass under the indicator
+                            let mark = fold.as_ref().map_or(0.0, |f| fold_w(ui, f, l, t));
+                            let room = (ui.available_width() - mark).max(60.0);
+                            let resp = ui
+                                .scope(|ui| {
+                                    ui.set_max_width(room);
+                                    ui.add(egui::Button::selectable(on, clip(&r.name, 200)).wrap())
+                                })
+                                .inner;
                             if let Some(f) = &fold {
                                 // a column of indicators at the pane's right edge
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -7207,16 +7349,49 @@ fn fold_look(folding: &str, t: &Tokens) -> (Icon, egui::Color32, &'static str, &
     }
 }
 
+/// What a folding indicator means, for somebody who never heard of folding.
+fn fold_means(folding: &str, l: Lang) -> &'static str {
+    match folding {
+        "folded" => l.t(
+            "The source does this step: only its result is sent to BIcraft.",
+            "La source fait cette étape : seul son résultat est envoyé à BIcraft.",
+        ),
+        "partial" => l.t(
+            "The source does a part of the query up to this step, and BIcraft does the rest over the rows it receives.",
+            "La source fait une partie de la requête jusqu'à cette étape, et BIcraft fait le reste sur les lignes reçues.",
+        ),
+        "not_folded" => l.t(
+            "BIcraft does this step itself, over the rows it has read: the source is not asked to.",
+            "BIcraft fait cette étape lui-même, sur les lignes qu'il a lues : elle n'est pas demandée à la source.",
+        ),
+        _ => l.t(
+            "BIcraft could not tell which part of the query the source does.",
+            "BIcraft n'a pas pu savoir quelle partie de la requête la source fait.",
+        ),
+    }
+}
+
 /// The folding indicator of a step, laid out right to left: a word, then its icon before it,
 /// with why on hover.
 fn fold_badge(ui: &mut Ui, f: &Fold, l: Lang, t: &Tokens) {
     let (icon, ink, en, fr) = fold_look(&f.folding, t);
     let word = ui.label(RichText::new(l.t(en, fr)).font(theme::font(11.0)).color(ink));
-    if !f.reason.is_empty() {
-        word.on_hover_text(&f.reason);
+    let mut why = fold_means(&f.folding, l).to_string();
+    // the evaluation's own error; the other reasons say the same as the words above
+    if f.folding == "unknown" && !f.reason.is_empty() {
+        why.push('\n');
+        why.push_str(&f.reason);
     }
+    word.on_hover_text(why);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
     icons::paint(ui.painter(), rect, icon, ink, false);
+}
+
+/// The width [`fold_badge`] takes, with the space before it.
+fn fold_w(ui: &Ui, f: &Fold, l: Lang, t: &Tokens) -> f32 {
+    let (_, ink, en, fr) = fold_look(&f.folding, t);
+    let word = ui.fonts_mut(|x| x.layout_no_wrap(l.t(en, fr).to_string(), theme::font(11.0), ink));
+    word.size().x + 12.0 + 2.0 * ui.spacing().item_spacing.x
 }
 
 /// A step's Edit settings, Rename, Delete, Delete until end, Insert step after, Move up and Move
@@ -7718,6 +7893,9 @@ fn header_menu(ui: &mut Ui, e: &Editor, cols: &[String], l: Lang, acts: &mut Vec
                     ui.close();
                 }
             }
+            if crate::pq_columns::using_locale(ui, l) {
+                acts.push(Act::Form(crate::pq_columns::locale_form(e, cols)));
+            }
         })
     });
     if !ready {
@@ -7730,10 +7908,7 @@ fn header_menu(ui: &mut Ui, e: &Editor, cols: &[String], l: Lang, acts: &mut Vec
         }));
     }
     if menu_item(ui, l.t("Split column…", "Fractionner la colonne…"), one, why_one) {
-        acts.push(Act::Form(Form::Split {
-            delimiter: ",".into(),
-            parts: "2".into(),
-        }));
+        acts.push(Act::of(crate::pq_tabs::split_delimiter(&first, l)));
     }
     if menu_item(
         ui,
@@ -7985,6 +8160,13 @@ fn preview_ui(
                 None => text.clone(),
             };
             crate::keyboard::live_region(ui.ctx(), r.id, &said);
+            if crate::large_results::too_large(err)
+                && ui
+                    .button(l.t("Allow large results…", "Autoriser les grands résultats…"))
+                    .clicked()
+            {
+                acts.push(Act::AllowLarge(err.clone()));
+            }
             if let Some(c) = &e.error_context {
                 error_context_ui(ui, c, &name, l, t, acts);
             }
@@ -8057,6 +8239,13 @@ fn preview_ui(
                                                             ));
                                                             ui.close();
                                                         }
+                                                    }
+                                                    if crate::pq_columns::using_locale(ui, l) {
+                                                        let of = std::slice::from_ref(n);
+                                                        acts.push(Act::GoTo(n.clone()));
+                                                        acts.push(Act::Form(crate::pq_columns::locale_form(
+                                                            e, of,
+                                                        )));
                                                     }
                                                 })
                                             });

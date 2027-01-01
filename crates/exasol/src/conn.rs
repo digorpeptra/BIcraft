@@ -208,6 +208,20 @@ impl Conn {
 
     /// Sends one command and reads its answer: its `responseData`, or its error.
     fn call(&mut self, command: &str) -> Result<Json, ConnectError> {
+        let answer = self.answer(command);
+        if answer.is_err() && self.io.0.get_mut().timed().is_over() {
+            // the cluster goes on with a statement nobody waits for any more
+            bicraft_env::deadline::tell(|| {
+                self.io.0.get_mut().timed().start(bicraft_env::deadline::TELL_FOR);
+                if let Ok(b) = ws::client_frame(ws::op::TEXT, proto::abort_query().as_bytes()) {
+                    let _ = self.io.write_all(&b).and_then(|()| self.io.flush());
+                }
+            });
+        }
+        answer
+    }
+
+    fn answer(&mut self, command: &str) -> Result<Json, ConnectError> {
         let frame = ws::client_frame(ws::op::TEXT, command.as_bytes()).map_err(protocol)?;
         self.io
             .write_all(&frame)

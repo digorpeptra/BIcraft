@@ -31,8 +31,8 @@ const CO: &str = "Sales[Country]";
 const QTY: &str = "Sales[Qty]";
 
 /// The single-select slicer. With nothing selected Desktop 2.161.732.0 selects its first item and
-/// the page shows only that item's rows (docs/dev/render.md, "Titles, line width, action buttons and
-/// single select"), so its interactions with the other visuals of its page are off: they show
+/// the page shows only that item's rows (docs/dev/render.md, "Slicers"), so its interactions with the other visuals
+/// of its page are off: they show
 /// all their items.
 const SINGLE_SELECT: &str = "Slicer single select, Category";
 

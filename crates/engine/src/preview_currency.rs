@@ -36,6 +36,13 @@ pub(super) fn wide_to_f64(n: i128) -> f64 {
     n as f64 / SCALE
 }
 
+/// The whole number that an amount of any size, in units, is: a double does not hold those past 2^53 (G1389). `None`: it has
+/// decimals, or is past 64 bits.
+pub(super) fn wide_whole(n: i128) -> Option<i64> {
+    let units = SCALE as i128;
+    (n % units == 0).then(|| i64::try_from(n / units).ok()).flatten()
+}
+
 /// The place of a Currency value among numbers: its nearest double, then what tells apart those that
 /// share it (0 for most: a double holds the others apart).
 pub(super) fn place(n: i64) -> super::whole::Place {
@@ -407,7 +414,8 @@ fn wide(op: char, a: Side, b: Side) -> Option<Result<i128, Wrong>> {
             .and_then(|(x, y)| x.checked_sub(y)),
         ('*', Some(n), None) => by(n, b, false),
         ('*', None, Some(n)) => by(n, a, false),
-        ('/', Some(_), None) if b.is_zero() => return Some(Err(Wrong::ByZero)),
+        // (by another amount too: no operation on Currency divides by zero)
+        ('/', Some(_), _) if b.is_zero() => return Some(Err(Wrong::ByZero)),
         ('/', Some(n), None) => by(n, b, true),
         _ => return None,
     };
@@ -567,6 +575,13 @@ mod tests {
             binary('+', c(1), Side::Whole(i64::MAX)),
             Some(Ok(i128::from(i64::MAX) * 10_000 + 1))
         );
+        // (an amount past 64 bits divided by one that is zero, as a smaller one is)
+        for a in [c(1), Side::Wide(1 << 70)] {
+            for b in [c(0), Side::Wide(0)] {
+                assert_eq!(binary('/', a, b), Some(Err(Wrong::ByZero)), "{a:?} / {b:?}");
+            }
+        }
+        assert_eq!(binary('/', Side::Wide(1 << 70), c(1)), None);
         // two amounts multiplied are a decimal number, an amount and a decimal number added too
         assert_eq!(binary('*', Side::Wide(1 << 70), c(2)), None);
         assert_eq!(binary('+', Side::Wide(1 << 70), Side::Real(0.5)), None);

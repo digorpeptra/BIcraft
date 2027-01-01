@@ -1,5 +1,5 @@
 //! A filter table over columns of several tables whose rows are not every combination of their values
-//! (`docs/dev/storage-engine.md`, "Values kept together"; G491): the ranges and years a visual
+//! (`docs/dev/engine.md`, "Filters on several columns together"; G491): the ranges and years a visual
 //! filtered by a measure keeps, `TREATAS({("A", 2024), ("B", 2025)}, Product[Range], 'Date'[Year])`.
 //! Role: filter table column
 //!
@@ -29,6 +29,8 @@ use super::{
 use crate::preview::filters::{Cond, Item, Operand, Val};
 use crate::preview::limit;
 
+/// Most combinations of values that a condition over several tables is tried on ([`Engine::among_every_combination`]).
+const MAX_COMBINATIONS: usize = 250_000;
 /// Most different values of one side of a filter across a bridge: the filters around are read once for each.
 const MOST_ACROSS: usize = 4096;
 
@@ -100,10 +102,48 @@ impl Together {
         }
     }
 
-    fn combos(&self) -> HashSet<Vec<u32>> {
+    /// The values of the columns `named` in those of `all`, its combinations, whose values of the columns of each of `there` are
+    /// among the ones held there; `None`: every one is.
+    pub(super) fn narrowed(
+        &self,
+        all: &HashSet<Vec<u32>>,
+        there: &[(Vec<ColId>, HashSet<Vec<u32>>)],
+        named: &HashSet<ColId>,
+    ) -> Option<(Vec<ColId>, HashSet<Vec<u32>>)> {
+        let places = |on: &dyn Fn(&ColId) -> bool| -> Vec<usize> {
+            let at = self.cols.iter().enumerate();
+            at.filter(|(_, c)| on(c)).map(|(i, _)| i).collect()
+        };
+        let pick = |combo: &[u32], at: &[usize]| {
+            at.iter()
+                .filter_map(|i| combo.get(*i).copied())
+                .collect::<Vec<u32>>()
+        };
+        let tests: Vec<(Vec<usize>, &HashSet<Vec<u32>>)> = there
+            .iter()
+            .map(|(cols, held)| {
+                let at = cols.iter().filter_map(|c| self.cols.iter().position(|x| x == c));
+                (at.collect(), held)
+            })
+            .collect();
+        let own = places(&|c| named.contains(c));
+        let (mut left, mut kept) = (0usize, HashSet::new());
+        for combo in all {
+            if tests.iter().all(|(at, held)| held.contains(&pick(combo, at))) {
+                left = left.saturating_add(1);
+                kept.insert(pick(combo, &own));
+            }
+        }
+        let cols = own.iter().filter_map(|i| self.cols.get(*i).copied()).collect();
+        (left < all.len()).then_some((cols, kept))
+    }
+
+    pub(super) fn combos(&self) -> HashSet<Vec<u32>> {
         match &self.kept {
             Kept::Listed(kept) => kept.clone(),
             Kept::Numbered(kept) => {
+                #[cfg(test)]
+                WRITTEN.with(|n| n.set(n.get().saturating_add(1)));
                 let columns = kept.columns();
                 let row = |i: usize| columns.iter().filter_map(|c| c.get(i).copied()).collect();
                 (0..kept.len()).map(row).collect()
@@ -195,7 +235,7 @@ impl Engine<'_, '_> {
     }
 
     /// The tables whose filters reach `t` in `fc`.
-    fn reached_by(&mut self, fc: &FCtx, t: TabId) -> Result<Arc<Vec<bool>>, Fail> {
+    pub(super) fn reached_by(&mut self, fc: &FCtx, t: TabId) -> Result<Arc<Vec<bool>>, Fail> {
         if self.store.is_some() {
             return self.reach(fc, t);
         }
@@ -372,13 +412,6 @@ impl Engine<'_, '_> {
     ) -> Result<Vec<Filter>, Fail> {
         self.tick(rows.len().saturating_mul(lineage.len()))?;
         let mut kept: HashSet<Vec<u32>> = HashSet::with_capacity(rows.len());
-        let mut tables: Vec<TabId> = Vec::new();
-        for c in lineage {
-            let t = self.col_table(*c)?;
-            if !tables.contains(&t) {
-                tables.push(t);
-            }
-        }
         for r in rows {
             let mut combo = Vec::with_capacity(lineage.len());
             for (c, v) in lineage.iter().zip(r) {
@@ -387,6 +420,59 @@ impl Engine<'_, '_> {
             // (a value its column does not hold: the row filters as none)
             if combo.len() == lineage.len() {
                 kept.insert(combo);
+            }
+        }
+        self.kept_filters(fc, lineage, kept)
+    }
+
+    /// The filters of a condition over the columns `cols` of several tables that lists no values (pairs excluded): those of the
+    /// combinations of all their values that it holds, as `FILTER(CROSSJOIN(VALUES(…), …), <condition>)` is in the query of a
+    /// visual. A measure that changes one of these columns leaves the others the values that they have together (G1328).
+    /// `None`: too many combinations to go through.
+    pub(super) fn among_every_combination(
+        &mut self,
+        holds: &CCond,
+        cols: &[ColId],
+    ) -> Result<Option<Vec<Filter>>, Fail> {
+        let values: Vec<Arc<ColData>> = cols
+            .iter()
+            .map(|c| self.col_values(*c))
+            .collect::<Result<_, _>>()?;
+        let sizes = values.iter().map(|d| d.values.len());
+        let many = sizes.fold(1usize, |n, of| n.saturating_mul(of));
+        if many == 0 || many > MAX_COMBINATIONS {
+            return Ok(None);
+        }
+        self.tick(many.saturating_mul(cols.len()))?;
+        let mut kept: HashSet<Vec<u32>> = HashSet::new();
+        for place in 0..many {
+            let mut left = place;
+            let mut combo = Vec::with_capacity(cols.len());
+            for d in &values {
+                let of = d.values.len().max(1);
+                combo.push(u32::try_from(left % of).unwrap_or(u32::MAX));
+                left /= of;
+            }
+            let cells = values.iter().zip(&combo);
+            if holds.holds(&cells.map(|(d, c)| V::of_code(&d.values, *c)).collect::<Vec<_>>()) {
+                kept.insert(combo);
+            }
+        }
+        self.kept_filters(&FCtx::default(), cols, kept).map(Some)
+    }
+
+    /// The filters of the combinations `kept` of codes of the columns `lineage`.
+    pub(super) fn kept_filters(
+        &mut self,
+        fc: &FCtx,
+        lineage: &[ColId],
+        kept: HashSet<Vec<u32>>,
+    ) -> Result<Vec<Filter>, Fail> {
+        let mut tables: Vec<TabId> = Vec::new();
+        for c in lineage {
+            let t = self.col_table(*c)?;
+            if !tables.contains(&t) {
+                tables.push(t);
             }
         }
         // (the general evaluator, without the storage engine, looks each row's combination up as it is)
@@ -788,12 +874,14 @@ impl GroupsHeld {
 fn filters_over(fc: &FCtx, groups: &[ColId]) -> Vec<(Vec<usize>, Together)> {
     let mut filters = Vec::new();
     for f in &fc.filters {
-        if let FKind::Together(k) = &f.kind {
+        let FKind::Together(k) = &f.kind else {
+            continue;
+        };
+        // (one of them, or none, says nothing of these together: its combinations are not gone through)
+        if k.cols.iter().filter(|c| groups.contains(c)).count() > 1 {
             let part = k.part(|c| groups.contains(c));
-            if part.cols.len() > 1 {
-                let at = |c: &ColId| groups.iter().position(|g| g == c);
-                filters.push((part.cols.iter().filter_map(at).collect(), part));
-            }
+            let at = |c: &ColId| groups.iter().position(|g| g == c);
+            filters.push((part.cols.iter().filter_map(at).collect(), part));
         }
     }
     filters
@@ -803,4 +891,6 @@ fn filters_over(fc: &FCtx, groups: &[ColId]) -> Vec<(Vec<usize>, Together)> {
 thread_local! {
     /// How many filter tables were read as codes on this thread.
     pub(super) static CODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many filters that are numbers had their combinations written out on this thread.
+    pub(super) static WRITTEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

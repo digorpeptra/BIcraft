@@ -1,5 +1,5 @@
-//! Operations of `bicraft-cli serve` over real sockets (docs/dev/web-deployment.md, "Operating
-//! `bicraft-cli serve`"): file upload, download, listing and deletion per workspace (streamed, capped,
+//! Operations of `bicraft-cli serve` over real sockets (docs/dev/web-deployment.md, "Files" and "Probes,
+//! stop and idle close"): file upload, download, listing and deletion per workspace (streamed, capped,
 //! sandboxed, no overwrite by default, plain files only), zipped projects (zip-slip, links, bombs),
 //! authentication and ACL on the file routes, uploads against an open session, the probes, the
 //! graceful drain, and the idle close with lazy reopen.
@@ -815,6 +815,35 @@ fn drain_cancels_long_queries_and_never_saves() {
         std::fs::read_to_string(f.ws("a").join("model.bim")).unwrap(),
         MODEL
     );
+}
+
+/// A session whose only unsaved change is the text of a tab, which its file cannot keep, is as unsaved as one with an edit: neither an
+/// idle close nor the end of the server takes it for a clean one.
+#[test]
+fn a_tab_that_is_not_saved_keeps_its_session() {
+    let clock = IdleClock::default();
+    let config = HttpConfig {
+        idle_timeout: Some(Duration::from_millis(300)),
+        idle_clock: Some(clock.clone()),
+        ..HttpConfig::default()
+    };
+    let mut f = fixture("ops-tabs", config);
+    let a = f.addr;
+    for ws in ["a", "b"] {
+        std::fs::write(f.ws(ws).join("model.bim"), MODEL).unwrap();
+        call(a, ws, "open_file", json!({"path": "model.bim"}));
+    }
+    let run = |id: &str, params: Value| {
+        let args = json!({"command": id, "params": params});
+        tool_text(&call(a, "b", "run_command", args))
+    };
+    let tabs = json!({"tabs": [{"name": "Mine", "text": "EVALUATE {42}"}]});
+    run("dax.set_queries", tabs);
+    clock.advance(Duration::from_millis(300));
+    wait_until("a closes", || f.server().open_workspaces() == 1);
+    assert!(run("dax.queries", json!({})).contains("{42}"));
+    let report = f.take().drain(Duration::from_secs(1));
+    assert_eq!(report.unsaved, ["b"]);
 }
 
 #[test]

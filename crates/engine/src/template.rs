@@ -64,7 +64,7 @@ pub(crate) fn template_list(s: &Session, p: &Value) -> Result<Value, String> {
         .map(|t| {
             let thumbnail = if thumbs {
                 bicraft_templates::thumbnail(&t.id, lang)
-                    .map(|png| format!("data:image/png;base64,{}", crate::render::base64(&png)))
+                    .map(|png| format!("data:image/png;base64,{}", bicraft_env::encode::base64(&png)))
             } else {
                 None
             };
@@ -225,13 +225,16 @@ fn embed_images(id: &str, cmd: &str, o: &mut Map<String, Value>) -> Result<(), S
         };
         o.insert(
             (*to).to_string(),
-            json!(format!("data:{mime};base64,{}", crate::render::base64(&bytes))),
+            json!(format!(
+                "data:{mime};base64,{}",
+                bicraft_env::encode::base64(&bytes)
+            )),
         );
     }
     Ok(())
 }
 
-/// A `visual` written `@step:N` (in a step's params, in the objects of a list in them, as
+/// A `visual`, or the `source` and `target` of a rule of `page.interactions`, written `@step:N` (in a step's params, in the objects of a list in them, as
 /// `visual.mobile {visuals}`, or as a text of that list, as `visual.tab_order {visuals}`) is the
 /// visual step `N` added: its name is drawn when it is added.
 fn resolve_added(params: &mut Value, done: &[Value]) -> Result<(), String> {
@@ -239,7 +242,7 @@ fn resolve_added(params: &mut Value, done: &[Value]) -> Result<(), String> {
         return Ok(());
     };
     for (k, v) in o.iter_mut() {
-        if k == "visual" {
+        if matches!(k.as_str(), "visual" | "source" | "target") {
             resolve_name(v, done)?;
         } else if let Value::Array(a) = v {
             for x in a.iter_mut() {

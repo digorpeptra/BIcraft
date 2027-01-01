@@ -15,7 +15,7 @@
 //!
 //! Role: parse value type
 
-use bicraft_data::connect::{RemoteColumn, RemoteType, RemoteValue};
+use bicraft_data::connect::{RemoteColumn, RemoteType, RemoteValue, ticks_below};
 use serde_json::Value;
 
 /// Deepest nesting of `Nullable(…)`/`LowCardinality(…)` read.
@@ -124,10 +124,12 @@ pub fn value(cell: &Value, ty: RemoteType) -> Result<RemoteValue, String> {
                 day,
                 millis,
             }
+            .finer(ticks_below(clock))
         }
         RemoteType::Time => RemoteValue::Time {
             millis: time(t).ok_or_else(bad)?,
-        },
+        }
+        .finer(ticks_below(t)),
         RemoteType::DateTimeZone | RemoteType::Binary => return Err(bad()),
     })
 }
@@ -236,6 +238,7 @@ mod tests {
                 day: 5,
                 millis: 37_230_123
             }
+            .finer(4560)
         );
         assert_eq!(
             v(json!([1, 2]), RemoteType::Text).unwrap(),

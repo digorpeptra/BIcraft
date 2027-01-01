@@ -53,7 +53,7 @@ impl Known {
         let (path, state) = at.source.identity()?;
         let path = std::fs::canonicalize(path).ok()?;
         let name = sha(path.as_os_str().as_encoded_bytes())?;
-        let name: String = name.iter().map(|b| format!("{b:02x}")).collect();
+        let name = bicraft_env::encode::hex(&name);
         let place = format!("{state}|{}|{}|{}", at.data_offset, at.size, at.crc32);
         Some(Known {
             path: Kind::CheckedFiles.file(&dir, &name),

@@ -40,6 +40,8 @@ createOrReplace
 - `ref table T` declares nothing itself: its child columns, measures, hierarchies and partitions
   replace or add T's; an unknown T is an error.
 - `database` or `model` replaces the whole model.
+- Everything that cannot be applied is told, each at its line, not the first alone (a script that does not parse stops at the
+  parse error).
 - The script is parsed, merged into a copy of the model, and the DAX of every object it touched is
   validated (measures, calculated columns and tables, functions, row filters) before anything
   changes; a parse error, an unknown `ref`, an object kind it cannot apply, or invalid DAX
@@ -79,21 +81,28 @@ Lineage tags (1540) are not in the table: BIcraft writes them at every level.
 
 ### Nested objects under `ref`
 
-Under `ref table T`, `ref measure M`, `ref column C`, `ref hierarchy H` and `ref
-calculationGroup` name an existing member of T without replacing it; the objects indented under
-them are applied alone (BIcraft's reading of the `ref` keyword of TMDL scripts, which marks an
-object the script refers to without declaring it):
+A `ref` names an object of the model and leaves it as it is; the objects indented under it are applied alone: each
+replaces the one of its kind and name, or is added (BIcraft's reading of the `ref` keyword of TMDL scripts, which marks an
+object the script refers to without declaring it). An object under a `ref` may be a `ref` itself, at any depth.
 
-| Under | Applied alone | Checks |
-|---|---|---|
-| `ref measure M` | `kpi` (replaces M's KPI), `annotation` | the KPI's target, status and trend expressions validated as DAX |
-| `ref column C` | `annotation` | |
-| `ref hierarchy H` | `level` (added or replaced, its ordinal kept) | the level's column exists in T |
-| `ref calculationGroup` | `calculationItem` (added or replaced, its ordinal kept or the next one) | the item's expression and format string expression validated |
+| Under | Applied alone |
+|---|---|
+| any of these, and `ref model Model`, `ref relationship`, `ref expression`, `ref function`, `ref dataSource`, `ref queryGroup`, `ref variation`, `ref calendar`, `ref kpi` | `annotation`, `extendedProperty`, `changedProperty` |
+| `ref table T` | `column`, `measure`, `hierarchy`, `partition`, `calculationGroup`, `refreshPolicy`, `defaultDetailRowsDefinition`, `calendar` |
+| `ref measure M` | `kpi`, `formatStringDefinition`, `detailRowsDefinition` |
+| `ref column C` | `variation`, `alternateOf`, `relatedColumnDetails` |
+| `ref hierarchy H` | `level` (its ordinal kept) |
+| `ref partition P` | `dataCoverageDefinition` |
+| `ref calculationGroup` | `calculationItem` (its ordinal kept, or the next one), `noSelectionExpression`, `multipleOrEmptySelectionExpression` |
+| `ref calculationItem I` | `formatStringDefinition` |
+| `ref role R`, `ref tablePermission T` in it | `tablePermission`, `member`; `columnPermission` |
+| `ref perspective P`, `ref perspectiveTable T` in it | `perspectiveTable`; `perspectiveColumn`, `perspectiveMeasure`, `perspectiveHierarchy` |
+| `ref cultureInfo C` | `linguisticMetadata` |
 
-Any other object under a `ref` member, or a property line directly under it, is an error at its
-line; an unknown M, C or H is an error naming it. A `calculationGroup` under `ref table T`
-without `ref` replaces T's whole group (its items included).
+The DAX they bring is validated, and what they name must be in the model once the whole script is merged: the column of a
+level, the table of a permission, what a perspective shows. A property line under a `ref`, any other object there, and a
+`ref` to an object the model does not have are errors at their lines. A `calculationGroup` under `ref table T` without `ref`
+replaces T's whole group (its items included). A `ref` with nothing under it only fixes an order.
 
 ### Renames
 
@@ -173,7 +182,8 @@ BIcraft writes and reads it with the shape Desktop gives `daxQueries.json`
 "..."}`. The reading and writing rules are those of the DAX query tabs (`crates/pbip/src/
 dax_queries.rs`): tab names are file names, valid on Windows and Linux and unique ignoring case;
 `file.open` reads the `.tmdl` files directly in the folder; `file.save` writes the tabs only
-after they changed, removing the files of closed tabs.
+after they changed, removing the files of closed tabs. A project without a semantic model, a report over a published
+one, has no place for them: they are kept for the session, and the save says so.
 
 `tmdl.scripts {}` (read-only) lists the tabs (`{tabs: [{name, text}], default_tab, saved_in,
 dirty, generation, error}`, also the snapshot's `tmdl_scripts`); `tmdl.set_scripts {tabs:

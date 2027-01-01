@@ -209,6 +209,19 @@ fn a_save_does_not_write_again_a_record_the_user_removed() {
     }
 }
 
+/// A server keeps nothing of what a refresh read, whichever folder is named.
+#[test]
+fn a_server_keeps_no_record() {
+    let at = Place::new();
+    let read = super::entries(&at.open(), &at.report());
+    assert_eq!(read.len(), 1);
+    std::fs::remove_file(at.record().unwrap()).unwrap();
+    let mut s = Session::server(crate::ServerConfig::new(at.dir.path()).unwrap());
+    s.set_kept_folder(at.dir.join("kept"));
+    super::remember(&mut s, &at.report(), read);
+    assert_eq!(at.record(), None);
+}
+
 /// The record says which files, and nothing of what is in them or of the queries.
 #[test]
 fn a_record_holds_paths_and_no_content() {

@@ -1,5 +1,5 @@
-//! Power BI Desktop's "Edit interactions" mode (ROADMAP M11.15, docs/dev/design.md "Edit
-//! interactions"). The ribbon's Edit interactions button (Visual tab, Interactions group) turns
+//! Power BI Desktop's "Edit interactions" mode (ROADMAP M11.15, docs/dev/interface.md "Edit interactions"). The
+//! ribbon's Edit interactions button (Visual tab, Interactions group) turns
 //! it on and off, Escape turns it off; readers cannot enter it. While it is on, the visual
 //! selected on the canvas is the *source*, and every other visual of the page that takes part in
 //! interactions (a visual with fields) shows a small icon set at its top-right corner: Filter,
@@ -332,11 +332,14 @@ pub const ICON: f32 = 20.0;
 /// Gap between the icons.
 const GAP: f32 = 2.0;
 
-/// The icon set's place over a target drawn at `r` (screen): its top-right corner, inside.
-pub fn strip(r: Rect, n: usize) -> Rect {
+/// The icon set's place for a target drawn at `r` (screen): above its top right, clear of its title; inside
+/// its top-right corner when there is no room above it under `top`, the top of the page.
+pub fn strip(r: Rect, n: usize, top: f32) -> Rect {
     let w = n as f32 * ICON + n.saturating_sub(1) as f32 * GAP + 4.0;
     let h = ICON + 4.0;
-    Rect::from_min_size(pos2(r.max.x - w - 2.0, r.min.y + 2.0), vec2(w, h))
+    let above = r.min.y - h;
+    let y = if above >= top { above } else { r.min.y + 2.0 };
+    Rect::from_min_size(pos2(r.max.x - w - 2.0, y), vec2(w, h))
 }
 
 /// The accessible label of one icon: "Highlight: Sales by Category".
@@ -428,7 +431,7 @@ pub fn overlay(app: &mut App, ui: &Ui, rect: Rect, zoom: f32) {
             rect.min + vec2(n("x"), n("y")) * zoom,
             vec2(n("width"), n("height")) * zoom,
         );
-        let s = strip(r, c.modes.len());
+        let s = strip(r, c.modes.len(), rect.min.y);
         if !rect.intersects(s) {
             continue;
         }

@@ -1,4 +1,4 @@
-//! The Performance analyzer (ROADMAP review lot 14, `docs/target-app-parity.md` row 14): a
+//! The Performance analyzer (ROADMAP review lot 14, `docs/history/target-app-parity.md` row 14): a
 //! recording of how long BIcraft's own evaluator takes for each visual, with the DAX query text
 //! BIcraft writes for it and the render time the app measures.
 //!
@@ -12,13 +12,18 @@
 //!   `perf.unrendered` names, per page, the visuals whose latest event has no render time yet: the
 //!   app sends the times of the drawing that shows them, after Refresh visuals and after the
 //!   viewer's own evaluations alike.
+//! - A visual that a selection highlights is evaluated twice: whole (`cause: "view"`) and for the part
+//!   highlighted (`cause: "highlight"`).
 //! - `visual.rows` records the whole result it evaluates for the windows past the snapshot's
-//!   rows (`cause: "window"`, no render time expected): its detail says how a chart over a
-//!   continuous axis chose its points (`continuous_axis`, G212).
+//!   rows (`cause: "window"`, no render time expected).
+//! - `perf.measures` evaluates each measure of the model alone, those no visual shows too, and says
+//!   the slowest first, each with why it is slow and what to write instead (`measure_advice.rs`).
+//!   It needs no recording and leaves no event.
 //! - `perf.results` returns the events; `perf.export {out}` writes them as JSON.
 //! - Each event carries its query detail (`detail`, as `dax.evaluate {detail: true}` returns it):
 //!   the time in BIcraft's column-store requests and in the rest of the evaluation, and the
-//!   requests (at most 500 per visual, the others counted).
+//!   requests (at most 500 per visual, the others counted); and the `advice` for its measures, when
+//!   there is some.
 //!
 //! Times come from a monotonic clock (`std::time::Instant`), in milliseconds. They are BIcraft's
 //! own and say nothing about another product's; tests check their structure, never a duration.
@@ -26,10 +31,11 @@
 //! so the commands bump no revision and leave no undo step (`crate::READ_ONLY_COMMANDS`); on a
 //! server they are for editors only, since a session is shared and a refresh evaluates afresh.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use bicraft_report::FieldRef;
 use serde_json::{Map, Value, json};
 
 use crate::Session;
@@ -50,6 +56,9 @@ pub(crate) enum Cause {
     Refresh,
     /// The viewer computed it for the page it shows.
     View,
+    /// The viewer computed what a selection in another visual highlights, beside the whole values
+    /// ([`Cause::View`]).
+    Highlight,
     /// `visual.rows` evaluated its whole result for the windows the app reads past the
     /// snapshot's rows (a chart's whole range over a continuous axis among them).
     Window,
@@ -60,6 +69,7 @@ impl Cause {
         match self {
             Cause::Refresh => "refresh",
             Cause::View => "view",
+            Cause::Highlight => "highlight",
             Cause::Window => "window",
         }
     }
@@ -85,6 +95,8 @@ struct Event {
     query_notes: Vec<String>,
     /// The query detail: BIcraft's column-store requests for this visual.
     detail: Option<Value>,
+    /// What its measures would gain by being written otherwise.
+    advice: Vec<Value>,
 }
 
 #[derive(Debug, Default)]
@@ -174,6 +186,7 @@ impl Recorder {
             query: t.query.text,
             query_notes: t.query.notes,
             detail: t.detail,
+            advice: t.advice,
         });
         if g.events.len() > MAX_EVENTS {
             let extra = g.events.len() - MAX_EVENTS;
@@ -242,6 +255,9 @@ fn event_json(e: &Event, requests: bool) -> Value {
     if let Some(d) = &e.detail {
         let d = if requests { d.clone() } else { short_detail(d) };
         o.insert("detail".into(), d);
+    }
+    if !e.advice.is_empty() {
+        o.insert("advice".into(), json!(e.advice));
     }
     Value::Object(o)
 }
@@ -355,6 +371,102 @@ pub(crate) fn perf_refresh(s: &mut Session, p: &Value) -> Result<Value, String> 
         .map(|e| event_json(e, requests))
         .collect();
     Ok(json!({"page": page_name, "visuals": visuals}))
+}
+
+/// Longest time given to one measure by `perf.measures`, in milliseconds, when none is asked.
+const MEASURE_MS: u64 = 2_000;
+/// Longest time `perf.measures` takes in all; the measures it does not reach are counted.
+const MEASURES_TIME: Duration = Duration::from_secs(30);
+/// Measures `perf.measures` lists when no `top` is given, and at most.
+const MEASURES_LISTED: u64 = 20;
+const MAX_MEASURES_LISTED: u64 = 1_000;
+
+/// `perf.measures {table?, measure?, top?, timeout_ms?}`: each measure evaluated alone, the slowest first.
+pub(crate) fn perf_measures(s: &mut Session, p: &Value) -> Result<Value, String> {
+    allow(p, &["table", "measure", "top", "timeout_ms"])?;
+    let table = opt_str(p, "table")?;
+    let measure = opt_str(p, "measure")?;
+    let whole = |key: &str, default: u64, max: u64| match p.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => v
+            .as_u64()
+            .filter(|n| (1..=max).contains(n))
+            .ok_or_else(|| format!("`{key}` must be a whole number from 1 to {max}")),
+    };
+    let top = usize::try_from(whole("top", MEASURES_LISTED, MAX_MEASURES_LISTED)?).unwrap_or(usize::MAX);
+    let each = whole("timeout_ms", MEASURE_MS, 60_000)?;
+    let each = Duration::from_millis(each);
+    let s: &Session = s;
+    let m = crate::commands::model(s)?;
+    if let Some(t) = table
+        && m.table(t).is_none()
+    {
+        return Err(crate::not_found::table(m, t));
+    }
+    let mut shown: HashMap<String, u64> = HashMap::new();
+    for v in s.report.iter().flat_map(|r| &r.pages).flat_map(|p| &p.visuals) {
+        let fields = v.fields.iter().filter_map(|b| match &b.field {
+            FieldRef::Measure { measure, .. } => Some(measure.to_lowercase()),
+            _ => None,
+        });
+        for name in fields.collect::<HashSet<String>>() {
+            let n = shown.entry(name).or_default();
+            *n = n.saturating_add(1);
+        }
+    }
+    let asked: Vec<(&str, &str)> = m
+        .tables
+        .iter()
+        .filter(|t| table.is_none_or(|n| m.table(n).is_some_and(|x| x.name == t.name)))
+        .flat_map(|t| t.measures.iter().map(move |x| (t.name.as_str(), x.name.as_str())))
+        .filter(|(_, x)| measure.is_none_or(|n| m.measure(n).is_some_and(|(_, y)| y.name == *x)))
+        .collect();
+    if let (Some(n), true) = (measure, asked.is_empty()) {
+        return Err(crate::not_found::measure(m, n));
+    }
+    let started = Instant::now();
+    let mut timed: Vec<(Duration, Value)> = Vec::new();
+    for (t, x) in &asked {
+        if started.elapsed() >= MEASURES_TIME {
+            break;
+        }
+        let at = Instant::now();
+        let r = crate::visual_data::measure_alone(s, x, each);
+        let took = at.elapsed();
+        if s.is_cancelled() {
+            return Err(crate::CANCELLED.to_string());
+        }
+        let mut o = Map::new();
+        o.insert("table".into(), json!(t));
+        o.insert("measure".into(), json!(x));
+        o.insert("evaluation_ms".into(), json!(ms(took)));
+        o.insert(
+            "visuals".into(),
+            json!(shown.get(&x.to_lowercase()).copied().unwrap_or(0)),
+        );
+        o.insert("status".into(), json!(if r.is_ok() { "ok" } else { "error" }));
+        if let Err(e) = r {
+            o.insert("reason".into(), json!(e));
+        }
+        let advice: Vec<Value> = crate::measure_advice::of(m, x)
+            .iter()
+            .map(|a| a.to_json())
+            .collect();
+        if !advice.is_empty() {
+            o.insert("advice".into(), json!(advice));
+        }
+        timed.push((took, Value::Object(o)));
+    }
+    let evaluated = timed.len();
+    timed.sort_by_key(|t| std::cmp::Reverse(t.0));
+    timed.truncate(top);
+    Ok(json!({
+        "measures": timed.into_iter().map(|(_, v)| v).collect::<Vec<_>>(),
+        "evaluated": evaluated,
+        "not_evaluated": asked.len().saturating_sub(evaluated),
+        "clock": "monotonic",
+        "measured_by": "BIcraft",
+    }))
 }
 
 /// `perf.render {page, times: {visual: ms}}`: the render time the app measured for each visual,
