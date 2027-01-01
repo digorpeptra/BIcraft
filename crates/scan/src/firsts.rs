@@ -1,6 +1,5 @@
 //! The first groups of several columns together by what their rows count or add up to, counted while the groups are
-//! told apart (`docs/dev/storage-engine.md`, "Groups counted while they
-//! are told apart").
+//! told apart (`docs/dev/engine.md`, "Groups told apart by their hash").
 //!
 //! An id and a number make nearly as many groups as there are rows. To list them all, number the rows by them and add
 //! up by these numbers is to go through the rows four times and through memory in no order each time, for a hundred

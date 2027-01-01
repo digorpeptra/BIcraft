@@ -1,5 +1,5 @@
 //! The parts the gate's tests are shared out in, one GitHub machine each (`cargo xtask ci test --part NAME`,
-//! docs/dev/ci.md "The tests in parts").
+//! docs/dev/checks.md "The tests in parts").
 //!
 //! Role: group command (test)
 //!

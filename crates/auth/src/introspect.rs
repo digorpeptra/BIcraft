@@ -1,5 +1,5 @@
 //! Token introspection (RFC 7662) for issuers whose access tokens are opaque (docs/dev/auth.md,
-//! "Opaque access tokens").
+//! "Introspection").
 //!
 //! Role: authenticate token (server)
 //!

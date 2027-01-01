@@ -1,6 +1,7 @@
 //! The BIcraft desktop app (`bicraft`): the native shell of the BIcraft UI
-//! ([`bicraft_ui::App`], docs/dev/webui.md). No web engine: the window is egui/eframe over wgpu.
-//! This crate supplies what only a native program has (docs/dev/desktop.md):
+//! ([`bicraft_ui::App`], docs/dev/interface.md, "One interface, two shells"). No web engine: the window is
+//! egui/eframe over wgpu.
+//! This crate supplies what only a native program has (docs/dev/interface.md):
 //!
 //! - the data sources on worker threads: a local file or project in an engine session
 //!   ([`local`], re-read when it changes on disk) and the blocking client of a BIcraft server
@@ -8,6 +9,7 @@
 //! - the file dialogs, without a modal loop ([`dialogs`]), the settings file ([`prefs`]), `BICRAFT_SERVER_TOKEN`, the OS language;
 //! - the screen kept on while a report's pages turn by themselves ([`awake`]);
 //! - what draws the window, its graphics card opened ahead ([`graphics`]);
+//! - why no window opens, in a box of the system when nobody reads standard error ([`unopened`]);
 //! - Windows integration (`--register`: [`register`], [`lnk`]) and the icon.
 //!
 //! Everything drawn is the shared UI's, so the desktop and the browser look and behave the same.
@@ -38,6 +40,7 @@ pub mod local;
 pub mod prefs;
 pub mod register;
 pub mod remote;
+pub mod unopened;
 #[cfg(any(target_os = "linux", test))]
 pub mod window_libs;
 
@@ -84,6 +87,8 @@ pub fn shell_with(prefs: Option<PathBuf>, recovery: Option<PathBuf>) -> Shell {
         })
     });
     set_dialogs(&mut s);
+    // (a server writes the words of its visuals: each request says in which language)
+    s.tell_language = Some(Box::new(remote::say_language));
     s.find_faces = Some(bicraft_ui::shell::FindFaces {
         find: Box::new(find_faces),
         on_server: false,
@@ -101,6 +106,10 @@ pub fn shell_with(prefs: Option<PathBuf>, recovery: Option<PathBuf>) -> Shell {
             .and_then(|mut c| c.get_text())
             .map_err(|e| e.to_string());
         *slot.borrow_mut() = Some(text);
+    }));
+    // the proxy is set before the first file, which may be on the other side of it
+    s.without_file = Some(Box::new(|id, params| {
+        bicraft_engine::Session::new().execute(id, params)
     }));
     // the start screen lists what earlier sessions left unsaved, then the files other running
     // instances hold unsaved edits to (which instance)

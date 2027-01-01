@@ -268,6 +268,21 @@ const CASES: &[Case] = &[
         |s| measure(s, "CALCULATE(SUM(Sales[Amount]), Product[Category] = \"Boat\")"),
     ),
     (
+        "measure: filter on a number no row holds",
+        "with 2031, which is none of its values",
+        |s| measure(s, "CALCULATE(SUM(Sales[Amount]), Store[StoreKey] = 2031)"),
+    ),
+    (
+        "measure: filter on numbers no row holds",
+        "with -7, which is none of its values",
+        |s| measure(s, "CALCULATE(SUM(Sales[Amount]), Store[StoreKey] IN {-7, 9})"),
+    ),
+    (
+        "measure: filter on a date no row holds",
+        "with DATE(2024, 2, 5), which is none of its values",
+        |s| measure(s, "CALCULATE(SUM(Sales[Amount]), Sales[Date] = DATE(2024, 2, 5))"),
+    ),
+    (
         "measure: date intelligence without contiguous dates",
         "moves through time over",
         |s| measure(s, "TOTALYTD(SUM(Sales[Amount]), Sales[Date])"),
@@ -570,13 +585,17 @@ const CASES: &[Case] = &[
         "its values give an error",
         |s| measure(s, "DIVIDE(1, 1) + VALUE(\"x\")"),
     ),
-    ("visual: sorted by a field it lacks", "", |s| {
-        let q = v(s, 0)
-            .visual_extra
-            .entry("query".to_string())
-            .or_insert_with(|| json!({}));
-        q["sortDefinition"] = json!({"sort": [{"field": {"Column": {"Expression": {"SourceRef": {"Entity": "Store"}}, "Property": "Country"}}, "direction": "Ascending"}]});
-    }),
+    (
+        "visual: sorted by a field it lacks",
+        "sorted by Store[Country], which it does not show",
+        |s| {
+            let q = v(s, 0)
+                .visual_extra
+                .entry("query".to_string())
+                .or_insert_with(|| json!({}));
+            q["sortDefinition"] = json!({"sort": [{"field": {"Column": {"Expression": {"SourceRef": {"Entity": "Store"}}, "Property": "Country"}}, "direction": "Ascending"}]});
+        },
+    ),
     ("visual: negative size", "the visual has no size", |s| {
         v(s, 0).position.width = -5.0
     }),
@@ -706,6 +725,20 @@ const CASES: &[Case] = &[
             s,
             "report.filter",
             json!({"field": "Store[Country]", "in": ["Frence"]}),
+        )
+    }),
+    ("filter: number the data lacks (page)", "keep no value", |s| {
+        filter(
+            s,
+            "page.filter",
+            json!({"page": "One", "field": "Store[StoreKey]", "in": [2031]}),
+        )
+    }),
+    ("filter: date the data lacks (report)", "keep no value", |s| {
+        filter(
+            s,
+            "report.filter",
+            json!({"field": "Sales[Date]", "in": ["2031-02-05"]}),
         )
     }),
     ("filter: page and report share no value", "keep no value", |s| {
@@ -864,4 +897,25 @@ fn a_model_without_data_is_not_said_to_show_nothing() {
     }
     let v = run(&mut s, "report.validate", json!({"values": true}));
     assert!(!v.to_string().contains("shows nothing"), "{v}");
+}
+
+/// What a formula rightly compares a column with is not said: values it holds, zero, a list that goes
+/// past the years loaded, the ends of a period, a parameter of another type.
+#[test]
+fn numbers_and_dates_rightly_compared_are_not_said() {
+    for dax in [
+        "CALCULATE(SUM(Sales[Amount]), Store[StoreKey] = 2)",
+        "CALCULATE(SUM(Sales[Amount]), Sales[Amount] = 10.5)",
+        "CALCULATE(SUM(Sales[Amount]), Store[StoreKey] IN {2, 3, 4})",
+        "CALCULATE(SUM(Sales[Amount]), Sales[Date] = DATE(2025, 2, 5))",
+        "CALCULATE(SUM(Sales[Amount]), Sales[Date] = dt\"2025-02-05\")",
+        "CALCULATE(SUM(Sales[Amount]), Sales[Date] >= DATE(2031, 1, 1))",
+        "IF(SELECTEDVALUE(Store[StoreKey]) = 0, BLANK(), SUM(Sales[Amount]))",
+        "IF(MAX(Store[StoreKey]) = 50, 1, 2)",
+    ] {
+        let mut s = shop();
+        measure(&mut s, dax);
+        let v = run(&mut s, "model.analyze", json!({}));
+        assert!(!v.to_string().contains("none of its values"), "{dax}: {v}");
+    }
 }

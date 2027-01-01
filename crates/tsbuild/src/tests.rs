@@ -423,6 +423,47 @@ fn plain_scripts_stand_before_the_bundle_in_order() {
     assert!(run(&[("../x.js", "1")], false).is_err());
 }
 
+/// What the project's own files state of a licence stays above the script, small or not, each once; the
+/// source map still points at the right lines.
+#[test]
+fn a_licence_in_a_source_file_is_kept() {
+    let src = files(&[
+        (
+            "a.ts",
+            "/*! Visual 2.0 | MIT */\n// plain\nimport { twice } from \"./b\";\nexport const made: number = twice(4);\n",
+        ),
+        (
+            "b.ts",
+            "/*! Visual 2.0 | MIT */\n// Copyright 2026 B\nexport function twice(n: number) { return n * 2; }\n",
+        ),
+    ]);
+    for small in [false, true] {
+        let out = bundle_with(&src, "a.ts", &options(small, true)).unwrap();
+        let head: Vec<&str> = out.js.lines().take(2).collect();
+        assert_eq!(
+            head,
+            ["/*! Visual 2.0 | MIT */", "// Copyright 2026 B"],
+            "{}",
+            out.js
+        );
+        assert!(!out.js.contains("plain"), "{}", out.js);
+        let bare = bundle_with(
+            &src.iter()
+                .map(|(k, v)| (k.clone(), v.replace("/*!", "/* ").replace("Copyright", "Written")))
+                .collect(),
+            "a.ts",
+            &options(small, true),
+        )
+        .unwrap();
+        // two lines lower, and the same places
+        let mappings = |o: &Output| {
+            let map: serde_json::Value = serde_json::from_str(o.source_map.as_ref().unwrap()).unwrap();
+            map["mappings"].as_str().unwrap().to_string()
+        };
+        assert_eq!(mappings(&out), format!(";;{}", mappings(&bare)));
+    }
+}
+
 /// The minified script is smaller, keeps every name something else may use, and no licence is
 /// lost.
 #[test]

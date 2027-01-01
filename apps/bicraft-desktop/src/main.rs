@@ -1,10 +1,10 @@
-//! `bicraft`: the BIcraft desktop app (docs/dev/desktop.md).
+//! `bicraft`: the BIcraft desktop app (docs/dev/interface.md).
 //!
 //! ```text
 //! bicraft [FILE] [--lang TAG]                               a .pbix, .pbit, .pbip (or project folder), .bim
 //! bicraft --server URL --workspace ID [--lang TAG]          a BIcraft server (token: BICRAFT_SERVER_TOKEN)
 //! bicraft --register | --unregister                         Windows: per-user Start menu entry and Open with
-//! bicraft [FILE] --control PORT [--control-file F]          the UI control channel (docs/dev/desktop.md)
+//! bicraft [FILE] --control PORT [--control-file F]          the UI control channel (docs/dev/interface.md)
 //! bicraft [FILE] --renderer wgpu|gl                         the window's renderer (default wgpu)
 //! bicraft [FILE] --play 20s                                 full screen, the pages one after the other in a loop
 //! bicraft [FILE] --render OUT.png [--size WxH] [--scale N] [--set JSON]
@@ -38,13 +38,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use bicraft_desktop::prefs::FileStore;
+use bicraft_desktop::unopened;
 use bicraft_env::timings;
 use bicraft_ui::prefs::Prefs;
 use bicraft_ui::shell::PrefsStore;
 use bicraft_ui::source::Server;
 
 /// Gives back to the system the memory queries free, which the system's allocator keeps
-/// (docs/dev/beyond-ram.md, "What the allocator keeps").
+/// (docs/dev/memory-and-files.md, "What the allocator keeps").
 #[cfg(target_os = "linux")]
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -62,16 +63,16 @@ Usage: bicraft [FILE] [--lang TAG]
   --server URL      a BIcraft server (bicraft-cli serve); the token comes from BICRAFT_SERVER_TOKEN
   --workspace ID    the workspace on that server
   --control PORT    the UI control channel for agents on 127.0.0.1:PORT (0: a free port; also
-                    BICRAFT_CONTROL_PORT), its token in an owner-only file (docs/dev/desktop.md)
+                    BICRAFT_CONTROL_PORT), its token in an owner-only file (docs/dev/interface.md)
   --control-file F  that file (also BICRAFT_CONTROL_FILE; default: control.json next to the
                     settings file)
   --renderer R      how the window is drawn: wgpu (the default: Direct3D 12, Metal or Vulkan) or
                     gl (OpenGL; also BICRAFT_RENDERER). When wgpu cannot open the window, the app
                     starts again once with gl by itself
   --play TIME       full screen, the report's pages one after the other in a loop, TIME each: 20s, 2m
-                    or 1h (5s to 1h); Space pauses, Escape ends (docs/desktop.md)
+                    or 1h (5s to 1h); Space pauses, Escape ends (docs/dev/interface.md)
   --render OUT.png  draws the window with no window, no GPU and no display, once the file is
-                    open, its data computed and its page drawn, then quits (docs/desktop.md)
+                    open, its data computed and its page drawn, then quits (docs/dev/interface.md)
   --size WxH        the window's size in points for --render (default 1366x860)
   --scale N         pixels per point for --render (default 1)
   --set JSON        what to show first for --render: the control channel's ui.set params
@@ -279,7 +280,7 @@ fn main() -> ExitCode {
     let start = match startup(std::env::args().skip(1)) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("bicraft: {e}\n\n{USAGE}");
+            unopened::say(&format!("{e}\n\n{USAGE}"), false);
             return ExitCode::from(2);
         }
     };
@@ -319,7 +320,7 @@ fn main() -> ExitCode {
     let renderer = match Renderer::chosen(renderer, bicraft_env::var("BICRAFT_RENDERER").ok().as_deref()) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("bicraft: {}", bicraft_env::files::plain(&e));
+            unopened::say(&bicraft_env::files::plain(&e), control.is_some());
             return ExitCode::from(2);
         }
     };
@@ -333,10 +334,11 @@ fn main() -> ExitCode {
         None => None,
         Some(Ok(p)) => Some(p),
         Some(Err(e)) => {
-            eprintln!("bicraft: BICRAFT_CONTROL_PORT: {e}");
+            unopened::say(&format!("BICRAFT_CONTROL_PORT: {e}"), true);
             return ExitCode::from(2);
         }
     };
+    let by_program = control.is_some();
     let control_file = control_file
         .or_else(|| bicraft_env::var_os("BICRAFT_CONTROL_FILE").map(PathBuf::from))
         .or_else(bicraft_desktop::control::default_file);
@@ -352,7 +354,7 @@ fn main() -> ExitCode {
     #[cfg(target_os = "linux")]
     if let Err(e) = bicraft_desktop::window_libs::check(renderer == Renderer::Gl) {
         bicraft_desktop::window_libs::exec_bundled();
-        eprintln!("bicraft: {}", bicraft_env::files::plain(&e));
+        unopened::say(&bicraft_env::files::plain(&e), by_program);
         return ExitCode::FAILURE;
     }
     let mut viewport = egui::ViewportBuilder::default()
@@ -386,7 +388,10 @@ fn main() -> ExitCode {
         timings::mark("visual types' formatting read");
     });
     if control.is_some() && control_file.is_none() {
-        eprintln!("bicraft: control channel: no place for the token file: give --control-file");
+        unopened::say(
+            "control channel: no place for the token file: give --control-file",
+            by_program,
+        );
         return ExitCode::FAILURE;
     }
     // the file is read and its first page computed on their own threads while the window and its
@@ -440,19 +445,22 @@ fn main() -> ExitCode {
         Err(e) => {
             let wgpu = matches!(e, eframe::Error::Wgpu(_));
             if falls_back(renderer, wgpu, created.load(Ordering::SeqCst)) {
-                return restart_with_gl(&e);
+                return restart_with_gl(&e, by_program);
             }
             #[cfg(target_os = "linux")]
             if matches!(e, eframe::Error::WinitEventLoop(_)) && !created.load(Ordering::SeqCst) {
                 let why = bicraft_desktop::window_libs::no_window(&e.to_string(), |n| std::env::var(n).ok());
-                eprintln!("bicraft: {why}");
+                unopened::say(&why, by_program);
                 return ExitCode::FAILURE;
             }
-            eprintln!("bicraft: {}", bicraft_env::files::plain(&e.to_string()));
+            let why = bicraft_env::files::plain(&e.to_string()).to_string();
             #[cfg(target_os = "linux")]
-            if matches!(e, eframe::Error::Glutin(_) | eframe::Error::NoGlutinConfigs(..)) {
-                eprintln!("bicraft: {}", bicraft_desktop::window_libs::GRAPHICS_HINT);
-            }
+            let why = if matches!(e, eframe::Error::Glutin(_) | eframe::Error::NoGlutinConfigs(..)) {
+                format!("{why}\n{}", bicraft_desktop::window_libs::GRAPHICS_HINT)
+            } else {
+                why
+            };
+            unopened::say(&why, by_program);
             ExitCode::FAILURE
         }
     }
@@ -500,7 +508,7 @@ fn new_app(
 /// wgpu could not open the window (`wgpu`): runs this program again with the same arguments and
 /// `--renderer gl`, and ends with its exit code (1 when it has none, a signal). winit makes one
 /// event loop per process, so OpenGL needs a new process.
-fn restart_with_gl(wgpu: &eframe::Error) -> ExitCode {
+fn restart_with_gl(wgpu: &eframe::Error, by_program: bool) -> ExitCode {
     eprintln!("bicraft: wgpu could not open the window ({wgpu}); starting again with OpenGL (--renderer gl)");
     let run = std::env::current_exe().and_then(|exe| {
         std::process::Command::new(exe)
@@ -510,7 +518,13 @@ fn restart_with_gl(wgpu: &eframe::Error) -> ExitCode {
     match run {
         Ok(s) if s.success() => ExitCode::SUCCESS,
         Ok(s) => {
-            eprintln!("bicraft: the OpenGL run ended with {s}; wgpu had failed with: {wgpu}");
+            let why = format!("the OpenGL run ended with {s}; wgpu had failed with: {wgpu}");
+            // that run said itself why it stopped, unless it was ended
+            if s.code().is_some() {
+                eprintln!("bicraft: {why}");
+            } else {
+                unopened::say(&why, by_program);
+            }
             ExitCode::from(
                 s.code()
                     .and_then(|c| u8::try_from(c).ok())
@@ -519,7 +533,10 @@ fn restart_with_gl(wgpu: &eframe::Error) -> ExitCode {
             )
         }
         Err(e) => {
-            eprintln!("bicraft: cannot start again with OpenGL: {e}; wgpu had failed with: {wgpu}");
+            unopened::say(
+                &format!("cannot start again with OpenGL: {e}; wgpu had failed with: {wgpu}"),
+                by_program,
+            );
             ExitCode::FAILURE
         }
     }

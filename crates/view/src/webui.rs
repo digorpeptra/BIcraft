@@ -1,4 +1,4 @@
-//! The browser app (docs/dev/webui.md): the shared egui UI of `crates/ui` in its browser shell,
+//! The browser app (docs/dev/interface.md, "Serving"): the shared egui UI of `crates/ui` in its browser shell,
 //! compiled to WebAssembly (`apps/bicraft-web`), served under `/app/` by `bicraft-cli view` and,
 //! per workspace, by `bicraft-cli serve` (`/w/<id>/view/app/`), next to the HTML page.
 //!
@@ -90,7 +90,7 @@ pub fn with_embed_origins(page: &str, origins: &[String]) -> String {
 
 /// The answer of an app route in a build without the app.
 pub const NOT_BUNDLED: &str = "This bicraft was built without the browser app. Build it with \
-     `cargo xtask webui`, then build bicraft with BICRAFT_WEBUI_DIR set (docs/dev/webui.md); the HTML \
+     `cargo xtask webui`, then build bicraft with BICRAFT_WEBUI_DIR set (docs/dev/interface.md); the HTML \
      viewer is one level up.\n";
 
 /// The app's static files, as served under `app/`; its parts are under `app/parts/`.
@@ -504,9 +504,11 @@ mod tests {
             bicraft_parts::BASEMAP,
             bicraft_parts::PLACES,
             bicraft_parts::REGIONS,
+            bicraft_parts::EMOJI,
         ]
         .into_iter()
         .chain(bicraft_parts::CALIBRI_FACES)
+        .chain(bicraft_parts::OFFICE_FACES.into_iter().flatten())
         {
             assert!(
                 file(part, None, None, None).is_none(),

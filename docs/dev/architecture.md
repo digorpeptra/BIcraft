@@ -21,7 +21,7 @@ enforces it from the table in `xtask/src/layers.rs`, where every new crate is re
 | L3 | `tmsl`, `tmdl`, `metadata`, `pbir`, `layout`, `diff`, `powerpivot`, `databricks`, `sqlserver`, `webdata` | Model and report serializations, the semantic diff, Power Pivot import, connectors |
 | L4 | `pbix`, `pbip`, `pbixwriter`, `bpa`, `render` | Containers (PBIX/PBIT packages and PBIP folders), best-practice rules, the page renderer |
 | L5 | `engine`, `view` | The session and every action as a command; the live viewer page and its loopback server |
-| L6 | `mcp`, `controller`, `ui`, `engine-tests` | The MCP server over the engine; the Kubernetes workspace controller; the egui UI shared by the desktop and browser shells (no engine outside its tests); the engine's integration tests, a package of their own ([ci.md](ci.md#the-engines-tests-a-package-of-their-own-2026-12-24)) |
+| L6 | `mcp`, `controller`, `ui`, `engine-tests` | The MCP server over the engine; the Kubernetes workspace controller; the egui UI shared by the desktop and browser shells (no engine outside its tests); the engine's integration tests, a package of their own ([checks.md](checks.md#the-engines-tests-are-a-package-of-their-own)) |
 | apps | `bicraft-cli`, `bicraft-desktop`, `bicraft-web` | The binaries `bicraft-cli` (CLI and `bicraft-cli mcp`) and `bicraft` (the desktop app, the native shell of the UI); the browser shell of the UI |
 
 Nothing below L6 depends on the engine, and nothing below L5 uses an async runtime.
@@ -35,13 +35,13 @@ Nothing below L6 depends on the engine, and nothing below L5 uses an async runti
 - **Every command has its button.** The UI reaches every engine command through a ribbon button,
   a menu item or the command palette, and every button runs one ([commands-ui.md](../agents/commands-ui.md)).
 - **One UI.** `bicraft-desktop` and `bicraft-web` run the same egui code from `crates/ui`
-  ([webui.md](webui.md), [desktop.md](desktop.md)).
+  ([interface.md](interface.md)).
 - **Conversion goes through `model`.** No format crate calls another format crate.
 - **No runtime dependency on Windows or Power BI.** XPress9, ABF, VertiPaq and SQLite are pure
   Rust; BIcraft never loads a Microsoft DLL or connects to Desktop's engine at run time.
 - **Input files are hostile.** No `unsafe`, no panicking calls outside tests, checked arithmetic,
   capped allocations, bounded recursion; every command runs under a panic guard and the readers
-  are fuzzed ([fuzzing.md](fuzzing.md)).
+  are fuzzed ([checks.md](checks.md#fuzzing)).
 - **A thread's handle is joined, or never held.** Dropping a `JoinHandle` detaches the thread, and in the
   GNU C library before 2.43 (Ubuntu 24.04 has 2.39) that call may read the thread's record after it ended:
   a segmentation fault ([glibc bug 19951](https://sourceware.org/bugzilla/show_bug.cgi?id=19951),
@@ -67,12 +67,11 @@ A `Role:` line is `Role: <verb> <noun> […] [(<qualifier>)]`, for example
 `xtask/vocabulary.toml` (synonyms are read as their canonical word). Two items with the same
 canonical verb and nouns in different modules are the strongest "same purpose" signal.
 `cargo xtask module-docs` (in the gate) requires a `//!` first line and a valid Role line in
-every non-test module, except those `xtask/map-undocumented.txt` lists. The snapshot of the
-refactor candidates of 2026-12-03 is [refactor-candidates.md](../refactor-candidates.md).
+every non-test module, except those `xtask/map-undocumented.txt` lists.
 
 ## Where to read next
 
 - Formats: [docs/formats/](../formats/).
 - Server mode and deployment: [server-mode.md](server-mode.md),
   [web-deployment.md](web-deployment.md), [kubernetes.md](kubernetes.md).
-- Quality gate and CI: [ci.md](ci.md); releases: [releasing.md](releasing.md).
+- Quality gate and CI: [checks.md](checks.md); releases: [releasing.md](releasing.md).

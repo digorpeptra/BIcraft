@@ -1,4 +1,4 @@
-//! Folds over members without their pairs (`docs/dev/batch-evaluation.md`, "Folds by algebra"): `SUMX`, `MAXX`,
+//! Folds over members without their pairs (`docs/dev/engine.md`, "Folds over members"): `SUMX`, `MAXX`,
 //! `COUNTROWS(FILTER(…))` over the values of columns, one in another or not. What a member gives is made a function of a
 //! few aggregations of its rows, whatever the wording: a condition, an `IF`, a variable, a column added and
 //! read again are the same function. The store's groups by cell and member are then folded at once.
@@ -10,6 +10,8 @@
 //! - **Aggregations of sums**: a sum of the members' sums is the cell's own sum, a largest of largest ones the
 //!   cell's largest, an average the sum over the count of the members that have a value. Only where every row
 //!   has one member and that member is listed, and only of sums that are exact however they are added.
+//! - **Whole numbers of times such sums**, added and taken from one another (`[Sales] - [Cost]`, `[Sales] * 2`), add up to the same
+//!   made of the cell's own sums, of amounts alone or of whole numbers alone. Times a decimal number, each member's is rounded.
 //! - **Anything else** needs every group: it is folded from them, the iterators around it from its results.
 //!
 //! What is none of this is left to the rows of cells and members the plan makes ([`Run::met`]).
@@ -34,6 +36,10 @@ const MAX_DEPTH: usize = 64;
 
 /// Iterators in one another.
 const MAX_LEVELS: usize = 3;
+
+/// Times a sum is taken in [`Run::sums_of_times`], and results past which a double may not hold them.
+const MOST_TIMES: f64 = 1e6;
+const FAR_TIMES: f64 = 1e15;
 
 /// Cells for each row of the frame up to which the row of each is held by its number.
 const PLACES: usize = 1 << 16;
@@ -1353,6 +1359,81 @@ impl Run<'_, '_, '_> {
         all.into_iter().map(counted).collect()
     }
 
+    /// A sum over members of whole numbers of times their exact sums, made of the sums of the cell. `None`: another iterator, or
+    /// a result that a double may not hold.
+    fn sums_of_times(&mut self, levels: &[Level], leaves: &[At], cells: &Rc<Frame>) -> Found<Option<Column>> {
+        let [l] = levels else { return Ok(None) };
+        let reads = l.reads();
+        if l.of != "SUMX" || !l.tests.is_empty() || reads.codes || reads.row {
+            return Ok(None);
+        }
+        let times = match &l.body {
+            Of::Made(_, _, Some(p)) => p.times(leaves.len()),
+            _ => None,
+        };
+        // (each of them is read: one that is not has nothing to say of a blank)
+        let whole = |k: &f64| *k != 0.0 && k.fract() == 0.0 && k.abs() < MOST_TIMES;
+        if !times.is_some_and(|times| times.iter().all(whole)) {
+            return Ok(None);
+        }
+        let mut amounts = Vec::with_capacity(leaves.len());
+        for a in leaves {
+            amounts.push(match a.agg {
+                Agg::CountRows | Agg::Count => false,
+                Agg::Sum => {
+                    let (_, amounts, wholes) = self.eng.col(a.c)?.kinds();
+                    if !(amounts || wholes) || !self.adds_exactly(a.c)? {
+                        return Ok(None);
+                    }
+                    !wholes
+                }
+                _ => return Ok(None),
+            });
+            if a.beside.is_some() {
+                return Ok(None);
+            }
+        }
+        // (decimal numbers, though whole ones, are added as decimal ones)
+        if amounts
+            .iter()
+            .any(|a| Some(a) != amounts.first() || l.decimals && !*a)
+        {
+            return Ok(None);
+        }
+        let mut sums = Vec::with_capacity(leaves.len());
+        for a in leaves {
+            sums.push(self.aggregate(a.agg, a.c, cells)?);
+        }
+        if sums.iter().any(|c| c.err.is_some()) {
+            return Ok(None);
+        }
+        self.step(cells.n, cells.n.saturating_mul(32))?;
+        let far = std::sync::atomic::AtomicBool::new(false);
+        let body = &l.body;
+        let made = built(cells.n, |i| {
+            let values: Vec<V> = sums.iter().map(|c| c.get(i).into_owned()).collect();
+            let at = There {
+                values: &values,
+                codes: &[],
+                row: 0,
+            };
+            let v = body.get(&at)?.into_owned();
+            let held = match &v {
+                V::Blank => true,
+                V::Num(x) => x.abs() < FAR_TIMES,
+                V::Cur(n) => currency::is_small(*n),
+                _ => false,
+            };
+            if !held {
+                far.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            Ok(v)
+        });
+        #[cfg(test)]
+        TIMES.with(|n| n.set(n.get().saturating_add(1)));
+        Ok((!far.into_inner() && made.err.is_none()).then_some(made))
+    }
+
     /// The iterators whose results are aggregations of the cell itself, taken away from the innermost; the value
     /// when none is left.
     fn added_up(
@@ -1361,6 +1442,9 @@ impl Run<'_, '_, '_> {
         leaves: &[At],
         cells: &Rc<Frame>,
     ) -> Found<Option<Column>> {
+        if let Some(made) = self.sums_of_times(levels, leaves, cells)? {
+            return Ok(Some(made));
+        }
         let [leaf] = leaves else {
             return Ok(None);
         };
@@ -1699,6 +1783,8 @@ fn plain_test(op: &str, a: &Of, b: &Of) -> Option<Test> {
 
 #[cfg(test)]
 thread_local! {
+    /// Folds made of the cells' own sums, taken several times.
+    pub(in crate::preview::general::batch) static TIMES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Iterators folded without their pairs so far on this thread.
     static FOLDED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The line that left the last iterator to another way.

@@ -18,7 +18,7 @@
 //!
 //! Role: parse value type
 
-use bicraft_data::connect::{RemoteColumn, RemoteType, RemoteValue};
+use bicraft_data::connect::{RemoteColumn, RemoteType, RemoteValue, ticks_below};
 use bicraft_locale::calendar;
 
 use crate::json::Json;
@@ -250,6 +250,7 @@ pub fn value(ty: &DataType, v: &Json, max_value: usize) -> Result<RemoteValue, S
                 day,
                 millis: time(tm, t)?,
             }
+            .finer(ticks_below(tm))
         }
         Kind::Char | Kind::Varchar | Kind::Other(_) => match v {
             Json::Str(s) => RemoteValue::Text(s.clone()),
@@ -300,7 +301,8 @@ mod tests {
                 month: 12,
                 day: 13,
                 millis: 86_398_123
-            })
+            }
+            .finer(4567))
         );
         for bad in [
             "2026-02-30 00:00:00",

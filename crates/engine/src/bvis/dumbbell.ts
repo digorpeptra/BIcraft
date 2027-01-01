@@ -256,7 +256,10 @@ function dumbbell(r: Rows, c: Colors, k: Look, labels: boolean, tt: Texts, w: nu
     }
     pushCard(prims, k, full, h);
     if (side > 0) {
-        sideLegend(prims, k, tt.at, side, tt.title, keys, [c.start, c.end], "disc", tt.g.set.size, k.text, full, h, (p) => dressed(p, tt.g), (i) => ({ kind: i === 0 ? "hollow" : "", n: 0 }));
+        const view = sideLegend(prims, k, tt.at, side, tt.title, keys, [c.start, c.end], "disc", tt.g.set.size, k.text, full, h, (p) => dressed(p, tt.g), (i) => ({ kind: i === 0 ? "hollow" : "", n: 0 }), tt.first);
+        if (out) {
+            out.legend = view;
+        }
     }
     const plot = prims.length;
     const xs = (v: number) => scale(dom, left, right, v);

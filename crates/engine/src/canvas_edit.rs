@@ -411,6 +411,15 @@ pub(crate) fn visual_copy(s: &Session, p: &Value) -> Result<Value, String> {
     {
         o.insert("fields".into(), fields);
     }
+    // and the formulas of its measures, which can come along
+    if let Some(d) = s
+        .model
+        .as_ref()
+        .and_then(|m| crate::measure_clip::describe(m, &copied))
+        && let Some(o) = clip.as_object_mut()
+    {
+        o.insert("definitions".into(), d);
+    }
     let count = clip.get("visuals").and_then(Value::as_array).map_or(0, Vec::len);
     let images = clip.get("images").and_then(Value::as_array).map_or(0, Vec::len);
     Ok(json!({"page": page.name, "count": count, "images": images, "clip": clip, "warnings": warnings}))
@@ -758,7 +767,10 @@ fn paste_into(
 }
 
 pub(crate) fn visual_paste(s: &mut Session, p: &Value) -> Result<Value, String> {
-    allow(p, &["page", "clip", "x", "y", "mobile", "fields"])?;
+    allow(
+        p,
+        &["page", "clip", "x", "y", "mobile", "fields", "bring", "bring_to"],
+    )?;
     let key = str_param(p, "page")?;
     let mobile = crate::params::opt_bool(p, "mobile")?.unwrap_or(false);
     let clip = p
@@ -779,18 +791,17 @@ pub(crate) fn visual_paste(s: &mut Session, p: &Value) -> Result<Value, String> 
     };
     let r = report_ref(s)?;
     let pi = page_index(r, key)?;
-    let (visuals, docs, replaced) = match p.get("fields") {
-        None | Some(Value::Null) => (visuals, docs, Vec::new()),
-        Some(fields) => {
-            let m = s
-                .model
-                .as_ref()
-                .ok_or("`fields` names fields of the model, and none is open")?;
-            crate::field_swap::swap(m, visuals, docs, fields)?
-        }
+    let definitions = crate::measure_clip::Definitions::parse(clip.get("definitions"))?;
+    let (pairs, brought) = crate::field_swap::choose(s, &visuals, &definitions, p)?;
+    let shown = crate::field_swap::Shown {
+        visuals,
+        phone: docs,
+        states: Vec::new(),
     };
+    let (shown, replaced) = crate::field_swap::swap(shown, &pairs)?;
+    let (visuals, docs) = (shown.visuals, shown.phone);
     let missing = match &s.model {
-        Some(m) => crate::field_swap::missing(m, &visuals, clip.get("fields")),
+        Some(m) => crate::field_swap::missing(m, &visuals, clip.get("fields"), &definitions),
         None => Vec::new(),
     };
     let types: Vec<String> = visuals.iter().filter_map(|v| v.visual_type.clone()).collect();
@@ -804,6 +815,15 @@ pub(crate) fn visual_paste(s: &mut Session, p: &Value) -> Result<Value, String> 
     if let Some(o) = out.as_object_mut() {
         if !replaced.is_empty() {
             o.insert("replaced".into(), Value::Array(replaced));
+        }
+        if !brought.is_empty() {
+            o.insert("brought".into(), Value::Array(brought));
+        }
+        // what `visual.replace_fields` makes the measures with, when they are chosen after the paste
+        if missing.iter().any(|m| m.get("definition").is_some())
+            && let Some(d) = clip.get("definitions")
+        {
+            o.insert("definitions".into(), d.clone());
         }
         o.insert("missing".into(), Value::Array(missing));
         if !installed.is_empty() {

@@ -20,7 +20,7 @@ use rustls::{ClientConfig, ClientConnection};
 pub use bicraft_data::wire::tls::pem_certificates;
 
 use crate::packet::{self, PRELOGIN, REPLY};
-use crate::wire::{io_error, protocol};
+use crate::wire::{io_error, protocol, stopped};
 
 /// The connector in TLS errors.
 pub(crate) const TLS: Product = Product {
@@ -75,5 +75,5 @@ pub fn handshake<S: Read + Write>(
             conn.process_new_packets().map_err(|e| tls_error(&e))?;
         }
     }
-    Err(protocol("the TLS handshake did not finish"))
+    Err(stopped("the TLS handshake did not finish"))
 }

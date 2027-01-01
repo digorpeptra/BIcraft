@@ -17,6 +17,7 @@ mod ci;
 mod codemap;
 mod command_reference;
 mod commands_ui;
+mod comment_links;
 mod conc_bench;
 mod conflicts;
 mod corpus;
@@ -27,7 +28,9 @@ mod desktop_session;
 mod dist;
 mod doc_commands;
 mod docs_check;
+mod doctest_crates;
 mod engine_bench;
+mod engine_test;
 mod engine_unseen;
 mod engine_variants;
 mod fake_serve;
@@ -45,7 +48,9 @@ mod load;
 mod messages;
 mod open_bench;
 mod oracles;
+mod page_index;
 mod page_length;
+mod page_log;
 mod parity;
 mod parts;
 mod pkg_oracle;
@@ -78,7 +83,7 @@ usage: cargo xtask <command>
 
 commands:
   ci [lint] [test] [webui] [--no-nextest]
-                  the gate (docs/dev/ci.md): lint = fmt --check, conflicts, layers, docs,
+                  the gate (docs/dev/checks.md): lint = fmt --check, conflicts, layers, docs,
                   module-docs, temp-dirs, messages, assets, lang, profiles, clippy -D warnings,
                   fuzz-target check;
                   test = the tests
@@ -87,12 +92,12 @@ commands:
                   wasm32 check.
                   No group runs all three; stops at the first failure
   heavy [--list|--filter-out]
-                  the heavy tests only, with their long loops (nightly; docs/dev/ci.md)
+                  the heavy tests only, with their long loops (nightly; docs/dev/checks.md)
   work-counts [--instructions] [--accept]
                   what some sixty questions cost the DAX evaluator (rows, blocks, passes, steps,
                   bytes) against the reviewed counts, a test of the ordinary suite; --accept
                   writes the new ones; --instructions counts the processor's, under valgrind
-                  (Linux; nightly; docs/dev/ci.md)
+                  (Linux; nightly; docs/dev/checks.md)
   assets          every file under assets/, the bundled fonts and the UI's icons have a row in
                   ATTRIBUTION.md, and no script is outside its places (part of ci lint)
   deny [ARGS]     cargo deny check (licences, sources, advisories, bans; deny.toml) when
@@ -121,22 +126,22 @@ commands:
                   of xtask/vocabulary.toml, except xtask/map-undocumented.txt (part of ci lint);
                   --list prints today's list of the modules without them
   docs            committed Markdown checks: no Power BI Desktop timing or speed-up
-                  (docs/dev/interoperability.md); parity summaries up to date
+                  (docs/dev/interoperability.md); the counts of standing.md up to date
   doc-commands [--bin PATH] [--only TEXT] [--list]
                   run the bicraft-cli lines and MCP calls of the README, docs/ and skills/ on
-                  synthetic files, and check the options and parameters they name (docs/dev/ci.md)
+                  synthetic files, and check the options and parameters they name (docs/dev/checks.md)
   commands-ui [--check]
                   write docs/agents/commands-ui.md, the placement table of every engine command (ribbon
                   tab and group, menu or palette, label, icon, shortcut, needs) from commands.rs, and
                   docs/agents/commands.md, their parameters
   parity [--check]
-                  recompute the parity summary of docs/parity-checklist.md and the headline of
-                  docs/target-app-parity.md from the checklist rows (--check: fail if stale)
+                  count the rows of docs/standing.md again and write its headline and summary
+                  (--check: fail if stale)
   plan-check [--check|--write] [--base REF]
                   planning docs (not part of ci): gaps.md rows against gaps-open.md entries and
                   history/gaps-done.md, every relative Markdown link and anchor, ROADMAP.md's
                   open-gap counts (--write rewrites them), a new progress-log line when gaps.md changed
-                  since the merge base with main (docs/dev/ci.md)
+                  since the merge base with main (docs/dev/checks.md)
   templates import --from DIR [--from DIR]... | inspiration | thumbs | gallery | visuals | check
                   the built-in report templates (crates/templates/templates/; docs/dev/templates.md): import
                   the design batches, render the thumbnails or every English page for the docs
@@ -150,15 +155,19 @@ commands:
   ui-speed --base REV [--runs 3] [--same-suite] [--clean]
                   the UI speed tests of REV and of the working tree, built in release under
                   <target>/ui-speed and run in turns: medians, ranges and ratios, marked when
-                  the ranges part and the medians are 10 % apart (docs/dev/ui-perf.md); --clean
+                  the ranges part and the medians are 10 % apart (docs/dev/checks.md); --clean
                   removes those builds
   test            cargo test --workspace
+  engine-test [FILTER...] [--changed] [--memory SIZE] [--list]
+                  a few of the engine's unit tests without building the others, for the time of the
+                  work: those whose file or name holds FILTER, or those of the engine's files that
+                  git says changed; says how many it left out (docs/dev/checks.md)
   webui [--out DIR] [--wasm-opt]
-                  the browser app bundle (apps/bicraft-web for wasm32 + wasm-bindgen; docs/dev/webui.md)
+                  the browser app bundle (apps/bicraft-web for wasm32 + wasm-bindgen; docs/dev/interface.md)
   webui check     cargo check of the browser app for wasm32 (skipped without the target)
   webcheck record|check [--dir DIR] [--bicraft PATH] [--only WALK] [--tolerance N] [--max-diff F]
                   web viewer walkthroughs and screenshot comparisons with Craft Anything, a
-                  local development aid; skipped without it; not part of ci (docs/dev/webcheck.md)
+                  local development aid; skipped without it; not part of ci (docs/dev/checks.md)
   bench [--quick] [--real] [--real-file PATH] [--filter TEXT] [--json PATH]
                   [--no-build] [--cli-only] [--keep]
                   performance benchmarks, in-process and through the release CLI
@@ -215,7 +224,7 @@ commands:
   oracle-gen synth|grids|parts|slicers|expand|kpis|states|interactions ARGS
                   synthetic reports of the render oracle (tools/render-oracle/README.md)
   font-subset IN.ttf OUT.ttf CHARS
-                  a glyph subset of a TrueType font (the UI's symbol face; docs/dev/design.md)
+                  a glyph subset of a TrueType font (the UI's symbol face; docs/dev/interface.md)
   geo-bundle SRC.geojson | --basemap DIR | --regions DIR | --places DIR
                   the country outlines of the offline maps, or the 1:50m layers of the open
                   basemap, from Natural Earth (docs/formats/maps.md)
@@ -244,7 +253,7 @@ commands:
   schema-watch [--json] [--no-diff]
                   compare the $schema versions bicraft writes and vendors with the ones
                   Microsoft publishes (network; exit 0 ok, 1 action needed, 2 failure;
-                  docs/dev/schema-watch.md)
+                  docs/dev/checks.md)
   deploy check|smoke|kind-smoke|controller-smoke [ARGS]
                   Kubernetes packaging of `bicraft-cli serve`: static checks of deploy/, a
                   container-free smoke test, the kind/Helm flow, the workspace controller in
@@ -253,7 +262,7 @@ commands:
                   CycloneDX 1.5 JSON bill of materials of bicraft and bicraft-cli: every crate of
                   their graphs for the release targets, with licence, purl and Cargo.lock checksum;
                   same bytes every run (a timestamp only from SOURCE_DATE_EPOCH); stdout by
-                  default (docs/dev/ci.md)
+                  default (docs/dev/checks.md)
   dist [--out DIR] [--only windows|linux] [--no-build] [--no-smoke]
                   release archives (zip, tar.gz, SHA256SUMS) of the bicraft-cli binary in a
                   folder outside the repo (default ~/bicraft-dist); Linux built in WSL;
@@ -277,6 +286,7 @@ fn main() -> ExitCode {
         Some("work-counts") => work_counts::cmd(args.get(1..).unwrap_or(&[])),
         Some("heavy") => ci::cmd_heavy(args.get(1..).unwrap_or(&[])),
         Some("engine-bench") => engine_bench::cmd(args.get(1..).unwrap_or(&[])),
+        Some("engine-test") => engine_test::cmd(args.get(1..).unwrap_or(&[])),
         Some("concurrency-bench") => conc_bench::cmd(args.get(1..).unwrap_or(&[])),
         Some("corpus") => corpus::cmd(args.get(1..).unwrap_or(&[])),
         Some("csv-bench") => csv_bench::cmd(args.get(1..).unwrap_or(&[])),

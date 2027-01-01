@@ -1196,7 +1196,7 @@ fn exported_rows(s: &mut Session, visual: &str) -> u64 {
         .unwrap_or_else(|| panic!("no row count in {r}"))
 }
 
-/// Desktop 2.161.732.0 (docs/dev/render.md, "Titles, line width, action buttons and single select"):
+/// Desktop 2.161.732.0 (docs/dev/render.md, "Slicers"):
 /// a single-select slicer with nothing selected selects its first item, and the page's other
 /// visuals show only that item's rows, in the snapshot and in the export alike. A multi-select
 /// slicer with nothing selected filters nothing; a reader's click replaces the item; the report
@@ -1470,4 +1470,56 @@ fn a_long_identifier_given_as_its_digits_selects_its_row() {
         json!({"action": "select", "page": main, "visual": table, "point": [{"c": 0, "v": "9007199254740993"}]}),
     );
     assert_eq!(rows(&s, &card), vec![json!([20])]);
+}
+
+/// A blank member of a tree has the cells of the member above it: each row is lit by its own part all the same.
+#[test]
+fn a_trees_blank_member_is_lit_by_its_own_part() {
+    let mut s = shop();
+    let main = page_name(&s, "Main");
+    let by = |role: &str, field: &str| json!({"role": role, "field": field});
+    let chart = add_visual(
+        &mut s,
+        "Main",
+        "clusteredColumnChart",
+        json!([by("Category", "Sales[Product]"), by("Y", "[Total]")]),
+    );
+    let tree = add_visual(
+        &mut s,
+        "Main",
+        "decompositionTreeVisual",
+        json!([
+            by("Analyze", "[Total]"),
+            by("ExplainBy", "Product[Category]"),
+            by("ExplainBy", "Product[Product]")
+        ]),
+    );
+    edit(&mut s, |r| {
+        let mut visuals = r.pages.iter_mut().flat_map(|p| &mut p.visuals);
+        let v = visuals.find(|v| v.name == tree).unwrap();
+        let level = |f: &str| json!({"queryRefs": [format!("Product.{f}")], "isPinned": true});
+        let blank = json!({"identityValues": [{"Literal": {"Value": "null"}}], "isToggled": true});
+        v.visual_extra.insert(
+            "expansionStates".into(),
+            json!([{"roles": ["ExplainBy"], "levels": [level("Category"), level("Product")],
+                    "root": {"children": [blank]}}]),
+        );
+    });
+    act(
+        &mut s,
+        json!({"action": "select", "page": main, "visual": chart, "point": [{"c": 0, "v": "Bike"}]}),
+    );
+    let snap = s.snapshot();
+    let lit = visual_json(&snap, &tree)["data"]["highlights"].clone();
+    let rows = rows_of(&snap, &tree);
+    // the root, Wheels, the blank category, Toys, then the blank product of the blank category
+    assert_eq!(rows.len(), 5, "{rows:?}");
+    for (r, h) in rows.iter().zip(lit.as_array().unwrap()) {
+        let want = if r[0] == 1162.5 || r[1] == "Wheels" {
+            json!(150.5)
+        } else {
+            Value::Null
+        };
+        assert_eq!(h[0], want, "{r}");
+    }
 }

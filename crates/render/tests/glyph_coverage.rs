@@ -129,6 +129,8 @@ fn common_report_characters_have_a_glyph() {
         "🔴🟠🟡🟢🔵🟣⚫⚪🟥🟩🟨📈📉📊🎯🚀🎉👍👎💰🏆🔥⏱⏳",
         // punctuation and letters of European languages
         "–—‘’“”„‹›«»…•·№™©®℃℉ ĀăĄćČďĐęĚğĞİıŁłńňŐőŒœřŚşŠšţťŰűŸŹźŻżŽž ẠạẢảẤấẦầẨẩẪẫẬậ ПриветЁё",
+        // Thai
+        "กขคงจฉชซญฎฐฑฒณดตถทธนบปผฝพฟภมยรลวศษสหอฮะัาำิีึืุูเแโใไ็่้๊๋์ฯๆ฿๐๑๒๓๔๕๖๗๘๙",
         // the replacement character
         "\u{fffd}",
     );

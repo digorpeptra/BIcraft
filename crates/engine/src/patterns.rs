@@ -7,7 +7,7 @@
 
 use std::collections::BTreeSet;
 
-use bicraft_render::identity::{self as drawn, KEYS};
+use bicraft_render::identity::{self as drawn, KEYS, Kind};
 use bicraft_render::pictures::{self, Tile};
 use bicraft_report::{Report, Visual};
 use serde_json::{Map, Value, json};
@@ -179,10 +179,17 @@ fn naming() -> impl Iterator<Item = (String, &'static str)> {
         .map(|k| (drawn::object_of(k.section), k.key))
 }
 
-/// The images the settings `v` (`{section: {key: value}}`) name, the icons beside values among them.
+/// The images the settings `v` (`{section: {key: value}}`) name, the icons beside values and the small
+/// motifs among them.
 pub(crate) fn names_of(v: &Value) -> BTreeSet<String> {
-    let icons = v.pointer("/icons/list").and_then(Value::as_str).unwrap_or("");
-    let mut out = crate::value_icons::images_of(icons);
+    let mut out = BTreeSet::new();
+    for k in KEYS.iter().filter(|k| k.kind == Kind::List) {
+        let list = v
+            .get(k.section)
+            .and_then(|s| s.get(k.key))
+            .and_then(Value::as_str);
+        out.extend(crate::value_icons::images_of(list.unwrap_or("")));
+    }
     out.extend(
         KEYS.iter()
             .filter(|k| drawn::names_image(k))
@@ -208,12 +215,15 @@ fn each_own(v: &mut Visual, to: &mut dyn FnMut(&str) -> Option<String>) {
             }
         }
     }
-    let icons = objects.get_mut("idIcons").and_then(Value::as_array_mut);
-    for e in icons.into_iter().flatten() {
-        if let Some(Value::String(t)) = e.pointer_mut("/properties/list/expr/Literal/Value") {
-            let list = t.trim_matches('\'').replace("''", "'");
-            if let Some(new) = crate::value_icons::renamed(&list, to) {
-                *t = format!("'{}'", new.replace('\'', "''"));
+    for (object, prop) in crate::motifs::lists() {
+        let entries = objects.get_mut(&object).and_then(Value::as_array_mut);
+        for e in entries.into_iter().flatten() {
+            let lit = e.pointer_mut(&format!("/properties/{prop}/expr/Literal/Value"));
+            if let Some(Value::String(t)) = lit {
+                let list = t.trim_matches('\'').replace("''", "'");
+                if let Some(new) = crate::value_icons::renamed(&list, to) {
+                    *t = format!("'{}'", new.replace('\'', "''"));
+                }
             }
         }
     }
@@ -244,6 +254,10 @@ fn used(r: &Report) -> BTreeSet<String> {
         for (object, prop) in naming() {
             let name = style.get(&object).and_then(|l| l.get(0)?.get(prop)?.as_str());
             out.extend(name.map(str::to_string));
+        }
+        for (object, prop) in crate::motifs::lists() {
+            let list = style.get(&object).and_then(|l| l.get(0)?.get(prop)?.as_str());
+            out.extend(crate::value_icons::images_of(list.unwrap_or("")));
         }
     }
     for i in crate::identity::kept_settings(r) {
@@ -348,6 +362,18 @@ pub(crate) fn from_file(s: &mut Session, images: Option<&Value>, v: &mut Value) 
         let at = asked.iter().position(|n| x.as_str() == Some(n));
         if let Some(n) = at.and_then(|i| names.get(i)) {
             *x = json!(n);
+        }
+    }
+    for k in KEYS.iter().filter(|k| k.kind == Kind::List) {
+        let Some(x) = v.get_mut(k.section).and_then(|s| s.get_mut(k.key)) else {
+            continue;
+        };
+        let new = crate::value_icons::renamed(x.as_str().unwrap_or(""), &mut |name| {
+            let at = asked.iter().position(|n| n == name)?;
+            names.get(at).cloned()
+        });
+        if let Some(t) = new {
+            *x = json!(t);
         }
     }
     Ok(())
@@ -460,8 +486,11 @@ pub(crate) fn with_images(
     run: impl FnOnce(&mut Session, &Value) -> Result<Value, String>,
 ) -> Result<Value, String> {
     let mut p = p.clone();
-    let mut named: Vec<&mut Value> = Vec::new();
     let new = given(&p)?;
+    crate::motifs::open(&mut p)?;
+    // (the motifs name theirs in a choice of their own)
+    let mut motifs = p.clone();
+    let mut named: Vec<&mut Value> = crate::motifs::images(&mut motifs);
     if let Some(o) = p.as_object_mut() {
         o.shift_remove("images");
         o.shift_remove("image_data");
@@ -496,6 +525,7 @@ pub(crate) fn with_images(
     }
     named.retain(|x| x.is_string());
     if new.is_empty() && named.is_empty() {
+        crate::motifs::close(&mut p);
         return run(s, &p);
     }
     // (a name may be written as the file's)
@@ -539,6 +569,8 @@ pub(crate) fn with_images(
         }
     }
     added.and_then(|names| {
+        crate::motifs::put(&mut p, &mut motifs);
+        crate::motifs::close(&mut p);
         let mut out = run(s, &p)?;
         if let Some(o) = out.as_object_mut()
             && !told.is_empty()

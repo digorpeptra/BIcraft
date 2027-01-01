@@ -9,10 +9,14 @@
 
 pub(crate) mod appimage;
 mod archive;
+mod glibc;
 pub(crate) mod libs;
+mod macapp;
 pub mod notices;
+pub(crate) mod paths;
 mod sha256;
 mod smoke;
+mod updates;
 mod visuals;
 
 use std::path::{Path, PathBuf};
@@ -21,7 +25,7 @@ use std::process::Command;
 use archive::Entry;
 
 const USAGE: &str = "\
-usage: cargo xtask dist [--out DIR] [--only windows|linux|macos] [--no-build] [--no-smoke] [--any-glibc] [--webui DIR]
+usage: cargo xtask dist [--out DIR] [--only windows|linux|macos] [--no-build] [--no-smoke] [--any-glibc] [--updates] [--webui DIR]
 
   --out DIR      output folder (default: $BICRAFT_DIST_DIR, else ~/bicraft-dist)
   --only T       build and package one target (default: windows and linux on Windows, the
@@ -30,8 +34,10 @@ usage: cargo xtask dist [--out DIR] [--only windows|linux|macos] [--no-build] [-
   --no-smoke     skip the checks run from the extracted archives
   --any-glibc    Linux: accept programs that need a newer glibc than the documented one (a build
                  for this machine on a recent distribution; the archive's README says which)
+  --updates      Linux: the AppImage says where its next version is, and its .zsync file is written
+                 beside it, to publish with it (docs/dev/releasing.md)
   --webui DIR    the browser app bundle to embed (default: built by `cargo xtask webui`;
-                 docs/dev/webui.md). Release binaries always embed it: a binary without it fails.
+                 docs/dev/interface.md). Release binaries always embed it: a binary without it fails.
 ";
 
 /// The target triples of the release archives (release.yml's build matrix), for
@@ -111,6 +117,14 @@ impl Target {
             Target::Linux | Target::MacArm64 | Target::MacX64 => "share/bicraft/visuals/",
         }
     }
+    /// The options of rustc for the programs themselves, not for what runs during the build.
+    fn rustflags(self) -> &'static str {
+        match self {
+            Target::Windows => WINDOWS_RUSTFLAGS,
+            Target::Linux => LINUX_RUSTFLAGS,
+            Target::MacArm64 | Target::MacX64 => "",
+        }
+    }
     fn ext(self) -> &'static str {
         match self {
             Target::Windows => "zip",
@@ -142,8 +156,10 @@ struct Opts {
     only: Option<Target>,
     build: bool,
     smoke: bool,
-    /// Linux programs may need a newer glibc than [`GLIBC`].
+    /// Linux programs may need a newer glibc than [`glibc::GLIBC`].
     any_glibc: bool,
+    /// The AppImage can be updated ([`updates`]).
+    updates: bool,
     /// The browser app bundle (`cargo xtask webui` output) to embed.
     webui: Option<PathBuf>,
 }
@@ -155,6 +171,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         build: true,
         smoke: true,
         any_glibc: false,
+        updates: false,
         webui: None,
     };
     let mut it = args.iter();
@@ -172,6 +189,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--no-build" => o.build = false,
             "--no-smoke" => o.smoke = false,
             "--any-glibc" => o.any_glibc = true,
+            "--updates" => o.updates = true,
             "--webui" => o.webui = Some(PathBuf::from(it.next().ok_or("--webui needs a folder")?)),
             "-h" | "--help" => return Err(USAGE.to_owned()),
             other => return Err(format!("dist: unknown argument `{other}`\n\n{USAGE}")),
@@ -212,7 +230,7 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
         .map(PathBuf::from)
         .ok_or("cargo metadata: no target_directory")?;
 
-    // the browser app (docs/dev/webui.md): built once, embedded in every release binary
+    // the browser app (docs/dev/interface.md, "Building and embedding"): built once, embedded in every release binary
     if opts.build && opts.webui.is_none() {
         let opt = super::webui::named_wasm_opt().is_some();
         opts.webui = Some(super::webui::bundle(Some(target_dir.join("webui-dist")), opt)?);
@@ -281,6 +299,9 @@ fn in_wsl(opts: &Opts, out: &Path) -> Result<(), String> {
     if !opts.smoke {
         args.push("--no-smoke".into());
     }
+    if opts.updates {
+        args.push("--updates".into());
+    }
     if let Some(w) = &opts.webui {
         args.extend([
             "--webui".to_owned(),
@@ -317,26 +338,20 @@ fn build_args(t: Target, program: &'static str) -> [&'static str; 12] {
 /// Builds one of the two programs. They are built one after the other: the last step of each, the
 /// optimization of the whole program at once, holds gigabytes, and both at the same time do not
 /// fit in 16 GB, what a runner of the release workflow has (docs/dev/releasing.md, "Building a release").
-fn build_program(t: Target, opts: &Opts, program: &'static str) -> Result<(), String> {
+fn build_program(t: Target, opts: &Opts, program: &'static str, target_dir: &Path) -> Result<(), String> {
     let args = build_args(t, program);
     let mut c = super::cargo();
     c.args(args);
     if let Some(w) = &opts.webui {
-        // the browser app is part of every release binary (docs/dev/webui.md)
+        // the browser app is part of every release binary (docs/dev/interface.md, "Building and embedding")
         c.env("BICRAFT_WEBUI_DIR", w);
     }
     c.env("BICRAFT_REQUIRE_WEBUI", "1");
     if t == Target::Windows {
         // the icon and version information must be in the release executable
         c.env("BICRAFT_REQUIRE_WINRES", "1");
-        // Static CRT: without it the binaries need the Visual C++ runtime (VCRUNTIME140.dll),
-        // which a fresh Windows does not have. Applies to the target artifacts only.
-        c.env(WINDOWS_RUSTFLAGS.0, WINDOWS_RUSTFLAGS.1);
     }
-    if t == Target::Linux {
-        // the AppImage's own libraries are found next to the programs (dist/libs.rs)
-        c.env(LINUX_RUSTFLAGS.0, LINUX_RUSTFLAGS.1);
-    }
+    paths::flags(&mut c, target_dir, t.rustflags());
     super::run(c, &format!("cargo {}", args.join(" ")))
 }
 
@@ -344,7 +359,7 @@ fn build_program(t: Target, opts: &Opts, program: &'static str) -> Result<(), St
 fn package(t: Target, opts: &Opts, out: &Path, version: &str, target_dir: &Path) -> Result<(), String> {
     if opts.build {
         for program in ["bicraft-cli", "bicraft"] {
-            build_program(t, opts, program)?;
+            build_program(t, opts, program, target_dir)?;
         }
     }
     let built = target_dir.join(t.triple()).join("dist");
@@ -357,14 +372,21 @@ fn package(t: Target, opts: &Opts, out: &Path, version: &str, target_dir: &Path)
             )
         })
     };
-    let (cli_path, cli) = read_bin(t.cli())?;
-    let (app_path, app) = read_bin(t.app())?;
+    let (cli_path, mut cli) = read_bin(t.cli())?;
+    let (app_path, mut app) = read_bin(t.app())?;
+    if t == Target::Linux {
+        for program in [&mut cli, &mut app] {
+            glibc::lower(program);
+        }
+    }
     eprintln!("dist: {} is {} bytes", cli_path.display(), cli.len());
     eprintln!("dist: {} is {} bytes", app_path.display(), app.len());
+    paths::found(t.cli(), &cli, target_dir)?;
+    paths::found(t.app(), &app, target_dir)?;
     let version_line = version_of(&cli_path)?;
     if !super::webui::binary_embeds(&cli_path)? {
         return Err(format!(
-            "dist: {} has no browser app (build it with BICRAFT_WEBUI_DIR, docs/dev/webui.md)",
+            "dist: {} has no browser app (build it with BICRAFT_WEBUI_DIR, docs/dev/interface.md)",
             cli_path.display()
         ));
     }
@@ -388,9 +410,9 @@ fn package(t: Target, opts: &Opts, out: &Path, version: &str, target_dir: &Path)
                 .to_owned()
         }
         Target::Linux => {
-            let floor = glibc_floor(&cli).max(glibc_floor(&app));
+            let floor = glibc::floor(&cli).max(glibc::floor(&app));
             if !opts.any_glibc {
-                glibc_within(floor)?;
+                glibc::within(floor)?;
             }
             let libc = match floor {
                 Some((maj, min)) => {
@@ -433,8 +455,15 @@ fn package(t: Target, opts: &Opts, out: &Path, version: &str, target_dir: &Path)
     };
     let bin = t.bin_dir();
     let doc = t.doc_dir();
-    let mut entries = vec![
-        file(&format!("{bin}{}", t.app()), app, true),
+    let mac = matches!(t, Target::MacArm64 | Target::MacX64);
+    let links: &[(&str, &str)] = if mac { &[macapp::LINK] } else { &[] };
+    let mut entries = if mac {
+        let scratch = out.join(format!(".app-{}", t.label()));
+        macapp::closed(macapp::entries(app, version)?, &scratch)
+    } else {
+        vec![file(&format!("{bin}{}", t.app()), app, true)]
+    };
+    entries.extend([
         file(&format!("{bin}{}", t.cli()), cli, true),
         match t {
             Target::Windows => file(
@@ -453,7 +482,7 @@ fn package(t: Target, opts: &Opts, out: &Path, version: &str, target_dir: &Path)
                 true,
             ),
         },
-    ];
+    ]);
     if t == Target::Linux {
         entries.extend(linux_integration(version)?);
     }
@@ -480,12 +509,11 @@ fn package(t: Target, opts: &Opts, out: &Path, version: &str, target_dir: &Path)
         entries.push(file(&format!("{doc}{dest}"), read(src)?, false));
     }
     // what an agent without the internet needs: how to work, and each command's parameters beside
-    for page in ["mcp.md", "commands.md"] {
-        entries.push(file(
-            &t.agent_doc(page),
-            read(&format!("docs/agents/{page}"))?,
-            false,
-        ));
+    for page in AGENT_DOCS {
+        let text = String::from_utf8(read(&format!("{AGENTS}{page}"))?)
+            .map_err(|e| format!("{AGENTS}{page}: {e}"))?;
+        let text = shipped_page(&text, version);
+        entries.push(file(&t.agent_doc(page), text.into_bytes(), false));
     }
     let (visuals, packages) = visual_entries(&cli_path, out, t)?;
     entries.extend(visuals);
@@ -493,7 +521,7 @@ fn package(t: Target, opts: &Opts, out: &Path, version: &str, target_dir: &Path)
     let top = format!("bicraft-{version}-{}", t.label());
     let bytes = match t {
         Target::Windows => archive::zip(&top, &entries)?,
-        Target::Linux | Target::MacArm64 | Target::MacX64 => archive::tar_gz(&top, &entries)?,
+        Target::Linux | Target::MacArm64 | Target::MacX64 => archive::tar_gz(&top, &entries, links)?,
     };
     let name = format!("{top}.{}", t.ext());
     let path = out.join(&name);
@@ -510,13 +538,14 @@ fn package(t: Target, opts: &Opts, out: &Path, version: &str, target_dir: &Path)
             .collect::<Result<Vec<_>, String>>()?;
         visuals::write(out, &visuals::downloads(packages, licences)?)?;
     }
-    // the same files as an AppImage, next to the archive (docs/dev/desktop.md)
+    // the same files as an AppImage, next to the archive (docs/dev/interface.md, "Linux and the AppImage")
     let appimage = match t {
         Target::Linux => Some(appimage::write(
             &entries,
             version,
             out,
             &target_dir.join("appimage"),
+            opts.updates,
         )?),
         Target::Windows | Target::MacArm64 | Target::MacX64 => None,
     };
@@ -680,20 +709,16 @@ fn visuals_readme(rows: &[(String, String, String)]) -> String {
     )
 }
 
-/// Per-target rustflags of the Windows build: the C runtime linked statically.
-const WINDOWS_RUSTFLAGS: (&str, &str) = (
-    "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS",
-    "-C target-feature=+crt-static",
-);
+/// The C runtime linked statically: without it the programs need the Visual C++ runtime
+/// (VCRUNTIME140.dll), which a fresh Windows does not have.
+const WINDOWS_RUSTFLAGS: &str = "-C target-feature=+crt-static";
 
-/// Per-target rustflags of the Linux build: a program looks for libraries in `../window-libs`
+/// A Linux program looks for libraries in `../window-libs`
 /// before the system's folders. Only the AppImage's second copy of the app has that folder
 /// ([`libs`]); everywhere else the system's are used. The old tag (`DT_RPATH`, not `DT_RUNPATH`)
 /// also covers what those libraries need themselves.
-const LINUX_RUSTFLAGS: (&str, &str) = (
-    "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
-    "-C link-arg=-Wl,--disable-new-dtags -C link-arg=-Wl,-rpath,$ORIGIN/../window-libs",
-);
+const LINUX_RUSTFLAGS: &str =
+    "-C link-arg=-Wl,--disable-new-dtags -C link-arg=-Wl,-rpath,$ORIGIN/../window-libs";
 
 /// License files of the data bundled in the binary: `(repository path, archive path)`.
 /// THIRD_PARTY_NOTICES.md describes each one. The archive path is also a committed copy at the
@@ -731,6 +756,34 @@ pub(crate) const BUNDLED_LICENSES: &[(&str, &str)] = &[
     (
         "crates/render/fonts/carlito/OFL-Carlito.txt",
         "licenses/carlito/OFL-Carlito.txt",
+    ),
+    (
+        "crates/render/fonts/thai/OFL-NotoSansThai.txt",
+        "licenses/noto-sans-thai/OFL-NotoSansThai.txt",
+    ),
+    (
+        "crates/render/fonts/emoji/OFL-NotoColorEmoji.txt",
+        "licenses/noto-color-emoji/OFL-NotoColorEmoji.txt",
+    ),
+    (
+        "crates/render/fonts/office/OFL-Arimo.txt",
+        "licenses/arimo/OFL-Arimo.txt",
+    ),
+    (
+        "crates/render/fonts/office/OFL-Tinos.txt",
+        "licenses/tinos/OFL-Tinos.txt",
+    ),
+    (
+        "crates/render/fonts/office/OFL-Cousine.txt",
+        "licenses/cousine/OFL-Cousine.txt",
+    ),
+    (
+        "crates/render/fonts/office/OFL-Caladea.txt",
+        "licenses/caladea/OFL-Caladea.txt",
+    ),
+    (
+        "crates/render/fonts/office/OFL-Gelasio.txt",
+        "licenses/gelasio/OFL-Gelasio.txt",
     ),
     ("crates/bpa/rules/LICENSE", "licenses/bpa-rules/LICENSE"),
     ("crates/bpa/rules/SOURCE.txt", "licenses/bpa-rules/SOURCE.txt"),
@@ -775,48 +828,6 @@ pub(crate) const BUNDLED_LICENSES: &[(&str, &str)] = &[
         "licenses/mimalloc/LICENSE-MIT-mimalloc",
     ),
 ];
-
-/// The oldest glibc the Linux release runs on, as documented (docs/dev/desktop.md, "What each
-/// distribution needs"): that of Ubuntu 22.04, which release.yml builds on.
-const GLIBC: (u32, u32) = (2, 35);
-
-/// Err when programs whose [`glibc_floor`] is `floor` need a newer glibc than [`GLIBC`].
-fn glibc_within(floor: Option<(u32, u32)>) -> Result<(), String> {
-    match floor {
-        Some((maj, min)) if (maj, min) > GLIBC => Err(format!(
-            "dist: the programs need glibc {maj}.{min}, newer than the documented {}.{}: build on Ubuntu \
-             22.04 as the release does, or pass --any-glibc for an archive of your own (docs/dev/releasing.md)",
-            GLIBC.0, GLIBC.1
-        )),
-        _ => Ok(()),
-    }
-}
-
-/// Highest `GLIBC_x.y` symbol version named in an ELF binary: the oldest glibc it runs on.
-/// A scan of the version strings (`.dynstr`), so an upper bound when some are weak references.
-fn glibc_floor(binary: &[u8]) -> Option<(u32, u32)> {
-    let tag = b"GLIBC_";
-    let mut best = None;
-    let mut i = 0;
-    while let Some(pos) = binary.get(i..)?.windows(tag.len()).position(|w| w == tag) {
-        let start = i + pos + tag.len();
-        let digits: Vec<u8> = binary
-            .get(start..)
-            .unwrap_or_default()
-            .iter()
-            .take(12)
-            .take_while(|b| b.is_ascii_digit() || **b == b'.')
-            .copied()
-            .collect();
-        let text = String::from_utf8_lossy(&digits);
-        let mut parts = text.split('.').map(str::parse::<u32>);
-        if let (Some(Ok(maj)), Some(Ok(min))) = (parts.next(), parts.next()) {
-            best = best.max(Some((maj, min)));
-        }
-        i = start;
-    }
-    best
-}
 
 /// First line of `bin --version`.
 fn version_of(bin: &Path) -> Result<String, String> {
@@ -874,8 +885,10 @@ fn write_sums(out: &Path, version: &str) -> Result<Vec<(String, String, usize)>,
         .flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .filter(|n| {
-            let archive =
-                n.starts_with(&prefix) && [".zip", ".tar.gz", ".AppImage"].iter().any(|x| n.ends_with(x));
+            let archive = n.starts_with(&prefix)
+                && [".zip", ".tar.gz", ".AppImage", ".AppImage.zsync"]
+                    .iter()
+                    .any(|x| n.ends_with(x));
             archive || visuals::is_download(n)
         })
         .collect();
@@ -892,6 +905,51 @@ fn write_sums(out: &Path, version: &str) -> Result<Vec<(String, String, usize)>,
     Ok(rows)
 }
 
+/// Where the pages an archive ships for agents are in the repository, and their names.
+const AGENTS: &str = "docs/agents/";
+const AGENT_DOCS: [&str; 2] = ["mcp.md", "commands.md"];
+
+/// A page of [`AGENTS`] as an archive holds it: a link to a page that is not beside it there leads to this
+/// version in the public repository.
+fn shipped_page(text: &str, version: &str) -> String {
+    let prose: std::collections::HashMap<usize, &str> =
+        crate::plan_check::prose_lines(text).into_iter().collect();
+    let mut out = String::with_capacity(text.len());
+    for (i, line) in text.lines().enumerate() {
+        let mut line = line.to_owned();
+        if prose.contains_key(&(i + 1)) {
+            let targets: std::collections::BTreeSet<String> =
+                crate::plan_check::link_targets(&line).into_iter().collect();
+            for target in targets {
+                if let Some(url) = public_link(&target, version) {
+                    line = line.replace(&format!("]({target})"), &format!("]({url})"));
+                }
+            }
+        }
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
+}
+
+/// The address of `target`, a link of a page of [`AGENTS`], in the public repository; `None` when it holds
+/// as it is: an address, a section of the page, a page shipped beside.
+fn public_link(target: &str, version: &str) -> Option<String> {
+    let (page, section) = match target.split_once('#') {
+        Some((p, s)) => (p, format!("#{s}")),
+        None => (target, String::new()),
+    };
+    if page.is_empty() || page.contains(':') || AGENT_DOCS.contains(&page) {
+        return None;
+    }
+    let path = crate::plan_check::resolve(AGENTS, page)?;
+    let kind = if page.ends_with('/') { "tree" } else { "blob" };
+    Some(format!(
+        "{}/{kind}/v{version}/{path}{section}",
+        env!("CARGO_PKG_REPOSITORY")
+    ))
+}
+
 /// The README.md of an archive: at the top on Windows, in `share/doc/bicraft/` on Linux and
 /// macOS.
 fn readme(t: Target, version: &str, version_line: &str, requires: &str) -> String {
@@ -901,7 +959,7 @@ fn readme(t: Target, version: &str, version_line: &str, requires: &str) -> Strin
              `bicraft.exe --register` adds a Start menu entry and Open with, for your user only |\n\
              | `bicraft-cli.exe` | the command-line tool and the MCP server for agents |\n\
              | `install.ps1` | copies both programs to a user folder (see below) |\n\
-             | `docs/dev/mcp.md`, `docs/agents/commands.md` | the MCP server for agents, and the parameters of every command |\n\
+             | `docs/mcp.md`, `docs/commands.md` | the MCP server for agents, and the parameters of every command |\n\
              | `visuals/` | BIcraft's Power BI visuals as `.pbiviz` files, for Desktop's Import a visual from a file (their TypeScript sources are in the BIcraft repository: `visuals/README.md`) |\n\
              | `LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE` | bicraft's license (MIT OR Apache-2.0, at your option) and required notices |\n\
              | `THIRD_PARTY_NOTICES.md`, `licenses/` | data bundled in the binaries (XPress9 port, fonts, JSON schemas, best-practice rules, CLDR) and their licenses |\n\
@@ -914,7 +972,7 @@ fn readme(t: Target, version: &str, version_line: &str, requires: &str) -> Strin
              The script never changes `PATH`, the registry or any configuration: it prints how to add \
              the folder to `PATH` when it is not there.",
             "C:\\\\Users\\\\you\\\\AppData\\\\Local\\\\bicraft\\\\bin\\\\bicraft-cli.exe",
-            "docs/dev/mcp.md",
+            "docs/mcp.md",
             "```powershell\nGet-FileHash .\\bicraft-VERSION-windows-x64.zip -Algorithm SHA256   # compare with SHA256SUMS\n```",
         ),
         Target::Linux => (
@@ -943,9 +1001,10 @@ fn readme(t: Target, version: &str, version_line: &str, requires: &str) -> Strin
         Target::MacArm64 | Target::MacX64 => (
             "Paths from the archive's top folder.\n\n\
              | File | |\n|---|---|\n\
-             | `bin/bicraft` | the desktop app: a native report reader and editor, started from a terminal (`bicraft Sales.pbix`) |\n\
+             | `BIcraft.app` | the desktop app: a native report reader and editor |\n\
+             | `bin/bicraft` | the same program, from a terminal (`bicraft Sales.pbix`) |\n\
              | `bin/bicraft-cli` | the command-line tool and the MCP server for agents |\n\
-             | `install.sh` | copies `bin/` and `share/` under a prefix (see below) |\n\
+             | `install.sh` | installs the app and the command-line tool (see below) |\n\
              | `share/doc/bicraft/` | this README, `mcp.md` and `commands.md` (the MCP server for agents, and the parameters of every command), bicraft's license (`LICENSE-MIT`, `LICENSE-APACHE`, MIT OR Apache-2.0 at your option), `NOTICE`, `THIRD_PARTY_NOTICES.md` and `licenses/` (data bundled in the binaries and their licenses), `THIRD_PARTY_CRATES.md` (the Rust crates compiled in, with their license texts) |\n\
              | `share/bicraft/visuals/` | BIcraft's Power BI visuals as `.pbiviz` files, for Desktop's Import a visual from a file (their TypeScript sources are in the BIcraft repository: `share/bicraft/visuals/README.md`) |\n",
             "The programs are not signed with an Apple Developer ID nor notarized, so macOS \
@@ -953,18 +1012,19 @@ fn readme(t: Target, version: &str, version_line: &str, requires: &str) -> Strin
              once, either way:\n\n\
              - in a terminal, from the extracted folder: `xattr -dr com.apple.quarantine .` \
              (removes the download mark from every file);\n\
-             - or run `bin/bicraft-cli --version`, then System Settings › Privacy & Security › \
-             Open Anyway, and run it again (the same for `bin/bicraft`); before macOS 15, a \
+             - or open `BIcraft.app`, then System Settings › Privacy & Security › \
+             Open Anyway, and open it again (the same for `bin/bicraft-cli`); before macOS 15, a \
              right click › Open on the file in Finder does the same.\n\n\
-             The programs run from the extracted folder (`bin/bicraft`, `bin/bicraft-cli`); \
-             installing copies `bin/` and `share/` under a prefix.\n\n\
+             Everything runs from the extracted folder, and `BIcraft.app` can be dragged to Applications. \
+             The script installs the command-line tool too.\n\n\
              ```sh\n\
-             ./install.sh               # under ~/.local (~/.local/bin, ~/.local/share)\n\
-             ./install.sh /opt/bicraft  # under another prefix\n\
+             ./install.sh               # BIcraft.app in ~/Applications, the rest under ~/.local\n\
+             ./install.sh /opt/bicraft  # all of it under another prefix\n\
              ```\n\n\
              The script never changes `PATH` or any configuration: it prints how to add \
-             `PREFIX/bin` to `PATH` when it is not there. There is no `.app` bundle yet: start the \
-             desktop app from a terminal.",
+             `PREFIX/bin` to `PATH` when it is not there. A double click on a report in Finder does not \
+             open it in BIcraft: use File › Open, drop the file on the window, or `bicraft Sales.pbix` in a \
+             terminal.",
             "/Users/you/.local/bin/bicraft-cli",
             "mcp.md",
             "```sh\nshasum -a 256 -c --ignore-missing SHA256SUMS\n```",
@@ -1060,7 +1120,16 @@ mod tests {
         assert!(l.contains("install.sh") && l.contains("sha256sum -c"));
         assert!(l.contains("`bin/bicraft`") && l.contains("`bin/bicraft-cli`") && !l.contains(".exe"));
         assert!(!l.contains("bicraft-desktop") && !w.contains("bicraft-desktop"));
-        assert!(l.contains("[mcp.md](mcp.md)") && w.contains("[docs/dev/mcp.md](docs/dev/mcp.md)"));
+        // the pages for agents are where the README and the installers say
+        for page in AGENT_DOCS {
+            let at = Target::Windows.agent_doc(page);
+            assert!(w.contains(&format!("`{at}`")), "{at}");
+            assert!(l.contains(&format!("`{page}`")), "{page}");
+        }
+        assert!(w.contains(&format!("]({})", Target::Windows.agent_doc("mcp.md"))));
+        assert!(l.contains("[mcp.md](mcp.md)"));
+        let install = include_str!("../../../packaging/windows/install.ps1");
+        assert!(install.contains(&Target::Windows.agent_doc("mcp.md").replace('/', "\\")));
         assert!(l.contains("## Requirements\n\nglibc 2.34\n"));
         // The JSON sample is valid JSON.
         let json = l.split("```json\n").nth(1).and_then(|r| r.split("\n```").next());
@@ -1076,13 +1145,23 @@ mod tests {
     }
 
     #[test]
+    fn a_shipped_page_leads_somewhere_without_the_repository() {
+        let text = "[c](commands.md#x) [d](../dev/mcp.md#undo) [s](../../skills/)\n```\n[e](../a.md)\n```\n[h](#top) [w](https://a.b/c.md)\n";
+        let got = shipped_page(text, "1.2.3");
+        let at = |kind: &str, p: &str| format!("({}/{kind}/v1.2.3/{p})", env!("CARGO_PKG_REPOSITORY"));
+        assert!(got.contains(&at("blob", "docs/dev/mcp.md#undo")), "{got}");
+        assert!(got.contains(&at("tree", "skills")), "{got}");
+        for kept in ["(commands.md#x)", "[e](../a.md)", "(#top)", "(https://a.b/c.md)"] {
+            assert!(got.contains(kept), "{kept}: {got}");
+        }
+    }
+
+    #[test]
     fn macos_readme_says_how_to_pass_gatekeeper() {
         for t in [Target::MacArm64, Target::MacX64] {
             let r = readme(t, "1.2.3", "bicraft-cli 1.2.3", "macOS");
             assert!(r.contains("xattr -dr com.apple.quarantine") && r.contains("Open Anyway"));
-            assert!(
-                r.contains("`bin/bicraft-cli`") && !r.contains(".exe") && !r.contains("share/applications")
-            );
+            assert!(r.contains("`BIcraft.app`") && !r.contains(".exe") && !r.contains("share/applications"));
             assert!(r.contains("shasum -a 256 -c") && r.contains(t.label()));
             let json = r.split("```json\n").nth(1).and_then(|r| r.split("\n```").next());
             assert!(serde_json::from_str::<serde_json::Value>(json.unwrap()).is_ok());
@@ -1176,32 +1255,6 @@ Icon={APP_ID}
         );
         let install = include_str!("../../../packaging/linux/install.sh");
         assert!(install.contains(&format!("share/applications/{APP_ID}.desktop")));
-    }
-
-    #[test]
-    fn glibc_floor_takes_the_highest_version() {
-        let elf = b"\0GLIBC_2.2.5\0GLIBC_2.34\0atan2f\0GLIBC_2.43\0GLIBC_2.9\0GLIBC_PRIVATE\0";
-        assert_eq!(glibc_floor(elf), Some((2, 43)));
-        assert_eq!(glibc_floor(b"no versions"), None);
-        assert_eq!(glibc_floor(b"GLIBC_"), None);
-        assert_eq!(glibc_floor(b"xGLIBC_2."), None);
-    }
-
-    /// A release asking for a newer glibc than the documented one is refused, and the
-    /// documentation gives the number the check goes by.
-    #[test]
-    fn the_programs_need_no_newer_glibc_than_documented() {
-        let floor = |v: &str| glibc_floor(format!("\0GLIBC_2.2.5\0GLIBC_{v}\0").as_bytes());
-        let (maj, min) = GLIBC;
-        assert!(glibc_within(floor(&format!("{maj}.{min}"))).is_ok());
-        // 2.4 is older than 2.35, whatever the order of the texts
-        assert!(glibc_within(floor(&format!("{maj}.4"))).is_ok());
-        let e = glibc_within(floor(&format!("{maj}.{}", min + 1))).unwrap_err();
-        assert!(e.contains(&format!("{maj}.{}", min + 1)), "{e}");
-        for doc in ["docs/desktop.md", "docs/dev/releasing.md"] {
-            let text = std::fs::read_to_string(crate::root().join(doc)).unwrap();
-            assert!(text.contains(&format!("glibc {maj}.{min} or later")), "{doc}");
-        }
     }
 
     #[test]

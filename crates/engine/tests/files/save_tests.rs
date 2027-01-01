@@ -861,6 +861,47 @@ fn report_edits_a_package_cannot_hold_leave_the_file_untouched() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An edit the older layout has no place for is told by the command that makes it, once, and not after it is
+/// undone; the others say nothing.
+#[test]
+fn an_edit_a_legacy_layout_cannot_hold_is_told_at_once() {
+    let dir = temp("legacy-told");
+    let path = synthetic_pbix(&dir, "Shop.pbix");
+    let mut s = reopen(&path);
+    let told = |v: &Value| {
+        v.get("legacy_layout")
+            .map(|l| l["message"].as_str().unwrap().to_string())
+    };
+    let page = |old: &str, new: &str| json!({"page": old, "display_name": new});
+    assert_eq!(told(&run(&mut s, "page.rename", page("Page 1", "One"))), None);
+    let bad = |s: &mut Session| {
+        run(
+            s,
+            "report.settings",
+            json!({"export_data": "AllowSummarizedAndUnderlying"}),
+        )
+    };
+    let v = bad(&mut s);
+    let why = told(&v).unwrap_or_else(|| panic!("{v}"));
+    assert!(why.contains("PBIR") && why.contains("Undo"), "{why}");
+    assert!(s.execute("file.save", &json!({})).is_err());
+    assert_eq!(
+        told(&run(&mut s, "page.rename", page("One", "Two"))),
+        None,
+        "said once"
+    );
+    run(&mut s, "edit.undo", json!({"steps": 2}));
+    assert_eq!(told(&run(&mut s, "page.rename", page("One", "Three"))), None);
+    assert!(told(&bad(&mut s)).is_some(), "said again");
+    // as the message says, another file takes it
+    let other = dir.join("Other.pbix");
+    let out = run(&mut s, "file.save_as", json!({"path": other}));
+    assert_eq!(out["report_format"], "pbir", "{out}");
+    let r = reopen(&other).report.unwrap();
+    assert!(format!("{:?}", r.extra).contains("AllowSummarizedAndUnderlying"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The local sample PBIX and PBIT (`BICRAFT_TESTDATA/sample1`): an identity save keeps every
 /// part's bytes, and a report-only edit leaves the model part as it was.
 #[test]

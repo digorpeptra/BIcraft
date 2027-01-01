@@ -33,6 +33,53 @@ pub struct Regex {
     progs: Vec<Vec<Inst>>,
     /// Letters match regardless of case (simple one-to-one case mapping).
     ignore_case: bool,
+    /// What a match may start with; `None` when it may be empty.
+    first: Option<Box<First>>,
+}
+
+/// The characters a match of a pattern may start with.
+#[derive(Debug)]
+struct First {
+    /// By ASCII character; one of another script may always start it.
+    ascii: [bool; 128],
+    /// A match only starts at the start of the text.
+    anchored: bool,
+}
+
+impl First {
+    fn of(prog: &[Inst], ignore_case: bool) -> Option<Box<First>> {
+        let mut ascii = [false; 128];
+        // whether the instruction was reached past the start of the text
+        let mut seen = vec![[false; 2]; prog.len()];
+        let mut anchored = true;
+        let mut stack = vec![(0usize, false)];
+        while let Some((pc, past)) = stack.pop() {
+            let slot = seen.get_mut(pc).and_then(|s| s.get_mut(usize::from(past)))?;
+            if std::mem::replace(slot, true) {
+                continue;
+            }
+            let next = pc.saturating_add(1);
+            match prog.get(pc)? {
+                Inst::Match => return None,
+                Inst::Jmp(t) => stack.push((*t, past)),
+                Inst::Split(a, b) => stack.extend([(*a, past), (*b, past)]),
+                Inst::Start => stack.push((next, true)),
+                // (what they ask is looked at when the match runs)
+                Inst::End | Inst::WordBoundary(_) | Inst::Look { .. } => stack.push((next, past)),
+                inst @ (Inst::Char(_) | Inst::Any | Inst::Class(_)) => {
+                    anchored &= past;
+                    for (c, may) in (0u8..).map(char::from).zip(&mut ascii) {
+                        *may |= inst.takes(c, ignore_case);
+                    }
+                }
+            }
+        }
+        Some(Box::new(First { ascii, anchored }))
+    }
+
+    fn may(&self, c: char) -> bool {
+        self.ascii.get(c as usize).copied().unwrap_or(true)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -581,6 +628,19 @@ impl Threads {
     }
 }
 
+impl Inst {
+    /// Whether it consumes `c`.
+    fn takes(&self, c: char, ignore_case: bool) -> bool {
+        match self {
+            Inst::Char(x) => *x == c || (ignore_case && fold_lower(*x) == fold_lower(c)),
+            Inst::Any => !is_line_terminator(c),
+            Inst::Class(class) if ignore_case => class.matches_ignore_case(c),
+            Inst::Class(class) => class.matches(c),
+            _ => false,
+        }
+    }
+}
+
 struct Run<'a> {
     regex: &'a Regex,
     chars: &'a [char],
@@ -588,6 +648,8 @@ struct Run<'a> {
     look_depth: u32,
     /// Instructions still allowed; at 0 every program stops, and the answer is not one.
     left: u64,
+    /// Kept from one [`Run::add`] to the next.
+    stack: Vec<usize>,
 }
 
 impl Run<'_> {
@@ -615,7 +677,15 @@ impl Run<'_> {
 
     /// Adds `pc` and its epsilon closure at `pos`. True when `Match` is reached.
     fn add(&mut self, prog: usize, list: &mut Threads, pc: usize, pos: usize) -> bool {
-        let mut stack = vec![pc];
+        let mut stack = std::mem::take(&mut self.stack);
+        stack.clear();
+        stack.push(pc);
+        let found = self.close(prog, list, &mut stack, pos);
+        self.stack = stack;
+        found
+    }
+
+    fn close(&mut self, prog: usize, list: &mut Threads, stack: &mut Vec<usize>, pos: usize) -> bool {
         while let Some(pc) = stack.pop() {
             if list.contains(pc) {
                 continue;
@@ -665,7 +735,23 @@ impl Run<'_> {
         let mut clist = Threads::new(n);
         let mut nlist = Threads::new(n);
         let mut pos = start;
+        // (a lookahead is read where it is asked)
+        let first = self.regex.first.as_deref().filter(|_| !anchored);
         loop {
+            if let Some(first) = first.filter(|_| clist.dense.is_empty()) {
+                // nothing is under way: on to the next character a match may start with
+                let rest = self.chars.get(pos..).unwrap_or_default();
+                let skipped = match first.anchored && pos > 0 {
+                    true => None,
+                    false => rest.iter().position(|c| first.may(*c)),
+                };
+                let Some(skipped) = skipped else {
+                    self.left = self.left.saturating_sub(rest.len() as u64);
+                    return false;
+                };
+                self.left = self.left.saturating_sub(skipped as u64);
+                pos = pos.saturating_add(skipped);
+            }
             if (!anchored || pos == start) && self.add(prog, &mut clist, 0, pos) {
                 return true;
             }
@@ -685,14 +771,7 @@ impl Run<'_> {
                 let Some(inst) = self.regex.progs.get(prog).and_then(|p| p.get(pc)) else {
                     continue;
                 };
-                let step = match inst {
-                    Inst::Char(x) => *x == c || (self.regex.ignore_case && fold_lower(*x) == fold_lower(c)),
-                    Inst::Any => !is_line_terminator(c),
-                    Inst::Class(class) if self.regex.ignore_case => class.matches_ignore_case(c),
-                    Inst::Class(class) => class.matches(c),
-                    _ => false,
-                };
-                if step && self.add(prog, &mut nlist, pc + 1, pos + 1) {
+                if inst.takes(c, self.regex.ignore_case) && self.add(prog, &mut nlist, pc + 1, pos + 1) {
                     return true;
                 }
             }
@@ -731,9 +810,11 @@ impl Regex {
         };
         c.emit(0, &ast)?;
         c.push(0, Inst::Match)?;
+        let first = c.progs.first().and_then(|p| First::of(p, ignore_case));
         Some(Regex {
             progs: c.progs,
             ignore_case,
+            first,
         })
     }
 
@@ -754,6 +835,7 @@ impl Regex {
             looks: HashMap::new(),
             look_depth: 0,
             left: *left,
+            stack: Vec::new(),
         };
         let found = run.exec(0, 0, false);
         *left = run.left;
@@ -769,6 +851,41 @@ mod tests {
         Regex::new(p)
             .unwrap_or_else(|| panic!("pattern {p} did not compile"))
             .is_match(s)
+    }
+
+    /// Skipping to where a match may start changes no answer.
+    #[test]
+    fn a_match_starts_where_it_may() {
+        let patterns = [
+            "ab", "^ab", "a|^b", "b$", "^$", "$", "a*", "a*b", "\\bab", "(?!a)b", "(?=a)", "[^a]b", "é+",
+            "É", "(^a|b)c", "\\Ba", "", "a??b", "(a|)b", "^a|^b",
+        ];
+        let texts = [
+            "", "a", "b", "ab", "ba", "xxab", "aab", "é", "xÉb", "bc", "xbc", "ac xac", "a b", "b\nab",
+        ];
+        for p in patterns {
+            for compile in [Regex::new, Regex::new_ignore_case] {
+                let fast = compile(p).unwrap();
+                let plain = Regex {
+                    first: None,
+                    ..compile(p).unwrap()
+                };
+                for t in texts {
+                    assert_eq!(fast.is_match(t), plain.is_match(t), "{p} in {t:?}");
+                }
+            }
+        }
+        // what it passes over costs a step a character, not one for each instruction of the pattern
+        let cost = |p: &str| {
+            let mut left = 1_000_000;
+            let text = "x".repeat(1_000);
+            assert_eq!(
+                Regex::new(p).unwrap().is_match_within(&text, &mut left),
+                Some(false)
+            );
+            1_000_000 - left
+        };
+        assert!(cost("(a|b|c|d|e|f)g") <= 1_000);
     }
 
     #[test]

@@ -1241,3 +1241,79 @@ fn a_function_is_renamed_where_it_is_called() {
     assert_eq!(applied(own_text, edit, &own), own_text.replace("Tax.Add", "Mine"));
     assert_eq!(edit["changes"].as_object().unwrap().len(), 1, "{edit}");
 }
+
+/// G97: a function's parameter is found and renamed in its function alone, its comment included,
+/// in a TMDL file and in a query; a name the function already has is refused.
+#[test]
+fn a_functions_parameter_is_found_and_renamed() {
+    let dir = TempDir::new("lsp-udf-parameter");
+    let (_, functions) = project_with_functions(&dir);
+    let own = path_uri(&dir.join("own.dax"));
+    let own_text = "DEFINE\n\t/// Mine\n\t/// @param {NUMERIC} mine - é😀 as given\n\tFUNCTION Own = (mine, other) => \"é😀 mine\" & mine + other\nEVALUATE { Own(1, 2) }";
+    let (ul, uc) = after(FUNCTIONS, "=> amount * (1 + ra");
+    let (dl, dc) = after(FUNCTIONS, "(amount : NUMERIC, rate");
+    let (ol, oc) = after(own_text, "mine\" & mi");
+    let ask = |id: u64, method: &str, uri: &str, line: usize, character: usize, more: Value| {
+        let mut params =
+            json!({"textDocument": {"uri": uri}, "position": {"line": line, "character": character}});
+        for (k, v) in more.as_object().unwrap() {
+            params[k] = v.clone();
+        }
+        request(id, &format!("textDocument/{method}"), params)
+    };
+    let with = json!({"context": {"includeDeclaration": true}});
+    let to = |name: &str| json!({"newName": name});
+    let mut msgs = init(&dir);
+    msgs.extend([
+        open(&functions, FUNCTIONS),
+        open(&own, own_text),
+        ask(2, "references", &functions, ul, uc, with.clone()),
+        ask(3, "references", &own, ol, oc, with),
+        ask(4, "rename", &functions, dl, dc, to("share")),
+        ask(5, "rename", &own, ol, oc, to("given")),
+        ask(6, "rename", &functions, dl, dc, to("amount")),
+        ask(7, "rename", &own, ol, oc, to("other")),
+        ask(8, "definition", &own, ol, oc, json!({})),
+    ]);
+    let (out, _) = session(frames(&msgs), Options::default());
+    for (id, uri, text, name) in [(2, &functions, FUNCTIONS, "rate"), (3, &own, own_text, "mine")] {
+        let found = result(&out, id)["result"].as_array().unwrap();
+        assert_eq!(found.len(), 2, "{id}: {found:?}");
+        assert!(
+            found
+                .iter()
+                .all(|f| f["uri"] == json!(uri) && covered(text, &f["range"]) == name),
+            "{id}: {found:?}"
+        );
+    }
+    let edit = &result(&out, 4)["result"];
+    let f = applied(FUNCTIONS, edit, &functions);
+    assert!(f.contains("[share] - its rate"), "the comment follows: {f}");
+    assert!(
+        f.contains("share : NUMERIC = 0.1) => amount * (1 + share)"),
+        "{f}"
+    );
+    let edit = &result(&out, 5)["result"];
+    assert_eq!(
+        applied(own_text, edit, &own),
+        own_text
+            .replace("} mine", "} given")
+            .replace("(mine", "(given")
+            .replace("& mine", "& given")
+    );
+    for (id, word) in [(6, "amount"), (7, "other")] {
+        let refused = result(&out, id);
+        let message = refused["error"]["message"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{id}: {refused}"));
+        assert!(message.contains(word), "{id}: {message}");
+    }
+    let def = &result(&out, 8)["result"];
+    assert_eq!(def["uri"], json!(own), "{def}");
+    assert_eq!(covered(own_text, &def["range"]), "mine", "{def}");
+    assert_eq!(
+        def["range"],
+        result(&out, 3)["result"][0]["range"],
+        "its declaration"
+    );
+}

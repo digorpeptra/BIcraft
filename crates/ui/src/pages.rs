@@ -104,6 +104,7 @@ impl Key {
             v.first.hash(&mut h);
             v.zoom.to_bits().hash(&mut h);
             v.at.to_bits().hash(&mut h);
+            v.across.to_bits().hash(&mut h);
         }
         Key {
             gantt: h.finish() | 1,
@@ -196,7 +197,8 @@ struct Job {
 }
 
 /// The pages' fonts: the bundled faces (Selawik), in every shell, so the desktop draws the
-/// pixels the browser draws (decision of 2026-11-04, docs/dev/design.md §3). `bicraft-cli render`
+/// pixels the browser draws (decision of 2026-11-04, docs/dev/interface.md, "Fonts and text sizes"). `bicraft-cli
+/// render`
 /// keeps the system's fonts, for comparisons with Power BI Desktop.
 pub fn font_book() -> FontBook {
     FontBook::bundled_only()
@@ -256,7 +258,25 @@ pub fn render_at(
     scroll: &Scrolls,
     further: &Further,
 ) -> Result<PageImage, String> {
+    render_part(snap, assets, fonts, key, pointer, gantt, scroll, further, None)
+}
+
+/// [`render_at`] of `part` of the page alone (its left, top, width and height in report pixels), without what a
+/// click does there.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_part(
+    snap: &serde_json::Value,
+    assets: &Assets,
+    fonts: &FontBook,
+    key: Key,
+    pointer: Option<&Pointer>,
+    gantt: &GanttViews,
+    scroll: &Scrolls,
+    further: &Further,
+    part: Option<[f32; 4]>,
+) -> Result<PageImage, String> {
     let opts = RenderOptions {
+        part,
         pointer: pointer.cloned(),
         gantt: gantt.clone(),
         scroll: scroll.clone(),
@@ -264,7 +284,7 @@ pub fn render_at(
         windows: further.windows.clone(),
         unread: further.unread.clone(),
         scale: key.scale(),
-        hits: true,
+        hits: part.is_none(),
         raw: true,
         max_pixels: MAX_PIXELS,
         lcd_text: lcd_text(key.scale()),
@@ -297,6 +317,9 @@ pub struct Pages {
     turn: u64,
     asked: Option<Key>,
     in_flight: Option<Key>,
+    /// The page whose drawing under way was asked for under another snapshot's number: the page, that number
+    /// and the one it has now.
+    renumbered: Vec<(usize, u64, u64)>,
     /// Renders on the window's thread (tests: deterministic frames).
     sync: Option<FontBook>,
     /// Where no thread draws (the browser): while the page is zoomed its last picture stands in,
@@ -363,6 +386,7 @@ impl Pages {
             turn: 0,
             asked: None,
             in_flight: None,
+            renumbered: Vec::new(),
             sync: (!spawned).then(|| font_book_with(faces)),
             eases: !spawned,
             eased: None,
@@ -382,6 +406,7 @@ impl Pages {
             turn: 0,
             asked: None,
             in_flight: None,
+            renumbered: Vec::new(),
             sync: Some(fonts),
             eases: false,
             eased: None,
@@ -398,11 +423,28 @@ impl Pages {
             Some(rx) => rx.try_iter().collect(),
             None => return,
         };
-        for (turn, r) in got {
+        for (turn, mut r) in got {
+            for (page, old, new) in self.renumbered.drain(..) {
+                if r.0.page == page && r.0.seq == old {
+                    r.0.seq = new;
+                }
+            }
             if self.in_flight == Some(r.0) {
                 self.in_flight = None;
             }
             self.store(turn, r);
+        }
+    }
+
+    /// What is drawn, or being drawn, of page `page` of snapshot `old` is that of `new` ([`crate::same_page`]).
+    pub(crate) fn renumber(&mut self, page: usize, old: u64, new: u64) {
+        let of = |k: &Key| k.page == page && k.seq == old;
+        for (_, r) in self.cache.iter_mut().filter(|(_, r)| of(&r.0)) {
+            r.0.seq = new;
+        }
+        if let Some(k) = self.in_flight.as_mut().filter(|k| of(k)) {
+            k.seq = new;
+            self.renumbered.push((page, old, new));
         }
     }
 

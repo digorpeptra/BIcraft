@@ -1,4 +1,4 @@
-//! Report images for the live viewer (M8, `docs/dev/view-snapshot.md`, "Images").
+//! Report images for the live viewer (M8, `docs/dev/interface.md`, "Images").
 //!
 //! The snapshot names each image by a content hash (`{id, mime, width, height}`); the bytes are
 //! served apart by the viewer ([`Session::snapshot_assets`]), never inlined in the snapshot.
@@ -18,6 +18,7 @@
 //!
 //! Results are cached per session, keyed by `revision` and a fingerprint of the report.
 
+use bicraft_model::NameCase;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -153,8 +154,14 @@ struct BicraftVisual {
     earlier: bool,
     /// Its version, embedded or not, draws a visual identity (`builtin_visuals::draws_identity`).
     identity: bool,
+    /// And small motifs over its colours (`builtin_visuals::draws_motifs`).
+    pub motifs: bool,
     /// And icons beside its values (`builtin_visuals::draws_icons`).
     icons: bool,
+    /// And the lit part of an area (`builtin_visuals::parts_areas`).
+    parted: bool,
+    /// The package the report holds, when its version is an earlier one: what it does not read is not drawn.
+    older: Option<crate::visual_versions::Earlier>,
     icon: Option<Arc<ImageInfo>>,
 }
 
@@ -319,7 +326,7 @@ pub(crate) fn page_fields(
 /// (the snapshot's `roles` of a visual).
 pub(crate) fn custom_roles(v: &Visual, images: Option<&ReportImages>, tag: &str) -> Option<Value> {
     let ty = v.visual_type.as_deref()?;
-    let c = images?.custom.iter().find(|c| c.name.eq_ignore_ascii_case(ty))?;
+    let c = images?.custom.iter().find(|c| c.name.same_name(ty))?;
     Some(c.roles.as_ref()?.json(tag))
 }
 
@@ -348,6 +355,19 @@ pub(crate) fn visual_fields(
             c
         });
     let own = themed.as_ref().unwrap_or(v);
+    // Power BI gives an earlier package no setting it does not declare: neither do we
+    let older = v.visual_type.as_deref().filter(|_| own_visual).and_then(|ty| {
+        let b = images?.bicraft.iter().find(|b| b.guid.eq_ignore_ascii_case(ty))?;
+        Some((b.older.as_ref()?, crate::builtin_visuals::find(b.guid)?))
+    });
+    if let Some((held, b)) = older {
+        o.insert(
+            "earlier_version".into(),
+            crate::visual_versions::snapshot(held, b, own),
+        );
+    }
+    let read = older.and_then(|(held, b)| held.as_read(b, own));
+    let own = read.as_ref().unwrap_or(own);
     // the BIcraft Spec visual: its spec, drawn by the renderer (docs/formats/spec-visual.md)
     crate::spec_visual::snapshot_fields(o, own);
     // BIcraft's chart pack: its layout's kind and options (docs/formats/chart-pack.md)
@@ -371,6 +391,12 @@ pub(crate) fn visual_fields(
                 .any(|b| !draws(b) && b.guid.eq_ignore_ascii_case(ty))
         })
     };
+    if v.visual_type
+        .as_deref()
+        .is_some_and(|t| own_visual && without(t, |b| b.parted))
+    {
+        o.insert("whole_areas".into(), json!(true));
+    }
     if let Some((ty, mut id)) = v
         .visual_type
         .as_deref()
@@ -381,6 +407,9 @@ pub(crate) fn visual_fields(
             && let Some(sections) = id.as_object_mut()
         {
             sections.shift_remove("icons");
+        }
+        if without(ty, |b| b.motifs) {
+            crate::motifs::take_out(&mut id);
         }
         let named = crate::patterns::names_of(&id);
         let held: Map<String, Value> = images
@@ -398,7 +427,7 @@ pub(crate) fn visual_fields(
     }
     // a custom visual: drawn as a labelled placeholder with its own icon and name
     if let (Some(ty), Some(i)) = (v.visual_type.as_deref(), images)
-        && let Some(c) = i.custom.iter().find(|c| c.name.eq_ignore_ascii_case(ty))
+        && let Some(c) = i.custom.iter().find(|c| c.name.same_name(ty))
     {
         o.insert("custom_visual".into(), c.json());
     }
@@ -772,6 +801,9 @@ fn collect(r: &Report, theme: Option<&Theme>) -> ReportImages {
             earlier: embedded && crate::builtin_visuals::draws_earlier(r, b),
             identity: !embedded || crate::builtin_visuals::draws_identity(r, b),
             icons: !embedded || crate::builtin_visuals::draws_icons(r, b),
+            motifs: !embedded || crate::builtin_visuals::draws_motifs(r, b),
+            parted: !embedded || crate::builtin_visuals::parts_areas(r, b),
+            older: embedded.then(|| crate::builtin_visuals::earlier(r, b)).flatten(),
             icon,
         });
     }

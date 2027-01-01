@@ -612,8 +612,17 @@ fn a_reader_picks_a_slicers_item_from_the_keyboard() {
         h.state_mut().keyboard.keyboard = true;
         h.ctx.memory_mut(|m| m.request_focus(on_slicer));
         steps(&mut h, 3);
+        // the keys that go inside are said while the focus is on it, nothing else on the page tells them
+        let told = |h: &Harness<'_, App>| {
+            h.root().children_recursive().any(|n| {
+                let said = n.accesskit_node().description();
+                said.is_some_and(|d| d.contains("goes into this visual"))
+            })
+        };
+        assert!(told(&h), "{chrome:?}");
         key(&mut h, Key::ArrowRight, Modifiers::COMMAND);
         steps(&mut h, 3);
+        assert!(!told(&h), "{chrome:?}: inside already");
         let item = |h: &Harness<'_, App>| {
             h.root()
                 .children_recursive()
@@ -711,4 +720,127 @@ fn a_selected_point_no_longer_shown_is_said_and_cleared() {
             h.query_by_label(clear).is_none() && slicer_and_card(h).1 == json!([[5]])
         });
     }
+}
+
+/// Where the window itself draws (the browser), a page brought far nearer is not drawn whole: a picture of the
+/// window's size stands for it, and the part in sight is drawn sharp once it rests, wherever it is scrolled.
+#[test]
+fn a_page_brought_nearer_is_drawn_where_it_is_in_sight() {
+    let mut h = open(|a| a.chrome = Chrome::Viewer);
+    let pages = crate::pages::Pages::in_the_window(crate::pages::font_book());
+    h.state_mut().pages = Some(pages);
+    let drawn = |h: &Harness<'_, App>| {
+        let img = h.state().shown.as_ref().unwrap().1.as_ref().unwrap().clone();
+        u64::from(img.width) * u64::from(img.height)
+    };
+    let sight = |h: &Harness<'_, App>| {
+        let p = h.state().placed.unwrap();
+        let seen = p.rect.intersect(h.ctx.content_rect());
+        egui::Rect::from_min_max(
+            ((seen.min - p.rect.min) / p.zoom).to_pos2(),
+            ((seen.max - p.rect.min) / p.zoom).to_pos2(),
+        )
+    };
+    steps(&mut h, 20);
+    assert!(h.state().near.part().is_none(), "a page that fits is drawn whole");
+    h.state_mut().zoom_to(crate::app::ViewZoom::Percent(400));
+    steps(&mut h, 20);
+    let window = 1600 * 860;
+    assert!(drawn(&h) < window, "{}", drawn(&h));
+    let first = h.state().near.part().expect("no part drawn");
+    let holds = |h: &Harness<'_, App>, part: egui::Rect| {
+        // (the bars around the page are not the page's room)
+        let s = sight(h);
+        part.expand(1.0).contains(s.center()) && part.area() < 0.5 * 1280.0 * 720.0
+    };
+    assert!(holds(&h, first), "{first:?} for {:?}", sight(&h));
+    // scrolled away: another part
+    let at = h
+        .state()
+        .placed
+        .unwrap()
+        .rect
+        .intersect(h.ctx.content_rect())
+        .center();
+    h.event(egui::Event::PointerMoved(at));
+    h.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(-900.0, -900.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
+        modifiers: Modifiers::NONE,
+    });
+    steps(&mut h, 40);
+    let then = h.state().near.part().unwrap();
+    assert!(then != first && holds(&h, then), "{then:?} for {:?}", sight(&h));
+    // back to the whole page: no part is kept
+    h.state_mut().zoom_to(crate::app::ViewZoom::FitPage);
+    steps(&mut h, 20);
+    assert!(h.state().near.part().is_none());
+}
+
+/// The data of the other pages, and what the checks found, come after the page shown: its picture stays the one
+/// drawn; a value of its own draws it again.
+#[test]
+fn a_page_is_not_drawn_again_for_what_another_one_shows() {
+    let links: std::rc::Rc<std::cell::RefCell<Option<crate::source::Link>>> = Default::default();
+    let keep = links.clone();
+    let mut shell = engine_shell(Caps::BROWSER, reading_session);
+    shell.start_source = Box::new(move |_, link| {
+        *keep.borrow_mut() = Some(link);
+        struct Nothing;
+        impl crate::source::Driver for Nothing {
+            fn request(&self, _: crate::source::Request) {}
+        }
+        Running::Driven(Box::new(Nothing))
+    });
+    let mut app = App::new("en-US", shell).with_sync_render();
+    app.open_path(Path::new("reading.pbip"));
+    let mut h = harness(app, (900.0, 600.0));
+    wait(&mut h, "the source started", |_| links.borrow().is_some());
+    let mut s = reading_session();
+    let send = |s: &Session, shown_page_only: bool| {
+        let snap = s.snapshot_with(&bicraft_engine::SnapshotLimits {
+            shown_page_only,
+            validate: !shown_page_only,
+            ..Default::default()
+        });
+        links
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .send(Update::Snapshot(crate::source::Loaded {
+                snap: std::sync::Arc::new(snap),
+                assets: Default::default(),
+                seq: 1,
+            }));
+    };
+    let picture = |h: &Harness<'_, App>| {
+        let (key, img) = h.state().shown.as_ref().unwrap();
+        (key.seq, std::sync::Arc::as_ptr(img.as_ref().unwrap()))
+    };
+    send(&s, true);
+    wait(&mut h, "the page drawn", |h| h.state().shown.is_some());
+    steps(&mut h, 3);
+    let first = picture(&h);
+    let loaded = |h: &Harness<'_, App>| h.state().loaded.as_ref().unwrap().seq;
+    let before = loaded(&h);
+    send(&s, false);
+    wait(&mut h, "the rest", |h| loaded(h) > before);
+    steps(&mut h, 3);
+    let then = picture(&h);
+    assert_eq!(then.1, first.1, "drawn again");
+    assert_eq!(then.0, loaded(&h), "the picture is not the new snapshot's");
+    // (the slicer of the page shown)
+    let shown = &s.report.as_ref().unwrap().pages[0];
+    let mut all = shown.visuals.iter();
+    let slicer = all.find(|v| v.visual_type.as_deref() == Some("slicer")).unwrap();
+    let (page, slicer) = (shown.name.clone(), slicer.name.clone());
+    let toggle = json!({"action": "slicer_set", "page": page, "visual": slicer, "values": ["Toys"]});
+    s.execute("view.interact", &toggle).unwrap();
+    let before = loaded(&h);
+    send(&s, false);
+    wait(&mut h, "the slicer's snapshot", |h| loaded(h) > before);
+    steps(&mut h, 3);
+    assert_ne!(picture(&h).1, first.1, "the page shows what it did");
 }

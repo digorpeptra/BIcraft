@@ -27,6 +27,7 @@ use crate::clear::Clear;
 use crate::inks::Ink;
 use crate::legends::Key;
 use crate::look::{Look, contrast, dim, mix, text_w};
+use crate::named::Named;
 use crate::room;
 use crate::spec::{
     Domain, Prim, TextOpts, civil_from_days, date_text, domain, dressed, fmt_fixed, inside, local_num,
@@ -682,6 +683,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         Kind::Number => bands::number(s),
         Kind::Category => {
             let name = respelled(
+                o,
                 std::slice::from_ref(&s.to_string()),
                 cats.iter().map(String::as_str),
             )
@@ -713,7 +715,12 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         None
     } else {
         // a name typed in another case is the same series (a measure's name too)
-        let name = respelled(std::slice::from_ref(&chosen), series.iter().map(String::as_str)).pop();
+        let name = respelled(
+            o,
+            std::slice::from_ref(&chosen),
+            series.iter().map(String::as_str),
+        )
+        .pop();
         series.iter().position(|s| Some(s) == name.as_ref())
     };
     // one series in colour, the others in grey: the one named, else the one that changed most
@@ -741,6 +748,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         Some(at) if story => k.led_at(at, !at_ends),
         _ => k.led_by(series.iter().map(String::as_str)),
     };
+    let by_name = Named::of(&k);
     // a series' own colour (`seriesColor1`…), else the line colour of one unnamed series, else
     // the palette's
     let colors: Vec<String> = (0..series.len())
@@ -753,7 +761,8 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             } else {
                 k.color(i)
             };
-            opt_color(o, &format!("seriesColor{}", i + 1), &def)
+            let own = opt_color(o, &format!("seriesColor{}", i + 1), &def);
+            by_name.ink(series.get(i).map_or("", String::as_str), own)
         })
         .collect();
     k.push_card(&mut out.prims, w, h);
@@ -764,6 +773,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         let size = (w, h);
         legend_aside(
             &mut out,
+            input,
             &k,
             place,
             &lg_title,

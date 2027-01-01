@@ -4,7 +4,7 @@
 //! Role: create theme (desktop-compatible)
 //!
 //! The values are BIcraft's own measurements of what Power BI Desktop 2.160.1233.0 drew for a
-//! synthetic report naming `Fluent2-CY26SU11` (docs/dev/render.md, "Fluent 2 base theme"), written in
+//! synthetic report naming `Fluent2-CY26SU11` (docs/dev/render.md, "The Fluent 2 look"), written in
 //! the public report-theme schema's shape so the ordinary theme pipeline applies them; no theme
 //! file is copied. A report that carries the theme file is drawn from the file instead.
 
@@ -17,6 +17,16 @@ pub(crate) fn is_fluent2(name: &str) -> bool {
 
 fn solid(c: &str) -> Value {
     json!({"solid": {"color": c}})
+}
+
+/// `light`, a colour measured on Desktop's white, or on a dark background the step `far` from it towards the
+/// text colour (BIcraft's choice: a dark theme that leaves these colours out was not seen in Desktop).
+fn on(back: &str, text: &str, light: &str, far: f64) -> String {
+    use bicraft_render::look::{contrast, mix};
+    if contrast(back, "#FFFFFF") < contrast(back, "#000000") {
+        return light.into();
+    }
+    mix(back, text, far)
 }
 
 /// The measured values, as a theme document (sizes in points: Desktop drew 20 px titles, 16 px
@@ -33,17 +43,19 @@ fn solid(c: &str) -> Value {
 pub(crate) fn doc(classes: &Map<String, Value>, title: Option<&str>) -> Value {
     let class = |key: &str| classes.get(key).and_then(Value::as_str);
     let text = class("foreground").unwrap_or("#242424");
-    let secondary = class("foregroundNeutralSecondary").unwrap_or("#616161");
-    let tertiary = class("foregroundNeutralTertiary").unwrap_or(secondary);
-    let light = class("backgroundLight").unwrap_or("#F0F0F0");
     let back = class("background").unwrap_or("#FFFFFF");
+    // (on a dark background: quiet gridlines and frames, and labels that read)
+    let (second, quiet) = (on(back, text, "#616161", 0.75), on(back, text, "#F0F0F0", 0.1));
+    let secondary = class("foregroundNeutralSecondary").unwrap_or(&second);
+    let light = class("backgroundLight").unwrap_or(&quiet);
+    let tertiary = class("foregroundNeutralTertiary").unwrap_or(secondary);
     let title = title.unwrap_or(text);
+    let frame = on(back, text, "#E6E6E6", 0.12);
     let mut doc = json!({
         "foreground": text,
         "background": back,
         // the sentiment colours: a met KPI's value and its trend area, a waterfall's increases
-        // and decreases (Desktop 2.161.732.0, docs/dev/render.md "Desktop capture of the render test
-        // report")
+        // and decreases (Desktop 2.161.732.0, docs/dev/render.md "The Fluent 2 look")
         "good": "#9FD89F",
         "bad": "#EEACB2",
         "textClasses": {
@@ -54,7 +66,7 @@ pub(crate) fn doc(classes: &Map<String, Value>, title: Option<&str>) -> Value {
                 "title": [{"fontSize": 15, "fontColor": solid(title), "bold": false}],
                 "subTitle": [{"show": true, "fontSize": 12, "fontColor": solid(secondary)}],
                 "background": [{"show": true, "color": solid("#FFFFFF"), "transparency": 0}],
-                "border": [{"show": true, "color": solid("#E6E6E6"), "radius": 8}],
+                "border": [{"show": true, "color": solid(&frame), "radius": 8}],
                 "padding": [{"top": 14, "bottom": 16, "left": 16, "right": 16}],
                 "categoryAxis": [{"labelColor": solid(secondary), "gridlineColor": solid(light)}],
                 "valueAxis": [{"labelColor": solid(secondary), "gridlineColor": solid(light)}],
@@ -77,8 +89,8 @@ pub(crate) fn doc(classes: &Map<String, Value>, title: Option<&str>) -> Value {
                 "total": [{"fontColor": solid(text), "backColor": solid(back), "fontSize": 10.5}],
             }},
             // matrices as tables: a regular 14 px header, rows without banding, and the row
-            // headers' +/- icons (Desktop 2.161.732.0; docs/dev/render.md "Matrices, slicers and
-            // dividers")
+            // headers' +/- icons (Desktop 2.161.732.0; docs/dev/render.md "Line shapes, tables and slicers under
+            // Fluent 2")
             "pivotTable": {"*": {
                 "columnHeaders": [{"fontColor": solid(text), "backColor": solid(back), "fontSize": 10.5, "bold": false}],
                 "rowHeaders": [{
@@ -100,12 +112,10 @@ pub(crate) fn doc(classes: &Map<String, Value>, title: Option<&str>) -> Value {
                 "items": [{"fontColor": solid(text), "textSize": 12.6}],
             }},
             "lineChart": {"*": {
-                // 3 px at every page zoom (Desktop 2.161.732.0, docs/dev/render.md "Titles, line width,
-                // action buttons and single select")
+                // 3 px at every page zoom (Desktop 2.161.732.0, docs/dev/render.md "Lines and areas")
                 "lineStyles": [{"lineChartType": "smooth", "strokeWidth": 3}],
             }},
-            // the areas' and the combos' lines too (Desktop 2.161.732.0, docs/dev/render.md "Desktop
-            // capture of the render test report")
+            // the areas' and the combos' lines too (Desktop 2.161.732.0, docs/dev/render.md "Lines and areas")
             "areaChart": {"*": {
                 "lineStyles": [{"lineChartType": "smooth", "strokeWidth": 3}],
             }},
@@ -150,14 +160,13 @@ fn visual_styles() -> Value {
             "hundredPercentStackedBarChart": {"*": {"categoryAxis": [{"innerPadding": 50}]}},
             "waterfallChart": {"*": {"categoryAxis": [{"innerPadding": 50}]}},
             // pies and donuts: a legend at the right in 14 px text, labels "value (percent)", the
-            // donut's hole 80 % of its radius (Desktop 2.161.732.0; docs/dev/render.md "Donut total
-            // and legends")
+            // donut's hole 80 % of its radius (Desktop 2.161.732.0; docs/dev/render.md "Pie and donut, and their
+            // labels")
             "pieChart": {"*": {
                 "legend": [{"show": true, "position": "Right", "fontSize": 10.5}],
                 "labels": [{"labelStyle": "Data value, percent of total"}],
             }},
-            // treemaps: a legend under the tiles, 14 px (Desktop 2.161.732.0; docs/dev/render.md "KPI
-            // and treemap")
+            // treemaps: a legend under the tiles, 14 px (Desktop 2.161.732.0; docs/dev/render.md "Funnel and treemap")
             "treemap": {"*": {
                 "legend": [{"show": true, "fontSize": 10.5}],
             }},

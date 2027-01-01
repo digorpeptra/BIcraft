@@ -59,50 +59,42 @@ fn numbers_by_row_are_made_for_the_question_that_comes_back_and_let_go_of_first(
     let dir = TempDir::new("reals-by-row");
     let path = dir.join("reals.pbix");
     build(&path);
-    for plan in [true, false] {
-        let _evaluator = (!plan).then(super::by_evaluator);
-        let mut s = Session::new();
-        run(&mut s, "file.open", json!({ "path": path }));
-        let ask = |s: &mut Session, c: &str| -> Vec<f64> {
-            // (nothing is answered by what the question before found)
-            run(s, "dax.clear_cache", json!({}));
-            let q = format!(
-                "EVALUATE SUMMARIZECOLUMNS(Sales[Shop], \"x\", SUM(Sales[{c}])) ORDER BY Sales[Shop]"
-            );
-            let made = run(s, "dax.evaluate", json!({ "query": q }));
-            let rows = made["results"][0]["rows"].as_array().unwrap().clone();
-            rows.iter().map(|r: &Value| r["[x]"].as_f64().unwrap()).collect()
-        };
-        // (thirds take twice the room and longer to make: they wait for more questions)
-        for (c, bytes, from, want) in [
-            ("Amount", 4, 2, by_shop(|x| x as f64 / 100.0)),
-            ("Weight", 8, 4, by_shop(|x| x as f64 / 3.0)),
-        ] {
-            let own = c.to_lowercase();
-            for question in 1..=5 {
-                assert_eq!(ask(&mut s, c), want, "{c}, question {question}, plan {plan}");
-                let bytes = if question < from { 0 } else { bytes };
-                assert_eq!(held(&s, &own), bytes, "{c}, question {question}, plan {plan}");
-            }
+    let mut s = Session::new();
+    run(&mut s, "file.open", json!({ "path": path }));
+    let ask = |s: &mut Session, c: &str| -> Vec<f64> {
+        // (nothing is answered by what the question before found)
+        run(s, "dax.clear_cache", json!({}));
+        let q =
+            format!("EVALUATE SUMMARIZECOLUMNS(Sales[Shop], \"x\", SUM(Sales[{c}])) ORDER BY Sales[Shop]");
+        let made = run(s, "dax.evaluate", json!({ "query": q }));
+        let rows = made["results"][0]["rows"].as_array().unwrap().clone();
+        rows.iter().map(|r: &Value| r["[x]"].as_f64().unwrap()).collect()
+    };
+    // (thirds take twice the room and longer to make: they wait for more questions)
+    for (c, bytes, from, want) in [
+        ("Amount", 4, 2, by_shop(|x| x as f64 / 100.0)),
+        ("Weight", 8, 4, by_shop(|x| x as f64 / 3.0)),
+    ] {
+        let own = c.to_lowercase();
+        for question in 1..=5 {
+            assert_eq!(ask(&mut s, c), want, "{c}, question {question}");
+            let bytes = if question < from { 0 } else { bytes };
+            assert_eq!(held(&s, &own), bytes, "{c}, question {question}");
         }
-        {
-            let mut st = s.preview.lock();
-            let st = &mut *st;
-            st.memory.evicted_log.clear();
-            let all = st.memory.column_bytes(&st.columns, true);
-            st.enforce_to(usize::MAX, Some(all - 1));
-            let log = &st.memory.evicted_log;
-            assert!(
-                !log.is_empty() && log.iter().all(|l| l.starts_with("rows ")),
-                "{log:?}"
-            );
-        }
-        assert_eq!(
-            ask(&mut s, "Amount"),
-            by_shop(|x| x as f64 / 100.0),
-            "let go of, plan {plan}"
+    }
+    {
+        let mut st = s.preview.lock();
+        let st = &mut *st;
+        st.memory.evicted_log.clear();
+        let all = st.memory.column_bytes(&st.columns, true);
+        st.enforce_to(usize::MAX, Some(all - 1));
+        let log = &st.memory.evicted_log;
+        assert!(
+            !log.is_empty() && log.iter().all(|l| l.starts_with("rows ")),
+            "{log:?}"
         );
     }
+    assert_eq!(ask(&mut s, "Amount"), by_shop(|x| x as f64 / 100.0), "let go of");
 }
 
 /// Numbers that the questions before made by row, in four bytes and in eight, are those that a reading of every group adds up, and

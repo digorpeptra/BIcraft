@@ -4,6 +4,7 @@
 
 import { Prim, dressed, est, fmtAuto, line, localNum, percentText, r2, shownOr, text, unitText } from "./spec";
 import { Data, Out, PAD, axisDomain, axisOf, col, count, fit, gutterExtra, highlighted, hlOf, labelOf, labelWidth, langIn, linesOf, namesOf, num, optColor, ownText, optFlag, optNum, outlined, plotBack, roomFor, rowColor, rowExtra, rows, scale, textAt, titleBelow, titleBeside, titleOf, titleWithin, xAxis, xGrid, yGrid, yLabels } from "./common";
+import { inked } from "./runtime/contrast";
 import { nothing } from "./runtime/cuts";
 import { SCALE, bandNames } from "./runtime/room";
 import { LEFT, SEEN, SIDE, View } from "./runtime/scroll";
@@ -60,7 +61,8 @@ function valueBar(d: Data, i: number, v: number, draw: (v: number) => Prim, prim
         prims.push(draw(v));
         return;
     }
-    prims.push(dim(draw(v)));
+    // (in high contrast the whole is an outline, its highlighted part filled)
+    prims.push(inked(dim(draw(v)), "empty"));
     const p = part(v, hlOf(col(d, "value", 0), i));
     if (p !== null) {
         marks.push(prims.length);

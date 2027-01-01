@@ -26,6 +26,8 @@ fn temp(name: &str) -> TempDir {
 fn commands_and_parameters_of_an_earlier_version_are_still_accepted() {
     let then: std::collections::BTreeMap<String, Vec<String>> =
         serde_json::from_str(include_str!("../vectors/older-versions/commands.json")).unwrap();
+    // listed then, and always refused: Power BI Desktop has no such setting (`axis_errors_and_secondary_axis`)
+    let never = ["visual.axis label_angle", "visual.axis ticks"];
     let mut gone = Vec::new();
     for (id, params) in &then {
         let e = Session::new()
@@ -43,6 +45,7 @@ fn commands_and_parameters_of_an_earlier_version_are_still_accepted() {
             None => gone.push(format!("{id}: {e}")),
         }
     }
+    gone.retain(|g| !never.contains(&g.as_str()));
     assert!(gone.is_empty(), "{gone:#?}");
 }
 

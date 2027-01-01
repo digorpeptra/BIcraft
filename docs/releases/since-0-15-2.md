@@ -205,5 +205,5 @@ save leaves the file as it is and answers `"unchanged": true` and no `backup`, w
 
 ## What was not tried
 
-Windows and macOS (the window and the browser app are compared gesture by gesture in [ui-perf.md](../dev/ui-perf.md#the-window-by-gesture-0152-and-0160-2026-12-29)), data read live from a
-database, and files from Power BI Desktop. The server with several readers has [its own tables](../dev/web-deployment.md#many-readers).
+Windows and macOS (the window and the browser app are compared gesture by gesture in [ui-perf.md](../history/ui-perf.md#the-window-by-gesture-0152-and-0160-2026-12-29)), data read live from a
+database, and files from Power BI Desktop. The server with several readers has [its own tables](../history/web-deployment.md#many-readers).

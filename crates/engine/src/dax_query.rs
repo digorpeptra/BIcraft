@@ -34,12 +34,13 @@
 //! column store's requests and in the rest of the evaluation, and each request with its table,
 //! columns, filters, rows and whether a cache answered it.
 
+use bicraft_model::NameCase;
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bicraft_dax::ast::{Define, EvaluateStatement, Expr, OrderKey, VisualShape};
+use bicraft_dax::ast::{Define, EvaluateStatement, Expr, OrderKey, Query, VisualShape};
 use bicraft_dax::{Context, Severity};
 use bicraft_locale::collation::TextOrder;
 use bicraft_model::{DataType, Measure, SemanticModel};
@@ -52,9 +53,7 @@ use super::super::{Fail, PreviewLimits, State, cache_abf, whole};
 use super::answer::{Answer, Rows};
 use super::batch::Answered;
 use super::tables::sort_cmp;
-use super::{
-    Bind, ColInfo, Engine, Env, FCtx, RowB, Scope, TCol, Tab, TabId, V, currency, lineage_at, push_row,
-};
+use super::{ColInfo, Engine, TCol, Tab, TabId, V, currency, lineage_at};
 use crate::params::{allow, opt_bool, opt_str, str_param};
 use crate::{Session, Source};
 
@@ -88,7 +87,7 @@ const MAX_QUERY_BYTES: usize = 1 << 20;
 pub(crate) const DATA_UNAVAILABLE: &str = "data not available";
 
 /// How the error of a query past its budget starts.
-pub(super) const OVER_BUDGET: &str = "the query needs more than its budget";
+pub(crate) const OVER_BUDGET: &str = "the query needs more than its budget";
 
 #[cfg(test)]
 thread_local! {
@@ -295,7 +294,7 @@ fn query_model<'m>(
     // A measure the query defines replaces the model's of that name for what the query says only: the model's own
     // expressions keep reading the model's (recorded with Desktop 2.158, `tests/dax_queries`).
     let models = |table: &str, name: &str| {
-        let t = model.tables.iter().find(|t| t.name.eq_ignore_ascii_case(table));
+        let t = model.tables.iter().find(|t| t.name.same_name(table));
         t.and_then(|t| t.measures.iter().find(|x| x.name.eq_ignore_ascii_case(name)))
     };
     let measures: Vec<(&str, &str, &str)> = defines
@@ -338,7 +337,7 @@ fn query_model<'m>(
         crate::dax_rename::keep_models_own(&mut m, &names);
         for given in &measures {
             let (table, name, body) = *given;
-            let Some(t) = m.tables.iter_mut().find(|t| t.name.eq_ignore_ascii_case(table)) else {
+            let Some(t) = m.tables.iter_mut().find(|t| t.name.same_name(table)) else {
                 return Err(format!(
                     "MEASURE {table}[{name}]: no table '{table}' in the model"
                 ));
@@ -513,11 +512,7 @@ pub(crate) fn dax_evaluate_text(s: &Session, p: &Value) -> Result<Answer, String
 
 fn answer(s: &Session, p: &Value, as_text: bool) -> Result<Answer, String> {
     #[cfg(test)]
-    if std::env::var_os("BICRAFT_SLOWER").is_some() && !super::batch::on() {
-        super::batch::slower(s, p);
-    }
-    #[cfg(test)]
-    if std::env::var_os("BICRAFT_BESIDE").is_some() && !super::batch::on() {
+    if std::env::var_os("BICRAFT_BESIDE").is_some() {
         let r = evaluated(s, p, false).map(|a| a.into_parts().0);
         super::batch::beside(s, p, &r);
     }
@@ -762,6 +757,104 @@ fn evaluate(
     } else {
         st
     };
+    let how = Evaluated {
+        limits: &limits,
+        timeout,
+        timeout_ms,
+        started,
+        detail,
+        blocked,
+        allow_abf,
+        max_rows,
+        as_text,
+        types: &[],
+    };
+    // over a live fact, the groups a visual of the same fields would ask (`preview_dq_query.rs`)
+    if aggregated.is_none() && !blocked && !detail {
+        let mut rows = Vec::new();
+        let mut ask = |st: &mut State, asked: &super::super::dq::Rewritten<'_>| {
+            let over = st.dq_model.clone()?;
+            let types = types_of(s, st, asked, &limits);
+            let how = Evaluated { types: &types, ..how };
+            let text = asked.text;
+            let (Some(q), wrong) = bicraft_dax::parse_query(text) else {
+                return None;
+            };
+            if wrong.iter().any(|d| d.severity == Severity::Error) {
+                return None;
+            }
+            st.dq_measures = true;
+            let told = over_tables(s, st, (model, &over), (&q, text), (None, &[]), &how).ok()?;
+            rows = told.rows;
+            Some(told.value)
+        };
+        let of = (q.as_ref(), text);
+        if let Some(value) = super::super::dq::query_from_groups(s, st, &qm, of, &limits, &mut ask) {
+            return Ok(Answer { value, rows });
+        }
+    }
+    over_tables(s, st, (model, &qm), (&q, text), (aggregated, &names), &how)
+}
+
+/// How a query is evaluated, and what its caller wants told.
+struct Evaluated<'a> {
+    limits: &'a PreviewLimits,
+    timeout: Duration,
+    timeout_ms: u64,
+    started: Instant,
+    detail: bool,
+    blocked: bool,
+    allow_abf: bool,
+    max_rows: usize,
+    as_text: bool,
+    /// The types of columns known otherwise than by their values, by name.
+    types: &'a [(String, DataType)],
+}
+
+/// The types of the values of `asked`, by the names of their columns.
+fn types_of(
+    s: &Session,
+    st: &mut State,
+    asked: &super::super::dq::Rewritten<'_>,
+    limits: &PreviewLimits,
+) -> Vec<(String, DataType)> {
+    let mut ctx = super::super::Ctx {
+        s,
+        st,
+        model: asked.model,
+        limits,
+    };
+    let mut eng = Engine::new(&mut ctx);
+    let mut out = Vec::new();
+    for (name, measure) in &asked.values {
+        let ty = eng.measure_def(None, measure).and_then(|m| eng.measure_type(&m));
+        out.extend(ty.map(|ty| (format!("[{name}]"), ty)));
+    }
+    out
+}
+
+/// The answer to `q`, written `text`, over the rows `st` has of the tables of `qm`, the model `model` with what the query
+/// defines; with the note of the aggregation tables it is read from, and the columns to name as it does.
+fn over_tables(
+    s: &Session,
+    st: &mut State,
+    (model, qm): (&SemanticModel, &SemanticModel),
+    (q, text): (&Query, &str),
+    (aggregated, names): (Option<Value>, &[(String, String)]),
+    how: &Evaluated<'_>,
+) -> Result<Answer, String> {
+    let Evaluated {
+        limits,
+        timeout,
+        timeout_ms,
+        started,
+        detail,
+        blocked,
+        allow_abf,
+        max_rows,
+        as_text,
+        types,
+    } = *how;
     // the DirectQuery tables this query reads from their sources (its `direct_query` entry)
     st.dq_used.clear();
     // the query detail (`preview_eval_trace.rs`): the column store's requests, recorded
@@ -769,13 +862,14 @@ fn evaluate(
     let mut ctx = super::super::Ctx {
         s,
         st,
-        model: &qm,
-        limits: &limits,
+        model: qm,
+        limits,
     };
     let shown = Shown {
         max_rows,
         as_text,
-        names: &names,
+        names,
+        types,
     };
     let mut turn: Option<bicraft_mem::Turn> = None;
     bicraft_mem::met_others();
@@ -798,13 +892,13 @@ fn evaluate(
         // ALLSELECTED restores the shadow filter context of the innermost iterator or
         // SUMMARIZECOLUMNS; tracking it costs a filter per iteration, so only when it is used.
         // (what the measures say is kept by the session for its own model)
-        eng.shadow = super::window::goes_back(text, || written(&q)) || eng.measure_facts().allselected;
+        eng.shadow = super::window::goes_back(text, || written(q)) || eng.measure_facts().allselected;
         bicraft_env::timings::mark("query: read");
-        let listed = eng.shown_alone(q.as_ref(), text);
+        let listed = eng.shown_alone(q, text);
         eng.ready_together(text, &[], &listed);
         bicraft_env::timings::mark("query: columns ready");
-        let named = eng.query_with_variables(&q);
-        let q = named.as_ref().unwrap_or(q.as_ref());
+        let named = eng.query_with_variables(q);
+        let q = named.as_ref().unwrap_or(q);
         let run = run_query(&mut eng, q, text, timeout_ms, blocked, &shown);
         drop(eng);
         // the detail is taken whatever happened: it never outlives the query
@@ -893,6 +987,8 @@ struct Shown<'a> {
     as_text: bool,
     /// Columns to name as the query does ([`super::super::user_aggs::QueryHit`]).
     names: &'a [(String, String)],
+    /// [`Evaluated::types`].
+    types: &'a [(String, DataType)],
 }
 
 /// The results of a query's `EVALUATE` statements.
@@ -915,100 +1011,13 @@ fn run_query(
     blocked: bool,
     shown: &Shown<'_>,
 ) -> Result<Results, String> {
-    let fc = FCtx::default();
-    let mut env = Env::new();
     eng.most_rows = Some(shown.max_rows);
-    // the whole query by blocks, where that is asked for and it can be (`preview_eval_batch.rs`)
-    let blocks =
+    let made =
         eng.by_blocks(q, text)
             .map_err(|(of, f)| match (of, noted(fail_text(f, timeout_ms), blocked)) {
                 (Some(name), t) => format!("{name}: {t}"),
                 (None, t) => t,
             })?;
-    let defines = if blocks.is_some() {
-        &[][..]
-    } else {
-        q.defines.as_slice()
-    };
-    let mut blocks = blocks.map(Vec::into_iter);
-    for d in defines {
-        let scope = Scope {
-            fc: &fc,
-            rc: &[],
-            env: &env,
-            depth: 0,
-            mdepth: 0,
-        };
-        // (a table that waits is read again by the filter that asks for it)
-        let mut filled = None;
-        let bound = match d {
-            Define::Var { name, expr, .. } => {
-                let waits = eng.store.is_some() && super::topn::waits(expr);
-                filled = (!waits)
-                    .then(|| eng.listed_in_a_filter(name, expr, &scope))
-                    .flatten();
-                let b = if waits {
-                    Ok(Bind::L(std::rc::Rc::new(super::topn::Lazy {
-                        expr: expr.clone(),
-                        env: env.clone(),
-                        cell: std::cell::OnceCell::new(),
-                        fact: None,
-                        rels: Vec::new(),
-                    })))
-                } else if eng.is_table_expr(expr, &env) {
-                    eng.table(expr, &scope).map(Bind::T)
-                } else {
-                    eng.scalar_bind(expr, &scope)
-                };
-                Some((name, b))
-            }
-            Define::Table {
-                name, expr, shape, ..
-            } => {
-                let t = match shape {
-                    None => eng.table(expr, &scope),
-                    Some(shape) => shaped_table(eng, name, expr, shape, &q.defines, text, &scope),
-                };
-                t.and_then(|t| eng.add_query_table(name, &t))
-                    .map_err(|f| format!("TABLE {name}: {}", noted(fail_text(f, timeout_ms), blocked)))?;
-                eng.heed_measure_names(name, q, text);
-                None
-            }
-            // evaluated with its table
-            Define::Column { table, .. } if shaped(&q.defines, table) => None,
-            Define::Column {
-                table, name, expr, ..
-            } => {
-                define_column(eng, table, name, expr, &env).map_err(|f| {
-                    format!(
-                        "COLUMN {table}[{name}]: {}",
-                        noted(fail_text(f, timeout_ms), blocked)
-                    )
-                })?;
-                eng.heed_measure_names(table, q, text);
-                None
-            }
-            Define::Measure { .. } | Define::Function { .. } => None,
-        };
-        if let Some((name, b)) = bound {
-            let b = b.map_err(|f| {
-                let t = noted(fail_text(f, timeout_ms), blocked);
-                format!("{} {name}: {t}", d.kind().to_uppercase())
-            })?;
-            // its columns, for the type of an iterator over it (`SUMX(t, [i])`), or its
-            // expression's type, for an expression reading it (`[x] + 1`)
-            let (cols, ty) = match (&b, d) {
-                (Bind::T(t), _) => (Some(eng.tab_cols(t)), None),
-                (Bind::L(l), _) => (eng.static_cols(&l.expr, 0), None),
-                (Bind::S(_) | Bind::C(_), Define::Var { expr, .. }) => (None, eng.static_type(expr, 0)),
-                (Bind::D(_), _) => (None, Some(DataType::Double)),
-                (Bind::S(_) | Bind::C(_), _) => (None, None),
-            };
-            eng.define_type(name.to_string(), cols, ty);
-            env.extend(filled);
-            env.push((name.to_lowercase(), b));
-        }
-    }
 
     let mut out = Results {
         values: Vec::with_capacity(q.statements.len()),
@@ -1018,9 +1027,8 @@ fn run_query(
     };
     let mut cells = 0usize;
     let many = q.statements.len() > 1;
-    for (k, stmt) in q.statements.iter().enumerate() {
-        let made = blocks.as_mut().and_then(Iterator::next);
-        evaluate_statement(eng, stmt, made, &env, shown, &mut cells, &mut out).map_err(|f| {
+    for (k, (stmt, made)) in q.statements.iter().zip(made).enumerate() {
+        evaluate_statement(eng, stmt, made, shown, &mut cells, &mut out).map_err(|f| {
             let t = noted(fail_text(f, timeout_ms), blocked);
             if many {
                 format!("EVALUATE {}: {t}", k.saturating_add(1))
@@ -1039,23 +1047,9 @@ pub(super) fn shaped(defines: &[Define], table: &str) -> bool {
         .any(|d| matches!(d, Define::Table { name, shape: Some(_), .. } if name.eq_ignore_ascii_case(table)))
 }
 
-/// A query `TABLE … WITH VISUAL SHAPE`: its calculations (the `COLUMN`s `defines` gives it), then
-/// its expression's columns, then the one `DENSIFY` names, as the engine returns them (Desktop
+/// A query `TABLE … WITH VISUAL SHAPE` over the rows `t` of its expression: its calculations (the `COLUMN`s `defines` gives
+/// it), then its expression's columns, then the one `DENSIFY` names, as the engine returns them (Desktop
 /// 2.160.1233.0, `tests/visual_calculations`).
-fn shaped_table(
-    eng: &mut Engine<'_, '_>,
-    table: &str,
-    expr: &Expr,
-    shape: &VisualShape,
-    defines: &[Define],
-    text: &str,
-    scope: &Scope<'_>,
-) -> Result<Tab, Fail> {
-    let t = eng.table(expr, scope)?;
-    shape_over(eng, table, &t, shape, defines, text)
-}
-
-/// [`shaped_table`] over the rows `t` of its expression.
 pub(super) fn shape_over(
     eng: &mut Engine<'_, '_>,
     table: &str,
@@ -1257,37 +1251,6 @@ pub(super) fn open_column(
     })
 }
 
-/// Adds the query column `table[name]` to the engine and computes it row by row.
-fn define_column(
-    eng: &mut Engine<'_, '_>,
-    table: &str,
-    name: &str,
-    expr: &Expr,
-    env: &Env,
-) -> Result<(), Fail> {
-    let made = open_column(eng, table, name, expr)?;
-    let t = made.table;
-    let n = eng.rows(t)?;
-    let fc = FCtx::default();
-    let mut values = Vec::with_capacity(n);
-    for row in 0..n {
-        let Ok(row) = u32::try_from(row) else {
-            return super::unsupported("a table with too many rows");
-        };
-        eng.tick(1)?;
-        let rc = [RowB::Row { table: t, row }];
-        let scope = Scope {
-            fc: &fc,
-            rc: &rc,
-            env,
-            depth: 0,
-            mdepth: 0,
-        };
-        values.push(eng.scalar(&made.expr, &scope)?.stored()?);
-    }
-    close_column(eng, &made, values, None)
-}
-
 /// Gives the column `of` the different texts `texts`, which the rows of the codes `codes` hold.
 pub(super) fn close_texts(
     eng: &mut Engine<'_, '_>,
@@ -1414,60 +1377,18 @@ pub(super) fn result_column_key(eng: &mut Engine<'_, '_>, cols: &[TCol], key: &E
     }
 }
 
-/// Under a memory cap, an `EVALUATE SUMMARIZECOLUMNS(...) ORDER BY ...` whose keys are its group-by
-/// columns or items, cut by `max_rows`: the selection of `TOPN(max_rows, ..., keys)` (only the kept
-/// groups' rows are built; ties with the last kept row come too, and the caller takes `max_rows`
-/// of them in order), with the number of rows of the whole grouping. `None`: another shape, or a
-/// column whose type would be read from the rows left out.
-fn streamed(
-    eng: &mut Engine<'_, '_>,
-    stmt: &EvaluateStatement,
-    scope: &Scope<'_>,
-    max_rows: usize,
-) -> Result<Option<(Tab, usize)>, Fail> {
-    if !eng.mem.on() || stmt.order_by.is_empty() || !stmt.start_at.is_empty() {
-        return Ok(None);
-    }
-    let keys: Vec<(&Expr, bool)> = stmt.order_by.iter().map(|k| (&k.expr, k.descending)).collect();
-    let Some((t, n)) = eng.top_n_grouping(max_rows as f64, &stmt.expr, &keys, scope, true)? else {
-        return Ok(None);
-    };
-    let declared = eng.tab_cols(&t).iter().all(|c| {
-        c.ty.or_else(|| c.lin.and_then(|l| eng.col_type(l)))
-            .is_some_and(|t| t != DataType::Unknown)
-    });
-    Ok(declared.then_some((t, n)))
-}
-
-/// Adds the result of one `EVALUATE` to `out`; `made`: its table, when it is made already; `cells`: how many
-/// the results hold so far.
+/// Adds the result of one `EVALUATE`, whose table is `made`, to `out`; `cells`: how many the results hold so far.
 fn evaluate_statement(
     eng: &mut Engine<'_, '_>,
     stmt: &EvaluateStatement,
-    made: Option<Result<Answered, Fail>>,
-    env: &Env,
+    made: Result<Answered, Fail>,
     shown: &Shown<'_>,
     cells: &mut usize,
     out: &mut Results,
 ) -> Result<(), Fail> {
     let max_rows = shown.max_rows;
-    let fc = FCtx::default();
-    let scope = Scope {
-        fc: &fc,
-        rc: &[],
-        env,
-        depth: 0,
-        mdepth: 0,
-    };
-    eng.alone = eng.one_cell([&stmt.expr]);
-    // under a memory cap, a grouping cut by `max_rows` is selected without building every row
-    let (tab, total, by) = match made.transpose()? {
-        Some(a) => (a.tab, a.all, Some((a.keys, a.start))),
-        None => match streamed(eng, stmt, &scope, max_rows)? {
-            Some((t, n)) => (t, Some(n), None),
-            None => (eng.table(&stmt.expr, &scope)?, None, None),
-        },
-    };
+    let made = made?;
+    let (tab, total, by, starts) = (made.tab, made.all, made.keys, made.start);
     let cols = eng.tab_cols(&tab);
     let rows = eng.tab_values(&tab)?;
     let nr = rows.len();
@@ -1479,9 +1400,8 @@ fn evaluate_statement(
 
     // ORDER BY: each key evaluated in the row context of the result row. A key that names a
     // column of the result (a grouped column `T[c]`, or an added column `[name]`) is read in
-    // place, as the evaluator would read it from the row, instead of copying every row.
-    // (rows a streamed selection returns are in order already)
-    if (total.is_none() || by.is_some()) && (!stmt.order_by.is_empty() || !stmt.start_at.is_empty()) {
+    // place, instead of copying every row.
+    if !stmt.order_by.is_empty() || !stmt.start_at.is_empty() {
         let src: Vec<Option<usize>> = stmt
             .order_by
             .iter()
@@ -1500,22 +1420,9 @@ fn evaluate_statement(
             )?;
             keys.reserve(rows.len());
             for i in 0..tab.len() {
-                if let Some((by, _)) = &by {
-                    let own = by.iter().filter_map(|k| k.get(i));
-                    let own = own.map(|v| v.clone().map_err(|e| Fail::clone(&e)));
-                    keys.push(own.collect::<Result<_, _>>()?);
-                    continue;
-                }
-                let mut rc = Vec::new();
-                push_row(&tab, i, &mut rc);
-                let inner = Scope { rc: &rc, ..scope };
-                let mut k = Vec::with_capacity(evaluated);
-                for (key, s) in stmt.order_by.iter().zip(&src) {
-                    if s.is_none() {
-                        k.push(eng.scalar(&key.expr, &inner)?);
-                    }
-                }
-                keys.push(k);
+                let own = by.iter().filter_map(|k| k.get(i));
+                let own = own.map(|v| v.clone().map_err(|e| Fail::clone(&e)));
+                keys.push(own.collect::<Result<_, _>>()?);
             }
         }
         // a key that is a model column sorts its texts in the column's own order
@@ -1573,9 +1480,9 @@ fn evaluate_statement(
                 {
                     return super::unsupported(format!("query parameter {name} in START AT"));
                 }
-                start.push(match by.as_ref().and_then(|(_, start)| start.get(i)) {
+                start.push(match starts.get(i) {
                     Some(v) => v.clone().map_err(|e| Fail::clone(&e))?,
-                    None => eng.scalar(e, &scope)?,
+                    None => return super::internal(),
                 });
             }
             let first = order
@@ -1617,8 +1524,9 @@ fn evaluate_statement(
             given.insert(base, n.saturating_add(1));
         }
         given.insert(name.clone(), 2);
+        let told = shown.types.iter().find(|(n, _)| *n == name).map(|(_, t)| *t);
         names.push(name);
-        let declared = c.ty.or_else(|| c.lin.and_then(|l| eng.col_type(l)));
+        let declared = told.or(c.ty).or_else(|| c.lin.and_then(|l| eng.col_type(l)));
         types.push(match declared {
             Some(t) if t != DataType::Unknown => type_name(t),
             _ => type_of_values(&rows, i),

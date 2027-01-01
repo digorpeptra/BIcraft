@@ -155,7 +155,7 @@ fn drawn(s: &Session, pi: usize, names: &[String]) -> Result<Vec<Zones>, String>
         validate: false,
         ..Default::default()
     };
-    let mut snap = s.snapshot_with(&limits);
+    let mut snap = s.snapshot_of_pages(&s.interactions, &limits, &[pi]);
     if let Some(l) = snap
         .pointer_mut(&format!("/report/pages/{pi}/visuals"))
         .and_then(Value::as_array_mut)

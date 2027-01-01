@@ -1,10 +1,10 @@
-//! A question evaluated by blocks, whatever its form (`docs/dev/batch-evaluation.md`): on unless
-//! `BICRAFT_BATCH` is `0`. The query is translated whole into a few operators (`plan`), each run once for all the
-//! rows and cells that ask (`run`). It answers every question, or gives the question's error: none goes back to the evaluator.
+//! A question evaluated by blocks, whatever its form (`docs/dev/engine.md`), the one way in the
+//! programs. The query is translated whole into a few operators (`plan`), each run once for all the
+//! rows and cells that ask (`run`). It answers every question, or gives the question's error: nothing else evaluates it.
 //!
 //! Role: evaluate dax-expression query (fast-path)
 
-use bicraft_scan::pool::{self, Looking as _, Once as _};
+use bicraft_scan::pool::{self, Looking as _};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -38,6 +38,9 @@ mod text;
 #[cfg(test)]
 #[path = "preview_eval_batch_answered_tests.rs"]
 mod answered_tests;
+#[cfg(test)]
+#[path = "preview_eval_batch_asked_tests.rs"]
+mod asked_tests;
 #[cfg(test)]
 #[path = "preview_eval_batch_asread_tests.rs"]
 mod asread_tests;
@@ -100,7 +103,7 @@ mod ordered_tests;
 #[path = "preview_eval_batch_told_tests.rs"]
 mod told_tests;
 #[cfg(test)]
-pub(in crate::preview) use beside_tests::{beside, slower};
+pub(in crate::preview) use beside_tests::beside;
 #[cfg(test)]
 #[path = "preview_eval_batch_between_tests.rs"]
 mod between_tests;
@@ -127,8 +130,6 @@ mod members_tests;
 #[cfg(test)]
 #[path = "preview_eval_batch_outlive_tests.rs"]
 mod outlive_tests;
-#[cfg(test)]
-pub(in crate::preview) use outlive_tests::plan_differs;
 #[cfg(test)]
 #[path = "preview_eval_batch_refused_tests.rs"]
 mod refused_tests;
@@ -173,6 +174,10 @@ pub(super) enum Stop {
 
 type Out<R> = Result<R, Stop>;
 
+pub(super) use cols::Wrong;
+#[cfg(test)]
+pub(super) use cols::carried;
+
 /// The answer of a query: what each of its statements gives, or the error it is.
 pub(super) type Answers = Vec<Result<Answered, Fail>>;
 
@@ -191,6 +196,22 @@ pub(super) struct Answered {
 }
 
 impl Answered {
+    /// The rows of `tab`, with the values of the keys and of `START AT` that are none of its columns.
+    #[cfg(test)]
+    pub(super) fn judged(
+        tab: Tab,
+        keys: Vec<Vec<Result<V, cols::Wrong>>>,
+        start: Vec<Result<V, cols::Wrong>>,
+    ) -> Answered {
+        Answered {
+            tab,
+            keys,
+            start,
+            all: None,
+            coded: None,
+        }
+    }
+
     /// The one column of `cols` alone, each of its values once and that of each row.
     fn numbered(cols: Vec<super::TCol>, coded: (cols::Dict, cols::Codes)) -> Answered {
         Answered {
@@ -250,9 +271,6 @@ fn undone<R>(why: impl Into<String>) -> Out<R> {
 
 #[cfg(test)]
 thread_local! {
-    static ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Whether the evaluator answers whatever `BICRAFT_BATCH` says.
-    static OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether the last question that was translated went on to read data.
     static LATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// How many looks a question may take before it is told to stop (`preview_eval_batch_stopped_tests.rs`).
@@ -274,33 +292,17 @@ thread_local! {
     static LAST: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Runs `f`, the questions of this thread evaluated so.
-#[cfg(test)]
-pub(crate) fn by_blocks(f: impl FnOnce()) {
-    ON.with(|o| o.set(true));
-    f();
-    ON.with(|o| o.set(false));
-}
-
-/// Tests: has the questions of this thread evaluated so.
-#[cfg(test)]
-pub(in crate::preview) fn set_by_blocks(on: bool) {
-    ON.with(|o| o.set(on));
-}
-
 /// How many questions this thread had answered by blocks.
 #[cfg(test)]
 pub(super) fn answers() -> u64 {
     ANSWERS.with(std::cell::Cell::get)
 }
 
-/// `f` with questions evaluated by blocks, and why the last one was left when it was.
+/// `f`, and why the last question it asked was not answered when it was not.
 #[cfg(test)]
 pub(in crate::preview) fn by_plan<R>(f: impl FnOnce() -> R) -> (R, Option<String>) {
-    ON.with(|o| o.set(true));
     LAST.with(|l| *l.borrow_mut() = Some("not asked".into()));
     let r = f();
-    ON.with(|o| o.set(false));
     (r, LAST.with(|l| l.borrow().clone()))
 }
 
@@ -359,24 +361,6 @@ pub(super) fn noted() -> usize {
     run::NOTED.with(std::cell::Cell::get)
 }
 
-/// Until it is dropped the evaluator answers this thread's questions, whatever `BICRAFT_BATCH` says: for the tests of the
-/// evaluator itself (which of its ways answers, what each reads).
-#[cfg(test)]
-pub(crate) struct ByEvaluator(());
-
-#[cfg(test)]
-pub(crate) fn by_evaluator() -> ByEvaluator {
-    OFF.with(|o| o.set(true));
-    ByEvaluator(())
-}
-
-#[cfg(test)]
-impl Drop for ByEvaluator {
-    fn drop(&mut self) {
-        OFF.with(|o| o.set(false));
-    }
-}
-
 /// `made` for the statement at the place `at` of the `all` there are: a failure is told with which one it is.
 fn named<R>((at, all): (usize, usize), made: Out<R>) -> Out<Result<R, Failure>> {
     match made {
@@ -425,25 +409,6 @@ fn refused_here() -> Option<Fail> {
     })
 }
 
-/// Whether questions are evaluated so.
-pub(super) fn on() -> bool {
-    #[cfg(test)]
-    if ON.with(std::cell::Cell::get) {
-        return true;
-    }
-    #[cfg(test)]
-    if OFF.with(std::cell::Cell::get) {
-        return false;
-    }
-    on_by_default()
-}
-
-/// What `BICRAFT_BATCH` says: on, unless it is `0`.
-pub(super) fn on_by_default() -> bool {
-    static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SET.once(|| bicraft_env::var("BICRAFT_BATCH").map_or(true, |v| v != "0"))
-}
-
 /// Tells why the question was not answered (`None`: it was), and the time since `from` that this cost.
 fn told(why: Option<String>, from: std::time::Instant) {
     if let Some(why) = &why
@@ -460,15 +425,15 @@ fn told(why: Option<String>, from: std::time::Instant) {
 }
 
 impl Engine<'_, '_> {
-    /// The tables of the statements of `q`, evaluated by blocks; `None`: the evaluator answers.
-    pub(super) fn by_blocks(&mut self, q: &Query, text: &str) -> Result<Option<Answers>, Failure> {
-        if !on() || self.store.is_none() {
-            return Ok(None);
+    /// The tables of the statements of `q`, evaluated by blocks.
+    pub(super) fn by_blocks(&mut self, q: &Query, text: &str) -> Result<Answers, Failure> {
+        #[cfg(test)]
+        if self.is_judge() {
+            return self.judged_query(q, text);
         }
         let from = std::time::Instant::now();
         #[cfg(test)]
         LATE.with(|l| l.set(false));
-        // (what is noted of the query's variables is noted again by the evaluator)
         let types = self.type_tables.len();
         let outer = self.outer.child();
         let before = Defined::of(self);
@@ -483,18 +448,20 @@ impl Engine<'_, '_> {
         self.outer = outer;
         match r {
             Ok(answers) => {
-                self.entered.left(None);
                 told(None, from);
-                answers.map(Some)
+                answers
             }
             Err(stop) => Err((None, self.stopped(stop, from))),
         }
     }
 
-    /// `f`, whose loops end once the caller is gone or the time is over (`docs/dev/batch-evaluation.md`, "Memory,
-    /// cancellation, roles, caches"): what it made is dropped with its [`run::Run`], and what the session keeps is put there
+    /// `f`, whose loops end once the caller is gone or the time is over (`docs/dev/engine.md`, "Stopping a
+    /// question"): what it made is dropped with its [`run::Run`], and what the session keeps is put there
     /// whole or not at all.
     fn in_time<R>(&mut self, f: impl FnOnce(&mut Self) -> Out<R>) -> Out<R> {
+        // (its answers are compared with the plan's: it takes none from it)
+        #[cfg(test)]
+        assert!(!self.is_judge(), "the judge asked the plan");
         #[cfg(test)]
         if let Some(why) = refused_here() {
             return Err(Stop::Failed(why));
@@ -534,12 +501,10 @@ impl Engine<'_, '_> {
     fn stopped(&mut self, stop: Stop, from: std::time::Instant) -> Fail {
         match stop {
             Stop::Failed(f) => {
-                self.entered.left(None);
                 told(None, from);
                 f
             }
             Stop::Refused(why) => {
-                self.entered.left(Some(why));
                 told(Some(why.to_string()), from);
                 Fail::Unsupported(why.to_string())
             }
@@ -598,6 +563,7 @@ impl Engine<'_, '_> {
             culture: self.culture(None).ok(),
             convert: convert_locale(),
             int: func::int(convert_locale()),
+            amount: func::as_currency(),
             keys: Arc::new(self.text_keys()),
         }
     }
@@ -703,7 +669,6 @@ impl Engine<'_, '_> {
                             expr: expr.clone(),
                             env: env.clone(),
                             cell: std::cell::OnceCell::new(),
-                            fact: None,
                             rels: Vec::new(),
                         }))),
                     };

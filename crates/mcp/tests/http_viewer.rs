@@ -1,4 +1,4 @@
-//! The live viewer of `bicraft-cli serve` over real sockets (docs/dev/kubernetes.md, "Viewer"; docs/dev/auth.md,
+//! The live viewer of `bicraft-cli serve` over real sockets (docs/dev/web-deployment.md, "The pages on a server"; docs/dev/auth.md,
 //! "The viewer in a browser"): the page and its private views, readers seeing saved files only
 //! (also over MCP), a reader's private `file.open` keeping the editor's undo history, copies
 //! reloaded on a save, an upload and an external change, the browser login and its logout (an
@@ -20,6 +20,10 @@ mod held;
 mod kept;
 #[path = "http_viewer/language.rs"]
 mod language;
+#[path = "http_viewer/live.rs"]
+mod live;
+#[path = "http_viewer/replicas.rs"]
+mod replicas;
 #[path = "http_viewer/reports.rs"]
 mod reports;
 #[path = "http_viewer/rights.rs"]
@@ -1102,7 +1106,7 @@ fn native_clients_get_a_view_without_the_page() {
     assert_eq!(session(a, &cookie).status, 401);
 }
 
-/// `…/view/app/`: the browser build of the egui app (docs/dev/webui.md), with the page's checks and
+/// `…/view/app/`: the browser build of the egui app (docs/dev/interface.md, "Serving"), with the page's checks and
 /// its own private view; its files under `app/`. In a build without the app (no
 /// `BICRAFT_WEBUI_DIR`), the routes answer 404 and say so.
 #[test]
@@ -2094,7 +2098,7 @@ fn a_login_ends_with_the_api_token_it_came_from() {
 
 /// Viewer reads waiting for the workspace's session are not tool calls: they must not take the
 /// tool-call queue's places (`--queue`), or a few busy viewers lock agents out with 503 while no
-/// tool call runs (seen in the load test, docs/dev/web-deployment.md "Load tests").
+/// tool call runs (docs/dev/web-deployment.md "The line at the session").
 #[test]
 fn waiting_viewer_reads_leave_the_tool_call_queue_to_tool_calls() {
     // minutes of evaluation without a budget: its timeout ends it

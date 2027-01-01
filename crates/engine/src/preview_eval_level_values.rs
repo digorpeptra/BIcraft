@@ -138,12 +138,12 @@ impl Engine<'_, '_> {
     ) -> Option<Result<InCells, Fail>> {
         let wanted = std::mem::take(&mut self.ctx.st.level_values.wanted);
         #[cfg(test)]
-        let wanted = if ALONE.with(std::cell::Cell::get) {
+        let wanted = if ALONE.with(std::cell::Cell::get) || self.is_judge() {
             Vec::new()
         } else {
             wanted
         };
-        if wanted.is_empty() || self.shadow || self.ctx.st.dq_model.is_some() || !super::batch::on() {
+        if wanted.is_empty() || self.shadow || self.ctx.st.dq_model.is_some() {
             return None;
         }
         let group = |i: &usize| match fields.get(*i) {
@@ -165,7 +165,7 @@ impl Engine<'_, '_> {
         if levels.len() < 2 {
             return None;
         }
-        let mut made = match self.levels_by_plan(items, base, &levels)? {
+        let mut made = match self.levels_by_plan(items, base, &levels) {
             Ok(made) => made.into_iter(),
             Err(e) => return Some(Err(e)),
         };
@@ -191,7 +191,8 @@ impl Engine<'_, '_> {
             Item::Format(_) => None,
         });
         let behind = self.rows_behind(of, &Env::new(), base, groups);
-        let list = |eng: &mut Self| eng.combos(base, groups, Narrowed::OwnWithPartner, behind.as_deref());
+        let list =
+            |eng: &mut Self| eng.combos_shown(base, groups, Narrowed::OwnWithPartner, behind.as_deref());
         let made = self.listing(true, list).ok()?;
         (made.len() <= MOST_CELLS).then_some(made)
     }

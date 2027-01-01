@@ -235,7 +235,7 @@ background, texts with an edge of the background colour; BIcraft's renderer keep
 hue as well and clears the page under a text.
 
 The renderer's own charts (columns, lines, pies, maps…) take the same drawings from the same module
-([render.md](../dev/render.md), "High contrast").
+([render.md](../dev/render.md#high-contrast), "High contrast").
 
 ## Motion
 
@@ -288,8 +288,7 @@ base theme):
   Préréglage with Affirmé, Couleurs with Thème du rapport, Coins arrondis, Dégradé, Ombre,
   Animation, Fond en carte, Pastilles de valeur). Turning Fond en carte off removed the card;
   Desktop's save is drawn the same by `bicraft-cli render` (the Spec visual without its card). The
-  combo template's legend reads "First measure" and "Second measure" in both, the template's
-  own field names.
+  combo template's legend read "First measure" and "Second measure" in both; from version 2.6.0.0 it names the measures drawn.
 - **Dark theme.** Inside their frames the ten draw the dark-surface tokens as `bicraft-cli render`
   does (dark card, light text, grid and axes). Desktop kept the page canvas and each visual's
   container and title area white, the titles grey, where `bicraft-cli render` paints the page and

@@ -224,13 +224,13 @@ fn unseen_composed_questions_bind() {
 }
 
 /// The rows of a table as its file holds them: texts, an empty one a blank. Two texts equal but for
-/// their case are one value.
+/// the case of their ASCII letters are one value, as in the model (`TextStorage`): `Thème` and `THÈME` are two.
 fn cells(t: &models::Table) -> Vec<Vec<String>> {
     (0..t.rows)
         .map(|k| {
             let mut line = String::new();
             t.write_row(k, &mut line);
-            line.to_lowercase().split(',').map(str::to_string).collect()
+            line.to_ascii_lowercase().split(',').map(str::to_string).collect()
         })
         .collect()
 }

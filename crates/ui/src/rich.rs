@@ -1,4 +1,4 @@
-//! Rich report content in the Report view (ROADMAP M11.20, docs/dev/desktop.md "Insert"): the Insert
+//! Rich report content in the Report view (ROADMAP M11.20, docs/dev/interface.md "Editing on the canvas"): the Insert
 //! tab's Text box, Buttons and Image, the text box editor in place on the canvas with its rich
 //! text toolbar, the action editor of buttons, images and shapes (with the button states), the
 //! image options and the page's Format window. Every committed change is one engine command
@@ -784,8 +784,16 @@ pub fn send_image(
         }
         ImageTarget::Pattern { sel, object, prop } => {
             // (the command names an image as its file, or as the report does)
+            let value = if crate::motif_ui::is(&object, &prop) {
+                let section = if object == "idFills" { "fills" } else { "ground" };
+                let drawing = snap_visual(app, &sel.page, &sel.visual);
+                let cur = drawing.and_then(|v| v.get("identity")?.get(section)?.get(&prop).cloned());
+                crate::motif_ui::with_image(&cur.unwrap_or_default(), name)
+            } else {
+                json!(name)
+            };
             let mut p = json!({"page": sel.page, "visual": sel.visual,
-                "objects": [{"object": object, "property": prop, "value": name}]});
+                "objects": [{"object": object, "property": prop, "value": value}]});
             if let Some(d) = data {
                 p["image_data"] = json!([{"name": name, "data": d}]);
             }

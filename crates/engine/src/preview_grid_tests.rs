@@ -323,7 +323,7 @@ fn old_and_new(make: &dyn Fn() -> Session) -> (Visuals, Visuals) {
 
 /// Whether `a` and `b` are the same JSON, numbers within a relative 1e-12: real-number sums
 /// differ in their last digits with the order rows are added in (the storage engine adds them in
-/// parallel, with compensated sums: `docs/dev/storage-engine.md`).
+/// parallel, with compensated sums: `docs/dev/engine.md`, "Sums of doubles").
 fn same(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Number(x), Value::Number(y)) => match (x.as_f64(), y.as_f64()) {
@@ -447,11 +447,9 @@ fn a_visual_over_a_table_larger_than_the_row_cap_draws_its_values() {
 }
 
 /// A measure adding a difference of products (`Price * Qty - Price * 2`) on the canvas: a table,
-/// a matrix with subtotals under a filter and a card give the row-by-row evaluator's values, and
-/// the Performance analyzer names the path, scanned once for all the cells of a table.
+/// a matrix with subtotals under a filter and a card give the values the judge gives.
 #[test]
 fn margins_of_visuals_come_from_grouped_sums_shared_by_their_cells() {
-    let _evaluator = crate::preview::by_evaluator();
     let build = || {
         let mut s = model(500);
         run(
@@ -492,8 +490,7 @@ fn margins_of_visuals_come_from_grouped_sums_shared_by_their_cells() {
         (s, [table, matrix, card])
     };
     let limits = crate::SnapshotLimits::default();
-    let (mut s, names) = build();
-    super::set_cells_off(true);
+    let (s, names) = build();
     let got = settled(&s, &limits);
     super::general::set_storage_engine(false);
     let (reference, others) = build();
@@ -505,24 +502,6 @@ fn margins_of_visuals_come_from_grouped_sums_shared_by_their_cells() {
         assert_eq!(got["rows"], want["rows"]);
         assert_eq!(got["totals"], want["totals"]);
     }
-    run(&mut s, "perf.start", json!({}));
-    run(&mut s, "dax.clear_cache", json!({}));
-    let out = run(
-        &mut s,
-        "perf.refresh",
-        json!({"visual": names[0], "requests": true}),
-    );
-    super::set_cells_off(false);
-    let requests = out["visuals"][0]["detail"]["requests"].as_array().cloned();
-    let terms: Vec<Value> = requests
-        .into_iter()
-        .flatten()
-        .filter(|r| r["kind"] == "terms")
-        .collect();
-    assert!(terms.len() > 2, "one per cell: {out}");
-    assert!(terms.iter().all(|r| r["answered"] == true), "{terms:?}");
-    let scanned = terms.iter().filter(|r| r["cache"] == "miss").count();
-    assert!(scanned < terms.len() - 1, "the cells share a scan: {terms:?}");
 }
 
 /// The same session's report on a fresh session (nothing cached).
@@ -530,75 +509,6 @@ fn model_again(s: &Session) -> Session {
     let mut t = model(500);
     t.report = s.report.clone();
     t
-}
-
-/// `Sales` of 25,000 rows and a table of its 25,000 ids: more grouping combinations than the
-/// general evaluator takes for one visual.
-fn ids() -> (Session, String) {
-    ids_of(25_000)
-}
-
-/// `Sales` of `n` rows and a table of its `n` ids and units.
-fn ids_of(n: usize) -> (Session, String) {
-    let mut s = model(n);
-    let first = s
-        .report
-        .as_ref()
-        .map(|r| r.pages[0].name.clone())
-        .unwrap_or_default();
-    run(
-        &mut s,
-        "page.rename",
-        json!({"page": first, "display_name": "Main"}),
-    );
-    let v = add(
-        &mut s,
-        "Main",
-        "tableEx",
-        json!([{"role": "Values", "field": "Sales[Id]"}, {"role": "Values", "field": "[Units]"}]),
-    );
-    (s, v)
-}
-
-/// A visual the storage engine refuses falls back to the row-by-row evaluator: under the cap it
-/// gives the values, over it the reason names the cap instead of showing anything else.
-#[test]
-fn the_row_cap_applies_only_to_the_row_by_row_fallback() {
-    let _evaluator = crate::preview::by_evaluator();
-    let (s, v) = ids();
-    let d = find(&settled(&s, &crate::SnapshotLimits::default()), &v);
-    assert_eq!(d["status"], "ok", "{d}");
-    assert_eq!(d["total_rows"], 25_000, "{}", d["total_rows"]);
-
-    let (s, v) = ids();
-    let capped = crate::SnapshotLimits {
-        data_table_rows: 10_000,
-        ..crate::SnapshotLimits::default()
-    };
-    super::set_cells_off(true);
-    let d = find(&settled(&s, &capped), &v);
-    super::set_cells_off(false);
-    assert_eq!(d["status"], "unsupported", "{d}");
-    let reason = d["reason"].as_str().unwrap_or_default();
-    assert!(reason.contains("combinations"), "{reason}");
-    assert!(reason.contains("10000 rows (preview limit)"), "{reason}");
-}
-
-/// The row-by-row fallback reads a table whole (its rows streamed a block at a time) and caps
-/// the groups it makes instead: over that cap the reason names it.
-#[test]
-fn the_row_by_row_fallback_caps_its_groups() {
-    let _evaluator = crate::preview::by_evaluator();
-    let (s, v) = ids_of(60_000);
-    super::set_cells_off(true);
-    super::set_first_rows(Some(false));
-    let d = find(&settled(&s, &crate::SnapshotLimits::default()), &v);
-    super::set_cells_off(false);
-    super::set_first_rows(None);
-    assert_eq!(d["status"], "unsupported", "{d}");
-    let reason = d["reason"].as_str().unwrap_or_default();
-    assert!(reason.contains("combinations"), "{reason}");
-    assert!(reason.contains("groups (preview limit)"), "{reason}");
 }
 
 /// The time cap counts the evaluation, not the load of the model's data: a visual whose table
@@ -629,58 +539,6 @@ fn the_time_cap_does_not_count_loading_the_data() {
     let d = find(&snap, &v);
     assert_eq!(d["status"], "ok", "{d}");
     assert_eq!(d["total_rows"], 23, "{}", d["total_rows"]);
-}
-
-/// Under a memory limit the fallback's groups are counted against it instead of capped: a
-/// visual over the cap draws when the limit admits its groups, and names the limit when not.
-#[test]
-fn under_a_memory_limit_the_fallback_makes_the_groups_it_admits() {
-    let _evaluator = crate::preview::by_evaluator();
-    let roomy: &'static bicraft_mem::Pool = Box::leak(Box::new(bicraft_mem::Pool::new()));
-    roomy.set_limit(Some(4 << 30));
-    let (s, v) = ids_of(60_000);
-    s.preview.set_memory_pool(roomy);
-    let d = find(&settled(&s, &crate::SnapshotLimits::default()), &v);
-    assert_eq!(d["status"], "ok", "{d}");
-    assert_eq!(d["total_rows"], 60_000, "{}", d["total_rows"]);
-    assert_eq!(
-        roomy.stats().class(bicraft_mem::Class::Query),
-        0,
-        "the groups' reservation is given back"
-    );
-
-    let tight: &'static bicraft_mem::Pool = Box::leak(Box::new(bicraft_mem::Pool::new()));
-    tight.set_limit(Some(64 << 20));
-    let (s, v) = ids_of(200_000);
-    s.preview.set_memory_pool(tight);
-    super::set_cells_off(true);
-    super::set_first_rows(Some(false));
-    let d = find(&settled(&s, &crate::SnapshotLimits::default()), &v);
-    super::set_cells_off(false);
-    super::set_first_rows(None);
-    assert_ne!(d["status"], "ok", "{d}");
-    let reason = d["reason"].as_str().unwrap_or_default();
-    assert!(
-        reason.contains("needs more memory than the limit admits"),
-        "{reason}"
-    );
-
-    // (the table that session holds counts against the limit)
-    drop(s);
-    // and its values computed over all its rows at once; its first rows alone are admitted
-    tight.set_limit(Some(8 << 20));
-    for first in [false, true] {
-        let (s, v) = ids_of(200_000);
-        s.preview.set_memory_pool(tight);
-        super::set_first_rows((!first).then_some(false));
-        let d = find(&settled(&s, &crate::SnapshotLimits::default()), &v);
-        super::set_first_rows(None);
-        assert_eq!(d["status"] == "ok", first, "{}", d["reason"]);
-        if first {
-            assert_eq!(d["total_rows_over"], 1000, "{}", d["total_rows"]);
-            assert_eq!(tight.stats().class(bicraft_mem::Class::Query), 0);
-        }
-    }
 }
 
 /// Rows `offset` to `offset + limit` of visual `v` of page `Main`, as `visual.rows` gives them.
@@ -715,7 +573,6 @@ fn first_of_the_same(whole: &Value, first: &Value) -> bool {
 /// one it says it passes), in the snapshot and in each window.
 #[test]
 fn the_first_rows_of_a_table_are_those_of_its_whole_result() {
-    let _evaluator = crate::preview::by_evaluator();
     let tables: [&[&str]; 9] = [
         &["Sales[Id]"],
         &["Sales[Region]", "Sales[Day]", "Sales[Product]"],
@@ -805,7 +662,6 @@ fn the_first_rows_of_a_table_are_those_of_its_whole_result() {
             settled(&s, &limits)
         })
         .into();
-    let mut uncounted = 0;
     for (i, (v, what)) in visuals.iter().enumerate() {
         let mut pairs = vec![(find(&snaps[0], v), find(&snaps[1], v))];
         for (offset, limit) in [(0, 7), (35, 11), (150, 100), (100_000, 5)] {
@@ -823,11 +679,9 @@ fn the_first_rows_of_a_table_are_those_of_its_whole_result() {
         for (whole, first) in pairs {
             assert_eq!(whole["status"], "ok", "{what}: {whole}");
             assert!(first_of_the_same(&whole, &first), "{what}:\n{whole}\n{first}");
-            uncounted += usize::from(first["total_rows"].is_null());
         }
     }
     super::set_first_rows(None);
-    assert!(uncounted > 0, "no table's rows were made without counting them");
 }
 
 /// A whole result kept as columns gives the windows, the searches and the counts of the one written
@@ -938,11 +792,10 @@ fn a_whole_result_kept_as_columns_gives_the_same_windows() {
     assert!(made * 3 > visuals.len() * 2, "{made} of {}", visuals.len());
 }
 
-/// A table of more rows than the evaluators hold draws its first rows on the canvas, those its
+/// A table of more rows than a page is given draws its first rows on the canvas, those its
 /// export writes, in its order and with its total row, and scrolls through them.
 #[test]
 fn a_detail_table_past_the_caps_shows_its_first_rows() {
-    let _evaluator = crate::preview::by_evaluator();
     let mut s = model(60_000);
     let page = s
         .report
@@ -974,11 +827,6 @@ fn a_detail_table_past_the_caps_shows_its_first_rows() {
             "visual.set_sort",
             json!({"page": "Main", "visual": v, "field": sort, "direction": "desc"}),
         );
-        super::set_cells_off(true);
-        super::set_first_rows(Some(false));
-        let refused = find(&settled(&s, &crate::SnapshotLimits::default()), &v);
-        super::set_first_rows(None);
-        assert_eq!(refused["status"], "unsupported", "{fields:?}: {refused}");
         let d = find(&settled(&s, &crate::SnapshotLimits::default()), &v);
         assert_eq!(d["status"], "ok", "{fields:?}: {}", d["reason"]);
         assert_eq!(d["truncated"], true, "{fields:?}");
@@ -1024,7 +872,6 @@ fn a_detail_table_past_the_caps_shows_its_first_rows() {
                 assert_eq!(cell, r[id].to_string(), "{fields:?} row {}", offset + k);
             }
         }
-        super::set_cells_off(false);
     }
 }
 
@@ -1074,9 +921,7 @@ fn a_detail_table_with_blanks_from_a_file_shows_its_first_rows() {
         "tableEx",
         json!([{"role": "Values", "field": "Calls[Seconds]"}, {"role": "Values", "field": "Calls[Id]"}]),
     );
-    super::set_cells_off(true);
     let windows: Vec<Value> = [0, 4_990].map(|from| window(&mut s, &v, from, 20)).into();
-    super::set_cells_off(false);
     for (w, from) in windows.iter().zip([0u64, 4_990]) {
         assert_eq!(w["status"], "ok", "from {from}: {}", w["reason"]);
         let ids: Vec<u64> = w["rows"]

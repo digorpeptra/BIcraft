@@ -176,12 +176,20 @@ impl Engine<'_, '_> {
     }
 }
 
-/// What is found of a column of numbers from the rows of each of its values, as [`Engine::finish`] finds it.
-pub(in crate::preview) fn facts_of_counts(d: &ColData, counts: &[u64]) -> Vec<(Agg, V)> {
+/// What is found of a column of numbers from the rows of each of its values, as [`Engine::finish`] finds it; `goes_on`
+/// is asked before each fact, `None`: it said no.
+pub(in crate::preview) fn facts_of_counts(
+    d: &ColData,
+    counts: &[u64],
+    goes_on: &mut dyn FnMut() -> bool,
+) -> Option<Vec<(Agg, V)>> {
     let currency = d.kinds().0;
     let nums = d.values.each(as_num);
     let mut found = Vec::new();
     for agg in [Agg::Sum, Agg::Avg, Agg::Median] {
+        if !goes_on() {
+            return None;
+        }
         // (an error is told to who asks)
         let of = (!currency).then_some(nums.as_slice());
         if let Ok(v) = spread(agg, d, of, held_codes(counts)) {
@@ -193,5 +201,5 @@ pub(in crate::preview) fn facts_of_counts(d: &ColData, counts: &[u64]) -> Vec<(A
     let valued = counts.iter().skip(1).fold(0u64, |a, n| a.saturating_add(*n));
     found.push((Agg::Count, blank_or(valued)));
     found.push((Agg::CountBlank, blank_or(blank)));
-    found
+    Some(found)
 }

@@ -13,7 +13,7 @@ import { joinSpellings } from "./spellings";
 import { TextShown } from "./runtime/textsettings";
 import { FIXED_LINK, MAX_NAMED_COLORS, MAX_STEPS, NODE_COLORS, layoutSankey, namedColors, Paths, pathOf, pathsOf } from "./sankey";
 import { MAX_ROWS } from "./runtime/cuts";
-import { objectValue } from "./runtime/data";
+import { modelLanguage, objectValue } from "./runtime/data";
 import { formatValue } from "./runtime/format";
 import { Slice, card, color, group, number, toggle } from "./runtime/formatting";
 import { Look, bold, color as colorOf } from "./runtime/style";
@@ -127,7 +127,7 @@ export class Visual extends PackVisual implements IVisual {
         for (const c of stepColumns(dv)) {
             this.cols.push(c);
         }
-        this.rows = joinSpellings(rowsOf(this.cols), [0, 3, 4, 5, 6, 1], [0, 3, 4, 5, 6, 1]);
+        this.rows = joinSpellings(rowsOf(this.cols), [0, 3, 4, 5, 6, 1], [0, 3, 4, 5, 6, 1], modelLanguage(dv));
         // each node's first cell, and each node's own colour: the `colors` property of its place
         // in a row that Power BI gives that row (saved with the row's identity as its selector)
         const nodeColors: any[] = [];

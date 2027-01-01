@@ -965,6 +965,11 @@ pub(crate) fn legend(
         key: Key::Disc.reach(k),
     };
     let row = crate::legends::row(&names, &|s| crate::look::clip_to(s, 30), at, first, &k.text);
+    if row.squeezed && !k.earlier && !title.is_empty() {
+        // the title left too little room for the entries: the entries alone
+        out.truncate(from);
+        return legend(out, k, "", items, top, w, t, hollow, first);
+    }
     for (j, x, name) in row.entries {
         let c = items.get(j).map_or("", |(_, c)| c.as_str());
         let ink = if hollow == Some(j) {
@@ -1031,6 +1036,8 @@ pub struct Units {
     pub scroll: Option<crate::chart_pack::table::Scroll>,
     /// What the layout leaves out past its limits.
     pub cuts: crate::cuts::Cuts,
+    /// How many things it draws, when they are not its rows (a box is of many values).
+    pub(crate) things: Option<usize>,
     /// The plot area (x, y, w, h).
     pub(crate) chart: Option<[f64; 4]>,
     /// Its legend, for a layout run for it (`crate::zones`).
@@ -1179,7 +1186,8 @@ pub fn layout_units(
     if said {
         u.cuts.say(&mut out, &k, lang_in(data), (w, h), notice.as_ref());
     }
-    let items = data.cols.iter().map(|c| c.cells.len()).max().unwrap_or(0);
+    let rows = data.cols.iter().map(|c| c.cells.len()).max().unwrap_or(0);
+    let items = u.things.unwrap_or(rows);
     let unplaced = u.cuts.unplaced(!u.hits.is_empty(), items, w, h);
     if u.cuts.empty() || unplaced {
         out.clear();

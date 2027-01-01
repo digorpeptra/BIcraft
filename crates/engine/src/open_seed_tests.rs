@@ -1,6 +1,7 @@
 //! `file.open` hands the backup it decompressed (to read the model) to the first query, which
 //! reads the stored data from it instead of decompressing the `DataModel` part again.
 
+use bicraft_xpress9::{CompressionMode, FramingPlan};
 use std::path::Path;
 
 use bicraft_scan::pool::Once as _;
@@ -128,7 +129,7 @@ fn backing(s: &Session) -> &'static str {
 fn a_compressed_backup_gives_the_same_columns() {
     let dir = TempDir::new("open-ranged");
     let path = dir.join("seed.pbix");
-    std::fs::write(&path, many_blocks()).unwrap();
+    std::fs::write(&path, many_blocks(CompressionMode::Balanced)).unwrap();
     let all = json!({"query": "EVALUATE Sales ORDER BY Sales[Id]"});
     let mut whole = Session::new();
     run(&mut whole, "file.open", json!({"path": path}));
@@ -167,27 +168,33 @@ fn a_compressed_backup_gives_the_same_columns() {
 }
 
 /// A PBIX whose `DataModel` is in chunks of 64 KiB, the smallest: many blocks, of which opening the
-/// file reads some.
-fn many_blocks() -> Vec<u8> {
-    static FILE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+/// file reads some. `mode`: [`CompressionMode::Fast`] as BIcraft writes them, each on its own and with its checksum, or
+/// [`CompressionMode::Balanced`], which says none.
+fn many_blocks(mode: CompressionMode) -> Vec<u8> {
+    static FILES: [std::sync::OnceLock<Vec<u8>>; 2] = [const { std::sync::OnceLock::new() }; 2];
     let make = || {
         let dir = TempDir::new("open-ranged-file");
         let path = dir.join("first.pbix");
         build(&path, 60_000);
-        in_small_chunks(&path)
+        in_small_chunks(&path, mode)
     };
-    FILE.once(make).clone()
+    FILES[usize::from(mode == CompressionMode::Fast)]
+        .once(make)
+        .clone()
 }
 
 /// The PBIX at `path`, its `DataModel` in chunks of 64 KiB.
-pub(super) fn in_small_chunks(path: &Path) -> Vec<u8> {
+pub(super) fn in_small_chunks(path: &Path, mode: CompressionMode) -> Vec<u8> {
     let mut package = bicraft_opc::Package::open(path).unwrap();
     let part = package.get("DataModel").unwrap().data.clone();
     let abf = bicraft_xpress9::decompress_datamodel(&part, super::MAX_BACKUP_BYTES).unwrap();
     let mut like = bicraft_xpress9::inspect_datamodel(&part).unwrap();
-    like.chunks[0].uncompressed_size = 64 << 10;
+    for chunk in &mut like.chunks {
+        chunk.uncompressed_size = 64 << 10;
+    }
     like.chunks.push(like.chunks[0].clone());
-    let part = bicraft_xpress9::compress_datamodel(&abf, Some(&like)).unwrap();
+    let plan = FramingPlan::new(Some(&like)).with_mode(mode);
+    let part = bicraft_xpress9::datamodel::compress_with_plan(&abf, &plan).unwrap();
     package.put("DataModel", part, true);
     package.to_bytes().unwrap()
 }
@@ -197,7 +204,7 @@ pub(super) fn in_small_chunks(path: &Path) -> Vec<u8> {
 #[test]
 fn a_damaged_part_is_an_error_read_by_ranges() {
     let dir = TempDir::new("open-ranged-bad");
-    let sound = bicraft_opc::Package::read_bytes(&many_blocks()).unwrap();
+    let sound = bicraft_opc::Package::read_bytes(&many_blocks(CompressionMode::Fast)).unwrap();
     let len = sound.get("DataModel").unwrap().data.len();
     let (mut at_open, mut at_query) = (0, 0);
     // the file's bytes differ a little from one build to the next, so where 16 places fall does too:
@@ -247,7 +254,7 @@ fn a_damaged_part_is_an_error_read_by_ranges() {
 #[test]
 fn no_answer_leaves_a_file_damaged_elsewhere() {
     let dir = TempDir::new("open-left-bad");
-    let sound = bicraft_opc::Package::read_bytes(&many_blocks()).unwrap();
+    let sound = bicraft_opc::Package::read_bytes(&many_blocks(CompressionMode::Balanced)).unwrap();
     let part = sound.get("DataModel").unwrap().data.clone();
     let questions = [
         "EVALUATE ROW(\"c\", DISTINCTCOUNT(Sales[Color]))",
@@ -336,7 +343,7 @@ fn a_damaged_file_that_answers_first_gives_no_other_value() {
 fn a_part_left_in_the_file_follows_it_or_fails() {
     let dir = TempDir::new("open-left");
     let path = dir.join("seed.pbix");
-    std::fs::write(&path, many_blocks()).unwrap();
+    std::fs::write(&path, many_blocks(CompressionMode::Balanced)).unwrap();
     let open = |path: &Path| {
         super::set_ranged_min(0);
         let mut s = Session::new();

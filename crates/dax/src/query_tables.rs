@@ -6,7 +6,7 @@
 //!
 //! Role: find dax-query column
 
-use bicraft_model::{Column, SemanticModel, Table};
+use bicraft_model::{Column, NameCase, SemanticModel, Table};
 
 use crate::Span;
 use crate::ast::{Define, Expr, Query};
@@ -92,7 +92,7 @@ impl QueryTables {
     }
 
     fn table(&self, name: &str) -> Option<&Defined> {
-        self.tables.iter().find(|t| t.name.eq_ignore_ascii_case(name))
+        self.tables.iter().find(|t| t.name.same_name(name))
     }
 
     /// The objects of [`QueryTables::model`] that `target`, an object of the query's model, names:
@@ -119,7 +119,7 @@ impl QueryTables {
         let mut out = Vec::new();
         for t in &self.tables {
             for c in t.columns.iter().filter(|c| takes(c, target)) {
-                let at = t.written.iter().filter(|(n, _)| n.eq_ignore_ascii_case(&c.name));
+                let at = t.written.iter().filter(|(n, _)| n.same_name(&c.name));
                 out.extend(at.map(|(_, span)| (*span, bracket(new_name))));
             }
         }
@@ -130,9 +130,7 @@ impl QueryTables {
 /// Whether column `c` takes its name from `target`.
 fn takes(c: &Inferred, target: &ObjectRef) -> bool {
     match (&c.from, target) {
-        (Some((t, n)), ObjectRef::Column { table, name }) => {
-            t.eq_ignore_ascii_case(table) && n.eq_ignore_ascii_case(name)
-        }
+        (Some((t, n)), ObjectRef::Column { table, name }) => t.same_name(table) && n.same_name(name),
         _ => false,
     }
 }
@@ -141,7 +139,7 @@ fn takes(c: &Inferred, target: &ObjectRef) -> bool {
 fn written_in_brackets(query: &Query, table: &str) -> Vec<(String, Span)> {
     let mut out = Vec::new();
     let shape = query.defines.iter().find_map(|d| match d {
-        Define::Table { name, shape, .. } if name.eq_ignore_ascii_case(table) => shape.as_deref(),
+        Define::Table { name, shape, .. } if name.same_name(table) => shape.as_deref(),
         _ => None,
     });
     let Some(shape) = shape else { return out };
@@ -154,7 +152,7 @@ fn written_in_brackets(query: &Query, table: &str) -> Vec<(String, Span)> {
     let mut stack: Vec<&Expr> = Vec::new();
     for d in &query.defines {
         if let Define::Column { table: of, expr, .. } = d
-            && of.eq_ignore_ascii_case(table)
+            && of.same_name(table)
         {
             stack.push(expr);
         }

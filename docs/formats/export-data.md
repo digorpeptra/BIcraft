@@ -326,6 +326,7 @@ and pandas 3.0.5. Excel itself was not tried. The rules are BIcraft's own.
 | A date or a time with a format string | the serial number, with that format; minutes written `n` become `m` | dates were always shown as the reader's short date |
 | A format a spreadsheet has no token for (quarter, week, day of the year, a fourth section) | the default format | |
 | A time of day (a column whose dates are all 1899-12-30) | a fraction of a day, shown as a time | it was shown as a day of 1899 |
+| A fraction of a second (`23:59:59.500`) | kept in the serial number; the CSV writes `2024-01-31 23:59:59.500`, to the millisecond, or to the microsecond where there is more | it was cut to the second in the data of every visual (G532, 2027-01-01), which also merged two moments of one second and made a click on one filter by none. What Desktop's CSV writes was not observed |
 | A date before 1900-03-01 | text, `1850-07-04 06:30:00` | Excel has no day before 1900 and counts a 29 February 1900; openpyxl read 1 January 1900 as 2 January |
 | A whole number of more than 15 significant digits | text, every digit | a cell's number is a double: LibreOffice showed `9.007199254741E+015` |
 | A measure that gives a date | a date | it was text, as the measure's column has no type |

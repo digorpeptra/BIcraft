@@ -150,7 +150,7 @@ const QUERIES: &[(&str, &str)] = &[
 /// The queries BIcraft answers without reading a row once the columns are decoded, from what it
 /// keeps with each column (its segments' statistics, the size of its dictionary):
 /// `dax.clear_cache` keeps both, so these times are no scan's and are compared with none
-/// (docs/dev/storage-engine.md).
+/// (docs/dev/engine.md, "What the key of a result says").
 const PRECOMPUTED: &[&str] = &["Q01", "Q06"];
 /// The queries of the `start` part.
 const START: &[&str] = &["Q03", "Q05", "Q06", "Q10", "Q15", "Q17"];

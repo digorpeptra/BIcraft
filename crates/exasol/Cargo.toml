@@ -9,6 +9,10 @@ repository.workspace = true
 rust-version.workspace = true
 exclude.workspace = true
 
+[lib]
+# no example in its doc comments: no rustdoc run (`cargo xtask ci`, xtask/src/doctest_crates.rs)
+doctest = false
+
 [features]
 # A scripted Exasol server on 127.0.0.1 for the tests of this crate and of the engine (src/fake.rs).
 fake-server = ["bicraft-data/fake-server"]
