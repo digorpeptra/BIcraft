@@ -92,6 +92,7 @@ fn date_time(dt: jiff::civil::DateTime) -> RemoteValue {
         day: u8::try_from(dt.day()).unwrap_or(1),
         millis: u32::try_from(millis).unwrap_or(0),
     }
+    .finer(u16::try_from(dt.subsec_nanosecond() % 1_000_000 / 100).unwrap_or(0))
 }
 
 /// A date `days` after 1970-01-01.
@@ -105,10 +106,16 @@ fn epoch_date(days: i64) -> Result<RemoteValue, String> {
         .map_err(|_| "a date is out of range".to_string())
 }
 
-/// The UTC date and time `ms` milliseconds after 1970-01-01T00:00.
-fn epoch_millis(ms: i64) -> Result<RemoteValue, String> {
-    let ts = jiff::Timestamp::from_millisecond(ms).map_err(|_| "a timestamp is out of range".to_string())?;
-    Ok(date_time(jiff::tz::Offset::UTC.to_datetime(ts)))
+/// The UTC date and time `ticks` of 100 ns after 1970-01-01T00:00.
+fn epoch_ticks(ticks: i64) -> Result<RemoteValue, String> {
+    // (a `Timestamp` ends before the last day of 9999)
+    const SECOND: i64 = 10_000_000;
+    let nanos = i32::try_from(ticks.rem_euclid(SECOND) * 100).unwrap_or(0);
+    jiff::civil::date(1970, 1, 1)
+        .at(0, 0, 0, 0)
+        .checked_add(jiff::SignedDuration::new(ticks.div_euclid(SECOND), nanos))
+        .map(date_time)
+        .map_err(|_| "a timestamp is out of range".to_string())
 }
 
 /// One cell of a Parquet file, of a column whose type is `t` and whose Parquet type [`fits`] it.
@@ -121,10 +128,11 @@ pub fn cell(v: P, t: RemoteType) -> Result<RemoteValue, String> {
         P::Double(x) => RemoteValue::Double(x),
         P::Decimal { unscaled, scale } => RemoteValue::Decimal(decimal_text(unscaled, scale)),
         P::Date(d) => epoch_date(i64::from(d))?,
-        P::Timestamp(ms) => epoch_millis(ms)?,
-        P::Time(ms) => RemoteValue::Time {
-            millis: u32::try_from(ms).map_err(|_| "a time is out of range".to_string())?,
-        },
+        P::Timestamp(t) => epoch_ticks(t)?,
+        P::Time(t) => RemoteValue::Time {
+            millis: u32::try_from(t / 10_000).map_err(|_| "a time is out of range".to_string())?,
+        }
+        .finer(u16::try_from(t.rem_euclid(10_000)).unwrap_or(0)),
         P::Text(s) if t == RemoteType::Binary => RemoteValue::Binary(s.into_bytes()),
         P::Text(s) => RemoteValue::Text(s),
         P::Bytes(b) => RemoteValue::Binary(b),
@@ -195,14 +203,10 @@ pub fn partition(text: Option<&str>, t: &DeltaType) -> Result<RemoteValue, Strin
             .map(date)
             .map_err(|_| bad()),
         DeltaType::Timestamp | DeltaType::TimestampNtz => {
-            let t = text.trim();
             // a timestamp with its offset (`…Z`, `…+01:00`) is read as its UTC clock
-            if let Ok(ts) = t.parse::<jiff::Timestamp>() {
-                return Ok(date_time(jiff::tz::Offset::UTC.to_datetime(ts)));
-            }
-            t.parse::<jiff::civil::DateTime>()
+            bicraft_locale::calendar::utc_clock(text)
                 .map(date_time)
-                .map_err(|_| bad())
+                .ok_or_else(bad)
         }
         DeltaType::Binary => Err("a partition column of the Delta type `binary`".into()),
         DeltaType::Other(name) => Err(format!("the Delta type `{name}`")),
@@ -227,13 +231,14 @@ mod tests {
             }
         );
         assert_eq!(
-            cell(P::Timestamp(86_400_000 + 1500), RemoteType::DateTime).unwrap(),
+            cell(P::Timestamp(864_000_000_000 + 15_000_007), RemoteType::DateTime).unwrap(),
             RemoteValue::DateTime {
                 year: 1970,
                 month: 1,
                 day: 2,
                 millis: 1500
             }
+            .finer(7)
         );
         assert!(cell(P::Date(i32::MAX), RemoteType::Date).is_err());
         assert!(cell(P::Timestamp(i64::MAX), RemoteType::DateTime).is_err());
@@ -293,6 +298,22 @@ mod tests {
             remote_type(&DeltaType::Other("map".into()))
                 .unwrap_err()
                 .contains("map")
+        );
+    }
+
+    /// The last day a date may be, which tables hold for no end.
+    #[test]
+    fn the_last_day_is_itself() {
+        let last = RemoteValue::DateTime {
+            year: 9999,
+            month: 12,
+            day: 31,
+            millis: 0,
+        };
+        assert_eq!(epoch_ticks(2_534_022_144_000_000_000).unwrap(), last);
+        assert_eq!(
+            partition(Some("9999-12-31T00:00:00Z"), &DeltaType::Timestamp).unwrap(),
+            last
         );
     }
 }

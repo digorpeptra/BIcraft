@@ -982,7 +982,11 @@ fn near(all: &[Later], cell: Cell, loose: bool, run: Runner<'_>) -> Result<Optio
         }
     }
     let whole = matches!(all.first(), Some(Later::Int(..) | Later::Decimal(..)));
-    let parts = some.iter().fold(1.0, |most: f64, (_, parts, _)| most.max(*parts));
+    // (blanks alone have no number)
+    let held = some
+        .iter()
+        .filter(|(.., blank)| blank.is_empty() || blank.contains(&false));
+    let parts = held.fold(1.0, |most: f64, (_, parts, _)| most.max(*parts));
     let mut ends: Option<(i64, i64)> = None;
     for (n, own, blank) in &some {
         // (blanks alone have no number)

@@ -540,7 +540,7 @@ fn packed_rows(m: &str) -> String {
         .nth(1)
         .and_then(|s| s.split('"').next())
         .unwrap();
-    let packed = super::lib::misc::base64_decode(b64).unwrap();
+    let packed = bicraft_env::encode::unbase64(b64).unwrap();
     String::from_utf8(miniz_oxide::inflate::decompress_to_vec(&packed).unwrap()).unwrap()
 }
 
@@ -634,4 +634,55 @@ fn a_pdf_file_lists_its_pages_and_tables_with_typed_queries() {
             ("Amount".to_string(), DataType::Int64)
         ]
     );
+}
+
+/// Forms a file has beside the plain ones: times alone, the culture's words for the halves of a day, dates with
+/// the signs of Chinese, Japanese and Korean, digits of full width and a minus at the end.
+#[test]
+fn times_and_the_forms_of_other_countries_are_read() {
+    let of = |name: &str| Culture::from_name(name);
+    let t = |v: &[&str], name: &str| entered::infer_text_column(v, name);
+    assert_eq!(
+        t(&["10:30", "", "9:05:07", "1:45 PM"], "en-US"),
+        EnteredType::Time
+    );
+    assert_eq!(t(&["1:45 p. m.", "11:00 a. m."], "es-MX"), EnteredType::Time);
+    assert_eq!(t(&["10:30", "25:00"], "en-US"), EnteredType::Text);
+    assert_eq!(t(&["10:30", "2026-01-05"], "en-US"), EnteredType::Text);
+    assert_eq!(t(&["2026年1月5日", "2026年12月31日"], "ja-JP"), EnteredType::Date);
+    assert_eq!(t(&["2026年1月5日"], "zh-CN"), EnteredType::Date);
+    assert_eq!(t(&["2026년 1월 5일"], "ko-KR"), EnteredType::Date);
+    assert_eq!(t(&["2026年13月5日"], "ja-JP"), EnteredType::Text);
+
+    // what a file read by BIcraft itself (table.import) gives
+    let read = |text: &str, to, name: &str| crate::textforms::read(text, to, of(name));
+    assert_eq!(
+        read("1 234,5-", DataType::Double, "fr-FR"),
+        Ok(CellValue::Real(-1234.5))
+    );
+    assert!(read("-12-", DataType::Double, "fr-FR").is_err());
+    assert_eq!(
+        read("１，２３４．５", DataType::Double, "ja-JP"),
+        Ok(CellValue::Real(1234.5))
+    );
+    assert_eq!(
+        read("05/01/2026 1:45 p. m.", DataType::DateTime, "es-ES"),
+        read("2026-01-05T13:45:00", DataType::DateTime, "es-ES")
+    );
+
+    // a time typed in is written so that its query gives it back
+    let o = SourceOptions::default();
+    let mut texts = cells(&[&["10:30"], &["23:59:59"]]);
+    texts.push(vec![Cell::Null]);
+    let e = entered::build(
+        &[("At".to_string(), Some(EnteredType::Time))],
+        &texts,
+        of("en-US"),
+        of("fr-FR"),
+    )
+    .unwrap();
+    assert!(e.m.contains("type time"), "{}", e.m);
+    let back = entered::read(&e.m, &o).unwrap();
+    assert_eq!(back.columns, e.columns);
+    assert_eq!(back.values, e.values);
 }

@@ -1,4 +1,4 @@
-//! BIcraft Waterfall+ (docs/formats/chart-pack.md "Waterfall+"): a running total drawn step by
+//! BIcraft Waterfall+ (docs/formats/waterfall-gauge.md "Waterfall+"): a running total drawn step by
 //! step, each step a bar floating from the total before it to the total after it, with subtotal
 //! bars (after each group of the group role, after a row whose subtotal flag is set, or after
 //! every N steps) and a final total; upright, lying, or lying as an income statement (every name
@@ -16,18 +16,17 @@ use super::{
     GRID_STYLES, Out, PAD, axis_ink, cell_label, cell_num, cell_text, compact, est, fit, grid_line,
     highlighted, lang_of, legend, legend_aside, legend_foot, legend_place, legend_row, legend_title, line,
     link_ink, look_of, opt_bool, opt_color, opt_enum, opt_num, opt_num_or_none, options_of, outlined,
-    plot_back, rows_of, styled_line, text, text_in, two_lines,
+    plot_back, rows_of, styled_line, text, text_in, two_lines, unit_of,
 };
 use crate::cuts::{Cuts, unread};
 use crate::data::{Ctx, Dataset};
 use crate::inks::Ink;
 use crate::legends::Key;
 use crate::look::{Look, dim, mix, part, text_w};
+use crate::named::Named;
 use crate::own_hits::{Target, num_text, role_col, tip_line, word};
 use crate::room;
-use crate::spec::{
-    Prim, TextOpts, domain, dressed, fmt_auto, fmt_fixed, local_num, r2, tick_decimals, unit_text,
-};
+use crate::spec::{Prim, TextOpts, domain, dressed, fmt_auto, fmt_fixed, local_num, r2};
 use crate::visual_words;
 
 /// Most rows read.
@@ -81,29 +80,13 @@ pub(crate) fn num_of(v: Option<&Value>) -> Option<f64> {
     cell_num(v).filter(|n| n.abs() <= MAX_ABS)
 }
 
-/// A number written with a column's whole format string (`f`: scaling commas, quoted and escaped
-/// text, sections, as the runtime's `formatNumber` reads them; [`super::gauge::full_format`]), or
-/// as BIcraft writes numbers without one. A format `FORMAT` refuses keeps the digits and the
-/// currency, a negative value under a one-section format the sign before the formatted size
-/// (`-$40.00`), as the runtime's `formatNumber` writes it.
+/// A number written with a column's whole format string (`f`), as the runtime's `formatNumber` does
+/// ([`crate::fmt::number_label`]), or as BIcraft writes numbers without one.
 pub(crate) fn fmt_num(v: f64, f: &str, lang: &str) -> String {
-    let g: String = f.chars().take(200).collect();
-    if g.trim().is_empty() {
+    if f.chars().take(200).all(char::is_whitespace) {
         return local_num(&fmt_auto(v), lang);
     }
-    let loc = crate::fmt::Locale::new(visual_words::culture_of(lang).name);
-    if let Some(s) = super::gauge::full_format(v, &g, &loc) {
-        return s;
-    }
-    if v < 0.0 && !g.contains(';') {
-        return format!("-{}", fmt_num(-v, &g, lang));
-    }
-    let col = crate::fmt::ColFmt {
-        fmt: g,
-        kind: "measure".into(),
-        data_type: "double".into(),
-    };
-    crate::fmt::fmt_val(v, Some(&col), &loc, false)
+    crate::fmt::number_label(v, f, lang)
 }
 
 /// `s` with a plus sign when `v` is above zero and the text has no sign of its own.
@@ -119,13 +102,6 @@ pub(crate) fn signed(v: f64, s: String) -> String {
 pub(crate) fn pct_text(p: f64, lang: &str) -> String {
     let s = local_num(&fmt_fixed(p * 100.0, 1), lang);
     signed(p, visual_words::percent(&s, lang))
-}
-
-/// A value axis tick with `d` decimals, its digits grouped and its decimals marked by the
-/// culture: `1,000.5` in English, `1 000,5` in French (a no-break space, as the runtime's
-/// `formatNumber` groups them).
-pub(crate) fn tick_text(t: f64, d: u32, lang: &str) -> String {
-    local_num(&fmt_fixed(t, d), lang)
 }
 
 /// Whether a subtotal flag cell is set: true, a number other than 0, or a text other than "",
@@ -352,8 +328,16 @@ fn items_of(input: &Value, o: &Value, lang: &str, most: usize, cuts: &mut Cuts) 
     items
 }
 
+/// Whether a measure gives the steps their colour.
+fn ruled(input: &Value) -> bool {
+    input
+        .get("fills")
+        .and_then(Value::as_object)
+        .is_some_and(|f| f.keys().any(|k| k.starts_with("colors.")))
+}
+
 /// The fill of an item (a step's colour by sign from a measure, row by row, when one is bound).
-fn fill_of(input: &Value, k: &Look, o: &Value, it: &Item, statement: bool) -> String {
+fn fill_of(input: &Value, k: &Look, o: &Value, it: &Item, statement: bool, by_name: &Named) -> String {
     // a statement keeps the colours for what goes up and down
     let own = if statement {
         mix(&k.label, &k.surface, 0.42)
@@ -366,6 +350,11 @@ fn fill_of(input: &Value, k: &Look, o: &Value, it: &Item, statement: bool) -> St
         "sub" if statement => return opt_color(o, "subtotalFill", &total),
         "sub" => return opt_color(o, "subtotalFill", &mix(&total, "#FFFFFF", 0.35)),
         _ => {}
+    }
+    // a step named has its colour however the others are coloured, but where a measure gives each its own
+    let own = by_name.ink(&it.label, String::new());
+    if !own.is_empty() && !ruled(input) {
+        return own;
     }
     match o.get("colorBy").and_then(Value::as_str) {
         Some("category") => k.color(it.index),
@@ -451,13 +440,18 @@ fn back_label(prims: &mut Vec<Prim>, at: usize, back: &(String, f64)) {
     prims.insert(at, chip);
 }
 
-/// What tells a fall from a rise in high contrast: it is hatched, a rise and a total are plain.
-fn told(it: &Item) -> Ink {
-    if it.kind == "step" && it.value < 0.0 {
-        Ink::Hatch(1)
-    } else {
-        Ink::Plain
+/// What tells a step in high contrast: a fall is hatched, a rise and a total are plain; coloured by category each
+/// has its own hatching, coloured by a rule those under its value have one.
+fn told(o: &Value, it: &Item) -> Ink {
+    if it.kind != "step" {
+        return Ink::Plain;
     }
+    let hatched = match o.get("colorBy").and_then(Value::as_str) {
+        Some("category") => return Ink::Hatch(it.index),
+        Some("rule") => it.value < opt_num(o, "ruleValue", -MAX_ABS, MAX_ABS, 0.0),
+        _ => it.value < 0.0,
+    };
+    if hatched { Ink::Hatch(1) } else { Ink::Plain }
 }
 
 /// What an item's label says.
@@ -490,7 +484,8 @@ fn label_of(input: &Value, it: &Item, mode: &str, lang: &str, t: &TextOpts, max_
         .and_then(|r| super::own_format(input, k, r));
     let f = own.map_or_else(|| format_at(input, k), str::to_string);
     // the Data labels card's display units and decimals, when set, over the field's format
-    let num = unit_text(t, it.value, max_abs, lang, fmt_num(it.value, &f, lang));
+    let unit = unit_of(input, &f, lang);
+    let num = unit.label(t, it.value, max_abs, lang, fmt_num(it.value, &f, lang));
     let mut value = if it.kind == "step" {
         signed(it.value, num)
     } else {
@@ -560,11 +555,7 @@ fn legend_items(
 ) -> (Vec<String>, Vec<String>, Vec<Ink>) {
     let mut out = (Vec::new(), Vec::new(), Vec::new());
     let by = o.get("colorBy").and_then(Value::as_str);
-    let ruled = input
-        .get("fills")
-        .and_then(Value::as_object)
-        .is_some_and(|f| f.keys().any(|k| k.starts_with("colors.")));
-    if matches!(by, Some("category" | "rule")) || ruled {
+    if matches!(by, Some("category" | "rule")) || ruled(input) {
         return out;
     }
     let step = |i: &&Item| i.kind == "step";
@@ -584,7 +575,8 @@ fn legend_items(
     for (name, ink, item) in kinds {
         if let Some(it) = item {
             out.0.push(visual_words::word(lang, name).to_string());
-            out.1.push(fill_of(input, k, o, it, statement));
+            // (the colour of the kind, not that of a step with one of its own)
+            out.1.push(fill_of(input, k, o, it, statement, &Named::default()));
             out.2.push(ink);
         }
     }
@@ -630,6 +622,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         ),
         _ => k.led_by(["Increase", "Decrease", "Total"].map(|w| visual_words::word(lang, w))),
     };
+    let by_name = Named::of(&k);
     let Some(last) = items.last() else {
         out.cuts.nothing(false);
         return out;
@@ -697,12 +690,12 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     } else {
         1.0
     };
-    let dec = tick_decimals(dom.step);
+    let unit = unit_of(input, &format_at(input, FIRST_MEASURE), lang);
     let max_abs = dom.lo.abs().max(dom.hi.abs());
     let ticks: Vec<String> = dom
         .ticks
         .iter()
-        .map(|t| unit_text(&tval, *t, max_abs, lang, tick_text(*t, dec, lang)))
+        .map(|t| unit.tick(&tval, *t, dom.step, max_abs, lang, false))
         .collect();
     let mut labels: Vec<Said> = items
         .iter()
@@ -737,6 +730,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let side = if listed {
         legend_aside(
             &mut out,
+            input,
             &k,
             place,
             &title,
@@ -922,7 +916,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             let b = y_of(it.end);
             let y = a.min(b);
             let bh = (a - b).abs().max(1.0);
-            let fill = fill_of(input, &k, o, it, statement);
+            let fill = fill_of(input, &k, o, it, statement, &by_name);
             // its free end rounded: the top of a rise, the foot of a fall
             let sq = if k.earlier && it.kind == "step" {
                 ""
@@ -937,7 +931,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             out.prims.push(if lit && step {
                 dim(mark).inked(Ink::Empty)
             } else {
-                mark.inked(told(it))
+                mark.inked(told(o, it))
             });
             if let Some(hv) = part(it.value, it.hl.filter(|_| lit && step)) {
                 let c = y_of(it.start + hv);
@@ -948,7 +942,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                         o,
                         &k,
                     )
-                    .inked(told(it)),
+                    .inked(told(o, it)),
                 );
             }
             if connectors && i + 1 < n {
@@ -1100,7 +1094,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         let b = x_of(it.end);
         let x = a.min(b);
         let bw = (a - b).abs().max(1.0);
-        let fill = fill_of(input, &k, o, it, statement);
+        let fill = fill_of(input, &k, o, it, statement, &by_name);
         let sq = if k.earlier && it.kind == "step" {
             ""
         } else if it.value >= 0.0 {
@@ -1114,7 +1108,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         out.prims.push(if lit && step {
             dim(mark).inked(Ink::Empty)
         } else {
-            mark.inked(told(it))
+            mark.inked(told(o, it))
         });
         if let Some(hv) = part(it.value, it.hl.filter(|_| lit && step)) {
             let c = x_of(it.start + hv);
@@ -1125,7 +1119,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                     o,
                     &k,
                 )
-                .inked(told(it)),
+                .inked(told(o, it)),
             );
         }
         if connectors && i + 1 < n {

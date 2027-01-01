@@ -3,15 +3,17 @@
 //! cumulatively). The same layout is in `crates/engine/src/bvis/histogram.ts`.
 
 use super::{
-    Data, Opts, PAD, Unit, Units, axis_domain, density, gutter_extra, lang_in, names_of, path, plot_back,
-    row_extra, scale, text_at, x_axis, y_grid, y_labels,
+    Data, FormatUnit, Opts, PAD, Unit, Units, axis_domain, density, gutter_extra, lang_in, names_of, path,
+    plot_back, row_extra, scale, text_at, unit_of_roles, x_axis, y_grid, y_labels,
 };
 use crate::inks::Ink;
 use crate::look::mix;
 use crate::spec::{Prim, domain, dressed, est, fmt_auto, local_num, unit_text};
 
-/// Most bins drawn: a smaller size asked for is widened to it.
+/// Most bins drawn: a smaller size asked for is widened to it, by whole steps ([`widened`]).
 pub const MAX_BINS: usize = 200;
+/// The steps tried one after the other for the least that makes few enough bins.
+const STEPS: usize = 64;
 /// Points of the density curve.
 const CURVE_POINTS: usize = 64;
 
@@ -21,6 +23,14 @@ pub struct Bins {
     pub start: f64,
     pub size: f64,
     pub counts: Vec<f64>,
+}
+
+impl Bins {
+    /// The bin that `v` is in, the first or the last for one outside them.
+    pub(crate) fn place(&self, v: f64) -> usize {
+        let last = self.counts.len().saturating_sub(1) as f64;
+        ((v - self.start) / self.size).floor().clamp(0.0, last) as usize
+    }
 }
 
 /// The weighted values: `(value, weight, row)` for rows with a value and a positive weight.
@@ -49,12 +59,33 @@ fn members(vals: &[(f64, f64, usize)], b: &Bins) -> Vec<Vec<usize>> {
         return out;
     }
     for (v, _, i) in vals {
-        let k = ((v - b.start) / b.size).floor().clamp(0.0, (n - 1) as f64) as usize;
-        if let Some(m) = out.get_mut(k) {
+        if let Some(m) = out.get_mut(b.place(*v)) {
             m.push(*i);
         }
     }
     out
+}
+
+/// Where bins of `size` start for values from `lo` to `hi`, and how many they are.
+fn cut(lo: f64, hi: f64, size: f64) -> (f64, f64) {
+    let start = (lo / size).floor() * size;
+    (start, ((hi - start) / size).floor() + 1.0)
+}
+
+/// The least multiple of `size` whose bins are [`MAX_BINS`] or fewer: the bins keep falling on the steps of the data, where a
+/// size that divides the range would give every few of them a step more (G1407).
+fn widened(lo: f64, hi: f64, size: f64) -> f64 {
+    let most = MAX_BINS as f64;
+    let n = cut(lo, hi, size).1;
+    if n <= most {
+        return size;
+    }
+    let least = (n / most).ceil();
+    let tried = (0..STEPS).map(|k| (least + k as f64) * size);
+    // (of a far smaller size, the next that surely does)
+    let sure = (n / (most - 2.0)).ceil() * size;
+    let mut tried = tried;
+    tried.find(|s| cut(lo, hi, *s).1 <= most).unwrap_or(sure)
 }
 
 /// The bins of `vals`: `count` bins from the smallest value to the largest, or bins of `size`
@@ -66,14 +97,9 @@ pub fn bins(vals: &[(f64, f64)], count: usize, size: f64) -> Option<Bins> {
         return None;
     }
     let (start, size, n) = if size > 0.0 {
-        let start = (lo / size).floor() * size;
-        let n = ((hi - start) / size).floor() + 1.0;
-        if n > MAX_BINS as f64 {
-            // too many: as many bins as allowed over the same range
-            (start, (hi - start) / MAX_BINS as f64, MAX_BINS)
-        } else {
-            (start, size, n.max(1.0) as usize)
-        }
+        let size = widened(lo, hi, size);
+        let (start, n) = cut(lo, hi, size);
+        (start, size, n.clamp(1.0, MAX_BINS as f64) as usize)
     } else if hi == lo {
         (lo - 0.5, 1.0, 1)
     } else {
@@ -83,14 +109,18 @@ pub fn bins(vals: &[(f64, f64)], count: usize, size: f64) -> Option<Bins> {
     if !(size > 0.0 && size.is_finite() && start.is_finite() && (start + size * n as f64).is_finite()) {
         return None;
     }
-    let mut counts = vec![0.0; n];
+    let mut b = Bins {
+        start,
+        size,
+        counts: vec![0.0; n],
+    };
     for (v, f) in vals {
-        let k = ((v - start) / size).floor().clamp(0.0, (n - 1) as f64) as usize;
-        if let Some(c) = counts.get_mut(k) {
+        let k = b.place(*v);
+        if let Some(c) = b.counts.get_mut(k) {
             *c += f;
         }
     }
-    Some(Bins { start, size, counts })
+    Some(b)
 }
 
 /// What the bars measure: the frequency's name or a count, else a density or a share of the total.
@@ -137,9 +167,18 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     let cumulative = o.flag("bins", "cumulative", false);
     let dens = o.flag("bins", "density", false);
     let show_curve = o.flag("bins", "curve", false) && !cumulative;
+    // (of more rows than are drawn, what the engine says of them all)
+    let told = crate::whole::bins_told(&d.whole);
     let vals = rows_values(d);
-    let weighted: Vec<(f64, f64)> = vals.iter().map(|(v, f, _)| (*v, *f)).collect();
-    let Some(mut b) = bins(&weighted, count, size) else {
+    let weighted: Vec<(f64, f64)> = match &told {
+        Some(t) => t.points.clone(),
+        None => vals.iter().map(|(v, f, _)| (*v, *f)).collect(),
+    };
+    let made = match &told {
+        Some(t) => Some(t.bins.clone()),
+        None => bins(&weighted, count, size),
+    };
+    let Some(mut b) = made else {
         u.cuts.nothing(false);
         return;
     };
@@ -150,7 +189,22 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         u.cuts
             .sums(&serde_json::json!({"notAdding": [c.name]}), vals.len() > 1);
     }
-    let mut rows = members(&vals, &b);
+    let mut rows = match &told {
+        Some(t) => t.marks.iter().map(|m| m.iter().map(|m| m.0).collect()).collect(),
+        None => members(&vals, &b),
+    };
+    if let Some(t) = &told {
+        // a bar of every bin until its own starts with the least value
+        let least = t.marks.iter().flatten().next().map(|m| m.1);
+        let ends = t.marks.iter().map(|m| {
+            let (_, lo, hi) = (*m)?;
+            Some(crate::whole::part_of([
+                least.filter(|_| cumulative).unwrap_or(lo),
+                hi,
+            ]))
+        });
+        u.parts = ends.collect();
+    }
     let total: f64 = b.counts.iter().sum();
     if cumulative {
         // each bar counts its bin and every bin before it
@@ -201,7 +255,7 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     let yt = o
         .title("yTitle", "y", &k, height_name(d, dens, cumulative, lang), false)
         .within(h);
-    let left = PAD + yt.h + 36.0 + gutter_extra(&k, &ty, &yd, lang, "");
+    let left = PAD + yt.h + 36.0 + gutter_extra(&k, &ty, &yd, lang, &FormatUnit::default());
     let right = w - PAD;
     let top = PAD + 6.0;
     let bottom = h - PAD - 18.0 - row_extra(&k, &tx) - xt.h;
@@ -300,8 +354,30 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         }
         out.push(path(&pts, &curve_c, width));
     }
-    y_labels(out, &k, &yd, left - 4.0, top, bottom, &ty, lang, "");
-    x_axis(out, &k, &ln.axis, &xd, left, right, bottom, w, &tx, lang, "");
+    y_labels(
+        out,
+        &k,
+        &yd,
+        left - 4.0,
+        top,
+        bottom,
+        &ty,
+        lang,
+        &FormatUnit::default(),
+    );
+    x_axis(
+        out,
+        &k,
+        &ln.axis,
+        &xd,
+        left,
+        right,
+        bottom,
+        w,
+        &tx,
+        lang,
+        &unit_of_roles(d, &k, &["values"], lang),
+    );
     xt.below(out, &k, left, right, h - PAD);
     yt.beside(out, &k, top, bottom);
 }

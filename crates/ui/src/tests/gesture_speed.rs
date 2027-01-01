@@ -1,4 +1,5 @@
-//! What the hand waits for (docs/dev/ui-perf.md, "The window by gesture"): the gestures the other speed
+//! What the hand waits for (docs/dev/checks.md, "The window by gesture, and the browser app"): the gestures the
+//! other speed
 //! tests leave out, in the window without a window of [`super`], on the sizes a person meets:
 //!
 //! - the first picture, a page of 5, 30 and 100 visuals, there and back;

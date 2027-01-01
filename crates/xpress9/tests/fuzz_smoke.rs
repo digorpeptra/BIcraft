@@ -1,6 +1,7 @@
 //! Fuzz smoke test (M7.3): mutated XPress9 streams and `DataModel` parts must give `Err` or bytes,
 //! never a panic, a hang or an unbounded allocation. Mirrors the `xpress9_decompress` and
-//! `xpress9_datamodel` cargo-fuzz targets (docs/dev/fuzzing.md), and runs the body of `xpress9_blocks`.
+//! `xpress9_datamodel` cargo-fuzz targets (docs/dev/checks.md, "The smoke tests"), and runs the body of
+//! `xpress9_blocks`.
 
 use std::path::PathBuf;
 

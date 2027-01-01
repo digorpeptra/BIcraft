@@ -1,17 +1,19 @@
 //! Fonts as text needs them (ISO 32000-1 §9.5–§9.10): how a string splits into character codes,
 //! each code's Unicode text (a `ToUnicode` CMap first, else a simple font's encoding and its
 //! `Differences`) and its width. A code whose text cannot be known gives the reason instead:
-//! a CID font without `ToUnicode`, a built-in encoding of a TrueType font, an unknown glyph name.
+//! a CID font without `ToUnicode` whose program does not say it either, an unknown glyph name.
 //!
 //! Role: parse font
 
 use std::collections::HashMap;
 
 use super::builtin::{self, Own};
+use super::cjk::{Predefined, predefined};
 use super::doc::Doc;
 use super::encoding::{Base, glyph_text};
 use super::metrics;
 use super::object::{Dict, Lexer, Obj, Tok, get};
+use super::truetype;
 use super::{PdfError, R, bad};
 
 /// A simple font code's text.
@@ -29,8 +31,16 @@ pub(crate) struct CMap {
     uni: HashMap<u32, String>,
     cid: HashMap<u32, u32>,
     vertical: bool,
-    uses_other: bool,
+    /// The name of the CMap this one builds on.
+    uses: Option<Vec<u8>>,
+    /// The predefined CMap under it, for the codes it does not map itself.
+    under: Option<Predefined>,
+    /// A code it does not map is the CID.
+    identity: bool,
 }
+
+/// Most CMaps built on one another.
+const MAX_CMAPS: usize = 8;
 
 #[derive(Debug)]
 pub(crate) struct Font {
@@ -44,6 +54,12 @@ pub(crate) struct Font {
     cid: bool,
     /// CIDs of codes (`None`: the code is the CID).
     cid_map: Option<HashMap<u32, u32>>,
+    /// The predefined CMap of the codes `cid_map` leaves out, and their text.
+    under: Option<Predefined>,
+    /// A code `cid_map` leaves out is the CID.
+    identity: bool,
+    /// The text of each CID, as the font's own program has it.
+    glyphs: HashMap<u32, String>,
     first_char: u32,
     widths: Vec<f64>,
     cid_widths: Vec<(u32, u32, f64)>,
@@ -78,10 +94,7 @@ impl Font {
         };
         let to_unicode = match get(d, b"ToUnicode") {
             Some(o) => match doc.resolve(o)? {
-                s @ Obj::Stream(..) => {
-                    let data = doc.stream_data(&s)?;
-                    Some(parse_cmap(&data, doc.caps.max_cmap_entries)?)
-                }
+                s @ Obj::Stream(..) => Some(read_cmap(doc, &s, MAX_CMAPS)?),
                 _ => None,
             },
             None => None,
@@ -94,6 +107,9 @@ impl Font {
             no_text: None,
             cid: false,
             cid_map: None,
+            under: None,
+            identity: false,
+            glyphs: HashMap::new(),
             first_char: 0,
             widths: Vec::new(),
             cid_widths: Vec::new(),
@@ -122,21 +138,31 @@ impl Font {
                 self.vertical = n == b"Identity-V";
             }
             Some(s @ Obj::Stream(..)) => {
-                let data = doc.stream_data(&s)?;
-                let cmap = parse_cmap(&data, doc.caps.max_cmap_entries)?;
-                if cmap.uses_other {
+                let cmap = read_cmap(doc, &s, MAX_CMAPS)?;
+                if let Some(other) = &cmap.uses
+                    && cmap.under.is_none()
+                    && !cmap.identity
+                    && cmap.codespace.is_empty()
+                {
                     return Err(PdfError::Unsupported(format!(
-                        "font {}'s encoding CMap builds on another CMap",
-                        self.name
+                        "font {}'s encoding CMap builds on {}, which BIcraft does not read",
+                        self.name,
+                        String::from_utf8_lossy(other)
                     )));
                 }
-                self.vertical = cmap.vertical
-                    || get(s.dict().unwrap_or(&Vec::new()), b"WMode").and_then(Obj::int) == Some(1);
+                self.vertical = cmap.vertical;
+                (self.under, self.identity) = (cmap.under, cmap.identity);
                 self.codespace = cmap.codespace;
                 self.cid_map = Some(cmap.cid);
             }
+            Some(Obj::Name(n)) if let Some(known) = predefined(&n) => {
+                self.vertical = known.vertical;
+                self.codespace = known.codespace();
+                self.cid_map = Some(HashMap::new());
+                self.under = Some(known);
+            }
             Some(Obj::Name(n)) => {
-                // a predefined CMap: its code lengths from the ToUnicode map's code space, and
+                // another predefined CMap: its code lengths from the ToUnicode map's code space, and
                 // the descendant's default width (its CIDs are not known)
                 self.vertical = n.ends_with(b"-V");
                 self.codespace = to_unicode.map(|c| c.codespace.clone()).unwrap_or_default();
@@ -155,6 +181,9 @@ impl Font {
             _ => None,
         };
         let desc = desc.unwrap_or_default();
+        if to_unicode.is_none() && self.under.is_none() {
+            self.glyphs = program_texts(doc, &desc)?;
+        }
         self.default_width = match get(&desc, b"DW").map(|o| doc.resolve(o)).transpose()? {
             Some(o) => o.number().unwrap_or(1000.0),
             None => 1000.0,
@@ -232,10 +261,12 @@ impl Font {
         };
         // no base encoding is named: the program's own, when it can be read
         let mut program = None;
-        if base_enc.is_none() && !expert && embedded {
+        // (a TrueType font that is not symbolic has the standard encoding, whatever its program says)
+        if base_enc.is_none() && !expert && embedded && (symbolic || subtype != b"TrueType") {
             for (key, read) in [
                 (b"FontFile".as_slice(), builtin::type1 as fn(&[u8]) -> Option<Own>),
-                (b"FontFile3", builtin::cff),
+                (b"FontFile2", builtin::truetype),
+                (b"FontFile3", builtin::opentype),
             ] {
                 if let Some(s @ Obj::Stream(..)) =
                     get(&descriptor, key).map(|o| doc.resolve(o)).transpose()?
@@ -372,13 +403,31 @@ impl Font {
         out
     }
 
+    /// The CID of a code of a composite font, where it is known.
+    fn cid_of(&self, code: u32) -> Option<u32> {
+        match &self.cid_map {
+            None => Some(code),
+            Some(m) => m
+                .get(&code)
+                .copied()
+                .or_else(|| self.under.as_ref().and_then(|u| u.cid(code)))
+                .or_else(|| self.identity.then_some(code)),
+        }
+    }
+
     /// The text of a code, or why it is not known.
     pub(crate) fn text(&self, code: u32) -> Result<String, String> {
         if let Some(t) = self.to_unicode.as_ref().and_then(|m| m.get(&code)) {
             return Ok(t.clone());
         }
         if self.cid {
-            return Err(self.no_text.clone().unwrap_or_default());
+            // (a code the file maps itself over a predefined CMap is a character of its own)
+            let own = self.cid_map.as_ref().is_some_and(|m| m.contains_key(&code));
+            let text = match &self.under {
+                Some(under) if !own => under.text(code),
+                _ => self.cid_of(code).and_then(|cid| self.glyphs.get(&cid).cloned()),
+            };
+            return text.ok_or_else(|| self.no_text.clone().unwrap_or_default());
         }
         match self.simple.get(code as usize) {
             Some(Code::Text(t)) => Ok(t.clone()),
@@ -398,17 +447,14 @@ impl Font {
     /// A code's width in text space units (per unit of font size).
     pub(crate) fn width(&self, code: u32) -> f64 {
         let w = if self.cid {
-            let cid = match &self.cid_map {
-                None => Some(code),
-                Some(m) => m.get(&code).copied(),
-            };
-            cid.and_then(|cid| {
-                self.cid_widths
-                    .iter()
-                    .find(|(lo, hi, _)| *lo <= cid && cid <= *hi)
-                    .map(|(_, _, w)| *w)
-            })
-            .unwrap_or(self.default_width)
+            self.cid_of(code)
+                .and_then(|cid| {
+                    self.cid_widths
+                        .iter()
+                        .find(|(lo, hi, _)| *lo <= cid && cid <= *hi)
+                        .map(|(_, _, w)| *w)
+                })
+                .unwrap_or(self.default_width)
         } else {
             code.checked_sub(self.first_char)
                 .and_then(|i| self.widths.get(i as usize))
@@ -554,13 +600,90 @@ pub(crate) fn parse_cmap(data: &[u8], max: usize) -> R<CMap> {
                     }
                 }
             }
-            Tok::Word(b"usecmap") => cmap.uses_other = true,
+            Tok::Word(b"usecmap") => cmap.uses = prev_name.take(),
             Tok::Int(1) if prev_name.as_deref() == Some(b"WMode") => cmap.vertical = true,
             _ => {}
         }
         prev_name = name;
     }
     Ok(cmap)
+}
+
+/// The CMap of a stream, over the one it builds on (`UseCMap`, `usecmap`), at most `left` deep.
+fn read_cmap(doc: &mut Doc<'_>, s: &Obj, left: usize) -> R<CMap> {
+    let data = doc.stream_data(s)?;
+    let mut cmap = parse_cmap(&data, doc.caps.max_cmap_entries)?;
+    let dict = s.dict().cloned().unwrap_or_default();
+    cmap.vertical |= get(&dict, b"WMode").and_then(Obj::int) == Some(1);
+    let base = match get(&dict, b"UseCMap").map(|o| doc.resolve(o)).transpose()? {
+        Some(Obj::Name(n)) => {
+            cmap.uses = Some(n);
+            None
+        }
+        Some(s @ Obj::Stream(..)) => {
+            if left == 0 {
+                return Err(PdfError::Unsupported(format!(
+                    "more than {MAX_CMAPS} CMaps build on one another"
+                )));
+            }
+            Some(read_cmap(doc, &s, left - 1)?)
+        }
+        _ => None,
+    };
+    if let Some(base) = base {
+        let mut codespace = base.codespace;
+        codespace.append(&mut cmap.codespace);
+        cmap.codespace = codespace;
+        for (code, text) in base.uni {
+            cmap.uni.entry(code).or_insert(text);
+        }
+        for (code, cid) in base.cid {
+            cmap.cid.entry(code).or_insert(cid);
+        }
+        if cmap.uni.len().max(cmap.cid.len()) > doc.caps.max_cmap_entries {
+            return Err(PdfError::Limit(
+                "CMaps built on one another map too many codes".to_string(),
+            ));
+        }
+        (cmap.uses, cmap.under, cmap.identity) = (base.uses, base.under, base.identity);
+    } else if let Some(name) = &cmap.uses {
+        cmap.identity = name == b"Identity-H" || name == b"Identity-V";
+        cmap.under = predefined(name);
+        if cmap.identity {
+            cmap.codespace.push((vec![0, 0], vec![0xff, 0xff]));
+        }
+        cmap.codespace
+            .extend(cmap.under.iter().flat_map(Predefined::codespace));
+    }
+    Ok(cmap)
+}
+
+/// The text of each CID of an embedded program whose glyphs the program itself names.
+fn program_texts(doc: &mut Doc<'_>, desc: &Dict) -> R<HashMap<u32, String>> {
+    let descriptor = doc.dict(get(desc, b"FontDescriptor"))?.unwrap_or_default();
+    let mut texts = HashMap::new();
+    for (key, read) in [
+        (
+            b"FontFile2".as_slice(),
+            truetype::texts as fn(&[u8]) -> HashMap<u32, String>,
+        ),
+        (b"FontFile3", builtin::glyph_texts),
+    ] {
+        if let Some(s @ Obj::Stream(..)) = get(&descriptor, key).map(|o| doc.resolve(o)).transpose()? {
+            texts = match doc.stream_data(&s) {
+                Ok(data) => read(&data),
+                Err(PdfError::Limit(m)) => return Err(PdfError::Limit(m)),
+                Err(_) => continue,
+            };
+        }
+    }
+    // the glyph of each CID, when it is another number
+    if let Some(s @ Obj::Stream(..)) = get(desc, b"CIDToGIDMap").map(|o| doc.resolve(o)).transpose()? {
+        let map = doc.stream_data(&s)?;
+        let of = |(cid, glyph): (u32, &[u8; 2])| texts.get(&be(glyph)).map(|t| (cid, t.clone()));
+        return Ok((0u32..).zip(map.as_chunks::<2>().0).filter_map(of).collect());
+    }
+    Ok(texts)
 }
 
 /// The next string of a section, `None` at its `end…` keyword.

@@ -7,7 +7,8 @@
 //! - `run --bin EXE --dir DIR [--memory 1G,2G,none] [--cores 1] [--only load,open]`: each operation in a
 //!   fresh process, in a memory cgroup of its own (swap left out) and on `--cores` cores: its
 //!   time, its peak resident memory, and how it ended: `ok`, `refused` (its own message), or `KILLED` (the
-//!   kernel's out-of-memory killer, a signal). A killed operation fails the command.
+//!   kernel's out-of-memory killer, a signal). A killed operation fails the command. With `--app EXE`, the
+//!   operation `window` is the desktop app under `Xvfb`: a report opened, edited and saved by the buttons' code.
 //!
 //! Linux, as root (the cgroups, v1 or v2, are made under `/sys/fs/cgroup`); `none` needs neither.
 //!
@@ -29,7 +30,7 @@ usage: cargo xtask small-machine <step>   (Linux; docs/dev/benches.md, Large fil
                               the engine bench's star schema of N rows, a table of COLUMNS columns, one of N
                               long texts, one of N rows of two columns, or TABLES tables, with the commands
                               that build DIR/bench.pbix
-  run --bin EXE --dir DIR [--memory 1G,2G,none] [--cores 1] [--only load,open,...] [--json FILE]
+  run --bin EXE --dir DIR [--app EXE] [--memory 1G,2G,none] [--cores 1] [--only load,open,...] [--json FILE]
                               each operation in a fresh process of that much memory and that many cores
                               (as root): time, peak memory, ok, refused or KILLED";
 
@@ -288,9 +289,16 @@ fn model_files(
 // ---------------------------------------------------------------------------------------------
 
 /// The operations, in the order they run.
-const OPS: [&str; 9] = [
-    "load", "open", "query", "export", "pdf", "save", "column", "refresh", "project",
+const OPS: [&str; 13] = [
+    "load", "open", "query", "export", "pdf", "save", "column", "refresh", "project", "undo", "diff", "vpax",
+    "redact",
 ];
+
+/// The desktop app, with `--app`.
+const WINDOW: &str = "window";
+
+/// How long the app may take to start, and a step of its control channel.
+const PATIENCE: Duration = Duration::from_secs(120);
 
 /// How an operation ended.
 struct Outcome {
@@ -304,6 +312,8 @@ fn run(a: &[&str]) -> Result<(), String> {
     let bin = std::fs::canonicalize(opt(a, "--bin").ok_or("--bin EXE is required")?)
         .map_err(|e| format!("--bin: {e}"))?;
     let dir = plain_dir(Path::new(opt(a, "--dir").ok_or("--dir DIR is required")?))?;
+    let app = opt(a, "--app").map(std::fs::canonicalize).transpose();
+    let app = app.map_err(|e| format!("--app: {e}"))?;
     let cores = num(a, "--cores")?.unwrap_or(1).max(1);
     let only: Option<Vec<&str>> = opt(a, "--only").map(|o| o.split(',').collect());
     let mut killed = 0;
@@ -315,11 +325,15 @@ fn run(a: &[&str]) -> Result<(), String> {
         let limit = size(memory)?;
         for op in OPS
             .iter()
+            .chain(app.iter().map(|_| &WINDOW))
             .filter(|o| only.as_ref().is_none_or(|l| l.contains(*o)))
         {
             let work = dir.join(format!("work-{}", std::process::id()));
             std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
-            let r = command(op, &dir, &work).and_then(|args| in_group(&bin, &args, &work, limit, cores));
+            let r = match &app {
+                Some(app) if *op == WINDOW => window(&bin, app, &dir, &work, limit, cores),
+                _ => command(op, &dir, &work).and_then(|args| in_group(&bin, &args, &work, limit, cores)),
+            };
             let _ = std::fs::remove_dir_all(&work);
             let r = r?;
             killed += usize::from(r.verdict == "KILLED");
@@ -452,6 +466,35 @@ fn command(op: &str, dir: &Path, work: &Path) -> Result<Vec<String>, String> {
         ),
         "refresh" => Ok(vec!["refresh".into(), copy()?, "--data-root".into(), s(dir)]),
         "project" => Ok(vec!["convert".into(), s(&pbix), s(&work.join("projet.pbip"))]),
+        // the rows a save dropped, back and saved again
+        "undo" => {
+            let mut args = steps(
+                Some(copy()?),
+                json!([
+                    {"command": "table.remove", "params": {"name": of("table"), "force": true}},
+                    {"command": "file.save", "params": {}},
+                    {"command": "edit.undo", "params": {}},
+                    {"command": "file.save", "params": {}},
+                    {"command": "dax.evaluate",
+                        "params": {"query": format!("EVALUATE ROW(\"n\", COUNTROWS({}))", of("table"))}},
+                ]),
+            )?;
+            // (an undo is no step of a batch)
+            args.push("--no-atomic".into());
+            Ok(args)
+        }
+        "diff" => steps(
+            None,
+            json!([{"command": "file.diff", "params": {"a": s(&pbix), "b": copy()?}}]),
+        ),
+        "vpax" => steps(
+            Some(s(&pbix)),
+            json!([{"command": "model.export_vpax", "params": {"path": s(&work.join("model.vpax"))}}]),
+        ),
+        "redact" => steps(
+            None,
+            json!([{"command": "file.redact", "params": {"path": s(&pbix), "out": s(&work.join("redacted.pbix"))}}]),
+        ),
         _ => Err(format!("no operation `{op}`")),
     }
 }
@@ -484,6 +527,12 @@ impl Group {
         Ok(g)
     }
 
+    /// The processes in it now.
+    fn processes(&self) -> Vec<u32> {
+        let list = std::fs::read_to_string(self.dir.join("cgroup.procs")).unwrap_or_default();
+        list.lines().filter_map(|l| l.trim().parse().ok()).collect()
+    }
+
     fn kills(&self) -> u64 {
         let file = if self.v2 {
             "memory.events"
@@ -504,6 +553,104 @@ impl Drop for Group {
     }
 }
 
+/// `app` opens the report in a window, adds a measure, saves and draws it, asked by its control channel
+/// (docs/dev/interface.md, "The control channel"); only the app is in the memory group.
+fn window(
+    bin: &Path,
+    app: &Path,
+    dir: &Path,
+    work: &Path,
+    limit: Option<u64>,
+    cores: u64,
+) -> Result<Outcome, String> {
+    let shape = read_json(&dir.join("shape.json"))?;
+    let (file, control) = (work.join("copy.pbix"), work.join("control.json"));
+    let from = dir.join("bench.pbix");
+    std::fs::copy(&from, &file).map_err(|e| format!("{}: {e}", from.display()))?;
+    let screen = crate::dist::Xvfb::start()?.ok_or("the window needs Xvfb")?;
+    let group = limit.map(Group::new).transpose()?;
+    let t = Instant::now();
+    let err = work.join("stderr");
+    let to = std::fs::File::create(&err).map_err(|e| format!("{}: {e}", err.display()))?;
+    let mut child = grouped(group.as_ref(), cores, app, work)
+        .arg(&file)
+        .args(["--control", "0", "--control-file"])
+        .arg(&control)
+        .env("DISPLAY", &screen.display)
+        .env("HOME", work)
+        .env("XDG_CONFIG_HOME", work)
+        .env("XDG_CACHE_HOME", work)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(to)
+        .spawn()
+        .map_err(|e| format!("sh: {e}"))?;
+    let measure = json!({"table": shape.get("table"), "name": "Une de plus", "expression": "1"}).to_string();
+    let shot = work.join("window.png").display().to_string();
+    // (the second page: the first has no visual)
+    let page = json!({"page": 1}).to_string();
+    let steps: [&[&str]; 8] = [
+        &["ui.wait"],
+        &["ui.set", &page],
+        &["ui.wait"],
+        &["command", "measure.add", &measure],
+        &["command", "file.save"],
+        &["ui.wait"],
+        &["command", "edit.undo"],
+        &["ui.screenshot", "--out", &shot],
+    ];
+    let mut said = String::new();
+    while !control.exists() && t.elapsed() < PATIENCE && child.try_wait().is_ok_and(|s| s.is_none()) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    for step in steps {
+        let made = Command::new(bin)
+            .args(["ui", "--control"])
+            .arg(&control)
+            .args(step)
+            .output()
+            .map_err(|e| format!("{}: {e}", bin.display()))?;
+        if !made.status.success() {
+            let why = String::from_utf8_lossy(&made.stderr).replace(['\n', '|'], " ");
+            said = format!("{}: {why}", step.join(" "));
+            break;
+        }
+    }
+    let seconds = t.elapsed().as_secs_f64();
+    // (the app starts another of itself when it has to: both are there)
+    let all = group.as_ref().map_or_else(|| vec![child.id()], Group::processes);
+    let peak = all.into_iter().filter_map(peak_rss).reduce(u64::saturating_add);
+    let ended = child.try_wait().map_err(|e| e.to_string())?.is_some();
+    let killed = ended || group.as_ref().is_some_and(|g| g.kills() > 0);
+    let _ = child.kill();
+    let _ = child.wait();
+    Ok(Outcome {
+        verdict: match (killed, said.is_empty()) {
+            (true, _) => "KILLED",
+            (_, true) => "ok",
+            _ => "refused",
+        },
+        seconds,
+        peak,
+        said,
+    })
+}
+
+/// `bin` on `cores` cores in `group`, its large temporary files in `work`.
+fn grouped(group: Option<&Group>, cores: u64, bin: &Path, work: &Path) -> Command {
+    // the shell enters the group, then becomes the program: its memory is counted from the start
+    let procs = group.map_or("/dev/null".into(), |g| {
+        g.dir.join("cgroup.procs").display().to_string()
+    });
+    let mut c = Command::new("sh");
+    c.args(["-c", "echo $$ > \"$0\" && exec taskset -c \"$@\"", &procs])
+        .arg(format!("0-{}", cores.saturating_sub(1)))
+        .arg(bin)
+        .env("BICRAFT_AGG_CACHE", "0")
+        .env("BICRAFT_SPILL_DIR", work);
+    c
+}
+
 fn in_group(
     bin: &Path,
     args: &[String],
@@ -512,20 +659,11 @@ fn in_group(
     cores: u64,
 ) -> Result<Outcome, String> {
     let group = limit.map(Group::new).transpose()?;
-    // the shell enters the group, then becomes the program: its memory is counted from the start
-    let procs = group.as_ref().map_or("/dev/null".into(), |g| {
-        g.dir.join("cgroup.procs").display().to_string()
-    });
     let (out, err) = (work.join("stdout"), work.join("stderr"));
     let create = |p: &Path| std::fs::File::create(p).map_err(|e| format!("{}: {e}", p.display()));
     let t = Instant::now();
-    let mut child = Command::new("sh")
-        .args(["-c", "echo $$ > \"$0\" && exec taskset -c \"$@\"", &procs])
-        .arg(format!("0-{}", cores - 1))
-        .arg(bin)
+    let mut child = grouped(group.as_ref(), cores, bin, work)
         .args(args)
-        .env("BICRAFT_AGG_CACHE", "0")
-        .env("BICRAFT_SPILL_DIR", work)
         .stdin(Stdio::null())
         .stdout(create(&out)?)
         .stderr(create(&err)?)

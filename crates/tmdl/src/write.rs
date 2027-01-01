@@ -576,8 +576,8 @@ impl Emitter {
 
     fn description(&mut self, level: usize, o: &Obj) {
         if let Some(Value::String(d)) = o.get("description") {
-            for line in d.split('\n') {
-                self.line(level, &format!("/// {}", line.trim_end_matches('\r')));
+            for line in lines_of(d) {
+                self.line(level, &format!("/// {line}"));
             }
         }
     }
@@ -937,7 +937,8 @@ impl Emitter {
     /// TMDL has no escape inside a fence, so a body with a line that is just ``` (it would end
     /// the fence early) is written indented instead. Our reader keeps leading and inner
     /// whitespace there but drops whitespace and empty lines at the very end: the one loss
-    /// accepted so the output always reads back (docs/dev/fuzzing.md, F1). They are not written, so
+    /// accepted so the output always reads back (docs/dev/checks.md, "What the readers cap", F1). They are not
+    /// written, so
     /// that what is read back is written with the same bytes.
     fn expression(&mut self, level: usize, head: &str, text: &str, base: usize) {
         if text.is_empty() {
@@ -945,7 +946,7 @@ impl Emitter {
             return;
         }
         let text = if unfenceable(text) { text.trim_end() } else { text };
-        let lines: Vec<&str> = text.split('\n').map(|l| l.trim_end_matches('\r')).collect();
+        let lines = lines_of(text);
         let needs = needs_fence(&lines);
         let fence = needs && !closes_fence(&lines);
         match lines.as_slice() {
@@ -969,9 +970,17 @@ impl Emitter {
     }
 }
 
+/// The lines of a text. A carriage return alone ends one too: Microsoft's public TOM library ends the file's line
+/// there, refuses what follows, and writes a line break itself (19.120.4, asked on 2026-12-31).
+fn lines_of(s: &str) -> Vec<&str> {
+    s.split('\n')
+        .flat_map(|l| l.trim_end_matches('\r').split('\r'))
+        .collect()
+}
+
 /// Whether a text needs a ``` fence it cannot have ([`Emitter::expression`]).
 fn unfenceable(s: &str) -> bool {
-    let lines: Vec<&str> = s.split('\n').map(|l| l.trim_end_matches('\r')).collect();
+    let lines = lines_of(s);
     closes_fence(&lines) && needs_fence(&lines)
 }
 
@@ -979,8 +988,9 @@ fn unfenceable(s: &str) -> bool {
 /// once read: carriage returns at the end of its only line (line breaks are the file's), and the
 /// blank end of an [`unfenceable`] one.
 fn kept_text(s: &str) -> &str {
-    if !s.contains('\n') {
-        s.trim_end_matches('\r')
+    let end = s.trim_end_matches('\r');
+    if !end.contains(['\n', '\r']) {
+        end
     } else if unfenceable(s) {
         s.trim_end()
     } else {

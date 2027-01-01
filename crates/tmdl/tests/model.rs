@@ -258,6 +258,7 @@ fn sample() -> SemanticModel {
 
     SemanticModel {
         name: "Contoso / Hostile".into(),
+        unread: Default::default(),
         compatibility_level: Some(1702),
         culture: Some("en-US".into()),
         description: Some("Model description".into()),

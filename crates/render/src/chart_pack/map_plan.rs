@@ -192,6 +192,10 @@ pub struct Pose {
     pub side: f64,
 }
 
+/// How far from its middle a place of the globe is held, in parts of its radius: at the very edge a
+/// pixel is a wide land.
+const HELD: f64 = 0.995;
+
 impl Pose {
     /// `x` and `y` in [`UNIT`]s, as a map's view has them.
     pub fn of(plan: Plan, x: f64, y: f64, side: f64) -> Pose {
@@ -275,16 +279,12 @@ impl Pose {
     #[must_use]
     pub fn zoomed(&self, side: f64, dx: f64, dy: f64) -> Pose {
         if self.plan == Plan::Globe {
-            // near its edge a globe hides what is under the pointer: it keeps its middle
-            let least = self.radius().min(side * Plan::Globe.top());
-            let mut to = Pose { side, ..*self };
-            let held = (dx.hypot(dy) < 0.8 * least).then(|| self.place(dx, dy)).flatten();
-            let Some((lon, lat)) = held else { return to };
-            for _ in 0..6 {
-                let Some((x, y)) = to.put(lon, lat) else { break };
-                to = to.rolled(dx - x, dy - y);
-            }
-            return to;
+            // (past its edge there is no place to keep: the middle stays)
+            let to = Pose { side, ..*self };
+            return match self.place(dx, dy) {
+                Some(p) => to.showing(p, (dx, dy)),
+                None => to,
+            };
         }
         let long = self.plan.row(self.plan.latitude(0.5 - self.y - dy / self.side)).0;
         Pose {
@@ -300,7 +300,10 @@ impl Pose {
     #[must_use]
     pub fn moved(&self, from: Pt, by: Pt) -> Pose {
         if self.plan == Plan::Globe {
-            return self.rolled(by.0, by.1);
+            return match self.place(from.0, from.1) {
+                Some(p) => self.showing(p, (from.0 + by.0, from.1 + by.1)),
+                None => self.rolled(by.0, by.1),
+            };
         }
         let long = self
             .plan
@@ -310,6 +313,35 @@ impl Pose {
         Pose {
             x: self.x - (by.0 / self.side / long).clamp(-1.0, 1.0),
             y: self.y - by.1 / self.side,
+            ..*self
+        }
+    }
+
+    /// The globe turned, its north up, so that the place (`lon`, `lat`) is at `at` (pixels from the
+    /// middle); beyond its edge, at the edge. Where no turn brings it there (it would take the globe
+    /// over a pole), the nearest.
+    fn showing(&self, (lon, lat): Pt, at: Pt) -> Pose {
+        let r = self.radius();
+        let (u, v) = (at.0 / r, -at.1 / r);
+        let far = u.hypot(v);
+        let k = if far > HELD { HELD / far } else { 1.0 };
+        let (u, v) = (u * k, v * k);
+        let z = (1.0 - u * u - v * v).max(0.0).sqrt();
+        // the parallel of the place crosses the point at two turns of the globe at most
+        let rise = (lat.to_radians().sin() / v.hypot(z)).clamp(-1.0, 1.0).asin();
+        let tilt = v.atan2(z);
+        let now = self.middle().1.to_radians();
+        let most = std::f64::consts::FRAC_PI_2;
+        let near = |a: f64| {
+            (wrapped((a - now) / (2.0 * PI)) * 2.0 * PI).abs() + if a.abs() > most { 9.0 } else { 0.0 }
+        };
+        let (a, b) = (rise - tilt, PI - rise - tilt);
+        let b = if b > PI { b - 2.0 * PI } else { b };
+        let middle = if near(b) < near(a) { b } else { a }.clamp(-most, most);
+        let east = u.atan2(z * middle.cos() - v * middle.sin()).to_degrees();
+        Pose {
+            x: self.x + wrapped((lon - east + 180.0) / 360.0 - self.x),
+            y: 0.5 - middle.to_degrees() / 360.0,
             ..*self
         }
     }
@@ -747,12 +779,44 @@ mod tests {
             let near = pose.zoomed(pose.side * 1.6, at.0, at.1);
             let p = near.put(lon, lat).unwrap();
             assert!(apart(p, at) < 0.5, "{pose:?}: {p:?}");
-            // a flat map follows the pointer; a globe, the place at its middle
-            let from = if pose.plan == Plan::Globe { (0.0, 0.0) } else { at };
-            let (lon, lat) = pose.place(from.0, from.1).unwrap();
             let by = (12.0, 7.0);
-            let p = pose.moved(from, by).put(lon, lat).unwrap();
-            assert!(apart(p, (from.0 + by.0, from.1 + by.1)) < 0.5, "{pose:?}: {p:?}");
+            let p = pose.moved(at, by).put(lon, lat).unwrap();
+            assert!(apart(p, (at.0 + by.0, at.1 + by.1)) < 0.5, "{pose:?}: {p:?}");
+        }
+    }
+
+    /// A globe pulled or brought nearer anywhere, its edge too, keeps the place under the pointer.
+    #[test]
+    fn a_globe_pulled_near_its_edge_follows_the_pointer() {
+        for (lon, lat) in [(0.0, 0.0), (100.0, 40.0), (-70.0, -35.0), (179.0, 10.0)] {
+            let pose = Pose {
+                plan: Plan::Globe,
+                x: lon / 360.0 + 0.5,
+                y: 0.5 - lat / 360.0,
+                side: 2000.0,
+            };
+            let r = pose.radius();
+            for i in 0..12 {
+                let (s, c) = turned(f64::from(i) * 30.0);
+                let at = (0.96 * r * c, 0.96 * r * s);
+                let place = pose.place(at.0, at.1).unwrap();
+                // (towards the middle, and along the edge)
+                for by in [
+                    (-40.0 * c, -40.0 * s),
+                    (-20.0 * c - 15.0 * s, -20.0 * s + 15.0 * c),
+                ] {
+                    let to = pose.moved(at, by);
+                    let want = (at.0 + by.0, at.1 + by.1);
+                    let p = to.put(place.0, place.1).unwrap();
+                    // (the north stays up: no turn takes a pole past the top)
+                    let poled = (0.5 - to.y).abs() > 0.2499;
+                    assert!(poled || apart(p, want) < 0.5, "{lon} {lat} {i}: {p:?} {want:?}");
+                }
+                let to = pose.zoomed(pose.side * 1.3, at.0, at.1);
+                let p = to.put(place.0, place.1).unwrap();
+                let poled = (0.5 - to.y).abs() > 0.2499;
+                assert!(poled || apart(p, at) < 0.5, "{lon} {lat} {i}: {p:?} {at:?}");
+            }
         }
     }
 

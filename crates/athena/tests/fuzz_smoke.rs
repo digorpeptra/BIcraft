@@ -1,7 +1,7 @@
 //! Fuzz smoke test: mutated Amazon Athena answers (the JSON of ListDataCatalogs, ListDatabases,
 //! ListTableMetadata, GetQueryExecution and GetQueryResults, error bodies) must give `Err` or
 //! items, never a panic, a hang or an unbounded allocation; each result cell is also read as every
-//! column type. Mirrors the `athena_answers` cargo-fuzz target (docs/dev/fuzzing.md).
+//! column type. Mirrors the `athena_answers` cargo-fuzz target (docs/dev/checks.md, "The smoke tests").
 
 use bicraft_data::connect::RemoteType;
 

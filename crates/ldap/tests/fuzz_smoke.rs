@@ -1,7 +1,7 @@
 //! Fuzz smoke test: mutated LDAP messages (answers the client reads and requests the test server
 //! reads) must give `Err` or a message, never a panic, a hang or an unbounded allocation, and
 //! every entry read must convert to a row. Mirrors the `ldap_messages` cargo-fuzz target
-//! (docs/dev/fuzzing.md).
+//! (docs/dev/checks.md, "The smoke tests").
 
 use bicraft_ldap::message::{self, Entry, Filter, LdapResult, Limits, Paging, Scope, Search};
 

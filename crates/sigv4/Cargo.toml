@@ -9,9 +9,14 @@ repository.workspace = true
 rust-version.workspace = true
 exclude.workspace = true
 
+[lib]
+# no example in its doc comments: no rustdoc run (`cargo xtask ci`, xtask/src/doctest_crates.rs)
+doctest = false
+
 [dependencies]
 # SHA-256 and HMAC-SHA256, from the aws-lc-rs rustls already uses (crates/azstorage, crates/cosmosdb).
 aws-lc-rs.workspace = true
+bicraft-env.workspace = true
 
 [lints]
 workspace = true

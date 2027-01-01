@@ -252,8 +252,10 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                         });
                         let eye_w = if p.hidden { 18.0 } else { 0.0 };
                         let w = text_w + 24.0 + badge_w + eye_w;
-                        let (rect, resp) =
-                            ui.allocate_exact_size(vec2(w, TABS_H - 6.0), Sense::click_and_drag());
+                        let (rect, _) = ui.allocate_exact_size(vec2(w, TABS_H - 6.0), Sense::hover());
+                        // (known by its page: one moved during a press keeps the click)
+                        let id = ui.scope_id().with(("page tab", &p.name));
+                        let resp = ui.interact(rect, id, Sense::click_and_drag());
                         rects.push(rect);
                         // a page whose snapshot gives no name still has an accessible one
                         let name = if p.label.is_empty() {
@@ -270,7 +272,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                         if is_landing {
                             a11y.push_str(&format!(" ({})", l.t("landing page", "page d'arrivée")));
                         }
-                        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, &a11y));
+                        widgets::is_tab(&resp, on, &a11y);
                         let painter = ui.painter();
                         if on {
                             painter.rect_filled(rect, CornerRadius::same(4), t.card);
@@ -348,7 +350,8 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                         if resp.double_clicked() {
                             act = Some(Act::StartRename(p.name.clone(), p.label.clone()));
                         }
-                        if resp.drag_started() {
+                        // (a tab that left the pointer by itself, its page moved by somebody else, is not dragged)
+                        if resp.dragged() && st.dragging.is_none() && crate::press::drags(ui.ctx()) {
                             st.dragging = Some(i);
                         }
                         // the keyboard

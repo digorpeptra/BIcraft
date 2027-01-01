@@ -560,7 +560,11 @@ fn events_stand_on_an_axis_without_dates() {
 
 #[test]
 fn an_event_added_from_the_chart_is_a_row_undone_in_one_step() {
-    for culture in ["en-US", "fr-FR", "de-DE"] {
+    for (culture, named) in [
+        ("en-US", "Events"),
+        ("fr-FR", "Événements"),
+        ("de-DE", "Ereignisse"),
+    ] {
         let (mut s, at) = shop(culture);
         let tables = |s: &Session| s.model.as_ref().unwrap().tables.len();
         let (before, steps) = (
@@ -577,8 +581,11 @@ fn an_event_added_from_the_chart_is_a_row_undone_in_one_step() {
         let out = run(&mut s, "visual.add_event", first);
         assert_eq!(
             (&out["table"], &out["created_table"]),
-            (&json!("Events"), &json!(true))
+            (&json!(named), &json!(true))
         );
+        let made = s.model.as_ref().unwrap().tables.last().unwrap();
+        let columns: Vec<&str> = made.columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(columns.contains(&"Title"), culture == "en-US", "{columns:?}");
         let marks = drawn(&s, &at);
         assert!(
             marks.len() == 1 && marks[0][0].1 == "Price rise",
@@ -613,12 +620,146 @@ fn an_event_added_from_the_chart_is_a_row_undone_in_one_step() {
             "visual.add_event",
             with(&other, json!({"date": "2025-02-03", "title": "Fair"})),
         );
-        assert_eq!((&out["table"], &out["events"]), (&json!("Events"), &json!(3)));
+        assert_eq!((&out["table"], &out["events"]), (&json!(named), &json!(3)));
         assert_eq!(
             (drawn(&s, &at).len(), drawn(&s, &other).len()),
             (3, 3),
             "{culture}"
         );
+    }
+}
+
+/// An event is corrected or taken away from its mark: in its table, for every visual, in one step.
+#[test]
+fn an_event_is_corrected_and_removed_from_its_mark() {
+    for culture in ["en-US", "fr-FR"] {
+        let (mut s, at) = shop(culture);
+        for p in [
+            json!({"date": "2025-01-07", "title": "Fair", "kind": "Shop"}),
+            json!({"date": "2025-02-03", "title": "Outage"}),
+            json!({"date": "2025-03-04", "title": "Fair"}),
+        ] {
+            run(&mut s, "visual.add_event", with(&at, p));
+        }
+        // the mark gives what the command takes
+        let marked = |s: &Session| -> Vec<Value> {
+            let fonts = bicraft_render::FontBook::bundled_only();
+            let o = bicraft_render::RenderOptions {
+                system_fonts: false,
+                hits: true,
+                ..Default::default()
+            };
+            let none = HashMap::<String, Vec<u8>>::new();
+            let img = bicraft_render::render_page(&s.snapshot(), 0, &none, &fonts, &o).unwrap();
+            let menus = img.hits.iter().filter_map(|h| match &h.action {
+                HitAction::Menu(m) if m["kind"] == "event" => m["events"].as_array().cloned(),
+                _ => None,
+            });
+            menus.flatten().collect()
+        };
+        let all = marked(&s);
+        assert_eq!(all.len(), 3, "{all:?}");
+        assert_eq!(all[0]["title"], "Fair");
+        assert!(
+            all[0]["date"].as_str().unwrap().starts_with("2025-01-07"),
+            "{all:?}"
+        );
+        // two have that title
+        let both = with(&at, json!({"event": "Fair", "title": "Winter fair"}));
+        let e = s.execute("visual.edit_event", &both).unwrap_err();
+        assert!(e.contains("2025-01-07") && e.contains("2025-03-04"), "{e}");
+        let steps = |s: &mut Session| {
+            run(s, "edit.history", json!({}))["undo"]
+                .as_array()
+                .unwrap()
+                .len()
+        };
+        let before = steps(&mut s);
+        run(
+            &mut s,
+            "visual.edit_event",
+            with(
+                &at,
+                json!({"event": "Fair", "on": "2025-01-07", "title": "Winter fair", "end": "2025-01-09", "kind": ""}),
+            ),
+        );
+        assert_eq!(steps(&mut s), before + 1);
+        let marks = drawn(&s, &at);
+        assert_eq!(marks[0][0].1, "Winter fair", "{marks:?}");
+        assert!(format!("{:?}", marks[0]).contains('–') && !format!("{:?}", marks[0]).contains("Shop"));
+        assert_eq!(marks.len(), 3);
+        run(
+            &mut s,
+            "visual.remove_event",
+            with(&at, json!({"event": "Outage"})),
+        );
+        let left = drawn(&s, &at);
+        assert!(
+            left.len() == 2 && !format!("{left:?}").contains("Outage"),
+            "{left:?}"
+        );
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        assert!(format!("{:?}", drawn(&s, &at)).contains("Shop"));
+        for (id, p, why) in [
+            (
+                "visual.remove_event",
+                json!({"event": "Strike"}),
+                "no event titled",
+            ),
+            (
+                "visual.remove_event",
+                json!({"event": "Fair", "on": "2025-02-03"}),
+                "2025-03-04",
+            ),
+            (
+                "visual.edit_event",
+                json!({"event": "Outage", "title": " "}),
+                "empty",
+            ),
+            (
+                "visual.edit_event",
+                json!({"event": "Outage", "end": "2025-01-03"}),
+                "before",
+            ),
+            (
+                "visual.edit_event",
+                json!({"event": "Outage", "title": "Outage"}),
+                "nothing changes",
+            ),
+        ] {
+            let e = s.execute(id, &with(&at, p)).unwrap_err();
+            assert!(e.contains(why), "{e}");
+        }
+    }
+}
+
+/// On a level of a hierarchy the days of the axis are those of its table.
+#[test]
+fn events_stand_on_a_level_of_a_hierarchy() {
+    let (mut s, _) = shop("en-US");
+    events_table(&mut s);
+    for (name, level) in [("Months", "Month"), ("Days", "Day")] {
+        run(
+            &mut s,
+            "hierarchy.add",
+            json!({"table": "Calendar", "name": name, "levels": [level]}),
+        );
+        let page = s.report.as_ref().unwrap().pages[0].name.clone();
+        let v = run(
+            &mut s,
+            "visual.add",
+            json!({"page": page, "visual_type": GUID, "x": 10, "y": 10, "width": 800, "height": 300,
+                   "fields": [{"role": "axis", "hierarchy": name, "table": "Calendar"}, {"role": "value", "field": "[Total]"}]}),
+        );
+        let at = json!({"page": page, "visual": v["visual"]});
+        run(
+            &mut s,
+            "visual.set_events",
+            with(&at, serde_json::from_str(NAMED).unwrap()),
+        );
+        let marks = drawn(&s, &at);
+        assert!(format!("{marks:?}").contains("Campaign"), "{level}: {marks:?}");
     }
 }
 

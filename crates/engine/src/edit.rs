@@ -17,6 +17,7 @@
 //! and raw report references they affect (`report` in the result); renames and moves rewrite them
 //! with `"update_report": true`.
 
+use bicraft_model::NameCase;
 use std::collections::HashSet;
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -182,7 +183,7 @@ fn apply_boxed(s: &mut Session, params: &Value, f: EditFn<'_>) -> Result<Value, 
     let mut next = current.clone();
     let mut edit = f(&mut next)?;
     // With auto date/time on, a new date column gets its hidden date table (G106).
-    let auto_date = crate::auto_date::follow(current, &mut next);
+    let auto_date = crate::auto_date::follow(current, &mut next, s.report.as_ref());
     edit.notes.extend(auto_date);
     crate::twin_names::check(current, &next)?;
     if let Some(r) = s.report.as_ref()
@@ -638,7 +639,7 @@ pub(crate) fn dax_measure(name: &str) -> String {
 pub(crate) fn table_index(m: &SemanticModel, name: &str) -> Result<usize, String> {
     m.tables
         .iter()
-        .position(|t| t.name.eq_ignore_ascii_case(name))
+        .position(|t| t.name.same_name(name))
         .ok_or_else(|| crate::not_found::table(m, name))
 }
 
@@ -654,13 +655,13 @@ fn column_index(t: &Table, name: &str) -> Result<usize, String> {
     if let Some(i) = t
         .columns
         .iter()
-        .position(|c| !c.is_row_number() && c.name.eq_ignore_ascii_case(name))
+        .position(|c| !c.is_row_number() && c.name.same_name(name))
     {
         return Ok(i);
     }
     if t.columns
         .iter()
-        .any(|c| c.is_row_number() && c.name.eq_ignore_ascii_case(name))
+        .any(|c| c.is_row_number() && c.name.same_name(name))
     {
         return Err(format!(
             "`{name}` is an engine-internal row-number column of `{}`; it cannot be edited",
@@ -678,7 +679,7 @@ pub(crate) fn measure_position(m: &SemanticModel, name: &str) -> Result<(usize, 
         .find_map(|(ti, t)| {
             t.measures
                 .iter()
-                .position(|x| x.name.eq_ignore_ascii_case(name))
+                .position(|x| x.name.same_name(name))
                 .map(|mi| (ti, mi))
         })
         .ok_or_else(|| crate::not_found::measure(m, name))
@@ -716,11 +717,7 @@ pub(crate) fn check_measure_name_free(
 /// may not reuse the name of an engine-internal row-number column either: the file would then hold
 /// two columns with the same name.
 fn check_column_name_free(t: &Table, name: &str, except: Option<usize>) -> Result<(), String> {
-    if let Some((i, c)) = t
-        .columns
-        .iter()
-        .enumerate()
-        .find(|(_, c)| c.name.eq_ignore_ascii_case(name))
+    if let Some((i, c)) = t.columns.iter().enumerate().find(|(_, c)| c.name.same_name(name))
         && except != Some(i)
     {
         return Err(if c.is_row_number() {
@@ -884,8 +881,7 @@ fn rename_table_in_relationships(m: &mut SemanticModel, old: &str, new: &str) {
 
 /// Removes the relationships that use `table` (and `column`, when given); returns their names.
 fn remove_relationships(m: &mut SemanticModel, table: &str, column: Option<&str>) -> Vec<String> {
-    let uses =
-        |t: &str, c: &str| t.eq_ignore_ascii_case(table) && column.is_none_or(|x| c.eq_ignore_ascii_case(x));
+    let uses = |t: &str, c: &str| t.same_name(table) && column.is_none_or(|x| c.same_name(x));
     let mut removed = Vec::new();
     m.relationships.retain(|r| {
         let hit = uses(&r.from_table, &r.from_column) || uses(&r.to_table, &r.to_column);
@@ -926,7 +922,7 @@ fn remove_column_from_hierarchies(t: &mut Table, column: &str) {
             levels.retain(|l| {
                 !l.get("column")
                     .and_then(Value::as_str)
-                    .is_some_and(|c| c.eq_ignore_ascii_case(column))
+                    .is_some_and(|c| c.same_name(column))
             });
             for (i, l) in levels.iter_mut().enumerate() {
                 if let Some(o) = l.as_object_mut()
@@ -1129,7 +1125,7 @@ pub(crate) fn table_rename(s: &mut Session, p: &Value) -> Result<Value, String> 
             .tables
             .iter()
             .enumerate()
-            .find(|(j, t)| *j != i && t.name.eq_ignore_ascii_case(new_name))
+            .find(|(j, t)| *j != i && t.name.same_name(new_name))
         {
             return Err(format!("a table named `{}` already exists", other.name));
         }
@@ -1165,6 +1161,7 @@ pub(crate) fn table_rename(s: &mut Session, p: &Value) -> Result<Value, String> 
             )
         };
         rename_table_in_relationships(m, &old, new_name);
+        crate::newest_rows::note_renamed(m, &old, new_name);
         for r in &mut m.roles {
             for tp in &mut r.table_permissions {
                 if tp.table.eq_ignore_ascii_case(&old) {
@@ -1714,7 +1711,7 @@ pub(crate) fn measure_set(s: &mut Session, p: &Value) -> Result<Value, String> {
         }
         let t = table_at(m, ti)?;
         if let Some(expected) = table
-            && !t.name.eq_ignore_ascii_case(expected)
+            && !t.name.same_name(expected)
         {
             return Err(format!(
                 "measure `{name}` is in table `{}`, not `{expected}`",
@@ -1977,10 +1974,16 @@ pub(crate) const ONE_TO_ONE_SINGLE: &str = "a one-to-one relationship cross filt
      file with a single-direction one): leave cross_filter out or pass \"both\"";
 
 pub(crate) fn relationship_remove(s: &mut Session, p: &Value) -> Result<Value, String> {
-    allow(p, &["name", "from", "to"])?;
+    allow(p, &["name", "names", "from", "to"])?;
     let name = opt_str(p, "name")?;
     let from = opt_str(p, "from")?;
     let to = opt_str(p, "to")?;
+    if p.get("names").is_some_and(|v| !v.is_null()) {
+        if name.or(from).or(to).is_some() {
+            return Err("`names` lists every relationship to remove: pass it alone".into());
+        }
+        return relationships_remove(s, p);
+    }
     apply(s, p, |m| {
         let index = match (name, from, to) {
             (Some(n), None, None) => m
@@ -2025,6 +2028,31 @@ pub(crate) fn relationship_remove(s: &mut Session, p: &Value) -> Result<Value, S
             "to": dax_column(&r.to_table, &r.to_column),
         }))
         .breaking())
+    })
+}
+
+/// `relationship.remove {names}`: several relationships at once, all or none.
+fn relationships_remove(s: &mut Session, p: &Value) -> Result<Value, String> {
+    let names: Option<Vec<&str>> = p
+        .get("names")
+        .and_then(Value::as_array)
+        .and_then(|a| a.iter().map(Value::as_str).collect());
+    let names = names
+        .filter(|n| !n.is_empty())
+        .ok_or("`names` must be a list of relationship names")?;
+    apply(s, p, |m| {
+        let mut removed = Vec::new();
+        for n in &names {
+            let i = m
+                .relationships
+                .iter()
+                .position(|r| r.name.eq_ignore_ascii_case(n))
+                .ok_or_else(|| crate::not_found::relationship(n))?;
+            if i < m.relationships.len() {
+                removed.push(m.relationships.remove(i).name);
+            }
+        }
+        Ok(Edit::new(json!({ "removed": removed })).breaking())
     })
 }
 

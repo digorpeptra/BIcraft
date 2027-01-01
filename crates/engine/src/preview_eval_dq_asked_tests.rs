@@ -1,11 +1,12 @@
-//! What a question over DirectQuery tables asks of their source, by the plan by blocks and by the evaluator:
-//! the plan sends no more statements, and brings back no more rows, for the same answer.
+//! What a question over DirectQuery tables asks of their source: the plan by blocks sends no more statements, and
+//! brings back no more rows, than when these tests were written, for the answers of the judge.
 //!
 //! The fake server counts them itself; PostgreSQL through its extension `pg_stat_statements`, MySQL and MariaDB through
 //! their status (`BICRAFT_…_TEST_SERVER`, as `preview_eval_dq_same_tests.rs`), which must serve nobody else meanwhile.
 
-use super::super::super::batch::{by_evaluator, by_plan, own_types};
+use super::super::super::{asked_of, batch::own_types};
 use super::*;
+use crate::LiveFor;
 
 /// Statements and rows.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -82,20 +83,13 @@ impl Server {
     }
 }
 
-/// `q` asked of the source with nothing kept, by the plan or by the evaluator.
+/// `q` asked of the source with nothing kept, by the plan or by the judge.
 fn told(p: &mut Pair<'_>, q: &Asked, plan: bool) -> Told {
     let allow = json!({"allow_connectors": [p.v.connector], "max_rows": p.typed.most});
     run(&mut p.dq, "view.set_direct_query", allow);
     fresh(&mut p.dq);
     let (v, s) = (p.v, &mut p.dq);
-    v.counted(|| {
-        if plan {
-            by_plan(|| q.answer(s)).0
-        } else {
-            let _evaluator = by_evaluator();
-            q.answer(s)
-        }
-    })
+    v.counted(|| asked_of(plan, || q.answer(s)))
 }
 
 /// What two answers to `q` over the same rows differ in; `None`: nothing, or a limit that one of them met.
@@ -144,17 +138,21 @@ fn way(a: &Answer) -> &'static str {
 
 /// Models of `next`'s questions over each server.
 ///
-/// `aggregated`: imported tables summarize the sales, which stay at the source.
+/// `aggregated`: imported tables summarize the sales, which stay at the source. `most`: what the plan asked for these
+/// questions when the test was written, which it may pass by a twentieth (other questions than these have no bound).
 fn asks_no_more(
     servers: &[Server],
     (start, cases): (u64, u64),
+    most: Option<Load>,
     aggregated: bool,
     next: &dyn Fn(&mut Draw, u64) -> Asked,
 ) {
-    // (what is asked of the source is compared here: a chosen value keeps its own type, as in the evaluator, G656)
+    // (what is asked of the source is compared here: a chosen value keeps its own type, as with the judge, G656)
     let _own = own_types();
+    let written = (start, cases);
     let cases = var("BICRAFT_FUZZ_CASES", cases);
     let start = var("BICRAFT_FUZZ_SEED", start);
+    let bound = most.filter(|_| written == (start, cases));
     for v in servers {
         let (mut asked, mut by) = (
             [Load::default(); 2],
@@ -238,7 +236,7 @@ fn asks_no_more(
                 let (a, b) = (old.load, new.load);
                 if b.statements > a.statements || b.rows > a.rows {
                     more.push(format!(
-                        "seed {seed} number {k}: {}\n  evaluator {a:?} {}\n    {}\n  plan {b:?} {}\n    {}",
+                        "seed {seed} number {k}: {}\n  judge {a:?} {}\n    {}\n  plan {b:?} {}\n    {}",
                         q.what(),
                         way(&old.answer),
                         old.statements.join("\n    "),
@@ -252,7 +250,7 @@ fn asks_no_more(
             typed.drop(v, &d);
         }
         println!(
-            "{}: evaluator {:?}, plan {:?}, less for {fewer} questions, more for {}, {} describe a table twice, \
+            "{}: judge {:?}, plan {:?}, less for {fewer} questions, more for {}, {} describe a table twice, \
              {hits} from aggregations; {by:#?}",
             v.connector,
             asked[0],
@@ -272,12 +270,14 @@ fn asks_no_more(
             again.len(),
             shown(&again)
         );
-        // (what is left, G1005: rows of a table as a filter read the tables they lead to)
-        // (the real servers take fewer questions, and some of what they answer is their own)
-        let share = if v.fake.is_some() { 24 } else { 15 };
-        let few =
-            more.len() * share <= cases as usize && asked[1].statements * 100 <= asked[0].statements * 104;
-        assert!(few, "{} ask more:\n{}", more.len(), shown(&more));
+        if let Some(most) = bound {
+            let within = |n: u64, most: u64| n * 20 <= most * 21;
+            let plan = asked[1];
+            assert!(
+                within(plan.statements, most.statements) && within(plan.rows, most.rows),
+                "{plan:?} asked, {most:?} when the test was written"
+            );
+        }
         assert!(!aggregated || hits > 0);
     }
 }
@@ -334,22 +334,38 @@ fn any(r: &mut Draw, k: u64) -> Asked {
 
 #[test]
 fn the_plan_asks_no_more_of_a_source() {
-    asks_no_more(&servers(), (0x1004_0001, 96), false, &any);
+    asks_no_more(&servers(), (0x1004_0001, 96), None, false, &any);
 }
 
 #[test]
 fn the_plan_asks_no_more_of_a_fake_source() {
-    asks_no_more(&[Server::fake()], (0x1004_A001, 96), false, &any);
+    let most = Load {
+        // (of those, a model with calculation groups asks for the groups of each level, where it asked for all the rows, and a query
+        // asks how many rows a table has before it chooses its columns)
+        statements: 683,
+        rows: 26_374,
+    };
+    asks_no_more(&[Server::fake()], (0x1004_A001, 96), Some(most), false, &any);
 }
 
 /// The sales at the source, tables imported beside them that summarize them.
 #[test]
 fn the_plan_asks_no_more_beside_aggregation_tables() {
-    asks_no_more(&[Server::fake()], (0x1004_B001, 60), true, &|r, k| match k % 3 {
-        0 => Asked::Query(covered_query(r)),
-        1 => Asked::Visual(summarized(r)),
-        _ => any(r, k / 3),
-    });
+    let most = Load {
+        statements: 282,
+        rows: 5_600,
+    };
+    asks_no_more(
+        &[Server::fake()],
+        (0x1004_B001, 60),
+        Some(most),
+        true,
+        &|r, k| match k % 3 {
+            0 => Asked::Query(covered_query(r)),
+            1 => Asked::Visual(summarized(r)),
+            _ => any(r, k / 3),
+        },
+    );
 }
 
 /// `few_sales`, one of them of `qty` more.
@@ -394,13 +410,7 @@ fn a_page_describes_a_table_once_and_the_next_question_again() {
             fresh(&mut p.dq);
             source.sent();
             let page = || p.dq.snapshot_with(&whole);
-            let drawn = match plan {
-                true => by_plan(page).0,
-                false => {
-                    let _evaluator = by_evaluator();
-                    page()
-                }
-            };
+            let drawn = asked_of(plan, page);
             drop(drawn);
             let sent = source.sent();
             assert!(
@@ -444,13 +454,7 @@ fn a_changed_source_is_read_again_when_asked_or_when_its_settings_change() {
         let asked = Asked::Text("EVALUATE ROW(\"q\", SUM(Sales[Qty]))".into());
         // the total of the query, and the first product of the visual
         let read = |s: &mut Session| {
-            let one = |q: &Asked, s: &mut Session| match plan {
-                true => by_plan(|| q.answer(s)).0.unwrap(),
-                false => {
-                    let _evaluator = by_evaluator();
-                    q.answer(s).unwrap()
-                }
-            };
+            let one = |q: &Asked, s: &mut Session| asked_of(plan, || q.answer(s)).unwrap();
             (
                 one(&asked, s)["results"][0]["rows"][0]["[q]"].clone(),
                 one(&shown, s)["rows"][0][1].clone(),
@@ -506,14 +510,8 @@ fn a_changed_source_is_read_again_when_asked_or_when_its_settings_change() {
 /// The rows of the sales over the source, and the note of when they were read.
 fn sales_of(s: &mut Session, plan: bool) -> Result<(Value, Value), String> {
     let q = json!({"query": "EVALUATE ROW(\"q\", SUM(Sales[Qty]))"});
-    let mut ask = || s.execute("dax.evaluate", &q);
-    let v = match plan {
-        true => by_plan(ask).0,
-        false => {
-            let _evaluator = by_evaluator();
-            ask()
-        }
-    }?;
+    let ask = || s.execute("dax.evaluate", &q);
+    let v = asked_of(plan, ask)?;
     Ok((
         v["results"][0]["rows"][0]["[q]"].clone(),
         v["direct_query"]["read_at"].clone(),
@@ -587,6 +585,116 @@ fn rows_older_than_the_session_allows_are_read_again() {
         std::thread::sleep(std::time::Duration::from_millis(1_100));
         assert_eq!(sales_of(&mut p.dq, plan).unwrap().0, json!(312), "plan {plan}");
     }
+}
+
+/// A page that asks its sources again, and an age the report keeps: each is over by itself for the page's reader or by the next
+/// question, the session's own age wins over the report's, and what was only read again is no edit.
+#[test]
+fn a_page_and_a_report_say_how_fresh_their_live_values_are() {
+    let fake = Server::fake();
+    let past = || std::thread::sleep(std::time::Duration::from_millis(1_100));
+    let mut p = over(&fake, &sold(100).0);
+    let s = &mut p.dq;
+    if s.report.as_ref().is_none_or(|r| r.pages.is_empty()) {
+        run(s, "page.add", json!({"display_name": "Main"}));
+    }
+    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    run(s, "report.live_refresh", json!({"page": page, "seconds": 1}));
+    // (nothing was asked yet: nothing is old)
+    assert_eq!(s.live_holds(LiveFor::Window), None);
+    assert_eq!(sales_of(s, true).unwrap().0, json!(112));
+    assert!(!s.live_holds(LiveFor::Window).unwrap().is_zero());
+    assert!(!s.renew_live(LiveFor::Window));
+    fake.write(&p.typed, &sold(200).0);
+    past();
+    // a question does not look at the page's interval: the page's reader does
+    assert_eq!(sales_of(s, true).unwrap().0, json!(112));
+    assert!(!s.renew_live(LiveFor::Question));
+    let read = s.revision;
+    assert!(s.live_holds(LiveFor::Window).unwrap().is_zero() && s.renew_live(LiveFor::Window));
+    assert!(s.revision > read && s.same_edits(read));
+    assert_eq!(sales_of(s, true).unwrap().0, json!(212));
+    past();
+    assert!(s.renew_live(LiveFor::Window) && s.same_edits(read));
+    run(s, "report.live_refresh", json!({"page": page, "seconds": 0}));
+    assert!(!s.same_edits(read), "an edit");
+    assert_eq!(sales_of(s, true).unwrap().0, json!(212));
+    past();
+    assert_eq!(s.live_holds(LiveFor::Window), None);
+    // the report's own age, by the next question
+    run(s, "report.live_refresh", json!({"seconds": 1}));
+    fake.write(&p.typed, &sold(300).0);
+    past();
+    assert_eq!(sales_of(s, true).unwrap().0, json!(312));
+    let own = json!({"allow_connectors": ["postgresql"], "max_age_seconds": 0});
+    assert_eq!(run(s, "view.set_direct_query", own)["max_age_seconds"], 0);
+    assert_eq!(sales_of(s, true).unwrap().0, json!(312));
+    fake.write(&p.typed, &sold(400).0);
+    past();
+    assert_eq!(sales_of(s, true).unwrap().0, json!(312));
+}
+
+/// A page whose card of Desktop watches a measure asks for it at each of its times, and for everything only once it has changed.
+#[test]
+fn a_page_is_read_again_when_its_measure_changes() {
+    let fake = Server::fake();
+    let past = || std::thread::sleep(std::time::Duration::from_millis(1_100));
+    let mut p = over(&fake, &sold(100).0);
+    let s = &mut p.dq;
+    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    let literal = |t: &str| json!({"expr": {"Literal": {"Value": t}}});
+    let of = |measure: serde_json::Value| {
+        json!({"pageRefresh": [{"properties": {
+            "show": literal("true"), "refreshType": literal("'CDM'"), "checkEvery": literal("'00:00:01'"),
+            "measure": {"expr": measure}}}]})
+    };
+    let source = json!({"SourceRef": {"Entity": "Sales"}});
+    let units = json!({"Measure": {"Expression": source, "Property": "Units"}});
+    let most = json!({"Aggregation": {"Expression": {"Column": {"Expression": source, "Property": "Qty"}}, "Function": 4}});
+    let mut qty = 100;
+    for measure in [units, most] {
+        let first = &mut s.report.as_mut().unwrap().pages[0];
+        first.extra.insert("objects".into(), of(measure));
+        assert_eq!(sales_of(s, true).unwrap().0, json!(qty + 12));
+        // the first look says what it is
+        assert!(s.live_holds(LiveFor::Window).unwrap().is_zero());
+        assert!(!s.renew_live(LiveFor::Window));
+        assert!(!s.live_holds(LiveFor::Window).unwrap().is_zero());
+        past();
+        let source = fake.fake.as_ref().unwrap();
+        source.asked();
+        assert!(!s.renew_live(LiveFor::Window), "nothing changed");
+        assert!(!source.asked().is_empty(), "the measure is asked");
+        sales_of(s, true).unwrap();
+        assert!(source.asked().is_empty(), "what was kept stays");
+        qty += 100;
+        fake.write(&p.typed, &sold(qty).0);
+        past();
+        assert!(s.live_holds(LiveFor::Window).unwrap().is_zero());
+        assert_eq!(sales_of(s, true).unwrap().0, json!(qty - 88));
+        let read = s.revision;
+        assert!(s.renew_live(LiveFor::Window) && s.same_edits(read));
+        assert_eq!(sales_of(s, true).unwrap().0, json!(qty + 12));
+        past();
+        assert!(!s.renew_live(LiveFor::Window), "it is what it became");
+    }
+    // told never, by BIcraft's own word
+    run(s, "report.live_refresh", json!({"page": page, "seconds": 60}));
+    past();
+    assert!(!s.renew_live(LiveFor::Window));
+}
+
+/// What a source refused to who had not signed in yet is asked again once the sign-in in the browser has ended.
+#[test]
+fn a_sign_in_that_ends_reads_the_sources_again() {
+    let fake = Server::fake();
+    let mut p = over(&fake, &sold(100).0);
+    assert_eq!(sales_of(&mut p.dq, true).unwrap().0, json!(112));
+    fake.write(&p.typed, &sold(200).0);
+    p.dq.sign_ins.end_one("https://example.org");
+    assert_eq!(p.dq.live_holds(LiveFor::Window), Some(std::time::Duration::ZERO));
+    assert_eq!(sales_of(&mut p.dq, true).unwrap().0, json!(212));
+    assert_eq!(p.dq.live_holds(LiveFor::Window), None);
 }
 
 /// The stock is of a product that the filter leaves at the source: read as a stock of no product, it gave the

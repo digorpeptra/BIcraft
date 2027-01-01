@@ -230,6 +230,7 @@ fn a_backup_written_over_the_original_is_the_one_written_apart() {
             w.add("T.tbl/New.idf", b"n".to_vec()).unwrap();
         },
     ];
+    let mut told_moved = 0;
     for (i, edit) in edits.iter().enumerate() {
         let mut w = abf.to_writer().unwrap();
         edit(&mut w);
@@ -276,6 +277,15 @@ fn a_backup_written_over_the_original_is_the_one_written_apart() {
             4 | 5 => {}
             _ => assert!(kept > big.len(), "edit {i}: {kept}"),
         }
+        // those it says moved are where they were, and no other kept file is
+        let moved = new.moved();
+        for (at, r) in &moved {
+            assert!(
+                *at != r.start && input[r.clone()] == apart[*at..at + r.len()],
+                "edit {i}, {r:?} at {at}"
+            );
+        }
+        told_moved += moved.len();
         // read once from its start, each part said to be written: the new files and documents behind are gone
         for from in (0..apart.len()).step_by(700) {
             let r = from..(from + 700).min(apart.len());
@@ -287,6 +297,7 @@ fn a_backup_written_over_the_original_is_the_one_written_apart() {
         }
         assert!(new.read(0..apart.len(), &read).is_err(), "edit {i}");
     }
+    assert!(told_moved > 2, "{told_moved}");
 }
 
 /// The files the new backup has at the place of others are compared with them up to the first piece that

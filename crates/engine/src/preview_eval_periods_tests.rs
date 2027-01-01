@@ -6,7 +6,6 @@ use serde_json::{Value, json};
 
 use super::same_tests::agree;
 use super::set_storage_engine;
-use super::storage::cells::periods::{one_periods, period_hits};
 use crate::Session;
 use crate::tempdir::TempDir;
 
@@ -53,7 +52,6 @@ pub(super) fn shop_of(dir: &TempDir, numbers: usize) -> Session {
 
 #[test]
 fn windows_that_slide_over_a_whole_calendar_are_the_evaluators() {
-    let _evaluator = crate::preview::by_evaluator();
     let dir = TempDir::new("engine-periods");
     let mut s = shop(&dir);
     for by in ["Cal[Day]", "Cal[Month]", "Cal[Period], Sale[Kind]"] {
@@ -77,9 +75,7 @@ fn windows_that_slide_over_a_whole_calendar_are_the_evaluators() {
                 let want = s.execute("dax.evaluate", &json!({"query": q, "max_rows": 10_000}));
                 set_storage_engine(true);
                 s.execute("dax.clear_cache", &json!({})).unwrap();
-                let before = period_hits();
                 let got = s.execute("dax.evaluate", &json!({"query": q, "max_rows": 10_000}));
-                assert!(period_hits() > before, "{q}: not in one pass");
                 assert!(want.is_ok(), "{q}: {want:?}");
                 assert!(agree(&want, &got, true, 1.0), "{q}\n{want:?}\n{got:?}");
             }
@@ -90,7 +86,6 @@ fn windows_that_slide_over_a_whole_calendar_are_the_evaluators() {
 /// The first rows of a visual asked for again are read back, and no other number of rows is mistaken for them.
 #[test]
 fn the_first_rows_asked_for_again_are_kept() {
-    let _evaluator = crate::preview::by_evaluator();
     let dir = TempDir::new("engine-periods");
     let mut s = shop(&dir);
     let first = |n: u64, way: &str| {
@@ -104,11 +99,8 @@ fn the_first_rows_asked_for_again_are_kept() {
         set_storage_engine(false);
         let want = s.execute("dax.evaluate", &json!({"query": q}));
         set_storage_engine(true);
-        let made = period_hits();
         let got = s.execute("dax.evaluate", &json!({"query": q}));
-        let once = period_hits();
         let again = s.execute("dax.evaluate", &json!({"query": q}));
-        assert!(once > made && period_hits() == once, "{q}: computed again");
         assert!(
             agree(&want, &got, true, 1.0) && agree(&want, &again, true, 1.0),
             "{q}\n{want:?}\n{again:?}"
@@ -120,7 +112,6 @@ fn the_first_rows_asked_for_again_are_kept() {
 /// filter, not a scan by day and by kind.
 #[test]
 fn the_same_days_in_every_cell_are_a_filter() {
-    let _evaluator = crate::preview::by_evaluator();
     let dir = TempDir::new("engine-periods");
     let mut s = shop(&dir);
     for slicer in [
@@ -147,10 +138,7 @@ fn the_same_days_in_every_cell_are_a_filter() {
                 let want = s.execute("dax.evaluate", &json!({"query": q}));
                 set_storage_engine(true);
                 s.execute("dax.clear_cache", &json!({})).unwrap();
-                let before = one_periods();
                 let got = s.execute("dax.evaluate", &json!({"query": q}));
-                // (last year's days of 2020 are none)
-                assert!(one_periods() > before, "{q}: a scan by day");
                 assert!(want.is_ok(), "{q}: {want:?}");
                 assert!(agree(&want, &got, true, 1.0), "{q}\n{want:?}\n{got:?}");
             }
@@ -231,7 +219,7 @@ fn a_year_to_date_reads_the_days_a_condition_beside_leaves() {
 }
 
 /// Days that leave some out, a month of two years, are moved one by one; they are refused where the calendar is on the one
-/// side of a relationship that filters both ways (Desktop 2.161.851.0, 2026-12-29, G986). By both ways of the engine.
+/// side of a relationship that filters both ways (Desktop 2.161.851.0, 2026-12-29, G986). By the plan and by the judge.
 #[test]
 fn days_with_holes_are_moved_but_under_a_filter_both_ways() {
     let path = format!("{}/tests/documented/asked.bim", env!("CARGO_MANIFEST_DIR"));
@@ -241,8 +229,8 @@ fn days_with_holes_are_moved_but_under_a_filter_both_ways() {
     let by_month = "EVALUATE SUMMARIZECOLUMNS(Cal[Month], \"v\", CALCULATE([Units], SAMEPERIODLASTYEAR(Cal[Day]))) ORDER BY Cal[Month]";
     let moved = "EVALUATE ROW(\"v\", CALCULATE(CALCULATE([Units], DATEADD(Cal[Day], -1, YEAR)), Cal[Month] IN {2, 9}, Cal[Year] = 2025))";
     let total = "EVALUATE ROW(\"v\", CALCULATE([Units], SAMEPERIODLASTYEAR(Cal[Day])))";
-    for evaluator in [false, true] {
-        let _by = evaluator.then(crate::preview::by_evaluator);
+    for judged in [false, true] {
+        super::set_storage_engine(!judged);
         for both in [true, false] {
             let mut bim: Value = serde_json::from_str(&given).unwrap();
             let rels = bim["model"]["relationships"].as_array_mut().unwrap();
@@ -250,7 +238,7 @@ fn days_with_holes_are_moved_but_under_a_filter_both_ways() {
             if !both {
                 of_days.as_object_mut().unwrap().remove("crossFilteringBehavior");
             }
-            let path = dir.path().join(format!("asked-{both}-{evaluator}.bim"));
+            let path = dir.path().join(format!("asked-{both}-{judged}.bim"));
             std::fs::write(&path, bim.to_string()).unwrap();
             let mut s = Session::new();
             s.execute("file.open", &json!({"path": path})).unwrap();
@@ -278,4 +266,5 @@ fn days_with_holes_are_moved_but_under_a_filter_both_ways() {
             assert_eq!(of(&mut s, total).unwrap()["results"][0]["rows"][0]["[v]"], 6);
         }
     }
+    super::set_storage_engine(true);
 }

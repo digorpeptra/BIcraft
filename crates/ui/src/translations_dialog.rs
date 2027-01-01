@@ -218,7 +218,7 @@ fn poll(app: &mut App) {
         }
         Picked::File { name, bytes } => {
             d.name = name;
-            d.data = Some(crate::rich::base64(&bytes));
+            d.data = Some(bicraft_env::encode::base64(&bytes));
             d.said = None;
             let c = import_call(d, true);
             app.run(c, Then::Translations(Step::Preview));

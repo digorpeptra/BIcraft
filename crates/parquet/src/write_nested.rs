@@ -33,12 +33,26 @@ pub struct Field {
     pub name: String,
     pub occurs: Occurs,
     pub kind: Kind,
+    /// The number a table format gives the field.
+    pub id: Option<i32>,
 }
 
 impl Field {
     fn of(name: &str, occurs: Occurs, kind: Kind) -> Self {
         let name = name.into();
-        Self { name, occurs, kind }
+        let id = None;
+        Self {
+            name,
+            occurs,
+            kind,
+            id,
+        }
+    }
+
+    /// The field numbered `id`.
+    pub fn numbered(self, id: i32) -> Self {
+        let id = Some(id);
+        Self { id, ..self }
     }
 
     /// An optional value.
@@ -51,11 +65,15 @@ impl Field {
         Self::of(name, Occurs::Optional, Kind::Group(fields))
     }
 
-    /// An optional list of texts, in the three-level form of the format's `LIST`.
-    pub fn list(name: &str) -> Self {
-        let element = Self::value("element", Kind::Text);
+    /// An optional list of `element`s.
+    pub fn list_of(name: &str, element: Field) -> Self {
         let list = Self::of("list", Occurs::Repeated, Kind::Group(vec![element]));
         Self::group(name, vec![list])
+    }
+
+    /// An optional list of texts, in the three-level form of the format's `LIST`.
+    pub fn list(name: &str) -> Self {
+        Self::list_of(name, Self::value("element", Kind::Text))
     }
 
     /// An optional map of texts, in the form of the format's `MAP`.
@@ -294,6 +312,9 @@ fn schema(fields: &[Field], out: &mut Vec<Vec<u8>>) {
             // UTF8
             Kind::Text => w.i32(6, 0),
             _ => {}
+        }
+        if let Some(id) = f.id {
+            w.i32(9, id);
         }
         w.end();
         out.push(w.out);

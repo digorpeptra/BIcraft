@@ -192,20 +192,16 @@ fn months_read_through_dates_are_not_kept_as_the_dates() {
     let months = of("MINX(Sales, SLN(RELATED(Cal[Month]), Sales[Qty], 4))");
     let last = of("CALCULATE([Units], FILTER(Sales, Sales[Date] = MAX(Sales[Date])))");
     for order in [[&months, &last], [&last, &months]] {
-        for cells_off in [false, true] {
-            let known = order.map(|q| evaluate(&mut s, q, false));
-            fresh(&mut s);
-            for (q, known) in order.into_iter().zip(known) {
-                super::super::storage::cells::set_cells_off(cells_off);
-                let got = evaluate(&mut s, q, true);
-                super::super::storage::cells::set_cells_off(false);
-                assert!(known.is_ok(), "{known:?}");
-                assert!(
-                    agree(&known, &got, false, 0.0),
-                    "cells off {cells_off}, {q}\n{:?}",
-                    apart(&known, &got, 0.0)
-                );
-            }
+        let known = order.map(|q| evaluate(&mut s, q, false));
+        fresh(&mut s);
+        for (q, known) in order.into_iter().zip(known) {
+            let got = evaluate(&mut s, q, true);
+            assert!(known.is_ok(), "{known:?}");
+            assert!(
+                agree(&known, &got, false, 0.0),
+                "{q}\n{:?}",
+                apart(&known, &got, 0.0)
+            );
         }
     }
 }

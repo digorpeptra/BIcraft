@@ -88,12 +88,47 @@ fn no_visual_without_values_draws_a_figure() {
                 let texts: Vec<&str> = img.texts.iter().map(|t| t.text.as_str()).collect();
                 let all = texts.join(" ");
                 let note = &img.visuals[0];
-                let marks = img.hits.iter().any(|h| !h.tip.is_empty() || h.cell.is_some());
+                // (the words that have no room are in a tooltip, which is no figure)
+                let why =
+                    |h: &&crate::hits::Hit| h.tip.iter().any(|(a, b)| a.contains(words) || b.contains(words));
+                let marks = img.hits.iter().filter(|h| !why(h));
+                let marks = marks.into_iter().any(|h| !h.tip.is_empty() || h.cell.is_some());
                 let at = format!("{ty} (own: {own}), {words}, {w} x {h}");
                 if note.status != status || marks || all.chars().any(|c| c.is_ascii_digit()) {
                     errors.push(format!("{at}: {} {all}", note.status));
                 } else if w == 300.0 && !all.contains(words) {
                     errors.push(format!("{at}: not said: {all}"));
+                }
+            }
+        }
+    }
+    assert!(errors.is_empty(), "{} errors: {errors:#?}", errors.len());
+}
+
+/// A visual in error that is too small for its words shows a sign or the first of them, and its tooltip says them all (G1108).
+#[test]
+fn a_visual_too_small_for_why_it_is_empty_says_it_in_its_tooltip() {
+    let mut errors = Vec::new();
+    for (ty, _) in ORDINARY {
+        for (data, _, words) in cases() {
+            // (one no taller than its title too)
+            for (w, h) in [
+                (60.0, 34.0),
+                (30.0, 60.0),
+                (60.0, 16.0),
+                (20.0, 16.0),
+                (300.0, 200.0),
+            ] {
+                let mut v = visual(ty, false, "one row", w, h);
+                v["data"] = data.clone();
+                v["title"] = Value::Null;
+                let img = drawn(vec![v], json!({}));
+                let written: Vec<&str> = img.texts.iter().map(|t| t.text.as_str()).collect();
+                let written = written.join(" ").replace(" …", "");
+                let tips: Vec<&(String, String)> = img.hits.iter().flat_map(|h| &h.tip).collect();
+                let whole = tips.iter().any(|(a, b)| a.contains(words) || b.contains(words));
+                if !whole && !written.contains(words) {
+                    errors.push(format!("{ty}, {words}, {w} x {h}: `{written}`, {tips:?}"));
                 }
             }
         }

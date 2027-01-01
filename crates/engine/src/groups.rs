@@ -14,6 +14,7 @@
 
 use bicraft_dax::ast::Expr;
 use bicraft_daxlang::{column_ref, number_literal, text_literal};
+use bicraft_model::NameCase;
 use bicraft_model::{Column, DataType, SemanticModel};
 use bicraft_vertipaq::system::{EquivalenceKey, TextStorage};
 use serde_json::{Map, Value, json};
@@ -223,7 +224,7 @@ fn grouping(c: &Column) -> Option<&Value> {
 /// Whether `table[column]` is a group or bin column (it has `GroupingMetadata`).
 pub(crate) fn is_group_column(m: &SemanticModel, table: &str, column: &str) -> bool {
     m.table(table)
-        .and_then(|t| t.columns.iter().find(|c| c.name.eq_ignore_ascii_case(column)))
+        .and_then(|t| t.columns.iter().find(|c| c.name.same_name(column)))
         .is_some_and(|c| grouping(c).is_some())
 }
 
@@ -421,7 +422,7 @@ pub(crate) fn group(s: &mut Session, p: &Value) -> Result<Value, String> {
         let c = t
             .columns
             .iter()
-            .find(|c| !c.is_row_number() && c.name.eq_ignore_ascii_case(column))
+            .find(|c| !c.is_row_number() && c.name.same_name(column))
             .ok_or_else(|| crate::not_found::column(t, column))?;
         (t.name.clone(), c.name.clone(), c.data_type)
     };
@@ -778,7 +779,7 @@ fn point_column(
 fn free_group_name(t: &bicraft_model::Table, column: &str) -> String {
     let base = format!("{column} (groups)");
     let taken = |n: &str| {
-        t.columns.iter().any(|c| c.name.eq_ignore_ascii_case(n))
+        t.columns.iter().any(|c| c.name.same_name(n))
             || t.measures.iter().any(|x| x.name.eq_ignore_ascii_case(n))
     };
     if !taken(&base) {
@@ -841,7 +842,7 @@ pub(crate) fn group_points(s: &mut Session, p: &Value) -> Result<Value, String> 
         let c = t
             .columns
             .iter()
-            .find(|c| !c.is_row_number() && c.name.eq_ignore_ascii_case(&column))
+            .find(|c| !c.is_row_number() && c.name.same_name(&column))
             .ok_or_else(|| crate::not_found::column(t, &column))?;
         if c.data_type == DataType::Boolean {
             return Err(format!(

@@ -177,3 +177,36 @@ fn the_page_says_why_it_has_no_list() {
     h.get_by_label_contains("a server keeps none for its readers");
     assert!(h.query_by_label("Remove all").is_none());
 }
+
+/// On the start screen, with no file open, the list is there and its buttons work, in a session of its own; what
+/// is kept elsewhere is said, with where it is removed.
+#[test]
+fn the_list_needs_no_open_file() {
+    let dir = TempDir::new("ui-kept-alone");
+    let home = dir.join("kept");
+    for (_, pattern) in KINDS {
+        let f = file(&home, pattern);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, vec![0u8; 2 << 20]).unwrap();
+    }
+    let journals = dir.join("recovery");
+    std::fs::create_dir_all(&journals).unwrap();
+    std::fs::write(journals.join("x.jsonl"), vec![0u8; 3 << 20]).unwrap();
+    let mut shell = super::fixed(Caps::DESKTOP, None);
+    shell.without_file = Some(Box::new(move |id, p| {
+        let mut s = bicraft_engine::Session::new();
+        s.set_kept_folder(home.clone());
+        s.set_recovery(Some(bicraft_engine::RecoveryConfig::new(&journals)));
+        s.execute(id, p)
+    }));
+    let mut h = harness(App::new("en-US", shell), (1400.0, 900.0));
+    steps(&mut h, 3);
+    show(&mut h);
+    h.get_by_label("10.0 MB, 5 files");
+    h.get_by_label_contains("Unsaved edits: 3.0 MB, 1 file.");
+    h.get_by_label_contains("Sign-ins: ");
+    h.get_by_label("Remove all").click();
+    steps(&mut h, 6);
+    assert_eq!(there(&dir), [false; 5]);
+    assert!(dir.join("recovery/x.jsonl").exists(), "not its to remove");
+}

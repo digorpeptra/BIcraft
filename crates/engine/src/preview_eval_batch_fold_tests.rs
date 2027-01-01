@@ -8,7 +8,7 @@ use super::super::same_tests::{
     Data, Draw, EXACT, Few, agree, apart, plain, reference, session, unanswered, var,
 };
 use super::super::storage_fuzz::Rng;
-use super::run::{folded_hits, left_at};
+use super::run::{TIMES, folded_hits, left_at};
 use super::tests::{by_blocks, only_by_type};
 
 /// Questions of the members of `#`, each in several wordings.
@@ -104,6 +104,41 @@ fn a_fold_does_not_depend_on_its_wording() {
     let few = wrong.iter().take(12).cloned().collect::<Vec<_>>().join("\n");
     assert!(wrong.is_empty(), "{} wrong:\n{few}", wrong.len());
     assert!(whole * 2 > asked, "{whole} of {asked}");
+}
+
+/// Members' sums taken a whole number of times, added and taken from one another are those of the cell; times a decimal
+/// number, they are not: each member's is rounded.
+#[test]
+fn whole_times_of_sums_are_those_of_the_cell() {
+    let mut s = session(&plain(&mut Rng(12_053)));
+    for (from_cells, x) in [
+        (true, "CALCULATE(SUM(Sales[Amount])) * 2"),
+        (
+            true,
+            "3 * CALCULATE(SUM(Sales[Qty])) - CALCULATE(COUNTROWS(Sales))",
+        ),
+        (
+            true,
+            "CALCULATE(SUM(Sales[Amount])) - CALCULATE(SUM(Sales[Amount])) * 4",
+        ),
+        (false, "CALCULATE(SUM(Sales[Amount])) * 1.37"),
+        (false, "CALCULATE(SUM(Sales[Qty])) * 2 + 1"),
+        (
+            false,
+            "CALCULATE(SUM(Sales[Amount])) - CALCULATE(SUM(Sales[Qty]))",
+        ),
+        (false, "CALCULATE(SUM(Sales[Weight])) * 2"),
+        (false, "CALCULATE(MAX(Sales[Qty])) * 2"),
+    ] {
+        for member in ["Prod[Id]", "Sales[Tag]"] {
+            let q = format!("EVALUATE SUMMARIZECOLUMNS(Cal[Month], \"a\", SUMX(VALUES({member}), {x}))");
+            let before = TIMES.with(std::cell::Cell::get);
+            let (got, why) = by_blocks(&mut s, &q);
+            assert!(why.is_none(), "{why:?}: {q}");
+            assert_eq!(TIMES.with(std::cell::Cell::get) > before, from_cells, "{q}");
+            assert!(agree(&reference(&mut s, &q), &got, false, EXACT), "{q}");
+        }
+    }
 }
 
 /// Decimal numbers that add up past the whole numbers a double holds are added as decimal ones: their type says so, not

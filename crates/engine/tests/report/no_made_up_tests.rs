@@ -298,7 +298,8 @@ fn joined<'a>(l: impl Iterator<Item = &'a str>) -> String {
     l.collect::<Vec<_>>().join(" ")
 }
 
-/// The gate gives each visual a minute (docs/dev/ci.md): the one whose time runs out here has the five seconds that users have, so
+/// The gate gives each visual a minute (docs/dev/checks.md, "Tests on a busy machine"): the one whose time runs out
+/// here has the five seconds that users have, so
 /// the test runs in a process of its own, which reads that limit once.
 #[test]
 fn no_way_out_shows_a_figure_nobody_computed() {

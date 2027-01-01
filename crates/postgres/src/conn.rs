@@ -554,7 +554,7 @@ impl Conn {
                 other => return Err(protocol(format!("unexpected message during sign-in: {other:?}"))),
             }
         }
-        Err(protocol("the sign-in did not finish"))
+        Err(proto::stopped("the sign-in did not finish"))
     }
 
     /// Keeps what a Vertica server says of its protocol: the version it runs (decimal) and
@@ -758,7 +758,7 @@ impl Conn {
                     error.get_or_insert(server_error(self.product, &e));
                 }
                 Backend::ReadyForQuery(_) => break,
-                Backend::Copy => return Err(protocol("COPY statements are not supported")),
+                Backend::Copy => return Err(proto::stopped("COPY statements are not supported")),
                 Backend::EmptyQuery
                 | Backend::Notice(_)
                 | Backend::ParameterStatus { .. }
@@ -971,7 +971,7 @@ impl Conn {
                 answer.error.get_or_insert_with(|| server_error(self.product, &e));
             }
             Backend::ReadyForQuery(_) => return Ok(true),
-            Backend::Copy => return Err(protocol("COPY statements are not supported")),
+            Backend::Copy => return Err(proto::stopped("COPY statements are not supported")),
             other => {
                 return Err(protocol(format!(
                     "unexpected message in a query's answer: {other:?}"
@@ -994,9 +994,7 @@ impl Conn {
             std::panic::catch_unwind(AssertUnwindSafe(|| batch.decode(&maker, row)))
                 .unwrap_or_else(|_| Err(stopped()))
         };
-        let threads = std::thread::available_parallelism()
-            .map_or(1, |n| n.get() / 2)
-            .clamp(1, 4);
+        let threads = (bicraft_env::threads::processors() / 2).clamp(1, 4);
         let (work, given) = sync_channel::<(usize, Batch)>(threads);
         let given = Mutex::new(given);
         std::thread::scope(|scope| {

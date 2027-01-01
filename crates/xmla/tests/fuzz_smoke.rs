@@ -1,7 +1,7 @@
 //! Fuzz smoke test: mutated XML for Analysis answers (rowsets with their inline schema, SOAP
 //! faults, exceptions inside the result, the multidimensional data sets of a cube's MDX query)
 //! must give `Err` or rows, never a panic, a hang or an unbounded allocation. Mirrors the
-//! `xmla_answers` cargo-fuzz target (docs/dev/fuzzing.md).
+//! `xmla_answers` cargo-fuzz target (docs/dev/checks.md, "The smoke tests").
 
 /// The readers over one input (shared logic with the fuzz target), at most 10 000 rows; a
 /// rowset read is also taken as a cube's dimensions, levels and measures, whose fields a

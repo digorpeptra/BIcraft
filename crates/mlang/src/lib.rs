@@ -409,6 +409,104 @@ fn quoted_name(text: &str, t: &Tok) -> String {
     unescaped(inner)
 }
 
+/// What a piece of an M text is, for its colour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Class {
+    /// `let`, `each`, `if`, `true`…
+    Keyword,
+    /// A function of the library, or a name that is called.
+    Function,
+    Text,
+    Number,
+    Comment,
+    /// A step or a variable of the text, or a name in `#"…"`.
+    Name,
+    /// `[Price]`: a column, or a field of a record.
+    Field,
+    /// Spaces, operators and the other names.
+    Plain,
+}
+
+/// `text` cut into its pieces, in order and without a hole.
+pub fn pieces(text: &str) -> Vec<(Range<usize>, Class)> {
+    let toks = scan(text, text.len());
+    let names: std::collections::HashSet<String> = bindings(text).into_iter().collect();
+    let punct = |i: usize, p: &str| {
+        toks.get(i)
+            .is_some_and(|t| t.k == K::Punct && slice(text, t) == p)
+    };
+    let mut out: Vec<(Range<usize>, Class)> = Vec::with_capacity(toks.len().saturating_mul(2));
+    let mut put = |r: Range<usize>, c: Class| {
+        let from = out.last().map_or(0, |(l, _)| l.end);
+        if from < r.start {
+            out.push((from..r.start, Class::Plain));
+        }
+        if r.start < r.end {
+            out.push((r, c));
+        }
+    };
+    let mut i = 0;
+    while let Some(t) = toks.get(i) {
+        if punct(i, "[") {
+            // names alone up to the bracket (`[Unit price]`): not a record, whose fields have an `=`
+            let inside = toks.iter().skip(i.saturating_add(1));
+            let n = inside
+                .take_while(|t| matches!(t.k, K::Ident | K::Number | K::Quoted { closed: true }))
+                .count();
+            let close = i.saturating_add(n).saturating_add(1);
+            if let (true, Some(end)) = (n > 0 && punct(close, "]"), toks.get(close)) {
+                put(t.start..end.end, Class::Field);
+                i = close.saturating_add(1);
+                continue;
+            }
+        }
+        let word = slice(text, t);
+        let class = match t.k {
+            K::Text { .. } => Class::Text,
+            K::Number => Class::Number,
+            K::Comment { .. } => Class::Comment,
+            K::Quoted { .. } => Class::Name,
+            K::Ident if keywords().iter().any(|(k, _)| *k == word) => Class::Keyword,
+            K::Ident if names.contains(word) => Class::Name,
+            K::Ident | K::Hash if function(word).is_some() || punct(i.saturating_add(1), "(") => {
+                Class::Function
+            }
+            K::Ident | K::Hash | K::Punct => Class::Plain,
+        };
+        put(t.start..t.end, class);
+        i = i.saturating_add(1);
+    }
+    put(text.len()..text.len(), Class::Plain);
+    out
+}
+
+/// Where the step or the variable named at byte `cursor` is written in `text`; empty when the cursor is on none.
+pub fn same_name(text: &str, cursor: usize) -> Vec<Range<usize>> {
+    let named = |r: &Range<usize>| {
+        let raw = text.get(r.clone()).unwrap_or("");
+        match raw.strip_prefix("#\"").and_then(|q| q.strip_suffix('"')) {
+            Some(inner) => unescaped(inner),
+            None => raw.to_string(),
+        }
+    };
+    let all: Vec<Range<usize>> = pieces(text)
+        .into_iter()
+        .filter(|(_, c)| *c == Class::Name)
+        .map(|(r, _)| r)
+        .collect();
+    let Some(here) = all
+        .iter()
+        .find(|r| r.start <= cursor && cursor <= r.end)
+        .map(named)
+    else {
+        return Vec::new();
+    };
+    if !bindings(text).contains(&here) {
+        return Vec::new();
+    }
+    all.into_iter().filter(|r| named(r) == here).collect()
+}
+
 /// A name an M text defines: a member of a section document (`shared Query1 = …;`) or a step of
 /// a `let`, with the bytes of its name as written.
 #[derive(Debug, Clone, PartialEq, Eq)]

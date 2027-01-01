@@ -16,6 +16,9 @@
 //!   <literal>}}}]}`. The value is typed by the column (`'Bikes'`, `3L`, `2.5D`,
 //!   `datetime'2024-01-31T00:00:00'`). `{field, value}` says the same with a JSON value (numbers,
 //!   `null` for blank, or text containing `=` at the start).
+//! - `["Way[From]=Cherries", "Way[To]=Pulp"]`: a row of a visual whose points carry several columns, under one `And`.
+//!   A value of one column alone given to such a visual of BIcraft's becomes its first row's
+//!   ([`crate::row_selectors`]).
 //!
 //! # The `series` and `colors` keys
 //!
@@ -36,8 +39,8 @@
 //! Both are patches: properties not named stay as they are. Values are compared by meaning, so
 //! re-applying what [`extract`] returns changes nothing. A text value names the entry of another
 //! spelling the model stores as one value with it (`NORD` for `Nord`, docs/dev/text-order.md): the entry
-//! of the very text when there is one, and no other entry keeps the property. Entries whose selector is neither of the
-//! two shapes above (`id`, roles, wildcards) are left alone and not extracted.
+//! of the very text when there is one, and no other entry keeps the property. Entries whose selector is none of the
+//! shapes above (`id`, roles, wildcards) are left alone and not extracted.
 
 use bicraft_model::SemanticModel;
 use bicraft_report::{FieldRef, Visual};
@@ -444,7 +447,7 @@ pub(crate) fn apply_ops_in(
 /// The visual's projections: `(field, queryRef)`, in role then projection order.
 pub(crate) fn projections(v: &Visual) -> Vec<(FieldRef, String)> {
     let mut out = Vec::new();
-    let query = bicraft_report::query::effective(v);
+    let query = bicraft_report::query::current(v);
     let Some(state) = query
         .as_ref()
         .and_then(|q| q.get("queryState"))
@@ -475,7 +478,7 @@ pub(crate) fn projections(v: &Visual) -> Vec<(FieldRef, String)> {
 
 /// The `queryRef`s bound to a combo chart's line values (role `Y2`).
 fn line_values(v: &Visual) -> Vec<String> {
-    let query = bicraft_report::query::effective(v);
+    let query = bicraft_report::query::current(v);
     let y2 = query
         .as_ref()
         .and_then(|q| q.get("queryState"))
@@ -590,7 +593,7 @@ pub(crate) fn sole_series(v: &Visual) -> Option<String> {
     if !SINGLE_SERIES_CHARTS.contains(&vt) {
         return None;
     }
-    let query = bicraft_report::query::effective(v)?;
+    let query = bicraft_report::query::current(v)?;
     let state = query.get("queryState")?.as_object()?;
     let projections = |role: &str| {
         state
@@ -625,19 +628,32 @@ pub(crate) enum SeriesTarget {
     Field { field: FieldRef, query_ref: String },
     /// One value of a column (`{"data": [{"scopeId": …}]}`).
     Value { field: FieldRef, lit: Lit },
+    /// One row of a visual whose points carry several columns: a value of each, under one `And`, the only selector
+    /// Power BI applies there.
+    Row(Vec<(FieldRef, Lit)>),
+}
+
+/// `column = value`, as a selector says it.
+fn equals(field: &FieldRef, lit: &Lit) -> Result<Value, String> {
+    let left = field_to_json(field, None).ok_or("internal: target field cannot be written")?;
+    Ok(json!({"Comparison": {"ComparisonKind": 0, "Left": left, "Right": lit.expr()}}))
 }
 
 impl SeriesTarget {
     pub(crate) fn selector(&self) -> Result<Value, String> {
         match self {
             Self::Field { query_ref, .. } => Ok(json!({"metadata": query_ref})),
-            Self::Value { field, lit } => {
-                let left = field_to_json(field, None).ok_or("internal: target field cannot be written")?;
-                Ok(json!({"data": [{"scopeId": {"Comparison": {
-                    "ComparisonKind": 0,
-                    "Left": left,
-                    "Right": lit.expr(),
-                }}}]}))
+            Self::Value { field, lit } => Ok(json!({"data": [{"scopeId": equals(field, lit)?}]})),
+            Self::Row(cells) => {
+                let mut all: Option<Value> = None;
+                for (field, lit) in cells {
+                    let next = equals(field, lit)?;
+                    all = Some(match all {
+                        Some(before) => json!({"And": {"Left": before, "Right": next}}),
+                        None => next,
+                    });
+                }
+                Ok(json!({"data": [{"scopeId": all.ok_or("internal: a row without a column")?}]}))
             }
         }
     }
@@ -646,11 +662,8 @@ impl SeriesTarget {
     pub(crate) fn to_json(&self) -> Value {
         match self {
             Self::Field { field, .. } => json!(field_text(field)),
-            Self::Value {
-                field,
-                lit: Lit::Text(t),
-            } => json!(format!("{}={t}", field_text(field))),
-            Self::Value { field, lit } => json!({"field": field_text(field), "value": lit.to_json()}),
+            Self::Value { field, lit } => value_json(field, lit),
+            Self::Row(cells) => cells.iter().map(|(f, l)| value_json(f, l)).collect(),
         }
     }
 
@@ -658,7 +671,20 @@ impl SeriesTarget {
         match self {
             Self::Field { field, .. } => field_text(field),
             Self::Value { field, lit } => format!("{}={}", field_text(field), lit.render()),
+            Self::Row(cells) => cells
+                .iter()
+                .map(|(f, l)| format!("{}={}", field_text(f), l.render()))
+                .collect::<Vec<_>>()
+                .join(" & "),
         }
+    }
+}
+
+/// A column's value as a target writes it.
+fn value_json(field: &FieldRef, lit: &Lit) -> Value {
+    match lit {
+        Lit::Text(t) => json!(format!("{}={t}", field_text(field))),
+        _ => json!({"field": field_text(field), "value": lit.to_json()}),
     }
 }
 
@@ -721,7 +747,7 @@ fn column_value_target(
     Ok(SeriesTarget::Value { field, lit })
 }
 
-/// A target: `"[Total]"`, `"Product[Name]=Bikes"`, or `{field, value}`.
+/// A target: `"[Total]"`, `"Product[Name]=Bikes"`, `{field, value}`, or a list of values of several columns (a row).
 pub(crate) fn parse_target(t: &Value, ctx: &Ctx<'_>, what: &str) -> Result<SeriesTarget, String> {
     match t {
         Value::String(s) => {
@@ -743,13 +769,40 @@ pub(crate) fn parse_target(t: &Value, ctx: &Ctx<'_>, what: &str) -> Result<Serie
                 .ok_or_else(|| format!("{what}.value is missing (null means blank)"))?;
             column_value_target(ctx, f, value, false, what)
         }
+        Value::Array(list) => {
+            if !(2..=crate::row_selectors::MAX_CELLS).contains(&list.len()) {
+                return Err(format!(
+                    "{what}: a row is named by the values of 2 to {} columns",
+                    crate::row_selectors::MAX_CELLS
+                ));
+            }
+            let mut cells: Vec<(FieldRef, Lit)> = Vec::new();
+            for (i, x) in list.iter().enumerate() {
+                let what = format!("{what}[{i}]");
+                // (a list in a list is no value: no deeper than one level)
+                let one = if x.is_array() {
+                    None
+                } else {
+                    Some(parse_target(x, ctx, &what)?)
+                };
+                let Some(SeriesTarget::Value { field, lit }) = one else {
+                    return Err(format!("{what} must be a column value (\"Product[Name]=Bikes\")"));
+                };
+                if cells.iter().any(|(f, _)| same_field(f, &field)) {
+                    return Err(format!("{what}: {} is given twice", field_text(&field)));
+                }
+                cells.push((field, lit));
+            }
+            Ok(SeriesTarget::Row(cells))
+        }
         _ => Err(format!(
-            "{what} must be a field (\"[Total]\"), a column value (\"Product[Name]=Bikes\") or {{field, value}}"
+            "{what} must be a field (\"[Total]\"), a column value (\"Product[Name]=Bikes\"), {{field, value}} or a \
+             list of column values (a row)"
         )),
     }
 }
 
-/// The target a selector names, when it is one of the two shapes [`SeriesTarget`] writes.
+/// The target a selector names, when it is one of the shapes [`SeriesTarget`] writes.
 pub(crate) fn decode_selector(sel: &Value, ctx: &Ctx<'_>) -> Option<SeriesTarget> {
     let o = sel.as_object()?;
     if o.len() != 1 {
@@ -771,7 +824,39 @@ pub(crate) fn decode_selector(sel: &Value, ctx: &Ctx<'_>) -> Option<SeriesTarget
     if d.len() != 1 {
         return None;
     }
-    let cmp = d.get("scopeId")?.as_object()?;
+    let mut cells = Vec::new();
+    decode_cells(d.get("scopeId")?, &mut cells)?;
+    if cells.len() > 1 {
+        return Some(SeriesTarget::Row(cells));
+    }
+    let (field, lit) = cells.pop()?;
+    Some(SeriesTarget::Value { field, lit })
+}
+
+/// The values a `scopeId` compares columns with, in order: `And` from its left down.
+fn decode_cells(scope: &Value, out: &mut Vec<(FieldRef, Lit)>) -> Option<()> {
+    let mut rights = Vec::new();
+    let mut at = scope;
+    while let Some(and) = at.get("And") {
+        if rights.len() + 1 >= crate::row_selectors::MAX_CELLS
+            || at.as_object()?.len() != 1
+            || and.as_object()?.len() != 2
+        {
+            return None;
+        }
+        rights.push(and.get("Right")?);
+        at = and.get("Left")?;
+    }
+    out.push(decode_comparison(at)?);
+    for r in rights.into_iter().rev() {
+        out.push(decode_comparison(r)?);
+    }
+    Some(())
+}
+
+/// `column = value` of a selector.
+fn decode_comparison(cmp: &Value) -> Option<(FieldRef, Lit)> {
+    let cmp = cmp.as_object()?;
     if cmp.len() != 1 {
         return None;
     }
@@ -795,7 +880,7 @@ pub(crate) fn decode_selector(sel: &Value, ctx: &Ctx<'_>) -> Option<SeriesTarget
     if matches!(lit, Lit::Other(_)) {
         return None;
     }
-    Some(SeriesTarget::Value { field, lit })
+    Some((field, lit))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1059,6 +1144,7 @@ fn group_ops(
 fn object_ops(
     items: &Value,
     selectors: &[Value],
+    rows: &[Value],
     target: &str,
     ctx: &Ctx<'_>,
     what: &str,
@@ -1093,7 +1179,7 @@ fn object_ops(
         match generic_value(value, &format!("{w}.value"), integer)? {
             None => ops.push(EntryOp::Remove {
                 object: object.to_string(),
-                selectors: selectors.to_vec(),
+                selectors: [selectors, rows].concat(),
                 prop: Some(prop.to_string()),
                 label: format!("{target}: {object}.{prop} removed"),
             }),
@@ -1159,6 +1245,7 @@ fn color_op(
 fn series_item(
     item: &Value,
     i: usize,
+    visual: &Visual,
     ctx: &Ctx<'_>,
     sole: Option<&str>,
     ops: &mut Vec<EntryOp>,
@@ -1202,7 +1289,8 @@ fn series_item(
         }
     }
     if let Some(x) = o.get("objects") {
-        object_ops(x, &selectors, &label, ctx, &format!("{what}.objects"), ops)?;
+        let rows = crate::row_selectors::rows_of(visual, &target, ctx);
+        object_ops(x, &selectors, &rows, &label, ctx, &format!("{what}.objects"), ops)?;
     }
     Ok(target)
 }
@@ -1219,6 +1307,7 @@ pub(crate) fn parse(
         return Ok(ops);
     }
     let ctx = Ctx::new(visual, model);
+    let mut by_name = ByName::of(visual);
     let sole = sole_series(visual);
     let (no_colors, no_items) = (Map::new(), Vec::new());
     if let Some(colors) = props.get("colors") {
@@ -1233,6 +1322,10 @@ pub(crate) fn parse(
         for (k, c) in map {
             let what = format!("colors[{k}]");
             let target = parse_target(&json!(k), &ctx, &what)?;
+            if let Some(n) = by_name.as_mut() {
+                n.set(&target, c, &what)?;
+                continue;
+            }
             let selectors = color_selectors(&target, sole.as_deref())?;
             ops.push(color_op(c, &selectors, &target, &target.label(), &what)?);
         }
@@ -1252,14 +1345,124 @@ pub(crate) fn parse(
         }
         let mut seen: Vec<SeriesTarget> = Vec::new();
         for (i, item) in items.iter().enumerate() {
-            let t = series_item(item, i, &ctx, sole.as_deref(), &mut ops)?;
+            // a color by name goes to the visual's own setting, the rest of the item to its target
+            let mut item = std::borrow::Cow::Borrowed(item);
+            if let Some(n) = by_name.as_mut()
+                && let Some(c) = item.get("color").cloned()
+            {
+                let what = format!("series[{i}]");
+                let t = item
+                    .get("target")
+                    .ok_or_else(|| format!("{what}.target is missing"))?;
+                let target = parse_target(t, &ctx, &format!("{what}.target"))?;
+                n.set(&target, &c, &format!("{what}.color"))?;
+                if let Some(o) = item.to_mut().as_object_mut() {
+                    o.shift_remove("color");
+                }
+            }
+            let t = series_item(&item, i, visual, &ctx, sole.as_deref(), &mut ops)?;
             if seen.iter().any(|s| same_target(s, &t)) {
                 return Err(format!("series[{i}] targets {} again", t.label()));
             }
             seen.push(t);
         }
     }
+    ops.extend(by_name.and_then(ByName::op));
     Ok(ops)
+}
+
+/// The colors by name of one of BIcraft's visuals (`idFills.named`, `bicraft_render::named`), which read no
+/// `dataPoint`: the names as they stand and what the edits make of them.
+struct ByName {
+    before: String,
+    pairs: Vec<(String, String)>,
+}
+
+impl ByName {
+    /// Those of `v`; none for a visual whose colors do not tell values apart.
+    fn of(v: &Visual) -> Option<Self> {
+        let kind = crate::identity::kind_of(v.visual_type.as_deref()?)?;
+        if !bicraft_render::identity::NAMED.contains(&kind) {
+            return None;
+        }
+        let before = crate::chart_pack::prop_value(v, "idFills", "named")
+            .and_then(crate::visual_props::decode_literal)
+            .and_then(|l| match l {
+                Lit::Text(t) => Some(t),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let pairs = bicraft_render::named::pairs(&before);
+        Some(Self { before, pairs })
+    }
+
+    /// Gives `target` the color `c`, or takes its own away (`null`).
+    fn set(&mut self, target: &SeriesTarget, c: &Value, what: &str) -> Result<(), String> {
+        let name = match target {
+            SeriesTarget::Field {
+                field: FieldRef::Measure { measure, .. },
+                ..
+            } => measure.clone(),
+            SeriesTarget::Value { lit, .. } => match lit {
+                Lit::Text(t) => t.clone(),
+                Lit::Whole(n) => n.to_string(),
+                Lit::Num(n, _) => n.to_string(),
+                _ => {
+                    return Err(format!(
+                        "{what}: a BIcraft visual takes its colors by the text it draws: give idFills.named \
+                         that text, `text = #RRGGBB`"
+                    ));
+                }
+            },
+            SeriesTarget::Field { .. } | SeriesTarget::Row(_) => {
+                return Err(format!(
+                    "{what}: a BIcraft visual takes a color for a measure or for a value (`Product[Name]=Bikes`)"
+                ));
+            }
+        };
+        let key = bicraft_render::value_icons::key_of(&name);
+        let is = |n: &str| bicraft_render::value_icons::key_of(n) == key;
+        match c {
+            Value::Null => {
+                self.pairs.retain(|(n, _)| !is(n));
+                Ok(())
+            }
+            Value::String(s) if s.len() == 7 && is_color(s) => {
+                let color = s.to_ascii_uppercase();
+                match self.pairs.iter_mut().find(|(n, _)| is(n)) {
+                    Some((_, c)) => *c = color,
+                    None => self.pairs.push((name, color)),
+                }
+                Ok(())
+            }
+            _ => Err(format!("{what} must be a color like #118DFF (#RRGGBB), or null")),
+        }
+    }
+
+    /// The edit that writes them; none when nothing changed.
+    fn op(self) -> Option<EntryOp> {
+        if self.pairs == bicraft_render::named::pairs(&self.before) {
+            return None;
+        }
+        let (object, prop) = ("idFills".to_string(), "named".to_string());
+        if self.pairs.is_empty() {
+            return Some(EntryOp::Remove {
+                object,
+                selectors: vec![Value::Null],
+                prop: Some(prop),
+                label: "idFills.named removed".into(),
+            });
+        }
+        let text = bicraft_render::named::text_of(&self.pairs);
+        Some(EntryOp::Set {
+            object,
+            selectors: vec![Value::Null],
+            prop,
+            label: format!("idFills.named = {text}"),
+            value: literal(crate::visual_props::quote(&text)),
+            check: Check::Value,
+        })
+    }
 }
 
 /// The same target by its very text: two spellings of one value may both be there, as in a file that
@@ -1463,5 +1666,13 @@ pub(crate) fn visual_series(s: &mut crate::Session, p: &Value) -> Result<Value, 
     if props.is_empty() {
         return Err("nothing to do: pass a target with color, labels, line, objects or clear; or series: [...]; or colors: {...}".into());
     }
-    crate::visual_props::edit_visual(s, p, |_, _| Ok(Value::Object(props)))
+    let mut out = crate::visual_props::edit_visual(s, p, |_, _| Ok(Value::Object(props)))?;
+    if let (Some(page), Some(visual)) = (
+        out.get("page").and_then(Value::as_str).map(str::to_string),
+        out.get("visual").and_then(Value::as_str).map(str::to_string),
+    ) {
+        let told = crate::row_selectors::complete(s, &page, &visual);
+        crate::visual_props::tell(s, &page, &visual, &mut out, told);
+    }
+    Ok(crate::visual_versions::with_warning(s, p, out))
 }

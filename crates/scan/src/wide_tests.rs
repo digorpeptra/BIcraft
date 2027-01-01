@@ -12,6 +12,34 @@ thread_local! {
     pub(crate) static BITS: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
+/// A list of values of a column of many, asked of each row of a block, whatever the vectors read of it: its table, or its bits.
+#[test]
+fn a_long_list_is_tested_alike_on_every_vector() {
+    // (the last value is one of the list: a code far past it must not be taken for it)
+    for len in [600_000usize, 1 << 21, 2_500_000] {
+        let table: Vec<bool> = (0..len as u64)
+            .map(|c| splitmix(c).is_multiple_of(3) || c + 1 == len as u64)
+            .collect();
+        let bits = in_bits(&Allowed::new(&table), len);
+        // (some past the last one)
+        let codes: Vec<u32> = (0..4_096u64)
+            .map(|i| (splitmix(i ^ 0x720) % (len as u64 + 5_000)) as u32)
+            .chain([len as u32 - 1, len as u32, u32::MAX])
+            .collect();
+        let want: Vec<bool> = codes
+            .iter()
+            .map(|c| table.get(*c as usize) == Some(&true))
+            .collect();
+        for width in [128, 256, 512] {
+            BITS.set(Some(width));
+            let mut ok = vec![true; codes.len()];
+            test_each(&mut ok, &codes, &table, &bits);
+            BITS.set(None);
+            assert_eq!(ok, want, "{len} on {width} bits");
+        }
+    }
+}
+
 /// The rows a filter keeps, their groups and their sums: conditions that keep from one row to all of
 /// them, by a range or a list, over columns of 10 to 100,000 values; small ids, and ids whose sum passes
 /// 32 bits within a block; values read from the ids or from a table, blanks among them.

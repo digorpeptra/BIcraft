@@ -1,4 +1,4 @@
-//! The home of a phone (docs/dev/desktop.md, "The reports of a server"): the reports a server lets this reader
+//! The home of a phone (docs/dev/interface.md, "The reports of a server"): the reports a server lets this reader
 //! open, each with its name, when its data was read and a picture of its page, the pinned ones first, then the
 //! last ones opened. A touch opens one in the page's own view; Reports, or the phone's back, comes back here.
 //!
@@ -399,9 +399,11 @@ fn recent(app: &App, id: &str) -> Option<Recent> {
 }
 
 fn groups(app: &App, list: &List) -> Groups {
-    let text = app.phone.home.search.trim().to_lowercase();
+    let text = bicraft_env::letters::searched(app.phone.home.search.trim());
     let found = |r: &&Report| {
-        text.is_empty() || r.name.to_lowercase().contains(&text) || r.folder.to_lowercase().contains(&text)
+        text.is_empty()
+            || bicraft_env::letters::searched(&r.name).contains(&text)
+            || bicraft_env::letters::searched(&r.folder).contains(&text)
     };
     let mut out = Groups {
         pinned: Vec::new(),

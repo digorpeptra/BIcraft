@@ -639,9 +639,9 @@ fn the_quadrants_names_keep_off_the_points() {
         assert_eq!(under.count(), 0, "{p}");
     }
     assert!(texts(&l).iter().any(|t| t.starts_with("Dear and profitable · ")));
-    // a density view explains its colours, not the groups it does not show
+    // the cells of a heat map have the colour of the group of most of their points: both are explained
     let l = drawn("scatter_names_dense");
-    assert!(!texts(&l).contains(&"Bikes"));
+    text(&l, "Bikes");
     text(&l, "Points");
 }
 

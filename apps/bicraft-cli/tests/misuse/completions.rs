@@ -36,6 +36,8 @@ const TYPED: &[(&str, &[&str], &[&str])] = &[
     ),
     ("bicraft-cli completions ", &["zsh", "powershell"], &["convert"]),
     ("bicraft-cli inspect mod", &["model.bim"], &["other.bim"]),
+    // a file may also be asked for before its first letter
+    ("bicraft-cli inspect ", &["model.bim", "--help"], &["convert"]),
     (
         "bicraft-cli convert --data-root mod",
         &["model.bim"],
@@ -63,6 +65,8 @@ fn check(shell: &str, ask: impl Fn(&Path, &str) -> Command) {
             .lines()
             .filter_map(|l| l.split('\t').next())
             .map(str::trim)
+            // PowerShell writes where a file is
+            .map(|w| w.strip_prefix("./").or(w.strip_prefix(".\\")).unwrap_or(w))
             .collect();
         let err = String::from_utf8_lossy(&o.stderr);
         assert!(
@@ -120,6 +124,25 @@ fn fish() {
             "-c",
             "source ./script; complete -C \"$argv[1]\"",
             line,
+        ]);
+        c
+    });
+}
+
+/// PowerShell 7, on any system: its own completion is asked, as the Tab key does.
+#[test]
+fn powershell() {
+    check("pwsh", |_, line| {
+        let mut c = Command::new("pwsh");
+        c.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!(
+                "Get-Content ./script -Raw | Invoke-Expression; $l = '{line}'; \
+                 [System.Management.Automation.CommandCompletion]::CompleteInput($l, $l.Length, $null)\
+                 .CompletionMatches | ForEach-Object CompletionText"
+            ),
         ]);
         c
     });

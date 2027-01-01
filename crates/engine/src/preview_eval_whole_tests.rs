@@ -11,7 +11,6 @@ use bicraft_vertipaq::CellValue;
 use serde_json::{Value, json};
 
 use super::same_tests::{Few, all_answers, inject, run, session, steps, text};
-use super::storage::cells::over::over_hits;
 use crate::Session;
 
 /// The identifiers of the products "one", "two" and "three": one double for the three.
@@ -483,7 +482,6 @@ fn sums_of_whole_numbers_keep_their_last_digits() {
 /// such: two totals of one double have their own ranks, and their sum its last digit.
 #[test]
 fn rows_iterated_in_the_cells_keep_the_last_digits() {
-    let _evaluator = crate::preview::by_evaluator();
     let big = 9_007_199_254_740_992i64;
     let mut d = Few::new();
     for (id, cat, n) in [(1, "k", big), (2, "k", big + 1), (3, "k", 2), (4, "l", 5)] {
@@ -495,7 +493,6 @@ fn rows_iterated_in_the_cells_keep_the_last_digits() {
         );
     }
     let mut s = session(&d.0);
-    let before = over_hits();
     check(
         &mut s,
         &[
@@ -513,7 +510,6 @@ fn rows_iterated_in_the_cells_keep_the_last_digits() {
             ),
         ],
     );
-    assert!(over_hits()[1] > before[1]);
 }
 
 /// A report on [`three`]: each visual's field list and filter, and the rows it shows.
@@ -713,6 +709,45 @@ fn an_export_read_a_row_at_a_time_adds_whole_numbers() {
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
+}
+
+/// The products of a column by a whole number and by a decimal one are two sums: one kept does not answer the other.
+#[test]
+fn a_kept_sum_of_whole_products_is_not_that_of_decimal_ones() {
+    let q = 3_002_399_751_580_331i64; // three times it is 2^53 + 1
+    let mut d = Few::new();
+    for id in 1..=3 {
+        d.row("Prod", &[("Id", CellValue::Int(id)), ("Cat", text("k"))]);
+        d.row("Info", &[("Id", CellValue::Int(id))]);
+    }
+    for i in 0..400 {
+        let n = if i == 0 { q } else { 0 };
+        d.row(
+            "Sales",
+            &[("Prod", CellValue::Int(1 + i % 3)), ("Qty", CellValue::Int(n))],
+        );
+    }
+    let (whole, decimal) = (json!(3 * q), json!((3 * q) as f64));
+    let upto = |by: &str| {
+        format!("CALCULATE(SUMX(Sales, Sales[Qty] * {by}), FILTER(ALL(Prod[Id]), Prod[Id] <= MAX(Prod[Id])))")
+    };
+    let running = format!(
+        "EVALUATE SUMMARIZECOLUMNS(Prod[Id], \"x\", {}, \"y\", {}) ORDER BY Prod[Id]",
+        upto("3"),
+        upto("3.0")
+    );
+    let grouped = "EVALUATE SUMMARIZECOLUMNS(Prod[Cat], \"x\", SUMX(Sales, Sales[Qty] * 3), \
+                   \"y\", SUMX(Sales, Sales[Qty] * 3.0))";
+    check(
+        &mut session(&d.0),
+        &[
+            (grouped, json!([["k", whole, decimal]])),
+            (
+                running.as_str(),
+                json!([[1, whole, decimal], [2, whole, decimal], [3, whole, decimal]]),
+            ),
+        ],
+    );
 }
 
 /// Time per query over identifiers of 19 digits and quantities whose sums pass 2^53 (see the

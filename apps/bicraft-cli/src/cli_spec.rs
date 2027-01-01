@@ -373,12 +373,18 @@ pub(crate) const SUBS: &[Sub] = &[
             "controller",
             &[concat!(
                 "--config FILE [--listen 127.0.0.1:7979] [--kube-api URL] [--namespace NS] \
-                 [--admin SUBJECT]... [--interval SECS] [--shutdown-grace SECS] [--lease NAME] ",
+                 [--admin SUBJECT]... [--interval SECS] [--shutdown-grace SECS] [--lease NAME] \
+                 [--sign-outs NAME] [--max-connections N] [--max-connections-per-address N] [--metrics-listen IP:PORT] ",
                 auth_flags!()
             )],
             "The Kubernetes workspace controller: reconciles BicraftWorkspace resources, gateway with wake on \
              request and idle scale to zero, admin API (docs/server/kubernetes.md). --lease: one of several \
              controllers, of which the one that holds the Kubernetes Lease NAME acts and the others stand by. \
+             --sign-outs: the Kubernetes Secret NAME keeps the sessions ended at their identity provider, so a \
+             restart still refuses them. --max-connections (512), --max-connections-per-address (64): what the \
+             gateway serves at once; the event streams of the open pages do not count for their address. \
+             --metrics-listen: figures for Prometheus, on a port of their own without sign-in \
+             (docs/server/monitoring.md). \
              Exit 3 when the end of the grace period cut connections, 4 when another controller took the \
              lease. An option given twice counts as given last.",
             "bicraft-cli controller --config controller.json --kube-api http://127.0.0.1:8001 --api-tokens tokens.json --admin token:ci",
@@ -392,11 +398,15 @@ pub(crate) const SUBS: &[Sub] = &[
     ),
     sub(
         "redact",
-        &["PATH OUT [--data] [--overwrite]", "PATH --dry-run [--data]"],
+        &[
+            "PATH OUT [--data] [--texts] [--pictures] [--overwrite]",
+            "PATH --dry-run [--data] [--texts] [--pictures]",
+        ],
         "A copy of a PBIX, PBIT or PBIP for bug reports, without its queries, comments and descriptions; \
          addresses, accounts and credentials found elsewhere become placeholders. Names, stored rows and the \
          texts of the report stay, and are listed: read check.unchecked before you share the copy. --data: \
-         the stored text values go too, numbers and dates kept; --dry-run: what would go, and where.",
+         the stored text values go too, numbers and dates kept; --texts, --pictures: the texts that the report \
+         shows and its pictures become plain ones of their size; --dry-run: what would go, and where.",
         "bicraft-cli redact sales.pbix sales-redacted.pbix",
     ),
     sub(
@@ -437,7 +447,7 @@ pub(crate) const SUBS: &[Sub] = &[
            [--as-of YYYY-MM-DD] [--cache-abf CACHE.abf] [--no-open-button] [--read-only] \
            [--ui html|egui] [--control] [--control-file FILE] [--font-dir DIR]... [--play TIME]",
         ],
-        "The desktop app's UI in the browser at /app/, read again when the file changes (docs/dev/webui.md). \
+        "The desktop app's UI in the browser at /app/, read again when the file changes (docs/dev/interface.md). \
          --ui html: the HTML page it replaced, removed in 0.17.0; --control: the UI control channel \
          relayed to that page, its token in an owner-only file; --play: the pages one after the other in a \
          loop, TIME each (20s, 2m, 1h).",
@@ -451,7 +461,7 @@ pub(crate) const SUBS: &[Sub] = &[
         ],
         "Drives a running app through its control channel: bicraft --control, bicraft-cli view --control, \
          bicraft-cli serve --viewer-control (credential: BICRAFT_SERVER_TOKEN). `bicraft-cli ui methods` \
-         lists the methods; `ui command ID [PARAMS-JSON]` runs an engine command (docs/dev/desktop.md).",
+         lists the methods; `ui command ID [PARAMS-JSON]` runs an engine command (docs/dev/interface.md).",
         "bicraft-cli ui ui.screenshot --out shot.png",
     ),
     sub(

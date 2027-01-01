@@ -5,7 +5,7 @@
 //! The M error's reason and message are never changed: M code can match on them
 //! (docs/dev/interoperability.md "Power Query error messages"). The context is found by evaluating
 //! the query at each of its steps, from the last one back, until one evaluates without the
-//! error: the step after it is where the error starts (docs/dev/mcp.md "Error context").
+//! error: the step after it is where the error starts (docs/dev/mcp.md "M error context").
 
 use std::time::Instant;
 
@@ -228,6 +228,25 @@ fn named(names: &[String]) -> String {
     out.join(", ")
 }
 
+/// Whether the message of a `DataFormat.Error` says that a whole file, or a table of a database file, cannot be
+/// read, as the readers of `crates/data/src/m/lib` write it.
+fn unreadable(message: &str) -> bool {
+    const SAID: &[&str] = &[
+        "The file is not a valid ",
+        "The Delta table is not valid",
+        "The rollback journal '",
+        "The write-ahead log ",
+    ];
+    const HELD: &[&str] = &[
+        "' is not a DuckDB database",
+        "' is not a SQLite database",
+        "' is not a readable ",
+        "` is unreadable: ",
+        "` is not a valid ",
+    ];
+    SAID.iter().any(|t| message.starts_with(t)) || HELD.iter().any(|t| message.contains(t))
+}
+
 /// The suggested fix for an M error of these reason and message, in BIcraft's own words:
 /// `{kind, text, …}` with the names it uses, or none for a cause it does not know.
 fn suggestion(
@@ -323,6 +342,13 @@ fn suggestion(
             path.as_deref().map(|p| format!(" `{p}`")).unwrap_or_default()
         );
         return Some(json!({"kind": "missing_file", "text": text, "path": path}));
+    }
+    if reason == "DataFormat.Error" && unreadable(message) {
+        let text = "The file is damaged, cut short (a copy or a download that stopped) or of another kind than its \
+                    name says: copy it again from where it comes, or write it again with the program that made it, \
+                    then refresh. If that program still opens it, the file may hold what BIcraft does not read: \
+                    the message says where.";
+        return Some(json!({"kind": "damaged_file", "text": text}));
     }
     None
 }
