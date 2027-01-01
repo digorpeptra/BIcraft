@@ -11742,6 +11742,10 @@ mod refused_filters_tests;
 mod untotalled_tests;
 
 #[cfg(test)]
+#[path = "preview_visual_query_tests.rs"]
+mod visual_query_tests;
+
+#[cfg(test)]
 #[path = "preview_language_tests.rs"]
 mod language_tests;
 
