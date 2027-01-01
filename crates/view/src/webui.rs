@@ -1,4 +1,4 @@
-//! The browser app (docs/webui.md): the shared egui UI of `crates/ui` in its browser shell,
+//! The browser app (docs/dev/webui.md): the shared egui UI of `crates/ui` in its browser shell,
 //! compiled to WebAssembly (`apps/bicraft-web`), served under `/app/` by `bicraft-cli view` and,
 //! per workspace, by `bicraft-cli serve` (`/w/<id>/view/app/`), next to the HTML page.
 //!
@@ -20,6 +20,15 @@ use std::io::{self, Read, Write};
 
 use bicraft_http::{Status, respond_status, write_response};
 
+/// A file as it is served: its entity tag, its length, its bytes by gzip and, when the build has them, by
+/// Brotli (a quarter smaller).
+struct Packed {
+    etag: &'static str,
+    len: usize,
+    gz: &'static [u8],
+    br: &'static [u8],
+}
+
 /// A file under `parts/`: its name, its bytes gzip-compressed, its entity tag, its length.
 type Part = (&'static str, &'static [u8], &'static str, usize);
 
@@ -35,7 +44,7 @@ pub const APP_CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 's
      style-src 'unsafe-inline'; img-src data: 'self'; connect-src 'self'; frame-src blob:; \
      base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
-/// The embed page's `Content-Security-Policy` (docs/embedding.md): the app page's, with
+/// The embed page's `Content-Security-Policy` (docs/dev/embedding.md): the app page's, with
 /// `frame-ancestors` naming `origins` (the server's `--embed-origin` list, already checked), or
 /// `'none'` without any. A source with anything but the characters of an origin is left out.
 pub fn embed_content_security_policy(origins: &[String]) -> String {
@@ -63,7 +72,7 @@ fn origin_sources(origins: &[String]) -> Vec<&str> {
 
 /// The embed page `page` naming the origins allowed to frame it (the server's `--embed-origin`
 /// list, those of [`embed_content_security_policy`]): the app takes a renewed embed token posted
-/// from one of them only (docs/embedding.md, "Renewal in the frame").
+/// from one of them only (docs/dev/embedding.md, "Renewal in the frame").
 pub fn with_embed_origins(page: &str, origins: &[String]) -> String {
     let allowed = origin_sources(origins);
     if allowed.is_empty() {
@@ -81,7 +90,7 @@ pub fn with_embed_origins(page: &str, origins: &[String]) -> String {
 
 /// The answer of an app route in a build without the app.
 pub const NOT_BUNDLED: &str = "This bicraft was built without the browser app. Build it with \
-     `cargo xtask webui`, then build bicraft with BICRAFT_WEBUI_DIR set (docs/webui.md); the HTML \
+     `cargo xtask webui`, then build bicraft with BICRAFT_WEBUI_DIR set (docs/dev/webui.md); the HTML \
      viewer is one level up.\n";
 
 /// The app's static files, as served under `app/`; its parts are under `app/parts/`.
@@ -117,7 +126,7 @@ pub fn write_to_app(stream: &mut impl Write, location: &str) {
 
 /// The sizes of the embedded files: (JavaScript, WebAssembly) uncompressed, then both gzip-ed.
 pub fn sizes() -> (usize, usize, usize) {
-    (JS_LEN, WASM_LEN, JS_GZ.len().saturating_add(WASM_GZ.len()))
+    (JS.len, WASM.len, JS.gz.len().saturating_add(WASM.gz.len()))
 }
 
 fn hex32(t: &str) -> bool {
@@ -126,11 +135,43 @@ fn hex32(t: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// `boot.js`'s entity tag.
+fn boot_etag() -> &'static str {
+    static TAG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TAG.get_or_init(|| {
+        let h = BOOT.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        });
+        format!("\"{h:016x}\"")
+    })
+}
+
+/// The address of file `name` with what it holds in it (`?h=`), so that a browser keeps it for good
+/// ([`Served::write`]): opened again, the app asks for none of its files.
+fn address(name: &str, etag: &str) -> String {
+    match etag.trim_matches('"') {
+        "" => name.to_string(),
+        h => format!("{name}?h={h}"),
+    }
+}
+
+fn with_addresses(page: &str) -> String {
+    [
+        ("src=\"boot.js\"", "boot.js", boot_etag()),
+        ("href=\"bicraft_web.js\"", "bicraft_web.js", JS.etag),
+        ("href=\"bicraft_web_bg.wasm\"", "bicraft_web_bg.wasm", WASM.etag),
+    ]
+    .iter()
+    .fold(page.to_string(), |page, (at, name, etag)| {
+        page.replacen(at, &at.replace(name, &address(name, etag)), 1)
+    })
+}
+
 /// The app page with its tokens: the interaction token (`None`: read-only), the
 /// open-in-Desktop token (`bicraft-cli view` only) and the private view id (`bicraft-cli serve` only).
 /// Each must be 32 lowercase hex digits; anything else leaves its slot empty.
 pub fn app_page(interact_token: Option<&str>, open_token: Option<&str>, view_id: Option<&str>) -> String {
-    let mut page = APP.to_string();
+    let mut page = with_addresses(APP);
     for (name, value) in [
         ("bicraft-interact-token", interact_token),
         ("bicraft-open-token", open_token),
@@ -167,13 +208,19 @@ pub struct Served {
     pub status: Status,
     pub content_type: &'static str,
     pub body: Cow<'static, [u8]>,
-    /// The body is gzip-compressed (`Content-Encoding: gzip`).
-    pub gzip: bool,
+    /// How the body is compressed (`Content-Encoding`).
+    pub encoding: Option<&'static str>,
     pub etag: &'static str,
+    /// The address asked names what the file holds: it may be kept for good.
+    pub lasting: bool,
 }
 
 /// Whether an `Accept-Encoding` header accepts gzip (`gzip` or `*`, not with `q=0`).
 pub fn accepts_gzip(accept_encoding: Option<&str>) -> bool {
+    accepts(accept_encoding, "gzip")
+}
+
+fn accepts(accept_encoding: Option<&str>, encoding: &str) -> bool {
     accept_encoding.is_some_and(|h| {
         h.split(',').any(|item| {
             let mut parts = item.split(';');
@@ -184,93 +231,112 @@ pub fn accepts_gzip(accept_encoding: Option<&str>) -> bool {
                     .and_then(|q| q.trim().parse::<f32>().ok())
                     .is_some_and(|q| q <= 0.0)
             });
-            (name.eq_ignore_ascii_case("gzip") || name == "*") && !q_zero
+            (name.eq_ignore_ascii_case(encoding) || name == "*") && !q_zero
         })
     })
 }
 
-/// The file `name` of [`FILES`], or `parts/<name>` (`None`: not one of them, or not in this build). A matching
-/// `If-None-Match` answers 304; a client that does not accept gzip gets the file inflated.
-pub fn file(name: &str, accept_encoding: Option<&str>, if_none_match: Option<&str>) -> Option<Served> {
+/// The file `name` of [`FILES`], or `parts/<name>` (`None`: not one of them, or not in this build). `named`:
+/// the `h` of the address it was asked at. A matching `If-None-Match` answers 304; a client that accepts
+/// neither Brotli nor gzip gets the file inflated.
+pub fn file(
+    name: &str,
+    accept_encoding: Option<&str>,
+    if_none_match: Option<&str>,
+    named: Option<&str>,
+) -> Option<Served> {
     if !BUNDLED {
         return None;
     }
-    let (content_type, gz, etag, len) = match name {
-        "boot.js" => {
-            return Some(Served {
-                status: Status::Ok,
-                content_type: "text/javascript; charset=utf-8",
-                body: Cow::Borrowed(BOOT.as_bytes()),
-                gzip: false,
-                etag: "",
-            });
-        }
-        "bicraft_web.js" => ("text/javascript; charset=utf-8", JS_GZ, JS_ETAG, JS_LEN),
-        "bicraft_web_bg.wasm" => ("application/wasm", WASM_GZ, WASM_ETAG, WASM_LEN),
+    let (content_type, of) = match name {
+        "boot.js" => (
+            "text/javascript; charset=utf-8",
+            Packed {
+                etag: boot_etag(),
+                len: BOOT.len(),
+                gz: &[],
+                br: &[],
+            },
+        ),
+        "bicraft_web.js" => ("text/javascript; charset=utf-8", JS),
+        "bicraft_web_bg.wasm" => ("application/wasm", WASM),
         _ => {
             let part = name.strip_prefix("parts/")?;
             let (_, gz, etag, len) = PARTS.iter().find(|p| p.0 == part)?;
-            ("application/octet-stream", *gz, *etag, *len)
+            let of = Packed {
+                etag,
+                len: *len,
+                gz,
+                br: &[],
+            };
+            ("application/octet-stream", of)
         }
     };
-    if if_none_match.is_some_and(|h| h.split(',').any(|t| t.trim() == etag || t.trim() == "*")) {
-        return Some(Served {
-            status: Status::NotModified,
+    let etag = of.etag;
+    let served = |status, encoding, body| {
+        Some(Served {
+            status,
             content_type,
-            body: Cow::Borrowed(&[]),
-            gzip: false,
+            body,
+            encoding,
             etag,
-        });
+            lasting: named.is_some_and(|h| h == etag.trim_matches('"')),
+        })
+    };
+    if if_none_match.is_some_and(|h| h.split(',').any(|t| t.trim() == etag || t.trim() == "*")) {
+        return served(Status::NotModified, None, Cow::Borrowed(&[]));
+    }
+    if name == "boot.js" {
+        return served(Status::Ok, None, Cow::Borrowed(BOOT.as_bytes()));
+    }
+    if !of.br.is_empty() && accepts(accept_encoding, "br") {
+        return served(Status::Ok, Some("br"), Cow::Borrowed(of.br));
     }
     if accepts_gzip(accept_encoding) {
-        return Some(Served {
-            status: Status::Ok,
-            content_type,
-            body: Cow::Borrowed(gz),
-            gzip: true,
-            etag,
-        });
+        return served(Status::Ok, Some("gzip"), Cow::Borrowed(of.gz));
     }
-    let mut raw = Vec::with_capacity(len);
+    let mut raw = Vec::with_capacity(of.len);
     // trusted input (compressed at build time), bounded by its known length anyway
-    let limit = u64::try_from(len).unwrap_or(u64::MAX).saturating_add(1);
-    if flate2::read::GzDecoder::new(gz)
+    let limit = u64::try_from(of.len).unwrap_or(u64::MAX).saturating_add(1);
+    if flate2::read::GzDecoder::new(of.gz)
         .take(limit)
         .read_to_end(&mut raw)
         .is_err()
-        || raw.len() != len
+        || raw.len() != of.len
     {
         return Some(Served {
             status: Status::InternalError,
             content_type: "text/plain; charset=utf-8",
             body: Cow::Borrowed(b"the embedded browser app is damaged\n"),
-            gzip: false,
+            encoding: None,
             etag: "",
+            lasting: false,
         });
     }
-    Some(Served {
-        status: Status::Ok,
-        content_type,
-        body: Cow::Owned(raw),
-        gzip: false,
-        etag,
-    })
+    served(Status::Ok, None, Cow::Owned(raw))
 }
 
 impl Served {
-    /// Writes the response: revalidated on every load (`no-cache` with the entity tag), same
-    /// origin only.
+    /// Writes the response, same origin only: kept for good by the browser that asked when its address names
+    /// what it holds, else revalidated on every load (`no-cache` with the entity tag).
     pub fn write(&self, stream: &mut impl Write) -> io::Result<()> {
         let mut extra: Vec<(&str, &str)> = vec![
-            ("Cache-Control", "no-cache"),
+            (
+                "Cache-Control",
+                if self.lasting {
+                    crate::ASSET_CACHE_CONTROL
+                } else {
+                    "no-cache"
+                },
+            ),
             ("Cross-Origin-Resource-Policy", "same-origin"),
             ("Vary", "Accept-Encoding"),
         ];
         if !self.etag.is_empty() {
             extra.push(("ETag", self.etag));
         }
-        if self.gzip {
-            extra.push(("Content-Encoding", "gzip"));
+        if let Some(encoding) = self.encoding {
+            extra.push(("Content-Encoding", encoding));
         }
         write_response(stream, self.status, self.content_type, &extra, &self.body)
     }
@@ -351,7 +417,7 @@ mod tests {
         assert!(!bad.contains("<script>alert") && !bad.contains("\"><script>"));
         assert!(bad.contains(r#"<meta name="bicraft-interact-token" content="">"#));
         assert!(bad.contains(r#"<meta name="bicraft-open-token" content="">"#));
-        assert!(p.contains(r#"<script type="module" src="boot.js"></script>"#));
+        assert!(p.contains(r#"<script type="module" src="boot.js?h="#));
         // the CSP allows exactly what the page loads
         assert!(APP_CONTENT_SECURITY_POLICY.contains("script-src 'self' 'wasm-unsafe-eval';"));
         assert!(!APP_CONTENT_SECURITY_POLICY.contains("script-src 'self' 'unsafe-inline'"));
@@ -422,14 +488,14 @@ mod tests {
 
     #[test]
     fn files() {
-        assert!(file("../secret", Some("gzip"), None).is_none());
-        assert!(file("index.html", Some("gzip"), None).is_none());
+        assert!(file("../secret", Some("gzip"), None, None).is_none());
+        assert!(file("index.html", Some("gzip"), None, None).is_none());
         if !available() {
-            assert!(file("bicraft_web_bg.wasm", Some("gzip"), None).is_none());
-            assert!(file("boot.js", None, None).is_none());
+            assert!(file("bicraft_web_bg.wasm", Some("gzip"), None, None).is_none());
+            assert!(file("boot.js", None, None, None).is_none());
             return;
         }
-        let boot = file("boot.js", None, None).unwrap();
+        let boot = file("boot.js", None, None, None).unwrap();
         assert_eq!(boot.status, Status::Ok);
         assert!(String::from_utf8_lossy(&boot.body).contains("bicraft_web_bg.wasm"));
         for part in [
@@ -442,20 +508,45 @@ mod tests {
         .into_iter()
         .chain(bicraft_parts::CALIBRI_FACES)
         {
-            assert!(file(part, None, None).is_none(), "{part}: under parts/ only");
-            let raw = file(&format!("parts/{part}"), None, None).unwrap();
             assert!(
-                !raw.gzip && raw.body.len() <= bicraft_parts::MAX_PART_BYTES,
+                file(part, None, None, None).is_none(),
+                "{part}: under parts/ only"
+            );
+            let raw = file(&format!("parts/{part}"), None, None, None).unwrap();
+            assert!(
+                raw.encoding.is_none() && raw.body.len() <= bicraft_parts::MAX_PART_BYTES,
                 "{part}"
             );
         }
-        let gz = file("bicraft_web_bg.wasm", Some("gzip"), None).unwrap();
-        assert!(gz.gzip && gz.body.starts_with(&[0x1f, 0x8b]));
-        let raw = file("bicraft_web_bg.wasm", None, None).unwrap();
-        assert!(!raw.gzip && raw.body.starts_with(b"\0asm"));
+        let gz = file("bicraft_web_bg.wasm", Some("gzip"), None, None).unwrap();
+        assert!(gz.encoding == Some("gzip") && gz.body.starts_with(&[0x1f, 0x8b]));
+        let raw = file("bicraft_web_bg.wasm", None, None, None).unwrap();
+        assert!(raw.encoding.is_none() && raw.body.starts_with(b"\0asm"));
         assert_eq!(raw.body.len(), sizes().1);
-        let again = file("bicraft_web_bg.wasm", Some("gzip"), Some(gz.etag)).unwrap();
+        let again = file("bicraft_web_bg.wasm", Some("gzip"), Some(gz.etag), None).unwrap();
         assert_eq!(again.status, Status::NotModified);
         assert!(again.body.is_empty());
+        let br = file("bicraft_web_bg.wasm", Some("gzip, br"), None, None).unwrap();
+        assert!(br.encoding == Some("br") || WASM.br.is_empty());
+        assert!(br.body.len() <= gz.body.len());
+    }
+
+    /// A browser keeps for good what it asked at an address that names its contents, and nothing else: the
+    /// page of an older server names what this one no longer has.
+    #[test]
+    fn only_an_address_that_names_what_it_holds_is_kept() {
+        let kept = |named: Option<&str>| {
+            let mut out = Vec::new();
+            let f = file("boot.js", None, None, named)?;
+            f.write(&mut out).ok()?;
+            Some(String::from_utf8_lossy(&out).contains("immutable"))
+        };
+        let Some(plain) = kept(None) else { return };
+        let page = app_page(None, None, None);
+        let (_, at) = page.split_once("boot.js?h=").unwrap();
+        let named = at.split('"').next();
+        assert!(!plain);
+        assert_eq!(kept(named), Some(true));
+        assert_eq!(kept(Some("0123456789abcdef")), Some(false));
     }
 }

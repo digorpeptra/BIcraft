@@ -68,9 +68,9 @@ pub(super) fn layout(out: &mut Out, s: &Stripes<'_>, days: &HashMap<i64, (f64, u
         mix(&hue, to_low, 0.76)
     };
     let low = opt_color(s.o, "low", &tint);
-    let missing = opt_color(s.o, "empty", lk.text);
-    let tx = text_opts(s.text, "x", lk.tick, lk.text);
-    let tg = text_opts(s.text, "legend", lk.tick, lk.text);
+    let missing = opt_color(s.o, "empty", &lk.text);
+    let tx = text_opts(s.text, "x", lk.tick, &lk.text);
+    let tg = text_opts(s.text, "legend", lk.tick, &lk.text);
     let scale = Scale::new(s.title, s.vmin, s.vmax, &low, &high, s.lang);
     let full = w;
     let side = if s.show_legend {
@@ -119,7 +119,7 @@ pub(super) fn layout(out: &mut Out, s: &Stripes<'_>, days: &HashMap<i64, (f64, u
         if gutter > 0.0 {
             let name = year_label(y, s.fiscal, s.lang);
             let mid = t + high_band / 2.0;
-            let p = text_w(left - 8.0, mid, name, lk.name, lk.label, "end", 0.0, 600);
+            let p = text_w(left - 8.0, mid, name, lk.name, &lk.label, "end", 0.0, 600);
             out.prims.push(p);
         }
         let x = |z: i64| left + (z - start - from) as f64 * one;
@@ -175,7 +175,7 @@ pub(super) fn layout(out: &mut Out, s: &Stripes<'_>, days: &HashMap<i64, (f64, u
             let wide = est(label, tx.set.size);
             if b > from && a < to && x >= end && x + wide <= w - 2.0 {
                 end = x + wide + 6.0;
-                let p = text(x, y, label.to_string(), tx.set.size, lk.text, "start");
+                let p = text(x, y, label.to_string(), tx.set.size, &lk.text, "start");
                 out.prims.push(dressed(p, &tx));
             }
         }
@@ -211,7 +211,7 @@ fn key(
 ) {
     let (lk, size) = (s.lk, tg.set.size);
     let put = |out: &mut Out, x: f64, s: &str, anchor: &'static str| {
-        let p: Prim = text(x, y, s.to_string(), size, lk.text, anchor);
+        let p: Prim = text(x, y, s.to_string(), size, &lk.text, anchor);
         out.prims.push(dressed(p, tg));
     };
     // where the scale starts and where the dash's words may stand: before it, or past it where the

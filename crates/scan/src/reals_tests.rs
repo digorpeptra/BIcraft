@@ -74,7 +74,10 @@ fn sums_by_group_are_those_of_the_rows() {
         let ways = [
             RealValues::of_codes(grid, &nums),
             RealValues::of_rows(grid, &nums, col).unwrap(),
+            RealValues::beside(grid, &nums, col, RealValues::row_bytes(&nums)).unwrap(),
         ];
+        // (whole numbers and amounts take half the room)
+        assert_eq!(ways[2].bytes() * 2 == ways[1].bytes(), bits < 2, "case {case}");
         for threads in [1, 3] {
             set_threads(Some(threads));
             for values in &ways {
@@ -233,4 +236,54 @@ fn numbers_read_by_row_are_held_as_those_of_codes() {
         assert_eq!(read.keeps_every_row(), odd.is_none());
         assert_eq!((read.most(), read.wholes()), (of.most(), of.wholes()));
     }
+}
+
+#[test]
+fn a_number_in_parts_is_the_same_number() {
+    // (the last ones: not the double nearest to a decimal number, too many parts, no number)
+    let odd = [0.1 + 0.2, 1e10 + 0.01, 2f64.powi(-30), f64::INFINITY, f64::NAN];
+    let even = [0.0, -0.0, 0.07, -1.1, 19.99, 21_474_836.47, -21_474_836.47];
+    let codes: Vec<u32> = (0..even.len() as u32 + 1).collect();
+    let col = Col::Plain(&codes);
+    let by_code: Vec<Option<f64>> = std::iter::once(None).chain(even.map(Some)).collect();
+    assert_eq!(RealValues::row_bytes(&by_code), 4);
+    let grid = RealValues::grid(&by_code, codes.len()).unwrap();
+    let made = RealValues::beside(grid, &by_code, col, 4).unwrap();
+    let mut room = Vec::new();
+    let read = made.rows_at(0, codes.len(), &mut room);
+    let own: Vec<Option<f64>> = read.iter().map(|x| RealValues::present(*x)).collect();
+    // (a zero has no sign there, as in every other form)
+    assert_eq!(own, by_code);
+    for x in odd {
+        let with: Vec<Option<f64>> = by_code.iter().copied().chain([Some(x)]).collect();
+        assert_eq!(RealValues::row_bytes(&with), 8, "{x}");
+    }
+}
+
+/// The numbers of the rows are each in its place where a thread asked for the grid of the values before, as every question on a
+/// large table does: under the cuts of the program that the tests draw, the two loops had one name for two sizes (G1363).
+#[test]
+fn rows_are_in_their_places_after_the_grid_was_asked() {
+    use bicraft_env::seams::{Draw, with};
+    let rows = 140_000usize;
+    let by_code: Vec<Option<f64>> = (0..rows).map(|i| Some(i as f64 / 7.0)).collect();
+    let codes: Vec<u32> = (0..rows as u32).collect();
+    let right = |v: &RealValues| {
+        let wrong = v.by_rows().iter().zip(&by_code).filter(|(a, b)| Some(**a) != **b);
+        (v.by_rows().len(), wrong.count())
+    };
+    with(Some(std::sync::Arc::new(Draw::whole())), || {
+        for _ in 0..20 {
+            let grid = RealValues::grid(&by_code, rows).unwrap();
+            let by_code = RealValues::of_rows(grid, &by_code, Col::Plain(&codes)).unwrap();
+            assert_eq!(right(&by_code), (rows, 0), "by their codes");
+            let read = |from: usize, out: &mut [f64]| {
+                out.iter_mut()
+                    .enumerate()
+                    .for_each(|(k, o)| *o = (from + k) as f64 / 7.0);
+            };
+            let (as_read, _) = RealValues::of_read(rows, read).unwrap();
+            assert_eq!(right(&as_read), (rows, 0), "as they were read");
+        }
+    });
 }

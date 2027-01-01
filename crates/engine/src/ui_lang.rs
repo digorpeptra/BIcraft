@@ -1,10 +1,10 @@
 //! M10.2: the user-interface language of the generated visual text (auto titles, implicit-measure
 //! names, "(Blank)", "Total", slicer "All" / "Multiple selections", …), like Power BI Desktop,
-//! which writes them in its own UI language (`docs/view-snapshot.md`, "UI language").
+//! which writes them in its own UI language (`docs/dev/view-snapshot.md`, "UI language").
 //!
 //! The phrases below are BIcraft's own wording per language. The English and French texts Desktop
 //! also draws on a visual (auto titles, implicit-measure names, "(Blank)", "Total", slicer
-//! texts) were compared with what Desktop shows (`docs/view-snapshot.md`); the prompts (empty
+//! texts) were compared with what Desktop shows (`docs/dev/view-snapshot.md`); the prompts (empty
 //! visual, no active filter, the open button) are BIcraft's own; the German, Spanish, Italian,
 //! Dutch, Portuguese, Japanese and Simplified Chinese ones are BIcraft's own translations of the English, not
 //! compared with Desktop (`docs/formats/locales.md`, "UI phrases").
@@ -550,13 +550,13 @@ const DE: Phrases = Phrases {
     std_dev: "{0} (Standardabweichung)",
     variance: "{0} (Varianz)",
     visual_error: "Dieses Visual kann seine Daten nicht anzeigen",
-    visual_error_calculation: EN.visual_error_calculation,
-    visual_error_legend: EN.visual_error_legend,
-    visual_error_sparkline_group: EN.visual_error_sparkline_group,
-    visual_error_measure: EN.visual_error_measure,
-    visual_error_value: EN.visual_error_value,
-    visual_error_too_large: EN.visual_error_too_large,
-    visual_error_by_zero: EN.visual_error_by_zero,
+    visual_error_calculation: "Die visuelle Berechnung {0} enthält einen Fehler.",
+    visual_error_legend: "Mit einer Legende zeigt dieses Diagramm nur einen Wert: Entfernen Sie die anderen Werte oder die Legende.",
+    visual_error_sparkline_group: "Eine Berechnungsgruppe wirkt auf diese Sparklines als Ganzes: Wenden Sie sie stattdessen auf jeden Punkt an.",
+    visual_error_measure: "Das Measure {0} enthält einen Fehler: {1}",
+    visual_error_value: "{0} enthält einen Fehler: {1}",
+    visual_error_too_large: "Ein Währungsergebnis ist zu groß oder zu klein.",
+    visual_error_by_zero: "Ein Währungsbetrag wird durch null geteilt.",
 };
 
 const ES: Phrases = Phrases {
@@ -616,13 +616,13 @@ const ES: Phrases = Phrases {
     std_dev: "{0} (desviación típica)",
     variance: "{0} (varianza)",
     visual_error: "Este objeto visual no puede mostrar sus datos",
-    visual_error_calculation: EN.visual_error_calculation,
-    visual_error_legend: EN.visual_error_legend,
-    visual_error_sparkline_group: EN.visual_error_sparkline_group,
-    visual_error_measure: EN.visual_error_measure,
-    visual_error_value: EN.visual_error_value,
-    visual_error_too_large: EN.visual_error_too_large,
-    visual_error_by_zero: EN.visual_error_by_zero,
+    visual_error_calculation: "El cálculo visual {0} contiene un error.",
+    visual_error_legend: "Con una leyenda, este gráfico admite un solo valor: quite los demás valores o la leyenda.",
+    visual_error_sparkline_group: "Un grupo de cálculo se aplica a estos minigráficos en su conjunto: aplíquelo a cada punto.",
+    visual_error_measure: "La medida {0} contiene un error: {1}",
+    visual_error_value: "{0} contiene un error: {1}",
+    visual_error_too_large: "un resultado de tipo Moneda es demasiado grande o demasiado pequeño.",
+    visual_error_by_zero: "un valor de tipo Moneda se divide por cero.",
 };
 
 const IT: Phrases = Phrases {
@@ -682,13 +682,13 @@ const IT: Phrases = Phrases {
     std_dev: "{0} (scarto quadratico medio)",
     variance: "{0} (varianza)",
     visual_error: "Questo oggetto visivo non può mostrare i suoi dati",
-    visual_error_calculation: EN.visual_error_calculation,
-    visual_error_legend: EN.visual_error_legend,
-    visual_error_sparkline_group: EN.visual_error_sparkline_group,
-    visual_error_measure: EN.visual_error_measure,
-    visual_error_value: EN.visual_error_value,
-    visual_error_too_large: EN.visual_error_too_large,
-    visual_error_by_zero: EN.visual_error_by_zero,
+    visual_error_calculation: "Il calcolo visivo {0} contiene un errore.",
+    visual_error_legend: "Con una legenda questo grafico accetta un solo valore: rimuovere gli altri valori o la legenda.",
+    visual_error_sparkline_group: "Un gruppo di calcolo si applica a questi grafici sparkline nel loro insieme: applicarlo invece a ogni punto.",
+    visual_error_measure: "La misura {0} contiene un errore: {1}",
+    visual_error_value: "{0} contiene un errore: {1}",
+    visual_error_too_large: "un risultato di tipo Valuta è troppo grande o troppo piccolo.",
+    visual_error_by_zero: "un valore di tipo Valuta viene diviso per zero.",
 };
 
 const NL: Phrases = Phrases {
@@ -748,13 +748,13 @@ const NL: Phrases = Phrases {
     std_dev: "{0} (standaarddeviatie)",
     variance: "{0} (variantie)",
     visual_error: "Deze visual kan de gegevens niet tonen",
-    visual_error_calculation: EN.visual_error_calculation,
-    visual_error_legend: EN.visual_error_legend,
-    visual_error_sparkline_group: EN.visual_error_sparkline_group,
-    visual_error_measure: EN.visual_error_measure,
-    visual_error_value: EN.visual_error_value,
-    visual_error_too_large: EN.visual_error_too_large,
-    visual_error_by_zero: EN.visual_error_by_zero,
+    visual_error_calculation: "De visuele berekening {0} bevat een fout.",
+    visual_error_legend: "Met een legenda toont deze grafiek maar één waarde: verwijder de andere waarden of de legenda.",
+    visual_error_sparkline_group: "Een berekeningsgroep geldt voor deze sparklines als geheel: pas de groep in plaats daarvan toe op elk punt.",
+    visual_error_measure: "De meting {0} bevat een fout: {1}",
+    visual_error_value: "{0} bevat een fout: {1}",
+    visual_error_too_large: "een valutaresultaat is te groot of te klein.",
+    visual_error_by_zero: "een valutabedrag wordt door nul gedeeld.",
 };
 
 const PT: Phrases = Phrases {
@@ -814,13 +814,13 @@ const PT: Phrases = Phrases {
     std_dev: "{0} (desvio-padrão)",
     variance: "{0} (variância)",
     visual_error: "Este visual não pode mostrar seus dados",
-    visual_error_calculation: EN.visual_error_calculation,
-    visual_error_legend: EN.visual_error_legend,
-    visual_error_sparkline_group: EN.visual_error_sparkline_group,
-    visual_error_measure: EN.visual_error_measure,
-    visual_error_value: EN.visual_error_value,
-    visual_error_too_large: EN.visual_error_too_large,
-    visual_error_by_zero: EN.visual_error_by_zero,
+    visual_error_calculation: "O cálculo visual {0} contém um erro.",
+    visual_error_legend: "Com uma legenda, este gráfico aceita um único valor: remova os outros valores ou a legenda.",
+    visual_error_sparkline_group: "Um grupo de cálculo se aplica a estes minigráficos como um todo: aplique-o a cada ponto.",
+    visual_error_measure: "A medida {0} contém um erro: {1}",
+    visual_error_value: "{0} contém um erro: {1}",
+    visual_error_too_large: "um resultado do tipo Moeda é grande ou pequeno demais.",
+    visual_error_by_zero: "um valor do tipo Moeda é dividido por zero.",
 };
 
 const JA: Phrases = Phrases {
@@ -880,13 +880,13 @@ const JA: Phrases = Phrases {
     std_dev: "{0} (標準偏差)",
     variance: "{0} (分散)",
     visual_error: "このビジュアルはデータを表示できません",
-    visual_error_calculation: EN.visual_error_calculation,
-    visual_error_legend: EN.visual_error_legend,
-    visual_error_sparkline_group: EN.visual_error_sparkline_group,
-    visual_error_measure: EN.visual_error_measure,
-    visual_error_value: EN.visual_error_value,
-    visual_error_too_large: EN.visual_error_too_large,
-    visual_error_by_zero: EN.visual_error_by_zero,
+    visual_error_calculation: "ビジュアル計算 {0} にエラーがあります。",
+    visual_error_legend: "凡例がある場合、このグラフに表示できる値は 1 つです。ほかの値か凡例を削除してください。",
+    visual_error_sparkline_group: "計算グループがこれらのスパークライン全体に適用されています。各点に適用してください。",
+    visual_error_measure: "メジャー {0} にエラーがあります: {1}",
+    visual_error_value: "{0} にエラーがあります: {1}",
+    visual_error_too_large: "通貨型の結果が大きすぎるか小さすぎます。",
+    visual_error_by_zero: "通貨型の値が 0 で除算されています。",
 };
 
 const ZH: Phrases = Phrases {
@@ -946,13 +946,13 @@ const ZH: Phrases = Phrases {
     std_dev: "{0}（标准差）",
     variance: "{0}（方差）",
     visual_error: "此视觉对象无法显示其数据",
-    visual_error_calculation: EN.visual_error_calculation,
-    visual_error_legend: EN.visual_error_legend,
-    visual_error_sparkline_group: EN.visual_error_sparkline_group,
-    visual_error_measure: EN.visual_error_measure,
-    visual_error_value: EN.visual_error_value,
-    visual_error_too_large: EN.visual_error_too_large,
-    visual_error_by_zero: EN.visual_error_by_zero,
+    visual_error_calculation: "视觉计算 {0} 有错误。",
+    visual_error_legend: "有图例时，此图表只能显示一个值：请删除其他值或图例。",
+    visual_error_sparkline_group: "计算组作用于这些迷你图的整体：请改为应用到每个点。",
+    visual_error_measure: "度量值 {0} 有错误：{1}",
+    visual_error_value: "{0} 有错误：{1}",
+    visual_error_too_large: "货币类型的结果过大或过小。",
+    visual_error_by_zero: "货币类型的值被零除。",
 };
 
 impl Lang {

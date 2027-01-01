@@ -5,12 +5,12 @@ exclude = ["fuzz"]
 default-members = ["crates/*", "apps/*"]
 
 [workspace.package]
-version = "0.16.1"
+version = "0.16.2"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.95"
 repository = "https://github.com/digorpeptra/BIcraft"
-# The library crates and bicraft-cli are published to crates.io (docs/releasing.md); the
+# The library crates and bicraft-cli are published to crates.io (docs/dev/releasing.md); the
 # desktop app, the UI, the browser app, xtask and the fuzz targets set `publish = false`.
 publish = true
 # Tests, their fixtures and the test TLS key stay out of the published packages (size, and no
@@ -20,86 +20,86 @@ exclude = ["/tests/", "/testdata/"]
 [workspace.dependencies]
 # internal: the version lets the published crates name each other on crates.io; it moves
 # with the workspace version above.
-bicraft-env = { version = "0.16.1", path = "crates/env" }
-bicraft-http = { version = "0.16.1", path = "crates/http" }
-bicraft-auth = { version = "0.16.1", path = "crates/auth" }
-bicraft-mem = { version = "0.16.1", path = "crates/mem" }
-bicraft-collation = { version = "0.16.1", path = "crates/collation" }
-bicraft-opc = { version = "0.16.1", path = "crates/opc" }
-bicraft-locale = { version = "0.16.1", path = "crates/locale" }
-bicraft-parts = { version = "0.16.1", path = "crates/parts" }
-bicraft-lucide = { version = "0.16.1", path = "crates/lucide" }
-bicraft-templates = { version = "0.16.1", path = "crates/templates" }
-bicraft-xpress9 = { version = "0.16.1", path = "crates/xpress9" }
-bicraft-xpress8 = { version = "0.16.1", path = "crates/xpress8" }
-bicraft-parquet = { version = "0.16.1", path = "crates/parquet" }
-bicraft-access = { version = "0.16.1", path = "crates/access" }
-bicraft-rdata = { version = "0.16.1", path = "crates/rdata" }
-bicraft-tsbuild = { version = "0.16.1", path = "crates/tsbuild" }
-bicraft-sqlite = { version = "0.16.1", path = "crates/sqlite" }
-bicraft-duckdb = { version = "0.16.1", path = "crates/duckdb" }
-bicraft-abf = { version = "0.16.1", path = "crates/abf" }
-bicraft-vertipaq = { version = "0.16.1", path = "crates/vertipaq" }
-bicraft-scan = { version = "0.16.1", path = "crates/scan" }
-bicraft-versions = { version = "0.16.1", path = "crates/versions" }
-bicraft-mlang = { version = "0.16.1", path = "crates/mlang" }
-bicraft-daxlang = { version = "0.16.1", path = "crates/daxlang" }
-bicraft-model = { version = "0.16.1", path = "crates/model" }
-bicraft-report = { version = "0.16.1", path = "crates/report" }
-bicraft-visuals = { version = "0.16.1", path = "crates/visuals" }
-bicraft-dax = { version = "0.16.1", path = "crates/dax" }
-bicraft-diff = { version = "0.16.1", path = "crates/diff" }
-bicraft-data = { version = "0.16.1", path = "crates/data" }
-bicraft-databricks = { version = "0.16.1", path = "crates/databricks" }
-bicraft-bigquery = { version = "0.16.1", path = "crates/bigquery" }
-bicraft-salesforce = { version = "0.16.1", path = "crates/salesforce" }
-bicraft-clickhouse = { version = "0.16.1", path = "crates/clickhouse" }
-bicraft-kusto = { version = "0.16.1", path = "crates/kusto" }
-bicraft-xmla = { version = "0.16.1", path = "crates/xmla" }
-bicraft-azstorage = { version = "0.16.1", path = "crates/azstorage" }
-bicraft-cosmosdb = { version = "0.16.1", path = "crates/cosmosdb" }
-bicraft-resourcegraph = { version = "0.16.1", path = "crates/resourcegraph" }
-bicraft-sigv4 = { version = "0.16.1", path = "crates/sigv4" }
-bicraft-amazons3 = { version = "0.16.1", path = "crates/amazons3" }
-bicraft-athena = { version = "0.16.1", path = "crates/athena" }
-bicraft-deltasharing = { version = "0.16.1", path = "crates/deltasharing" }
-bicraft-fhir = { version = "0.16.1", path = "crates/fhir" }
-bicraft-opensearch = { version = "0.16.1", path = "crates/opensearch" }
-bicraft-snowflake = { version = "0.16.1", path = "crates/snowflake" }
-bicraft-postgres = { version = "0.16.1", path = "crates/postgres" }
-bicraft-db2 = { version = "0.16.1", path = "crates/db2" }
-bicraft-ldap = { version = "0.16.1", path = "crates/ldap" }
-bicraft-exasol = { version = "0.16.1", path = "crates/exasol" }
-bicraft-trino = { version = "0.16.1", path = "crates/trino" }
-bicraft-hana = { version = "0.16.1", path = "crates/hana" }
-bicraft-oracle = { version = "0.16.1", path = "crates/oracle" }
-bicraft-hive = { version = "0.16.1", path = "crates/hive" }
-bicraft-mysql = { version = "0.16.1", path = "crates/mysql" }
-bicraft-sqlserver = { version = "0.16.1", path = "crates/sqlserver" }
-bicraft-webdata = { version = "0.16.1", path = "crates/webdata" }
-bicraft-scripts = { version = "0.16.1", path = "crates/scripts" }
-bicraft-tmsl = { version = "0.16.1", path = "crates/tmsl" }
-bicraft-tmdl = { version = "0.16.1", path = "crates/tmdl" }
-bicraft-metadata = { version = "0.16.1", path = "crates/metadata" }
-bicraft-powerpivot = { version = "0.16.1", path = "crates/powerpivot" }
-bicraft-rdl = { version = "0.16.1", path = "crates/rdl" }
-bicraft-pbir = { version = "0.16.1", path = "crates/pbir" }
-bicraft-layout = { version = "0.16.1", path = "crates/layout-bb" }
-bicraft-pbix = { version = "0.16.1", path = "crates/pbix" }
-bicraft-pbip = { version = "0.16.1", path = "crates/pbip" }
-bicraft-pbixwriter = { version = "0.16.1", path = "crates/pbixwriter" }
-bicraft-bpa = { version = "0.16.1", path = "crates/bpa" }
-bicraft-engine = { version = "0.16.1", path = "crates/engine" }
-bicraft-mcp = { version = "0.16.1", path = "crates/mcp" }
-bicraft-lsp = { version = "0.16.1", path = "crates/lsp" }
-bicraft-view = { version = "0.16.1", path = "crates/view" }
-bicraft-render = { version = "0.16.1", path = "crates/render" }
+bicraft-env = { version = "0.16.2", path = "crates/env" }
+bicraft-http = { version = "0.16.2", path = "crates/http" }
+bicraft-auth = { version = "0.16.2", path = "crates/auth" }
+bicraft-mem = { version = "0.16.2", path = "crates/mem" }
+bicraft-collation = { version = "0.16.2", path = "crates/collation" }
+bicraft-opc = { version = "0.16.2", path = "crates/opc" }
+bicraft-locale = { version = "0.16.2", path = "crates/locale" }
+bicraft-parts = { version = "0.16.2", path = "crates/parts" }
+bicraft-lucide = { version = "0.16.2", path = "crates/lucide" }
+bicraft-templates = { version = "0.16.2", path = "crates/templates" }
+bicraft-xpress9 = { version = "0.16.2", path = "crates/xpress9" }
+bicraft-xpress8 = { version = "0.16.2", path = "crates/xpress8" }
+bicraft-parquet = { version = "0.16.2", path = "crates/parquet" }
+bicraft-access = { version = "0.16.2", path = "crates/access" }
+bicraft-rdata = { version = "0.16.2", path = "crates/rdata" }
+bicraft-tsbuild = { version = "0.16.2", path = "crates/tsbuild" }
+bicraft-sqlite = { version = "0.16.2", path = "crates/sqlite" }
+bicraft-duckdb = { version = "0.16.2", path = "crates/duckdb" }
+bicraft-abf = { version = "0.16.2", path = "crates/abf" }
+bicraft-vertipaq = { version = "0.16.2", path = "crates/vertipaq" }
+bicraft-scan = { version = "0.16.2", path = "crates/scan" }
+bicraft-versions = { version = "0.16.2", path = "crates/versions" }
+bicraft-mlang = { version = "0.16.2", path = "crates/mlang" }
+bicraft-daxlang = { version = "0.16.2", path = "crates/daxlang" }
+bicraft-model = { version = "0.16.2", path = "crates/model" }
+bicraft-report = { version = "0.16.2", path = "crates/report" }
+bicraft-visuals = { version = "0.16.2", path = "crates/visuals" }
+bicraft-dax = { version = "0.16.2", path = "crates/dax" }
+bicraft-diff = { version = "0.16.2", path = "crates/diff" }
+bicraft-data = { version = "0.16.2", path = "crates/data" }
+bicraft-databricks = { version = "0.16.2", path = "crates/databricks" }
+bicraft-bigquery = { version = "0.16.2", path = "crates/bigquery" }
+bicraft-salesforce = { version = "0.16.2", path = "crates/salesforce" }
+bicraft-clickhouse = { version = "0.16.2", path = "crates/clickhouse" }
+bicraft-kusto = { version = "0.16.2", path = "crates/kusto" }
+bicraft-xmla = { version = "0.16.2", path = "crates/xmla" }
+bicraft-azstorage = { version = "0.16.2", path = "crates/azstorage" }
+bicraft-cosmosdb = { version = "0.16.2", path = "crates/cosmosdb" }
+bicraft-resourcegraph = { version = "0.16.2", path = "crates/resourcegraph" }
+bicraft-sigv4 = { version = "0.16.2", path = "crates/sigv4" }
+bicraft-amazons3 = { version = "0.16.2", path = "crates/amazons3" }
+bicraft-athena = { version = "0.16.2", path = "crates/athena" }
+bicraft-deltasharing = { version = "0.16.2", path = "crates/deltasharing" }
+bicraft-fhir = { version = "0.16.2", path = "crates/fhir" }
+bicraft-opensearch = { version = "0.16.2", path = "crates/opensearch" }
+bicraft-snowflake = { version = "0.16.2", path = "crates/snowflake" }
+bicraft-postgres = { version = "0.16.2", path = "crates/postgres" }
+bicraft-db2 = { version = "0.16.2", path = "crates/db2" }
+bicraft-ldap = { version = "0.16.2", path = "crates/ldap" }
+bicraft-exasol = { version = "0.16.2", path = "crates/exasol" }
+bicraft-trino = { version = "0.16.2", path = "crates/trino" }
+bicraft-hana = { version = "0.16.2", path = "crates/hana" }
+bicraft-oracle = { version = "0.16.2", path = "crates/oracle" }
+bicraft-hive = { version = "0.16.2", path = "crates/hive" }
+bicraft-mysql = { version = "0.16.2", path = "crates/mysql" }
+bicraft-sqlserver = { version = "0.16.2", path = "crates/sqlserver" }
+bicraft-webdata = { version = "0.16.2", path = "crates/webdata" }
+bicraft-scripts = { version = "0.16.2", path = "crates/scripts" }
+bicraft-tmsl = { version = "0.16.2", path = "crates/tmsl" }
+bicraft-tmdl = { version = "0.16.2", path = "crates/tmdl" }
+bicraft-metadata = { version = "0.16.2", path = "crates/metadata" }
+bicraft-powerpivot = { version = "0.16.2", path = "crates/powerpivot" }
+bicraft-rdl = { version = "0.16.2", path = "crates/rdl" }
+bicraft-pbir = { version = "0.16.2", path = "crates/pbir" }
+bicraft-layout = { version = "0.16.2", path = "crates/layout-bb" }
+bicraft-pbix = { version = "0.16.2", path = "crates/pbix" }
+bicraft-pbip = { version = "0.16.2", path = "crates/pbip" }
+bicraft-pbixwriter = { version = "0.16.2", path = "crates/pbixwriter" }
+bicraft-bpa = { version = "0.16.2", path = "crates/bpa" }
+bicraft-engine = { version = "0.16.2", path = "crates/engine" }
+bicraft-mcp = { version = "0.16.2", path = "crates/mcp" }
+bicraft-lsp = { version = "0.16.2", path = "crates/lsp" }
+bicraft-view = { version = "0.16.2", path = "crates/view" }
+bicraft-render = { version = "0.16.2", path = "crates/render" }
 bicraft-ui = { path = "crates/ui" }
-bicraft-controller = { version = "0.16.1", path = "crates/controller" }
+bicraft-controller = { version = "0.16.2", path = "crates/controller" }
 
 # external
 # The one cryptography provider of the build: TLS (rustls, ureq) and BIcraft's own digests,
-# HMACs and signatures (docs/auth.md, "Cryptography and algorithms"). `prebuilt-nasm`: the Windows build uses the
+# HMACs and signatures (docs/dev/auth.md, "Cryptography and algorithms"). `prebuilt-nasm`: the Windows build uses the
 # crate's prebuilt assembly objects, so no NASM is needed.
 aws-lc-rs = { version = "1.18", features = ["prebuilt-nasm"] }
 serde = { version = "1", features = ["derive"] }
@@ -138,7 +138,7 @@ unsafe_code = "forbid"
 dbg_macro = "warn"
 todo = "warn"
 
-# Dev and test builds (docs/ci.md, "Build profiles"). Most of the test time is spent in the
+# Dev and test builds (docs/dev/ci.md, "Build profiles"). Most of the test time is spent in the
 # storage engine, the DAX evaluator, the scan kernels, the codecs and the readers' fuzz loops, many
 # times slower unoptimised (the engine's differential tests: over 20 minutes each at opt-level 0,
 # about 90 s at 1, at full size). The workspace builds with opt-level 1 and every dependency with opt-level 2
@@ -150,7 +150,7 @@ todo = "warn"
 # debug info: CARGO_PROFILE_DEV_DEBUG=true.
 # `lto = "off"`: without it, a crate built at opt-level 1 or 2 is optimised a second time across its
 # own codegen units (thin local LTO): a sixth of the build's processor time, for tests of the engine
-# a tenth faster and of the data crate no faster (docs/ci.md, "What the build spends").
+# a tenth faster and of the data crate no faster (docs/dev/ci.md, "What the build spends").
 # `codegen-units = 8` instead of 16: less code generated twice, a sixth less again. It suits the full
 # builds of the gate, CI and the cloud sessions (`CARGO_INCREMENTAL=0`); to edit the engine with
 # incremental builds, CARGO_PROFILE_DEV_CODEGEN_UNITS=256 (cargo's own default there) recompiles less.
@@ -243,11 +243,20 @@ strip = true
 inherits = "release"
 lto = "fat"
 
-# The browser app (`cargo xtask webui`, docs/webui.md): release with fat LTO for a smaller module.
+# The browser app (`cargo xtask webui`, docs/dev/webui.md): release with fat LTO for a smaller module.
 # Speed is kept (opt-level 3): pages are rendered on the browser's main thread.
 [profile.webui]
 inherits = "release"
 lto = "fat"
-# The interface, a third of the module's code: for size (docs/webui.md, "Size").
+# The interface, a third of the module's code: for size (docs/dev/webui.md, "Size").
 [profile.webui.package.bicraft-ui]
+opt-level = "s"
+# What speaks to the graphics card and translates its shaders, once at the start: a few calls a frame.
+[profile.webui.package.naga]
+opt-level = "s"
+[profile.webui.package.wgpu]
+opt-level = "s"
+[profile.webui.package.wgpu-core]
+opt-level = "s"
+[profile.webui.package.wgpu-hal]
 opt-level = "s"

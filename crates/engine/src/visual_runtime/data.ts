@@ -1,4 +1,4 @@
-// BIcraft's visual runtime (docs/community-visuals.md "Runtime"): the categorical data view read
+// BIcraft's visual runtime (docs/dev/community-visuals.md "Runtime"): the categorical data view read
 // as rows (one per category value), with each column's display name, format string and roles.
 // From the shape the public `powerbi-visuals-api` types give `DataView.categorical` and
 // `DataView.metadata.columns`.
@@ -96,6 +96,20 @@ export function rowFormat(c: any, row: number): string | null {
     return c && Array.isArray(c.objects) ? ownFormat(c.objects[row]) : null;
 }
 
+/** An implicit measure's aggregation that does not add up, as its query name writes it: `Avg(Sales.Price)`. */
+const NOT_ADDING = /^(Avg|Average|Min|Max|Median|StandardDeviation|Variance|Count)\(/;
+
+/**
+ * Whether the rows of a categorical data view's value column `c` may not add up to its total: an average, a distinct
+ * count, a least or greatest value, a percentage. Power BI tells a visual no more of a measure than its name and its
+ * format: a measure of the model that counts distinct values cannot be told from a sum.
+ */
+export function mayNotAdd(c: any): boolean {
+    const source = c && c.source ? c.source : {};
+    const format = typeof source.format === "string" ? source.format.replace(/\\.|"[^"]*"/g, "") : "";
+    return NOT_ADDING.test(String(source.queryName || "")) || format.indexOf("%") >= 0;
+}
+
 /** A value of the visual's format objects (`metadata.objects[object][property]`), else `fallback`. */
 export function objectValue<T>(dataView: any, object: string, property: string, fallback: T): T {
     const objects = dataView && dataView.metadata ? dataView.metadata.objects : undefined;
@@ -108,4 +122,10 @@ export function objectValue<T>(dataView: any, object: string, property: string, 
         return v.solid.color as any;
     }
     return typeof v === typeof fallback ? v : fallback;
+}
+
+/** Switch `object.property`, undefined when it is not set. */
+export function flagOf(dataView: any, object: string, property: string): boolean | undefined {
+    const on = objectValue(dataView, object, property, true);
+    return on === objectValue(dataView, object, property, false) ? on : undefined;
 }

@@ -418,8 +418,11 @@ fn data_labels_follow_the_renderer() {
         function(js, "drawLabels").contains("labelBox(")
             && function(js, "labelBox").contains("rx: 3, fill: bg.c")
     );
-    // line labels sit 9 px over their point (plus half the marker)
-    assert!(function(js, "lineChart").contains("y: Y(x) - 9 - (ls.marker || 0) * 0.5"));
+    // line labels sit 9 px over their point (plus half the marker, and what a larger text asks)
+    let line = function(js, "lineChart");
+    assert!(
+        line.contains("off = 9 + (lpx - px) / 2") && line.contains("y: Y(x) - off - (ls.marker || 0) * 0.5")
+    );
 }
 
 #[test]
@@ -791,7 +794,7 @@ fn expanded_matrices_follow_the_renderer() {
     }
     // a member is expanded when its level is open XOR its path is toggled
     assert!(js.contains(
-        "const expandedIn = (e, p, n) => p.length > 0 && p.length < n && (e.open[p.length - 1] === true) !== e.toggled.has(pathKey(p));"
+        "const expandedIn = (e, p, n) => p.length > 0 && p.length < n && (e.open[p.length - 1] === true) !== e.toggled.has(pathKey(p.map(x => typeof x === 'bigint' ? Number(x) : x)));"
     ));
     let m = function(js, "matrixBody");
     for needle in [
@@ -836,7 +839,7 @@ fn matrix_plus_minus_buttons_follow_the_renderer() {
     for needle in [
         "function matrixBody(ds, box, F, ctx, v) {",
         "const btns = t.expand_buttons === true, moreLevels = dr.matrix === true && str(dr.role).toLowerCase() === 'rows' && dr.can_down === true;",
-        "if (btns && (d < nr || (d === nr && moreLevels))) row[0].btn = { open: kind === 'open', path: p.slice(),",
+        "if (btns && (d < nr || (d === nr && moreLevels))) row[0].btn = { open: kind === 'open', path: p.map(inDigits),",
         "const MAX_MATRIX_ROWS = 2000, MAX_MATRIX_COLUMNS = 60, MAX_MATRIX_LEVELS = 8;",
     ] {
         assert!(
@@ -987,7 +990,7 @@ fn report_page_tooltips_are_drawn_by_the_server_and_kept_per_point() {
     assert!(ask.contains("action: 'tooltip', page: pk, visual: name, point }, points ? { points } : {})"));
     // a mark of BIcraft's own visuals carries its point, or all of them
     let own = function(js, "ownDrawing");
-    assert!(own.contains("points: Array.isArray(a.points) ? a.points : null };"));
+    assert!(own.contains("points: a.points && typeof a.points === 'object' ? a.points : null };"));
     assert!(ask.contains("fetch('api/drawn/' + index + VQ"));
     assert!(ask.contains("TT.cache.set(key, d);"));
     assert!(js.contains("const kept = TT.cache.get(key);"));
@@ -1047,7 +1050,7 @@ fn kpis_follow_the_renderer() {
         "box.w / 2 - vpx * 0.097",
         "pRect(P, bx - bw / 2, iy + gh * 0.32, bw, bw, color);",
         ": vc + vpx * 0.57",
-        "pText(P, x0 + tw(head + ' ', px, gwt), y, dist, px, ctx.fg, { wt: gwt });",
+        "pText(P, x0 + tw(head + ' ', px, gwt), y, dist, px, own('distance_color', ctx.fg), { wt: gwt });",
         "fmtKpi(value, vcol, ctx, finite(ind.display_units) ? ind.display_units : null, prec)",
     ] {
         assert!(k.contains(needle), "kpiChart lacks {needle}");
@@ -2000,7 +2003,7 @@ fn a_scrolled_table_of_the_page_keeps_its_longest_values_whole() {
 }
 
 /// A pie draws the first rows, a chart its first 60 series, a matrix its first 60 column members
-/// and 2,000 rows: the page says what is left out (docs/drawing-limits.md).
+/// and 2,000 rows: the page says what is left out (docs/dev/drawing-limits.md).
 #[test]
 fn the_page_says_what_its_limits_leave_out() {
     let none = serde_json::json!({});
@@ -2386,6 +2389,7 @@ fn a_maps_places_are_reached_by_the_keyboard() {
             {"shape": {"poly": [[-20, 10], [30, 10], [30, 40]], "rings": [[[60, 60], [70, 60], [70, 70]]]},
              "action": select("Chile"), "ctrl": true, "tip": [["Country", "Chile"], ["Total", "5"]]},
             {"shape": {"circle": [50, 50, 5]}, "action": select("Peru"), "ctrl": true, "tip": [["Country", "Peru"]]},
+            {"shape": {"circle": [60, 50, 5]}, "same": true},
             {"shape": {"rect": [0, 90, 40, 10]}, "action": null, "ctrl": false, "tip": [["Nowhere", "not found"]]}]}});
     let keys = serde_json::json!([[0, "ArrowRight"], [0, "Enter"], [1, " ", true]]);
     let Some(out) = draw_with_node(&serde_json::json!([{"map": map, "keys": keys}])) else {
@@ -2417,6 +2421,12 @@ fn a_maps_places_are_reached_by_the_keyboard() {
     let area = d["areas"][0]["d"].as_str().unwrap_or_default();
     assert_eq!(area.matches('M').count(), 2, "both rings: {d}");
     assert_eq!(d["areas"][0]["tip"][0][1], "Chile");
+    // one more piece of a place says what the place says, and is no place of its own
+    assert_eq!(
+        d["areas"][2]["tip"],
+        serde_json::json!([["Country", "Peru"]]),
+        "{d}"
+    );
 }
 
 /// G256: the sideways bar of a visual read from right to left starts at its right; the left key, a drag
@@ -3690,4 +3700,37 @@ fn every_visual_of_the_page_draws_or_says_something_in_every_case() {
         }
     }
     assert!(errors.is_empty(), "{} errors: {errors:#?}", errors.len());
+}
+
+/// The labels of a line, a ribbon chart and a treemap have the size and the units the report gives them,
+/// as the renderer draws them.
+#[test]
+fn data_labels_take_their_own_size() {
+    let rows = serde_json::json!([["North", 1200.0], ["South", 1800.0]]);
+    let by_year = serde_json::json!([["North", "a", 1200.0], ["South", "a", 1800.0]]);
+    for (ty, kind, series, rows) in [
+        ("lineChart", "line", false, &rows),
+        ("treemap", "treemap", false, &rows),
+        ("ribbonChart", "ribbon", true, &by_year),
+    ] {
+        let case = |size: u32| {
+            let format = serde_json::json!({"data_labels": true, "y_axis": {"show": false},
+                "labels": {"font_size": size, "display_units": 1}});
+            let mut v = small_case(ty, (500, 340), series, rows.clone(), format);
+            if kind == "treemap" {
+                v["data"]["columns"][0]["role"] = serde_json::json!("Group");
+                v["data"]["columns"][1]["role"] = serde_json::json!("Values");
+            }
+            serde_json::json!({"visual": v, "kind": kind})
+        };
+        let Some(out) = draw_with_node(&serde_json::json!([case(9), case(18)])) else {
+            return;
+        };
+        let size = |drawn: &serde_json::Value| {
+            let spans = drawn["spans"].as_array().unwrap();
+            let of = spans.iter().find(|s| s["text"] == "1,800");
+            of.unwrap_or_else(|| panic!("{ty}: {spans:?}"))["px"].as_f64()
+        };
+        assert!(size(&out[1]) > size(&out[0]), "{ty}");
+    }
 }

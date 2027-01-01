@@ -1,4 +1,4 @@
-//! Folds over members without their pairs (`docs/batch-evaluation.md`, "Folds by algebra"): `SUMX`, `MAXX`,
+//! Folds over members without their pairs (`docs/dev/batch-evaluation.md`, "Folds by algebra"): `SUMX`, `MAXX`,
 //! `COUNTROWS(FILTER(…))` over the values of columns, one in another or not. What a member gives is made a function of a
 //! few aggregations of its rows, whatever the wording: a condition, an `IF`, a variable, a column added and
 //! read again are the same function. The store's groups by cell and member are then folded at once.
@@ -21,11 +21,12 @@ use std::borrow::Cow;
 use super::super::super::Filter;
 use super::super::super::storage::blocks::stops;
 use super::super::super::storage::cells::percell::fold::{
-    Beside, ByCell, Fold, Given, Leaf, MAX_LEAVES, Made, few, plain_number, quick,
+    Beside, ByCell, Fold, Given, Leaf, MAX_LEAVES, Made, Many, few, plain_number, quick,
 };
 use super::super::super::storage::cells::percell::{Test, shown};
 use super::super::super::storage::{Quick, rel_key};
 use super::super::cols::Args;
+use super::plain::{Got, Plain, Shared};
 use super::*;
 
 /// How deep an expression is followed.
@@ -91,7 +92,8 @@ enum Of {
     Leaf(usize),
     /// The member itself: a column of the innermost ones.
     Own(usize, Dict),
-    Made(Function, Reads),
+    /// (and as plain numbers, where they are all it reads)
+    Made(Function, Reads, Shared),
     /// Not known so.
     Not,
 }
@@ -114,8 +116,26 @@ impl Of {
                 row: false,
                 codes: true,
             },
-            Of::Made(_, r) => *r,
+            Of::Made(_, r, _) => *r,
             _ => Reads::default(),
+        }
+    }
+
+    /// The same as plain numbers of the aggregations.
+    fn plain(&self) -> Option<Plain> {
+        match self {
+            Of::Const(v) => Plain::constant(v),
+            Of::Leaf(i) => Some(Plain::Leaf(*i)),
+            Of::Made(_, _, Some(p)) => Some(Plain::Of(Arc::clone(p))),
+            _ => None,
+        }
+    }
+
+    /// Read as `of` where the numbers are plain ones.
+    fn or_plain(self, of: impl FnOnce() -> Option<Plain>) -> Of {
+        match self {
+            Of::Made(f, reads, _) => Of::Made(f, reads, of().map(Arc::new)),
+            other => other,
         }
     }
 
@@ -130,7 +150,7 @@ impl Of {
                     .get(at.codes.get(*i).copied().ok_or_else(unknown)? as usize)
                     .into_owned(),
             )),
-            Of::Made(f, _) => f(at).map(Cow::Owned),
+            Of::Made(f, ..) => f(at).map(Cow::Owned),
             Of::Not => Err(unknown()),
         }
     }
@@ -172,7 +192,7 @@ fn made(of: &[Of], f: impl Fn(&There<'_>) -> Result<V, Wrong> + Send + Sync + 's
         };
         return f(&nothing).map(Of::Const).map_err(|_| Miss::No);
     }
-    Ok(Of::Made(Arc::new(f), reads))
+    Ok(Of::Made(Arc::new(f), reads, None))
 }
 
 /// An aggregation of the members' rows, in the filter context of a frame.
@@ -197,6 +217,8 @@ struct Level {
     /// The frame the members are listed in.
     around: Rc<Frame>,
     leaves: Vec<At>,
+    /// The values of which one at least is not blank in each member, where the members are the cells of a grouping.
+    shown: Vec<Of>,
     inner: Option<Box<Level>>,
     /// The values are decimal numbers by their type: they add up as such, however large.
     decimals: bool,
@@ -243,6 +265,10 @@ impl Run<'_, '_, '_> {
         if f.n == 0 || !f.ctx.by_value() || body.is_none() && matches!(t, T::Model(..) | T::Values(..)) {
             return Ok(None);
         }
+        // (which rows a filter across a bridge shows is told with the member, not before)
+        if self.eng.holds_across(&f.ctx.base)? {
+            return Ok(None);
+        }
         let mut s = Scan::default();
         let r = self
             .iterator(of, t, body, f, &mut s, 0)
@@ -278,6 +304,7 @@ impl Run<'_, '_, '_> {
             body: Of::Const(V::Num(1.0)),
             around: Rc::clone(f),
             leaves: Vec::new(),
+            shown: Vec::new(),
             inner: None,
             decimals: body.is_some_and(|(rows, _)| !self.whole.contains(&rows)),
         };
@@ -298,6 +325,9 @@ impl Run<'_, '_, '_> {
         }
         if level.leaves.is_empty() && level.inner.is_none() {
             return no();
+        }
+        if !level.shown.is_empty() {
+            level.leave_blank_cells()?;
         }
         Ok(level)
     }
@@ -493,6 +523,7 @@ impl Run<'_, '_, '_> {
                 };
                 Ok((rel, out))
             }
+            T::Cells(c) => self.cells_as_members(c, probe, s, level, d),
             T::Slot(k) => {
                 let (at, t) = self.written.get(*k).cloned().flatten().map_or_else(no, Ok)?;
                 // (the same rows of the same filters see the same table)
@@ -503,6 +534,75 @@ impl Run<'_, '_, '_> {
             }
             _ => no(),
         }
+    }
+
+    /// The cells of a grouping of one level as members: the combinations that the rows of one table hold under its filters,
+    /// with its values, each a function of what the rows of the cell add up to.
+    fn cells_as_members(
+        &mut self,
+        c: &super::super::plan::Cells,
+        probe: &Rc<Frame>,
+        s: &mut Scan,
+        level: &mut Level,
+        depth: usize,
+    ) -> Found<(Rel, Vec<Of>)> {
+        let plain = c.alone() && !c.goes_back && c.visual.is_none() && !self.eng.shadow;
+        if probe.n != 1 || !plain || c.values.is_empty() || s.beside.is_some() || !level.cols.is_empty() {
+            return no();
+        }
+        let around = self.settled(probe, 0)?;
+        let Ok(base) = self.cells_filters(&c.filters, &[], &around, probe)? else {
+            return no();
+        };
+        let items = c.written.iter().map(super::super::super::CellItem::Expr);
+        let behind = self.eng.rows_behind(items, &self.env, &base, &c.groups);
+        let Some([facts]) = behind.as_deref() else {
+            return no();
+        };
+        self.from(*facts, level)?;
+        level.around = Frame::new(
+            1,
+            Some((Rc::clone(probe), None)),
+            Rc::new(Ctx {
+                base: base.child(),
+                ..probe.ctx.common()
+            }),
+        );
+        let (mut cols, mut of) = (Vec::new(), Vec::new());
+        for g in &c.groups {
+            let (one, own) = self.member(*g, probe, s, level)?;
+            cols.extend(one.cols);
+            of.extend(own);
+        }
+        let by = c.groups.iter().map(|g| By {
+            col: *g,
+            at: Rc::clone(probe),
+            codes: Arc::new(vec![0]),
+            none: None,
+            cols: None,
+            from: None,
+            parts: None,
+        });
+        let ctx = Ctx {
+            base,
+            by: by.collect(),
+            scope: Rc::new(c.groups.clone()),
+            ..probe.ctx.common()
+        };
+        let cells = Frame::new(1, Some((Rc::clone(probe), None)), Rc::new(ctx));
+        for x in &c.values {
+            let value = self.made_of(x, &cells, s, level, depth)?;
+            level.shown.push(value.clone());
+            of.push(value);
+            // (a value made is no filter: what stands for it is not read)
+            cols.push(Column::constant(V::Blank));
+        }
+        let rel = Rel {
+            n: 1,
+            cols,
+            model: None,
+        };
+        Ok((rel, of))
     }
 
     /// The members are those some row of `t` has.
@@ -588,11 +688,20 @@ impl Run<'_, '_, '_> {
         match x {
             X::Fun(k, xs) => {
                 let of = all(self, xs)?;
-                applied(of, k)
+                let plain = || of.iter().map(Of::plain).collect::<Option<Vec<_>>>();
+                let plain = plain().and_then(|of| Plain::of_function(k, of));
+                Ok(applied(of, k)?.or_plain(|| plain))
             }
-            X::Cmp(_, k, xs) => {
+            X::Cmp(op, k, xs) => {
                 let of = all(self, xs.as_slice())?;
-                applied(of, k)
+                let plain = match of.as_slice() {
+                    [a, b] => a
+                        .plain()
+                        .zip(b.plain())
+                        .and_then(|(a, b)| Plain::of_two(op, a, b)),
+                    _ => None,
+                };
+                Ok(applied(of, k)?.or_plain(|| plain))
             }
             X::Text(op, xs) => {
                 let of = all(self, xs)?;
@@ -619,17 +728,27 @@ impl Run<'_, '_, '_> {
             X::If(xs) => {
                 let of = all(self, xs.as_slice())?;
                 let test = condition();
-                made(&of.clone(), move |at| {
+                let plain = match of.as_slice() {
+                    [c, a, b] => (c.plain().zip(a.plain()).zip(b.plain()))
+                        .map(|((c, a), b)| Plain::If(Box::new([c, a, b]))),
+                    _ => None,
+                };
+                let chosen = made(&of.clone(), move |at| {
                     let [c, a, b] = of.as_slice() else {
                         return blank();
                     };
                     let side = if holds(&test, c, at)? { a } else { b };
                     side.get(at).map(Cow::into_owned)
-                })
+                })?;
+                Ok(chosen.or_plain(|| plain))
             }
             X::Both(and, xs) => {
                 let of = all(self, xs.as_slice())?;
-                applied(of, &joined(*and))
+                let plain = match of.as_slice() {
+                    [a, b] => (a.plain().zip(b.plain())).map(|(a, b)| Plain::Both(*and, Box::new([a, b]))),
+                    _ => None,
+                };
+                Ok(applied(of, &joined(*and))?.or_plain(|| plain))
             }
             X::First(xs) => {
                 let of = all(self, xs)?;
@@ -1048,7 +1167,7 @@ impl Run<'_, '_, '_> {
                         Vec::new(),
                         Some(match leaf.filter(|_| row_of.is_none()) {
                             Some(i) => leaf_given(i),
-                            None => self::given(one, l.of, row_of.clone(), outside, places),
+                            None => self::given(one, l.told(), l.of, row_of.clone(), outside, places),
                         }),
                     )
                 }
@@ -1056,7 +1175,9 @@ impl Run<'_, '_, '_> {
             if i == 0 {
                 absent = none;
             }
+            let told = l.told().filter(|_| made.is_some()).map(Arc::new);
             folds.push(Fold {
+                many: told.map(|t| -> Many { Arc::new(move |of: &[&[f64]], n: usize| t.many(of, n)) }),
                 f: l.of,
                 cols: l.cols.clone(),
                 tests,
@@ -1103,7 +1224,7 @@ impl Run<'_, '_, '_> {
                             Of::Leaf(i) if row_of.is_none() => leaf_given(i),
                             of => {
                                 let one: Function = Arc::new(move |at| of.get(at).map(Cow::into_owned));
-                                self::given(one, "", row_of.clone(), outside, 0)
+                                self::given(one, None, "", row_of.clone(), outside, 0)
                             }
                         };
                         (*op, made, leaf)
@@ -1392,6 +1513,39 @@ impl Level {
         })
     }
 
+    /// Leaves out the cells all of whose values are blank, unless they give nothing as it is.
+    fn leave_blank_cells(&mut self) -> Found<()> {
+        let nothing = vec![V::Blank; MAX_LEAVES];
+        let there = There {
+            values: &nothing,
+            codes: &[],
+            row: 0,
+        };
+        let known = !self.reads().codes && !self.reads().row;
+        if known && self.function()?(&there).is_ok_and(|v| v.is_blank()) {
+            return Ok(());
+        }
+        let of = self.shown.clone();
+        let some = made(&of.clone(), move |at| {
+            for x in &of {
+                if !x.get(at)?.is_blank() {
+                    return Ok(V::Bool(true));
+                }
+            }
+            Ok(V::Bool(false))
+        })?;
+        self.tests.push(some);
+        self.plain.push(None);
+        Ok(())
+    }
+
+    /// [`Level::function`] of plain numbers.
+    fn told(&self) -> Option<Told> {
+        let tests = self.tests.iter().map(Of::plain).collect::<Option<Vec<_>>>()?;
+        let body = self.body.plain()?;
+        Some(Told { tests, body })
+    }
+
     /// What a member gives: nothing where a condition does not hold, else the value folded.
     fn function(&self) -> Found<Function> {
         let all = self.tests.iter().chain([&self.body]);
@@ -1411,10 +1565,55 @@ impl Level {
     }
 }
 
+/// The conditions on a member and what is folded of it, of plain numbers.
+struct Told {
+    tests: Vec<Plain>,
+    body: Plain,
+}
+
+impl Told {
+    /// What the members that the conditions keep give, of `n` whose aggregations are the columns `of`, and those the general way tells
+    /// of; `None`: all of them.
+    fn many(&self, of: &[&[f64]], n: usize) -> Option<(Vec<f64>, Vec<u32>)> {
+        super::plain::of_many(&self.tests, &self.body, of, n)
+    }
+
+    /// What a member of the aggregations `values` gives; `None`: the general way tells.
+    #[inline]
+    fn get(&self, values: &[Quick]) -> Option<Quick> {
+        let number = |i: usize| match values.get(i)? {
+            Quick::Num(x) => Some(*x),
+            Quick::Whole(n) if whole::is_small(*n) => Some(*n as f64),
+            _ => None,
+        };
+        for t in &self.tests {
+            match t.get(&number)? {
+                Got::Truth(true) => {}
+                Got::Truth(false) => return Some(Quick::Blank),
+                Got::Number(_) => return None,
+            }
+        }
+        match self.body.get(&number)? {
+            Got::Number(x) => Some(Quick::Num(x)),
+            Got::Truth(_) => None,
+        }
+    }
+}
+
 /// `one` as the scan's folds ask it: of numbers, for a cell told by its number once the members of the iterators outside
 /// (`outside` of them) are taken away; the codes of its own members follow the first `places`.
-fn given(one: Function, of: &'static str, rows: Option<Arc<RowOf>>, outside: u64, places: usize) -> Made {
+fn given(
+    one: Function,
+    plain: Option<Told>,
+    of: &'static str,
+    rows: Option<Arc<RowOf>>,
+    outside: u64,
+    places: usize,
+) -> Made {
     Arc::new(move |g: &Given<'_>| {
+        if let Some(v) = plain.as_ref().and_then(|p| p.get(g.values)) {
+            return Some(v);
+        }
         const NONE: V = V::Blank;
         let mut values = [NONE; MAX_LEAVES];
         for (slot, q) in values.iter_mut().zip(g.values) {

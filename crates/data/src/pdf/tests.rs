@@ -161,6 +161,111 @@ fn a_symbolic_font_without_an_encoding_is_refused_for_its_page() {
     assert!(why.contains("built-in encoding"), "{why}");
 }
 
+/// The encodings that fonts carry in themselves, as TeX's do: a Type 1 program's array, a Compact Font Format
+/// program's table, alone or under the file's `Differences`.
+#[test]
+fn an_embedded_fonts_own_encoding_is_read() {
+    let type1 = b"%!PS-AdobeFont-1.0: Tiny\n/Encoding 256 array\n0 1 255 {1 index exch /.notdef put} for\n\
+        dup 1 /A put\ndup 2 /p put\ndup 3 /l put\ndup 4 /e put\ndup 5 /ffi put\nreadonly def\n\
+        currentdict end\ncurrentfile eexec\ndup 1 /Z put";
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pdf");
+    let cff = std::fs::read(dir.join("tiny.cff")).unwrap();
+    // (some glyphs of the second program are at other codes: a ligature's name and a letter's)
+    let content = |last: &str| format!("BT /F1 10 Tf 72 700 Td <0102020304> Tj 200 0 Td <{last}> Tj ET");
+    for (key, program, last, want) in [
+        ("FontFile", type1.as_slice(), "05", "\u{fb03}"),
+        ("FontFile3", &cff, "054142", "\u{fb03}7Ł"),
+    ] {
+        for (encoding, want) in [
+            ("", want.to_string()),
+            (
+                "/Encoding << /Differences [5 /B] >>",
+                want.replace('\u{fb03}', "B"),
+            ),
+        ] {
+            let mut w = Writer::new();
+            let file = w.add(Writer::flate("/Subtype /Type1C", program));
+            let d = w.add(format!("<< /Type /FontDescriptor /Flags 4 /{key} {file} 0 R >>"));
+            let font = format!(
+                "<< /Type /Font /Subtype /Type1 /BaseFont /ABCDEF+Tiny {encoding} /FirstChar 0 /LastChar 255 \
+                 /Widths [{}] /FontDescriptor {d} 0 R >>",
+                "500 ".repeat(256)
+            );
+            let root = document(&mut w, &[content(last).into_bytes()], &font, false);
+            let rows = read(&w.finish(root, ""))[0].rows.clone();
+            assert_eq!(rows, Ok(vec![vec![s("Apple"), s(&want)]]), "{key} {encoding}");
+        }
+    }
+    for n in 0..cff.len() {
+        let mut damaged = cff.clone();
+        damaged[n] = damaged[n].wrapping_mul(7).wrapping_add(113);
+        let _ = super::builtin::cff(&damaged);
+        let _ = super::builtin::cff(&cff[..n]);
+    }
+}
+
+/// Text that no reader shows: beside the page, outside a clipping path, in a layer that is off, white on the
+/// paper. White text on a dark ground, and what comes after the clip or the layer, is there.
+#[test]
+fn text_that_does_not_show_is_left_out() {
+    let hidden = [
+        text(-300.0, 700.0, "beside"),
+        text(72.0, 900.0, "above"),
+        format!("q 72 600 100 50 re W n {} Q\n", text(300.0, 620.0, "clipped")),
+        format!("/OC /L1 BDC {} EMC\n", text(72.0, 640.0, "layer")),
+        format!(
+            "/OC /M1 BDC /P << >> BDC {} EMC EMC\n",
+            text(72.0, 640.0, "layers")
+        ),
+        format!("q 1 g {} Q\n", text(72.0, 660.0, "white")),
+        format!("q 1 1 1 rg {} Q\n", text(72.0, 660.0, "white")),
+    ];
+    let shown = [
+        format!(
+            "0 0 0.4 rg 70 695 300 14 re f 1 g {} 0 g\n",
+            text(72.0, 700.0, "Name")
+        ),
+        format!(
+            "q 0 g 1 G 300 700 m 500 700 l 30 w S 0 G 200 703 m 300 703 l 20 w S 1 g {} Q\n",
+            text(210.0, 700.0, "Units")
+        ),
+        format!(
+            "q 60 670 400 30 re W n {} {} Q\n",
+            text(72.0, 680.0, "Nut"),
+            text(210.0, 680.0, "4")
+        ),
+        format!("/OC /L2 BDC {} EMC\n", text(72.0, 660.0, "Bolt")),
+        text(210.0, 660.0, "7"),
+    ];
+    let content = format!("{}{}", hidden.concat(), shown.concat());
+    let mut w = Writer::new();
+    document(&mut w, &[content.into_bytes()], &helvetica(), false);
+    let (off, on) = (
+        w.add("<< /Type /OCG /Name (a) >>"),
+        w.add("<< /Type /OCG /Name (b) >>"),
+    );
+    let layers = w.add(format!("<< /Type /OCMD /OCGs [{off} 0 R] >>"));
+    w.set(
+        2,
+        format!(
+            "<< /Type /Pages /Kids [4 0 R] /Count 1 /Resources << /Font << /F1 1 0 R >> \
+             /Properties << /L1 {off} 0 R /L2 {on} 0 R /M1 {layers} 0 R >> >> >>"
+        ),
+    );
+    let root = w.add(format!(
+        "<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [{off} 0 R {on} 0 R] /D << /OFF [{off} 0 R] >> >> >>"
+    ));
+    let rows = read(&w.finish(root, ""))[0].rows.clone();
+    let want = [["Name", "Units"], ["Nut", "4"], ["Bolt", "7"]];
+    assert_eq!(
+        rows,
+        Ok(want.iter().map(|r| r.iter().map(|c| s(c)).collect()).collect())
+    );
+    // all of it white: the ground was not seen
+    let page = read(&simple(&[&format!("1 g {}", table_page())]));
+    assert_eq!(page[0].rows, Ok(expected_table()));
+}
+
 #[test]
 fn text_in_a_form_xobject_is_read() {
     let mut w = Writer::new();
@@ -191,16 +296,49 @@ fn a_page_of_images_only_says_it_has_no_text() {
     assert_eq!(p[1].rows, Ok(vec![]));
 }
 
+/// Files that open without a password in any reader, encrypted by another program in each way there is, and one
+/// that asks for its password.
 #[test]
-fn encrypted_files_are_refused() {
-    let mut w = Writer::new();
-    let root = document(&mut w, &[table_page().into_bytes()], &helvetica(), false);
-    let enc = w.add("<< /Filter /Standard /V 1 /R 2 /O <00> /U <00> /P -4 >>");
-    let file = w.finish(root, &format!("/Encrypt {enc} 0 R"));
-    assert!(matches!(
-        pages(&file, &Caps::default(), &Options::default()),
-        Err(PdfError::Unsupported(_))
-    ));
+fn encrypted_files_open_with_an_empty_password() {
+    let fixture = |name: &str| {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pdf");
+        std::fs::read(dir.join(format!("{name}.pdf"))).unwrap()
+    };
+    let read = |file: &[u8]| pages(file, &Caps::default(), &Options::default());
+    for name in [
+        "rc4-40",
+        "rc4-128",
+        "rc4-filters",
+        "aes-128",
+        "aes-256",
+        "aes-256-r5",
+    ] {
+        let mut file = fixture(name);
+        let whole = read(&file).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let rows = &whole[0].tables[0].rows;
+        let cells: Vec<Vec<&str>> = rows
+            .iter()
+            .map(|r| r.iter().map(|c| c.as_deref().unwrap_or("")).collect())
+            .collect();
+        let expected = [
+            ["Item", "Units"],
+            ["Apple", "3"],
+            ["Pear", "12"],
+            ["Plum (red)", "7"],
+        ];
+        assert_eq!(cells, expected, "{name}");
+        // without the offset of its cross-reference, which is made again from the objects
+        let at = super::doc::find(&file, b"startxref", 0).unwrap();
+        file.truncate(at);
+        assert_eq!(read(&file).as_ref(), Ok(&whole), "{name}");
+        for n in (0..file.len()).step_by(7) {
+            let mut damaged = file.clone();
+            damaged[n] ^= 0x15;
+            let _ = read(&damaged);
+        }
+    }
+    let why = read(&fixture("password")).unwrap_err().to_string();
+    assert!(why.contains("protected by a password"), "{why}");
 }
 
 #[test]
@@ -264,6 +402,66 @@ fn aligned_text_is_a_table() {
             vec![s("Pear tree"), s("3")],
         ]]
     );
+}
+
+/// Without lines: rows set far apart at one distance, a text that goes on under itself in its cell, and a
+/// row left alone at the top of the next page.
+#[test]
+fn rows_without_lines_are_kept_whole_and_together() {
+    let xs = [72.0, 200.0, 320.0];
+    let far = |rows: &[&[&str]], step: f64| -> String {
+        let one = |(r, row): (usize, &&[&str])| rows_at(&xs, 700.0 - step * r as f64, &[*row]);
+        rows.iter().enumerate().map(one).collect()
+    };
+    let rows: [&[&str]; 4] = [
+        &["Item", "Place", "Units"],
+        &["Nut", "Lyon", "4"],
+        &["Bolt", "Nice", "12"],
+        &["Nail", "Metz", "7"],
+    ];
+    let want = vec![cells(&[
+        "Item|Place|Units",
+        "Nut|Lyon|4",
+        "Bolt|Nice|12",
+        "Nail|Metz|7",
+    ])];
+    for step in [20.0, 34.0, 50.0] {
+        assert_eq!(found(&simple(&[&far(&rows, step)]), true), want, "{step}");
+    }
+    // two lines far apart are not rows
+    assert!(found(&simple(&[&far(&rows[..2], 50.0)]), true).is_empty());
+
+    let line = |y: f64, row: &[&str]| rows_at(&xs, y, &[row]);
+    let wrapped = [
+        line(700.0, &["Item", "Place", "Units"]),
+        line(678.0, &["Nut", "Lyon, near", "4"]),
+        line(666.0, &["", "the station", ""]),
+        line(644.0, &["Bolt with a", "Nice", "12"]),
+        line(632.0, &["long name", "", ""]),
+        line(610.0, &["Nail", "Metz", "7"]),
+        line(598.0, &["in steel", "", ""]),
+    ];
+    let want = vec![cells(&[
+        "Item|Place|Units",
+        "Nut|Lyon, near the station|4",
+        "Bolt with a long name|Nice|12",
+        "Nail in steel|Metz|7",
+    ])];
+    assert_eq!(found(&simple(&[&wrapped.concat()]), true), want);
+    // rows of groups set apart are rows
+    let groups = [
+        line(700.0, &["Item", "Place", "Units"]),
+        line(688.0, &["Nut", "Lyon", "4"]),
+        line(666.0, &["Bolt", "Nice", "12"]),
+        line(654.0, &["Nail", "", "7"]),
+    ];
+    assert_eq!(found(&simple(&[&groups.concat()]), true)[0].len(), 4);
+
+    let first = far(&rows, 20.0);
+    let alone = simple(&[&first, &line(740.0, &["Screw", "Pau", "30"])]);
+    assert_eq!(found(&alone, true)[0].len(), 5);
+    let heading = simple(&[&first, &line(740.0, &["Stock", "2026", "Page 2"])]);
+    assert_eq!(found(&heading, true)[0].len(), 4);
 }
 
 #[test]
@@ -759,7 +957,7 @@ fn a_page_drawn_sideways_reads_upright() {
         "1 0 0 1 0 0",
         "0 1 -1 0 800 0",
         "-1 0 0 -1 600 800",
-        "0 -1 1 0 0 600",
+        "0 -1 1 0 -200 600",
     ] {
         let file = simple(&[&format!("q {turn} cm\n{upright}Q\n")]);
         assert_eq!(found(&file, true), want, "{turn}");

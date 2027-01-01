@@ -1,4 +1,4 @@
-// BIcraft's visual runtime (docs/community-visuals.md "Runtime"): selection and cross-filtering
+// BIcraft's visual runtime (docs/dev/community-visuals.md "Runtime"): selection and cross-filtering
 // through the host's selection manager (`host.createSelectionManager()`: `select`, `clear`,
 // `getSelectionIds`, `registerOnSelectCallback`, `showContextMenu`) with one selection id per
 // category value (`host.createSelectionIdBuilder().withCategory(column, i)`). The pure rules here

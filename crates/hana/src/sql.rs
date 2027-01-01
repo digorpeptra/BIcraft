@@ -147,6 +147,8 @@ fn grouped(q: &RemoteQuery, g: &Grouping, table: &str, columns: &[RemoteColumn])
                     function: &|f| f,
                     text: &text_literal,
                     text_column: &|c: &RemoteColumn| ident(&c.name),
+                    nan: "",
+                    wide_int: "",
                 };
                 let e = format!("{}({})", f.sql(), e.sql_typed(kind, columns, &w, &int)?);
                 if kind == RowKind::Whole && *f == ListFn::Sum {
