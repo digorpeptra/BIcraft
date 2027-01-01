@@ -1,5 +1,5 @@
 //! A condition over columns of several tables that no one table's relationships reach together
-//! (docs/dev/view-snapshot.md "Interactions", docs/gaps.md G29 and G49): a data-point selection over
+//! (docs/dev/interface.md "Selecting data points", docs/gaps.md G29 and G49): a data-point selection over
 //! columns of unrelated tables, a filter's `Or` across a table on the many side or with no
 //! relationship.
 //!

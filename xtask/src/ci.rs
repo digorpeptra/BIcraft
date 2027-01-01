@@ -1,4 +1,4 @@
-//! `cargo xtask ci`: the gate (docs/dev/ci.md), and `cargo xtask heavy`, its nightly complement.
+//! `cargo xtask ci`: the gate (docs/dev/checks.md, "The gate"), and `cargo xtask heavy`, its nightly complement.
 //!
 //! The gate runs in groups so the GitHub jobs can run them side by side:
 //!
@@ -69,7 +69,7 @@ const STEPS: &[(&str, Group, StepFn)] = &[
         ])
     }),
     // `fuzz/` is its own workspace, outside the clippy step: check that its targets still compile
-    // against the crates and that its lock file still matches them (docs/dev/fuzzing.md).
+    // against the crates and that its lock file still matches them (docs/dev/checks.md, "The cargo-fuzz targets").
     ("fuzz", Group::Lint, |_| {
         crate::run_cargo(&[
             "check",
@@ -196,13 +196,22 @@ const TEST_TARGETS: &[&str] = &["--lib", "--bins", "--tests"];
 /// visual has a minute instead of five seconds: on a busy machine its refusal was compared with data.
 fn test_cargo() -> std::process::Command {
     let mut c = cargo();
-    for cache in ["BICRAFT_TABLE_CACHE", "BICRAFT_AGG_CACHE"] {
+    test_env(&mut c);
+    c
+}
+
+/// The environment of [`test_cargo`].
+pub(crate) fn test_env(c: &mut std::process::Command) {
+    for cache in [
+        "BICRAFT_TABLE_CACHE",
+        "BICRAFT_AGG_CACHE",
+        "BICRAFT_REFRESH_CACHE",
+    ] {
         c.env(cache, "off");
     }
     c.env("BICRAFT_VISUAL_SECONDS", "60");
     // thousands of projects are written, which no power cut concerns: a save does not wait for the disk
     c.env("BICRAFT_TEST_UNSYNCED", "1");
-    c
 }
 
 /// The workspace tests without the heavy ones, or one part of them.
@@ -277,7 +286,8 @@ fn doctests(o: &Options) -> Result<(), String> {
 }
 
 /// `cargo xtask heavy [--list | --filter-out | --part N/M]`: the heavy tests only, then the desktop's
-/// screenshot tests when a GPU adapter is there (docs/dev/ci.md, nightly workflow). `--part` runs one
+/// screenshot tests when a GPU adapter is there (docs/dev/checks.md, "The nightly run", nightly workflow). `--part`
+/// runs one
 /// share of it ([`heavy::share`]). `--list` prints them; `--filter-out` prints the nextest filter of every other test (the MSRV job of ci.yml
 /// runs nextest itself).
 pub fn cmd_heavy(args: &[String]) -> Result<(), String> {

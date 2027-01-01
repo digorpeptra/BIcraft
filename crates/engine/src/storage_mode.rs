@@ -44,6 +44,9 @@ fn model_default(m: &SemanticModel) -> &str {
         .unwrap_or("import")
 }
 
+/// The mode of a table queried from its source.
+pub(crate) const DIRECT: &str = "directQuery";
+
 /// A partition mode in TMSL's spelling (`None`: one BIcraft does not name).
 fn canonical(mode: &str) -> Option<&'static str> {
     ["import", "directQuery", "dual", "directLake", "push", "default"]
@@ -77,7 +80,7 @@ pub(crate) fn table_mode(m: &SemanticModel, t: &Table) -> &'static str {
 
 /// Whether a table holds no imported rows: every partition is DirectQuery.
 pub(crate) fn is_direct_query(m: &SemanticModel, t: &Table) -> bool {
-    !t.partitions.is_empty() && table_mode(m, t) == "directQuery"
+    !t.partitions.is_empty() && table_mode(m, t) == DIRECT
 }
 
 /// The reason a visual gives for a DirectQuery table the session cannot query (`why`, from
@@ -229,7 +232,7 @@ pub(crate) fn dual_candidates(m: &SemanticModel, table: &str) -> Vec<String> {
                 continue;
             }
             if let Some(t) = m.tables.iter().find(|t| t.name.eq_ignore_ascii_case(&one))
-                && table_mode(m, t) == "directQuery"
+                && table_mode(m, t) == DIRECT
             {
                 out.push(t.name.clone());
             }

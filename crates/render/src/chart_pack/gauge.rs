@@ -1,4 +1,4 @@
-//! BIcraft Gauge / KPI+ (docs/formats/chart-pack.md "Gauge / KPI+"): one value against its
+//! BIcraft Gauge / KPI+ (docs/formats/waterfall-gauge.md "Gauge / KPI+"): one value against its
 //! range (minimum, up to three thresholds, maximum, each from a role or the format pane), the
 //! range drawn as free colour bands, a target marker and the variance from the target or the
 //! previous value, in four styles: a radial arc, a linear bullet, a KPI card, or the trend over its

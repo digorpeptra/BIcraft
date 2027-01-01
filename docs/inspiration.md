@@ -15,7 +15,11 @@ In the app: **File › Home**, then the picture named **Inspiration**.
 1. In the Inspiration report, click the variant you like and press Ctrl+C.
 2. Go to your report, open in another tab or another window, and press Ctrl+V on the page where you want it.
 3. **Choose the fields** opens with each field the visual showed. Pick one of yours for each, or *Do not show it*;
-   a field of the same name is already chosen. OK shows them, and the look stays: colours, labels, sort, reference lines.
+   a field of the same name is already chosen. A level of a hierarchy is asked like any other field. OK shows them, and the
+   look stays: colours, labels, sort, reference lines. One Undo takes back the paste and the choice.
+
+A measure your report does not have can come along: choose **Bring its formula here**. The measures it is made of come too,
+and the window asks which of your columns its formula computes with.
 
 The visual takes the theme of your report. One of BIcraft's own visuals brings its package with it, so that Power BI draws it too.
 To change the fields later, right-click the visual, then **Replace fields**.
@@ -29,9 +33,11 @@ From the command line or for an agent, `visual.copy` gives the clip and says wha
 
 - A column that groups the data (an axis, a legend) is replaced by a column. A value is replaced by a measure, an aggregation (`Sum(Sales[Amount])`), or a column alone: added up when it holds numbers, counted otherwise.
 - `"to": null` takes a field out.
-- The filters on a replaced field go, since they list the values of the old one; the answer counts them (`filters_removed`). A colour given to one value by its name stays without effect until you name one of yours.
+- A level is written `Shop[Places].[Town]`, and a visual calculation by its name (`[Running total]`). The calculations follow the new names of the fields they compute with.
+- The filters on a replaced field and what a slicer on it has selected go, since they list the values of the old one; the answer counts them (`filters_removed`). A colour given to one value by its name shows only where your field has that value: the answer lists those values (`values`).
+- `"bring": true` makes the measures the model lacks, with their formulas; `"bring": ["[Revenue]"]` some of them, and `bring_to` names their table. The columns their formulas name go in `fields` too: the answer's `missing` lists them (`needs`).
 - Without `fields`, the visual is pasted as it is and the answer's `missing` lists the fields your model lacks, with their type and a field of the same name if there is one.
-- `visual.replace_fields {page, visual, fields}` does the same for a visual already on a page.
+- `visual.replace_fields {page, visual, fields}` does the same for a visual already on a page, and for what the bookmarks keep of it.
 
 ## By question
 

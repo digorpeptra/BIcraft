@@ -488,32 +488,7 @@ fn literal(v: &Val) -> String {
         Val::Text(t) => text_literal(t),
         Val::Bool(true) => "TRUE".into(),
         Val::Bool(false) => "FALSE".into(),
-        Val::Date(d) => date(*d),
-    }
-}
-
-/// Days since 1899-12-30 as `DATE(y, m, d)`, plus `TIME(h, m, s)` when there is a time of day.
-fn date(x: f64) -> String {
-    if !x.is_finite() || x.abs() > 3_000_000.0 {
-        return "BLANK()".into();
-    }
-    let days = x.floor();
-    let secs = ((x - days) * 86_400.0).round() as i64;
-    let (days, secs) = if secs >= 86_400 {
-        (days as i64 + 1, secs - 86_400)
-    } else {
-        (days as i64, secs)
-    };
-    let (y, m, d) = bicraft_locale::calendar::civil_from_serial(days);
-    if secs == 0 {
-        format!("DATE({y}, {m}, {d})")
-    } else {
-        format!(
-            "(DATE({y}, {m}, {d}) + TIME({}, {}, {}))",
-            secs / 3600,
-            (secs / 60) % 60,
-            secs % 60
-        )
+        Val::Date(d) => super::filters::date_dax(*d).unwrap_or_else(|| "BLANK()".into()),
     }
 }
 

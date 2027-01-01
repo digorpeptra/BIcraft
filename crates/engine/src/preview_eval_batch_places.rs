@@ -1,5 +1,6 @@
-//! Conditions with a value of each cell as runs of places, in the plan by blocks (`docs/dev/batch-evaluation.md`, "Rows as
-//! filters"): `x > w` keeps the values after `w` in the order of the column, so that one scan by the column compared answers
+//! Conditions with a value of each cell as runs of places, in the plan by blocks (`docs/dev/engine.md`, "A filter
+//! stays a condition"): `x > w` keeps the values after `w` in the order of the column, so that one scan by the
+//! column compared answers
 //! every cell, each adding the groups between two places. Where rows lead to several members of a column, a
 //! filter or a condition on it keeps classes of rows, which are runs of the places of their key.
 //!

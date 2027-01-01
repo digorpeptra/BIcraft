@@ -90,6 +90,8 @@ pub struct Account {
     pub never_finish: bool,
     /// How long each partition after the first takes to be answered (a slow server).
     pub partition_delay: Duration,
+    /// How long the server takes to say the handle of a statement it runs already.
+    pub submit_delay: Duration,
     /// Answers every `SELECT` (but the `INFORMATION_SCHEMA` listing) in place of the tables.
     pub answer: Option<SqlAnswer>,
 }
@@ -338,6 +340,9 @@ fn respond(req: &Req, state: &Mutex<State>) -> Reply {
             },
         );
         let acct = st.acct.clone();
+        drop(st);
+        std::thread::sleep(acct.submit_delay);
+        let mut st = state.lock().unwrap();
         return statement(&id, st.stmts.get_mut(&id).unwrap(), &acct);
     }
     if let Some(rest) = path.strip_prefix("/api/v2/statements/") {

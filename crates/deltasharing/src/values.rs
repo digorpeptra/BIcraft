@@ -92,6 +92,7 @@ fn date_time(dt: jiff::civil::DateTime) -> RemoteValue {
         day: u8::try_from(dt.day()).unwrap_or(1),
         millis: u32::try_from(millis).unwrap_or(0),
     }
+    .finer(u16::try_from(dt.subsec_nanosecond() % 1_000_000 / 100).unwrap_or(0))
 }
 
 /// A date `days` after 1970-01-01.
@@ -105,9 +106,10 @@ fn epoch_date(days: i64) -> Result<RemoteValue, String> {
         .map_err(|_| "a date is out of range".to_string())
 }
 
-/// The UTC date and time `ms` milliseconds after 1970-01-01T00:00.
-fn epoch_millis(ms: i64) -> Result<RemoteValue, String> {
-    let ts = jiff::Timestamp::from_millisecond(ms).map_err(|_| "a timestamp is out of range".to_string())?;
+/// The UTC date and time `ticks` of 100 ns after 1970-01-01T00:00.
+fn epoch_ticks(ticks: i64) -> Result<RemoteValue, String> {
+    let ts = jiff::Timestamp::from_nanosecond(i128::from(ticks) * 100)
+        .map_err(|_| "a timestamp is out of range".to_string())?;
     Ok(date_time(jiff::tz::Offset::UTC.to_datetime(ts)))
 }
 
@@ -121,10 +123,11 @@ pub fn cell(v: P, t: RemoteType) -> Result<RemoteValue, String> {
         P::Double(x) => RemoteValue::Double(x),
         P::Decimal { unscaled, scale } => RemoteValue::Decimal(decimal_text(unscaled, scale)),
         P::Date(d) => epoch_date(i64::from(d))?,
-        P::Timestamp(ms) => epoch_millis(ms)?,
-        P::Time(ms) => RemoteValue::Time {
-            millis: u32::try_from(ms).map_err(|_| "a time is out of range".to_string())?,
-        },
+        P::Timestamp(t) => epoch_ticks(t)?,
+        P::Time(t) => RemoteValue::Time {
+            millis: u32::try_from(t / 10_000).map_err(|_| "a time is out of range".to_string())?,
+        }
+        .finer(u16::try_from(t.rem_euclid(10_000)).unwrap_or(0)),
         P::Text(s) if t == RemoteType::Binary => RemoteValue::Binary(s.into_bytes()),
         P::Text(s) => RemoteValue::Text(s),
         P::Bytes(b) => RemoteValue::Binary(b),
@@ -227,13 +230,14 @@ mod tests {
             }
         );
         assert_eq!(
-            cell(P::Timestamp(86_400_000 + 1500), RemoteType::DateTime).unwrap(),
+            cell(P::Timestamp(864_000_000_000 + 15_000_007), RemoteType::DateTime).unwrap(),
             RemoteValue::DateTime {
                 year: 1970,
                 month: 1,
                 day: 2,
                 millis: 1500
             }
+            .finer(7)
         );
         assert!(cell(P::Date(i32::MAX), RemoteType::Date).is_err());
         assert!(cell(P::Timestamp(i64::MAX), RemoteType::DateTime).is_err());

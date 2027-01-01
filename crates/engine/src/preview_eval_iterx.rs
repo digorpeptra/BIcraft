@@ -1,5 +1,5 @@
-//! Row iterators over a fact table as the items of a grouping (`docs/dev/storage-engine.md`, "Grouped
-//! row iterators"): `SUMMARIZECOLUMNS(D[g], "x", SUMX(T, T[a] * RELATED(P[b])))`, or a measure
+//! Row iterators over a fact table as the items of a grouping (`docs/dev/engine.md`, "Expressions computed by
+//! blocks"): `SUMMARIZECOLUMNS(D[g], "x", SUMX(T, T[a] * RELATED(P[b])))`, or a measure
 //! whose expression is such an iterator, computed for every combination of the grouping at once
 //! instead of once per cell.
 //!
@@ -43,7 +43,7 @@ use super::blocks::most_combos;
 use super::linear::{column_of, terms_agg};
 use super::numbered::{self, Numbered};
 use super::{
-    Acc, Agg, ColId, Combos, Engine, Env, FCtx, FKind, Fail, Filter, Lut, PredSet, Scope, TabId, V, internal,
+    Acc, Agg, ColId, Combos, Engine, FCtx, FKind, Fail, Filter, Lut, PredSet, Scope, TabId, V, internal,
     rel_key, trace,
 };
 use crate::preview::bound;
@@ -326,50 +326,8 @@ impl Engine<'_, '_> {
             return Ok(None);
         }
         match e {
-            Expr::Column {
-                table,
-                name,
-                variation: None,
-                ..
-            } => {
-                let Some(def) = self.measure_def(table.as_deref(), name) else {
-                    return Ok(None);
-                };
-                let Some(body) = def.expr.as_ref() else {
-                    return Ok(None);
-                };
-                // a measure's expression sees no variable of the query
-                let env = Env::new();
-                let inner = Scope { env: &env, ..*s };
-                self.vector_iter(body, &inner, fc, groups, combos, depth.saturating_add(1))
-            }
-            Expr::Call { name, args, .. } if name.eq_ignore_ascii_case("CALCULATE") => {
-                // `CALCULATE(x, T[c] > 4, …)` with filters on tables no grouping column belongs
-                // to: a boolean filter replaces the filters on its column (and, on a date table's
-                // key, on its table), never a cell's, so the context of each cell is the
-                // grouping's context with the filters applied, plus the cell's codes
-                let Some(Some(inner)) = args.first() else {
-                    return Ok(None);
-                };
-                for a in args.iter().skip(1) {
-                    let Some(a) = a else {
-                        return Ok(None);
-                    };
-                    if !self.simple_filter_outside(a, groups)? {
-                        return Ok(None);
-                    }
-                }
-                let sc = Scope { fc, rc: &[], ..*s };
-                let Ok(fc2) = self.calc_ctx(args, &sc) else {
-                    return Ok(None);
-                };
-                self.vector_iter(inner, s, &fc2, groups, combos, depth.saturating_add(1))
-            }
             Expr::Call { name, args, .. } => {
                 let f = name.to_ascii_uppercase();
-                if f == "RANKX" {
-                    return self.vector_rank(args, s, fc, groups, combos);
-                }
                 let listed = match f.as_str() {
                     "COUNTROWS" | "SUMX" | "AVERAGEX" | "MINX" | "MAXX" | "COUNTX" | "COUNTAX" => {
                         self.listed_args(&f, args, s)
@@ -671,7 +629,6 @@ impl Engine<'_, '_> {
             }
         }
         self.tick(combos.len())?;
-        super::combined::hit();
         Ok(Some(out))
     }
 
@@ -737,51 +694,7 @@ impl Engine<'_, '_> {
             None | Some(0) => V::Blank,
             Some(k) => V::Num(k as f64),
         });
-        super::combined::hit();
         Ok(Some(out.collect()))
-    }
-
-    /// Whether `a` is a boolean filter `T[c] op constant` (or `constant op T[c]`) on a column of
-    /// a table that holds none of `groups`.
-    fn simple_filter_outside(&mut self, a: &Expr, groups: &[ColId]) -> Result<bool, Fail> {
-        let Expr::Binary { op, lhs, rhs, .. } = a else {
-            return Ok(false);
-        };
-        if !matches!(op.as_str(), "=" | "==" | "<>" | "<" | "<=" | ">" | ">=") {
-            return Ok(false);
-        }
-        let constant = |e: &Expr| match e {
-            Expr::Number { .. } | Expr::Str { .. } | Expr::Date { .. } | Expr::Bool { .. } => true,
-            Expr::Unary { op, operand, .. } => op == "-" && matches!(**operand, Expr::Number { .. }),
-            _ => false,
-        };
-        let col = match (&**lhs, &**rhs) {
-            (c @ Expr::Column { .. }, k) if constant(k) => c,
-            (k, c @ Expr::Column { .. }) if constant(k) => c,
-            _ => return Ok(false),
-        };
-        let Expr::Column {
-            table: Some(tn),
-            name,
-            variation: None,
-            ..
-        } = col
-        else {
-            return Ok(false);
-        };
-        if self.measure_def(Some(tn), name).is_some() {
-            return Ok(false);
-        }
-        let Some(c) = self.col_id(tn, name) else {
-            return Ok(false);
-        };
-        let ct = self.col_table(c)?;
-        for g in groups {
-            if self.col_table(*g)? == ct {
-                return Ok(false);
-            }
-        }
-        Ok(true)
     }
 
     /// The table `src` iterates (`T` or `FILTER(T, p)`, `p` reading one column of `T`), when
@@ -1053,7 +966,6 @@ impl Engine<'_, '_> {
                 None => V::Blank,
             });
         }
-        hit(0);
         Ok(Some(out))
     }
 
@@ -1235,7 +1147,6 @@ impl Engine<'_, '_> {
                     .unwrap_or(V::Blank)
             })
             .collect();
-        hit(1);
         Ok(Some(out))
     }
 }
@@ -1244,39 +1155,12 @@ impl Engine<'_, '_> {
 thread_local! {
     /// Results of [`Engine::kept_column`], for the tests.
     static KEPT_COLUMNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Results given by (sums of exact products, weighted combinations, sums of exact products
-    /// for one cell), for the tests.
-    static HITS: std::cell::Cell<(usize, usize, usize)> = const { std::cell::Cell::new((0, 0, 0)) };
 }
 
 /// Aggregations of a column in the rows a condition on another keeps, read as a filter, so far on this thread.
 #[cfg(test)]
 pub(in crate::preview::general) fn kept_columns() -> usize {
     KEPT_COLUMNS.with(std::cell::Cell::get)
-}
-
-/// One more result of the sums of products (`0`), weighted (`1`) or one cell's sums of products
-/// (`2`) path.
-#[cfg(test)]
-pub(super) fn hit(path: usize) {
-    HITS.with(|h| {
-        let (a, b, c) = h.get();
-        h.set(match path {
-            0 => (a + 1, b, c),
-            1 => (a, b + 1, c),
-            _ => (a, b, c + 1),
-        });
-    });
-}
-
-#[cfg(not(test))]
-pub(super) fn hit(_path: usize) {}
-
-/// Results given so far on this thread by (sums of exact products, weighted combinations, sums
-/// of exact products for one cell).
-#[cfg(test)]
-pub(in crate::preview::general) fn iterx_hits() -> (usize, usize, usize) {
-    HITS.with(|h| h.get())
 }
 
 #[cfg(test)]
@@ -1308,12 +1192,6 @@ thread_local! {
 #[cfg(test)]
 pub(in crate::preview::general) fn set_tally_few(few: bool) {
     FEW.with(|f| f.set((few, f.get().1)));
-}
-
-/// Tallies of numbered combinations, too large to count in one table, so far on this thread.
-#[cfg(test)]
-pub(in crate::preview::general) fn numbered_hits() -> usize {
-    FEW.with(|f| f.get().1)
 }
 
 /// The most groups counted in one table ([`MAX_TALLY_GROUPS`]).

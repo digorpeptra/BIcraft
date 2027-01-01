@@ -197,7 +197,7 @@ pub struct Issuer {
     loopback: ureq::Agent,
     /// The introspection client and its cache, when configured.
     pub introspector: Option<Introspector>,
-    ended: EndedList,
+    pub(crate) ended: EndedList,
 }
 
 /// The certificates a PEM text holds, as DER.
@@ -517,7 +517,7 @@ impl Issuer {
         Ok((self.identity(claims), session))
     }
 
-    /// Whether `s` ended by a logout token since the server started.
+    /// Whether `s` ended by a logout token, taken here or by a server that shares its list.
     pub fn has_ended(&self, s: &ProviderSession) -> bool {
         self.ended.holds(s)
     }

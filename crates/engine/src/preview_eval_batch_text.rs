@@ -1,4 +1,5 @@
-//! Expressions of texts and dates in the plan by blocks (`docs/dev/batch-evaluation.md`): the whole expression is
+//! Expressions of texts and dates in the plan by blocks (`docs/dev/engine.md`, "Texts and dates made in a
+//! question"): the whole expression is
 //! computed value by value, from the values where they are. A piece of a text is a place in the bytes of the
 //! dictionary, compared, joined and numbered there; no text is made of it. What is computed is chosen by what there
 //! is: each different value where these are few beside the rows, each different set of values where a sample of the
@@ -22,7 +23,7 @@ use super::super::super::store::{Codes as Held, ColData, Decoded, Key};
 use super::super::V;
 use super::super::pieces::{Moment, push_cased};
 use super::super::stack::{fixed, roomy_in, walk};
-use super::super::tuples::Numbers;
+use super::super::tuples::BLANK;
 use super::blocks::{BLOCK, Block, Cell, Leaf, Node, Source, characters_read, shared};
 use super::cols::{
     Codes, Column, Data, Dict, Errors, Failing, Listing, Made, Mixed, gathered, grouped, joined,
@@ -56,7 +57,7 @@ const ENOUGH: Seam = Seam::new("batch::text::ENOUGH", 2);
 const SAMPLE: Seam = seam("batch::text::SAMPLE", 1 << 12, 16);
 
 /// The numbers of a task that has blanks alone.
-static BLANKS: [f64; TASK] = [f64::from_bits(Numbers::BLANK); TASK];
+static BLANKS: [f64; TASK] = [f64::from_bits(BLANK); TASK];
 
 /// Whole numbers so near one another are numbered by where they are.
 const NEAR: Seam = Seam::new("batch::text::NEAR", 1 << 16);
@@ -177,7 +178,7 @@ struct Whole {
 enum Kept {
     /// So many blanks.
     Blank(usize),
-    /// Numbers, or dates (`true`); [`Numbers::BLANK`]: a blank.
+    /// Numbers, or dates (`true`); [`BLANK`]: a blank.
     Nums(bool, Vec<f64>),
     Texts(TextRows),
     Made(Made, usize),
@@ -289,7 +290,7 @@ impl Part {
     fn numbers(&mut self, date: bool, v: &[f64]) {
         if let Kept::Blank(k) = self.of {
             let mut all = Vec::with_capacity(self.len);
-            all.resize(k, f64::from_bits(Numbers::BLANK));
+            all.resize(k, f64::from_bits(BLANK));
             self.of = Kept::Nums(date, all);
         }
         match &mut self.of {
@@ -348,7 +349,7 @@ impl Part {
         match (&mut self.of, &v) {
             (Kept::Blank(k), V::Blank) => *k = k.saturating_add(1),
             (Kept::Texts(t), V::Blank) => t.push_blank(),
-            (Kept::Nums(_, all), V::Blank) => all.push(f64::from_bits(Numbers::BLANK)),
+            (Kept::Nums(_, all), V::Blank) => all.push(f64::from_bits(BLANK)),
             (Kept::Nums(false, all), V::Num(x)) | (Kept::Nums(true, all), V::Date(x)) => all.push(*x),
             _ => {
                 self.loosen();
@@ -397,7 +398,7 @@ fn word(t: &[u8]) -> u64 {
 /// The value of a number held beside blanks.
 fn number(date: bool, x: f64) -> V {
     match x.to_bits() {
-        Numbers::BLANK => V::Blank,
+        BLANK => V::Blank,
         _ if date => V::Date(x),
         _ => V::Num(x),
     }
@@ -472,7 +473,7 @@ fn texts_of(parts: Vec<Part>, known: &Known) -> Option<Data> {
 /// The `n` numbers, or dates, of `parts`: held once for each different one when they are whole and near one another
 /// (the hours of a day, the lengths of texts), else as they are.
 fn numbers_of(n: usize, date: bool, parts: &[Part]) -> Data {
-    let blank = |x: f64| x.to_bits() == Numbers::BLANK;
+    let blank = |x: f64| x.to_bits() == BLANK;
     let of = |k: usize| match parts.get(k).map(|p| &p.of) {
         Some(Kept::Nums(_, v)) => v.as_slice(),
         _ => &[],
@@ -952,8 +953,8 @@ impl Run<'_, '_, '_> {
                     }
                     Data::Nums(_, v, b) => {
                         let g = grouped::<_, Mixed>(n, |i| match b.as_ref().and_then(|b| b.get(i)) {
-                            Some(true) => Numbers::BLANK,
-                            _ => v.get(i).map_or(Numbers::BLANK, |x| x.to_bits()),
+                            Some(true) => BLANK,
+                            _ => v.get(i).map_or(BLANK, |x| x.to_bits()),
                         });
                         Some((Arc::new(g.of), g.first.len()))
                     }

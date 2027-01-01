@@ -82,6 +82,7 @@ pub const MODEL: &[&str] = &[
     "expression.rename",
     "expression.remove",
     "role.remove",
+    "culture.rename",
     "culture.remove",
 ];
 /// A layout tab's menu (under the model diagram), and its cards' options on the background's.
@@ -257,65 +258,69 @@ pub fn on_page(app: &mut App, ui: &Ui, resp: &Response, rect: Rect, zoom: f32) {
     if !header_hidden(app) && !crate::phone_visual::shown(app, ui.ctx()) {
         headers(app, ui, rect, zoom);
     }
-    let ids = if app.cmd.visual.is_some() { VISUAL } else { EMPTY };
-    crate::keyboard::context_menu(resp, |ui| {
-        ui.set_min_width(180.0);
-        // the reader's drill, expand / collapse and drillthrough entries (drill.rs), Show as a
-        // table and Sort axis (focus.rs)
-        if let Some(v) = app.cmd.visual.as_ref().map(|s| s.visual.clone()) {
-            copy_items(app, ui, &v);
-            crate::drill::menu(app, ui, &v);
-            crate::focus::menu(app, ui, &v);
-        }
-        // Edit text only on a text box, Expand or collapse only on a matrix
-        let vtype = |want: &str| {
-            app.cmd.visual.as_ref().is_some_and(|s| {
-                crate::rich::snap_visual(app, &s.page, &s.visual).and_then(|v| {
-                    v.get("type")
-                        .and_then(Value::as_str)
-                        .map(|t| t.eq_ignore_ascii_case(want))
-                }) == Some(true)
-            })
-        };
-        let textbox = vtype("textbox");
-        let action = app.cmd.visual.as_ref().is_some_and(|s| action_on(app, &s.visual));
-        let matrix = vtype("pivotTable");
-        let table = vtype("tableEx");
-        let point = app.cmd.point.is_some();
-        // Explain the anomaly only on a point the line's anomaly detection flags
-        let anomaly = app.cmd.visual.as_ref().is_some_and(|s| {
-            crate::rich::snap_visual(app, &s.page, &s.visual)
-                .is_some_and(|v| app.cmd.point.as_ref().is_some_and(|p| is_anomaly(v, p)))
-        });
-        let icon = icon_selected(app);
-        let events = app.cmd.visual.as_ref().is_some_and(|s| events_on(app, &s.visual));
-        let grid = crate::heat_grid_ui::selection_fits(app);
-        let paused = crate::optimize_ui::paused(app);
-        let ids: Vec<&'static str> = ids
-            .iter()
-            .copied()
-            // Refresh visual only while the report's visual queries are paused
-            .filter(|id| *id != crate::optimize_ui::REFRESH_ONE || paused)
-            .filter(|id| *id != "textbox.set" || textbox)
-            .filter(|id| *id != "visual.set_action" || action)
-            .filter(|id| *id != crate::icon_gallery::SET || icon)
-            .filter(|id| !EVENTS.contains(id) || events)
-            .filter(|id| *id != "visual.expand" || matrix)
-            // a heat grid from a visual of two columns and a value
-            .filter(|id| *id != crate::heat_grid_ui::COMMAND || grid)
-            // Analyze only on a data point
-            .filter(|id| *id != "visual.analyze" || point)
-            .filter(|id| *id != "visual.add_analysis" || point)
-            .filter(|id| *id != "visual.explain_anomaly" || anomaly)
-            // Group data on a chart's data point (the selection, else the point right-clicked);
-            // Desktop has none on a table's or a matrix's
-            .filter(|id| *id != "visual.group_points" || (point && !matrix && !table))
-            // Include and Exclude too
-            .filter(|id| !POINT_FILTERS.contains(id) || point)
-            .collect();
-        run_items_at(app, ui, &ids);
-    });
+    crate::keyboard::context_menu(resp, |ui| data_menu(app, ui));
     crate::export_dialog::show(app, ui.ctx());
+}
+
+/// The menu of the visual selected, at the point right-clicked in it (the empty page's: Paste): on the page,
+/// and on a row of the data table beside it (`crate::focus_table`).
+pub(crate) fn data_menu(app: &mut App, ui: &mut Ui) {
+    let ids = if app.cmd.visual.is_some() { VISUAL } else { EMPTY };
+    ui.set_min_width(180.0);
+    // the reader's drill, expand / collapse and drillthrough entries (drill.rs), Show as a
+    // table and Sort axis (focus.rs)
+    if let Some(v) = app.cmd.visual.as_ref().map(|s| s.visual.clone()) {
+        copy_items(app, ui, &v);
+        crate::drill::menu(app, ui, &v);
+        crate::focus::menu(app, ui, &v);
+    }
+    // Edit text only on a text box, Expand or collapse only on a matrix
+    let vtype = |want: &str| {
+        app.cmd.visual.as_ref().is_some_and(|s| {
+            crate::rich::snap_visual(app, &s.page, &s.visual).and_then(|v| {
+                v.get("type")
+                    .and_then(Value::as_str)
+                    .map(|t| t.eq_ignore_ascii_case(want))
+            }) == Some(true)
+        })
+    };
+    let textbox = vtype("textbox");
+    let action = app.cmd.visual.as_ref().is_some_and(|s| action_on(app, &s.visual));
+    let matrix = vtype("pivotTable");
+    let table = vtype("tableEx");
+    let point = app.cmd.point.is_some();
+    // Explain the anomaly only on a point the line's anomaly detection flags
+    let anomaly = app.cmd.visual.as_ref().is_some_and(|s| {
+        crate::rich::snap_visual(app, &s.page, &s.visual)
+            .is_some_and(|v| app.cmd.point.as_ref().is_some_and(|p| is_anomaly(v, p)))
+    });
+    let icon = icon_selected(app);
+    let events = app.cmd.visual.as_ref().is_some_and(|s| events_on(app, &s.visual));
+    let grid = crate::heat_grid_ui::selection_fits(app);
+    let paused = crate::optimize_ui::paused(app);
+    let ids: Vec<&'static str> = ids
+        .iter()
+        .copied()
+        // Refresh visual only while the report's visual queries are paused
+        .filter(|id| *id != crate::optimize_ui::REFRESH_ONE || paused)
+        .filter(|id| *id != "textbox.set" || textbox)
+        .filter(|id| *id != "visual.set_action" || action)
+        .filter(|id| *id != crate::icon_gallery::SET || icon)
+        .filter(|id| !EVENTS.contains(id) || events)
+        .filter(|id| *id != "visual.expand" || matrix)
+        // a heat grid from a visual of two columns and a value
+        .filter(|id| *id != crate::heat_grid_ui::COMMAND || grid)
+        // Analyze only on a data point
+        .filter(|id| *id != "visual.analyze" || point)
+        .filter(|id| *id != "visual.add_analysis" || point)
+        .filter(|id| *id != "visual.explain_anomaly" || anomaly)
+        // Group data on a chart's data point (the selection, else the point right-clicked);
+        // Desktop has none on a table's or a matrix's
+        .filter(|id| *id != "visual.group_points" || (point && !matrix && !table))
+        // Include and Exclude too
+        .filter(|id| !POINT_FILTERS.contains(id) || point)
+        .collect();
+    run_items_at(app, ui, &ids);
 }
 
 /// The texts of a table's or matrix's cell right-clicked: its value without its formatting
@@ -371,6 +376,10 @@ pub(crate) fn copy_items(app: &mut App, ui: &mut Ui, visual: &str) {
     let vtype = crate::rich::snap_visual(app, &page, visual)
         .and_then(|v| v.get("type").and_then(Value::as_str).map(str::to_string))
         .unwrap_or_default();
+    // a cell of the data table beside a visual is copied as a table's
+    let beside =
+        crate::focus::current(app).is_some_and(|f| f.table && f.visual == visual) && hit.cell.is_some();
+    let vtype = if beside { "tableEx".to_string() } else { vtype };
     let Some((value, row)) = copy_texts(&vtype, hit) else {
         return;
     };
@@ -576,11 +585,18 @@ fn header(app: &mut App, ui: &Ui, rect: Rect, zoom: f32, sel: &VisualSel) -> Opt
     // Power BI's header sits, clear of the title at its top left and of the drill icons
     // (drill.rs) right-aligned there on a drillable visual. A focused visual fills the page: its
     // header goes above the page when there is room, clear of its title.
+    // The page may go on past the canvas, zoomed: the header keeps to the part in sight, not over the
+    // panes and the ribbon around it.
+    let canvas = ui.clip_rect();
+    if !canvas.intersects(screen) {
+        return None;
+    }
     let top = if crate::focus::active(app) {
-        ui.clip_rect().top().min(rect.min.y)
+        canvas.top()
     } else {
-        rect.min.y
+        rect.min.y.max(canvas.top())
     };
+    let end = screen.right().min(canvas.right());
     // inside the visual, the header keeps to More options alone (it covers the least of the
     // visual); its menu has Focus mode too
     // (as large as a thumb on a phone)
@@ -589,12 +605,14 @@ fn header(app: &mut App, ui: &Ui, rect: Rect, zoom: f32, sel: &VisualSel) -> Opt
     let above = screen.top() - high >= top;
     let (at, pivot) = if above {
         (
-            egui::pos2(screen.right() - wide, screen.top() - high),
+            egui::pos2(end - wide, screen.top() - high),
             egui::Align2::LEFT_TOP,
         )
     } else {
         let drill = crate::rich::snap_visual(app, &sel.page, &sel.visual)
-            .and_then(|v| v.get("drill").filter(|d| d.is_object()).cloned());
+            .and_then(|v| v.get("drill").filter(|d| d.is_object()).cloned())
+            // (a finger's are at the visual's foot)
+            .filter(|_| !crate::drill::by_finger(app, ui.ctx()));
         let roles = drill
             .as_ref()
             .and_then(|d| d.get("roles"))
@@ -616,7 +634,7 @@ fn header(app: &mut App, ui: &Ui, rect: Rect, zoom: f32, sel: &VisualSel) -> Opt
             screen.right() - 2.0
         };
         (
-            egui::pos2(right.max(rect.min.x), screen.top() + 2.0),
+            egui::pos2(right.min(end - 2.0).max(rect.min.x), screen.top() + 2.0),
             egui::Align2::RIGHT_TOP,
         )
     };
@@ -721,7 +739,8 @@ pub fn model_states(app: &App) -> HashMap<&'static str, Result<(), String>> {
 
 /// The objects an item of the model menu acts on, for its submenu: the selected table's
 /// hierarchies or calculation items, the model's queries, roles and cultures (the snapshot's
-/// names, docs/dev/view-snapshot.md). `None`: the item takes the selection itself.
+/// names, docs/dev/interface.md, "Names and lists for the forms and the panes"). `None`: the item takes the
+/// selection itself.
 pub fn menu_objects(id: &str, sel: Option<&Sel>, model: &Value) -> Option<Vec<String>> {
     let strings = |v: Option<&Value>| -> Vec<String> {
         v.and_then(Value::as_array)
@@ -745,7 +764,7 @@ pub fn menu_objects(id: &str, sel: Option<&Sel>, model: &Value) -> Option<Vec<St
         "calculation_item.remove" => strings(table()?.get("calculation_items")),
         "expression.rename" | "expression.remove" => strings(model.get("expressions")),
         "role.remove" => strings(model.get("roles")),
-        "culture.remove" => strings(model.get("cultures")),
+        "culture.rename" | "culture.remove" => strings(model.get("cultures")),
         _ => return None,
     })
 }

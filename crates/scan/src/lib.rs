@@ -1,4 +1,4 @@
-//! L0: the kernels of bicraft's storage engine (`docs/dev/storage-engine.md`).
+//! L0: the kernels of bicraft's storage engine (`docs/dev/engine.md`, "The column store").
 //!
 //! The DAX evaluator (`bicraft-engine`, the formula engine) turns the "scan, filter, group,
 //! aggregate" parts of a query into storage requests, and these kernels run them over the
@@ -75,7 +75,7 @@ pub use blocks_of::{RowBlock, row_blocks};
 pub use combined::Combined;
 pub use counts::{ValueCounts, value_counts};
 pub use distinct::{distinct_bits, distinct_bits_bytes, distinct_lists, distinct_own, distinct_own_bytes};
-pub use ends::{END_BYTES, Ends, id_ends, rank_ends};
+pub use ends::{Compared, END_BYTES, Ends, id_ends, rank_ends};
 pub use every::{Ahead, Every, Group, Groups, Made, Together, every, every_bytes};
 pub use exact::{CellSums, Grid, RealSum};
 pub use firstmet::{Extents, FirstMet, Numbering, extents, first_met, follow, may_follow};
@@ -452,8 +452,12 @@ fn test_each(ok: &mut [bool], codes: &[u32], table: &[bool], bits: &[u32]) {
     }
 }
 
+/// Entries from which a table of booleans is past the caches near the processor, and its bits are read sooner on vectors of 256
+/// bits too: a third of the time at two millions, where they took as long, or longer, below a few hundred thousand.
+const FAR_TABLE: usize = 1 << 19;
+
 /// [`test_each`] through a table of `N` words of 32 bits where the processor reads sixteen of them at
-/// once.
+/// once, or where the table itself is far.
 fn test_bits<const N: usize>(ok: &mut [bool], codes: &[u32], table: &[bool], bits: &[u32]) {
     let Some(words) = bits.first_chunk::<N>() else {
         return test_table(ok, codes, table);
@@ -462,6 +466,7 @@ fn test_bits<const N: usize>(ok: &mut [bool], codes: &[u32], table: &[bool], bit
         #[inline(always)]
         |vectors| match vectors {
             512 => test_words(ok, codes, words),
+            256 if N >= FAR_BITS && table.len() >= FAR_TABLE => test_words(ok, codes, words),
             _ => test_table(ok, codes, table),
         },
     );
@@ -600,10 +605,9 @@ impl Allowed {
 /// `f` of the code of each place of a data id of `column` ([`IdTable`]).
 fn by_id<T: Copy + Default + Send>(column: &Packed, f: impl Fn(u32) -> T + Sync) -> Vec<T> {
     column.number();
-    let lut = column.lut();
-    pool::filled(lut.len(), |from, out| {
-        for (o, code) in out.iter_mut().zip(lut.get(from..).unwrap_or(&[])) {
-            *o = f(*code);
+    pool::filled(column.places(), |from, out| {
+        for (o, place) in out.iter_mut().zip(from..) {
+            *o = f(column.code_at(u32::try_from(place).unwrap_or(u32::MAX)));
         }
     })
 }
@@ -616,7 +620,7 @@ fn allowed_ids(column: &Packed, codes: &[bool]) -> Vec<bool> {
         && let Some((blank, codes)) = codes.split_first()
     {
         column.number();
-        let mut table = vec![*blank; column.lut().len()];
+        let mut table = vec![*blank; column.places()];
         let after = table.get_mut(first..).unwrap_or(&mut []);
         let (told, others) = after.split_at_mut(codes.len().min(after.len()));
         told.copy_from_slice(codes.get(..told.len()).unwrap_or(&[]));
@@ -1661,6 +1665,8 @@ trait Values: Copy + Send + Sync {
     fn gather(&self, start: usize, len: usize, rows: &[u32], out: &mut Vec<u32>);
     /// Before a scan that reads most of the rows, on the thread that starts it.
     fn ready(&self) {}
+    /// The same before a scan that reads some.
+    fn ready_when_worn(&self) {}
 }
 
 impl Values for Col<'_> {
@@ -1668,6 +1674,12 @@ impl Values for Col<'_> {
     fn ready(&self) {
         if let Col::Packed(p) = self {
             p.number();
+        }
+    }
+
+    fn ready_when_worn(&self) {
+        if let Col::Packed(p) = self {
+            p.number_when_worn();
         }
     }
 
@@ -1689,6 +1701,10 @@ struct DataIds<'a>(&'a Packed);
 impl Values for DataIds<'_> {
     fn ready(&self) {
         self.0.number();
+    }
+
+    fn ready_when_worn(&self) {
+        self.0.number_when_worn();
     }
 
     #[inline]
@@ -2027,7 +2043,8 @@ pub fn scan_groups<S: Ranged>(
 }
 
 /// [`scan_groups`] whose radix-partitioned path holds at most about `max_routed` bytes of routed
-/// rows (`docs/dev/beyond-ram.md`, lot 4): the rows go by windows of whole morsels, each routed then
+/// rows (`docs/dev/memory-and-files.md`, "One query's memory"): the rows go by windows of whole morsels, each
+/// routed then
 /// added to the partitions' states, which carry from one window to the next. The sinks are
 /// order-insensitive (the workers already route their morsels in any order), so the result is
 /// the same whatever the window.
@@ -2055,7 +2072,7 @@ pub fn scan_groups_within<S: Ranged>(
 
 /// [`scan_groups_within`] keeping only the groups `lo..lo + len` of `key` (clamped to its
 /// groups), numbered from 0 in the sink made by `make(len)`; the rows of other groups are skipped
-/// (`docs/dev/beyond-ram.md`, "Groupings by ranges"). The workers' states hold at most about
+/// (`docs/dev/memory-and-files.md`, "Groupings by ranges"). The workers' states hold at most about
 /// `max_states` bytes together (fewer workers, at least one). Each group's state is the one
 /// [`scan_groups_within`] gives it: a group's state only depends on its own rows, and every sink
 /// is order-insensitive.
@@ -2328,8 +2345,10 @@ fn scan_in<S: Sink, const RANGE: bool, W: Values>(
     groups: usize,
     make: impl Fn() -> S + Sync,
 ) -> Option<S> {
-    if let Some(v) = values.filter(|_| distinct::reads_most(sel)) {
-        v.ready();
+    match values {
+        Some(v) if distinct::reads_most(sel) => v.ready(),
+        Some(v) => v.ready_when_worn(),
+        None => {}
     }
     let plan = Plan::new(sel, key);
     let states = morsels(
@@ -2403,7 +2422,7 @@ pub fn scan_ordered<S: Sink>(
 }
 
 /// [`scan_ordered`] keeping only the groups `lo..lo + len` of `key`, numbered from 0 in the
-/// sinks `make` gives (`docs/dev/beyond-ram.md`, "Groupings by ranges"). The morsels are the same
+/// sinks `make` gives (`docs/dev/memory-and-files.md`, "Groupings by ranges"). The morsels are the same
 /// and merged in the same order, and a group's state in a morsel only depends on its own rows,
 /// so each group's result is the same bits as [`scan_ordered`]'s.
 pub fn scan_ordered_range<S: Sink>(

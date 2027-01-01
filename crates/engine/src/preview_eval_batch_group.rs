@@ -1,4 +1,4 @@
-//! Aggregations of the plan by blocks (`docs/dev/batch-evaluation.md`): a column of the model in the filter
+//! Aggregations of the plan by blocks (`docs/dev/engine.md`, "Operators"): a column of the model in the filter
 //! context of each row, by the store's grouped scans or, where a filter compares with a value of the row, by a
 //! join; an expression by the tables its rows are in; and aggregations of the rows before a value of each cell.
 //!
@@ -6,7 +6,8 @@
 
 use super::super::super::storage::VecPlan;
 use super::super::super::storage::blocks::stops;
-use super::super::super::tuples::Numbers;
+use super::super::super::tuples::BLANK;
+use super::dealt::{Own, by_cells, dealt_bytes};
 use super::finer::Partial;
 use super::*;
 use bicraft_env::seams::Seam;
@@ -629,6 +630,7 @@ impl Run<'_, '_, '_> {
         count: usize,
     ) -> Out<Column> {
         self.step(n, count.saturating_mul(24))?;
+        let _dealt = self.meanwhile(&|| format!("{n} rows by their cell"), dealt_bytes(n, count))?;
         // (of many values a few are read, not all decoded for them)
         let few;
         let c = match &c.data {
@@ -732,41 +734,38 @@ impl Run<'_, '_, '_> {
                 });
                 return Some((own, None));
             }
-            let part = |(from, to): (usize, usize)| {
-                let mut sums = vec![(0i128, 0u64); count];
-                let mut ends: Vec<Option<i64>> = vec![None; count];
-                for i in (from..to).filter(|i| shown(*i)) {
+            type Cell = (i128, u64, Option<i64>);
+            let part = |rows: &Own<'_>, first: usize, len: usize| {
+                let mut cells: Vec<Cell> = vec![(0, 0, None); len];
+                rows.each(|i| {
+                    if !shown(i) {
+                        return;
+                    }
                     let x = v.get(i).copied().unwrap_or(0);
-                    if let (Some(s), Some(e)) = (sums.get_mut(at(i)), ends.get_mut(at(i))) {
-                        *s = (s.0.saturating_add(i128::from(x)), s.1.saturating_add(1));
+                    if let Some((sum, k, e)) = cells.get_mut(at(i).wrapping_sub(first)) {
+                        (*sum, *k) = (sum.saturating_add(i128::from(x)), k.saturating_add(1));
                         *e = Some(e.map_or(x, |e| if of == "MINX" { e.min(x) } else { e.max(x) }));
                     }
-                }
-                (sums, ends)
+                });
+                cells
             };
-            let mut parts = shares(n, count, part)?.into_iter();
-            let (mut sums, mut ends) = parts.next()?;
-            for (s, e) in parts {
-                for (a, b) in sums.iter_mut().zip(s) {
-                    *a = (a.0.saturating_add(b.0), a.1.saturating_add(b.1));
-                }
-                for (a, b) in ends.iter_mut().zip(e) {
-                    *a = match (*a, b) {
+            let cells = by_cells((n, count), at, part, |all: &mut Vec<Cell>, part| {
+                for (a, b) in all.iter_mut().zip(part) {
+                    let end = match (a.2, b.2) {
                         (Some(a), Some(b)) => Some(if of == "MINX" { a.min(b) } else { a.max(b) }),
                         (a, b) => a.or(b),
                     };
+                    *a = (a.0.saturating_add(b.0), a.1.saturating_add(b.1), end);
                 }
-            }
-            let made = built(count, |i| {
-                let (sum, k) = sums.get(i).copied().unwrap_or((0, 0));
-                match k {
-                    0 => Ok(V::Blank),
-                    _ if counts => Ok(V::Num(k as f64)),
-                    _ => units_told(of, sum, k, ends.get(i).copied().flatten()),
-                }
+            })?;
+            let cell = |i: usize| cells.of(i).and_then(|(part, i)| part.get(i)).copied();
+            let made = built(count, |i| match cell(i) {
+                None | Some((_, 0, _)) => Ok(V::Blank),
+                Some((_, k, _)) if counts => Ok(V::Num(k as f64)),
+                Some((sum, k, end)) => units_told(of, sum, k, end),
             });
-            let all = sums.iter().zip(&ends).map(|((sum, k), end)| (*sum, *k, *end));
-            return Some((made, keeps.then(|| Partial::Units(all.collect()))));
+            let all = || cells.parts().iter().flatten().copied().collect();
+            return Some((made, keeps.then(|| Partial::Units(all()))));
         }
         let dates = match &c.data {
             Data::Nums(date, ..) => Some(*date),
@@ -806,15 +805,14 @@ impl Run<'_, '_, '_> {
             }
         }
         // (a blank is told by the number that stands there: one place read for each row, not two)
-        let none = f64::from_bits(Numbers::BLANK);
+        let none = f64::from_bits(BLANK);
         if let Some(blank) = &blank {
             for (x, _) in v.to_mut().iter_mut().zip(blank).filter(|(_, b)| **b) {
                 *x = none;
             }
         }
         // (a zero that has a sign loses it in a sum, and what is not finite is left to the evaluator)
-        let itself =
-            |x: &f64| x.to_bits() == Numbers::BLANK || x.is_finite() && (*x != 0.0 || x.is_sign_positive());
+        let itself = |x: &f64| x.to_bits() == BLANK || x.is_finite() && (*x != 0.0 || x.is_sign_positive());
         if one_each && v.iter().all(itself) {
             if !counts && !dates {
                 return Some((Column::of(c.data.clone()), None));
@@ -822,29 +820,29 @@ impl Run<'_, '_, '_> {
             let own = built(count, |i| {
                 let x = v.get(place(i)).copied().unwrap_or(none);
                 Ok(match x.to_bits() {
-                    Numbers::BLANK => V::Blank,
+                    BLANK => V::Blank,
                     _ if counts => V::Num(1.0),
                     _ => real_told(of, dates, (Bounds(x, x), 1), || x),
                 })
             });
             return Some((own, None));
         }
-        let part = |(from, to): (usize, usize)| {
+        let part = |rows: &Own<'_>, first: usize, len: usize| {
             let mut sums = scan::CellSums::new(if counts || matches!(of, "MINX" | "MAXX") {
                 1
             } else {
-                count
+                len
             });
-            let mut met = vec![(Bounds::NONE, 0u64, 0f64); count];
+            let mut met = vec![(Bounds::NONE, 0u64, 0f64); len];
             let (mut cells, mut vals) = (Vec::with_capacity(1024), Vec::with_capacity(1024));
             let mut odd = false;
-            for i in from..to {
+            rows.each(|i| {
                 let x = v.get(place(i)).copied().unwrap_or(none);
-                if x.to_bits() == Numbers::BLANK {
-                    continue;
+                if x.to_bits() == BLANK {
+                    return;
                 }
                 odd |= !x.is_finite();
-                let cell = at(i);
+                let cell = at(i).wrapping_sub(first);
                 if let Some((b, k, big)) = met.get_mut(cell) {
                     if matches!(of, "MINX" | "MAXX") {
                         b.add(x);
@@ -861,40 +859,40 @@ impl Run<'_, '_, '_> {
                     cells.clear();
                     vals.clear();
                 }
-            }
+            });
             if of == "SUMX" || of == "AVERAGEX" {
                 sums.add(&cells, &vals);
             }
             (sums, met, odd)
         };
-        let mut parts = shares(n, count, part)?.into_iter();
-        let (mut sums, mut met, mut odd) = parts.next()?;
-        for (mut s, m, o) in parts {
-            odd |= o;
+        let cells = by_cells((n, count), at, part, |(sums, met, odd), (mut s, m, o)| {
+            *odd |= o;
             sums.merge(&mut s);
             for (a, b) in met.iter_mut().zip(m) {
                 a.0.merge(&b.0);
                 a.1 = a.1.saturating_add(b.1);
                 a.2 += b.2;
             }
-        }
-        if odd {
+        })?;
+        if cells.parts().iter().any(|(.., odd)| *odd) {
             return None;
         }
         let made = built(count, |i| {
-            let Some((b, k, _)) = met.get(i) else {
+            let Some(((sums, met, _), i)) = cells.of(i) else {
                 return Ok(V::Blank);
             };
-            Ok(match (*k, of) {
-                (0, _) => V::Blank,
-                (k, _) if counts => V::Num(k as f64),
-                (k, _) => real_told(of, dates, (*b, k), || sums.sum(i).0.value()),
+            Ok(match (met.get(i), of) {
+                (None | Some((_, 0, _)), _) => V::Blank,
+                (Some((_, k, _)), _) if counts => V::Num(*k as f64),
+                (Some((b, k, _)), _) => real_told(of, dates, (*b, *k), || sums.sum(i).0.value()),
             })
         });
         let summed = matches!(of, "SUMX" | "AVERAGEX");
         let kept = keeps.then(|| {
-            let sum = |i: usize| if summed { sums.sum(i).0 } else { scan::RealSum::NEW };
-            let all = met.iter().enumerate().map(|(i, (b, k, _))| (sum(i), *k, *b));
+            let all = cells.parts().iter().flat_map(|(sums, met, _)| {
+                let sum = move |i: usize| if summed { sums.sum(i).0 } else { scan::RealSum::NEW };
+                met.iter().enumerate().map(move |(i, (b, k, _))| (sum(i), *k, *b))
+            });
             Partial::Real(dates, all.collect())
         });
         Some((made, kept))
@@ -1363,18 +1361,6 @@ fn one_each(n: usize, at: &(dyn Fn(usize) -> usize + Sync), count: usize) -> boo
     each
 }
 
-/// `f` of ranges of `n` rows on the pool, a few of them, each with cells of its own while these `count` are few
-/// beside its rows, else of all the rows.
-fn shares<R: Send>(n: usize, count: usize, f: impl Fn((usize, usize)) -> R + Sync) -> Option<Vec<R>> {
-    let most = n.checked_div(count.saturating_mul(4)).unwrap_or(16);
-    let tasks = n.div_ceil(TASK.get()).min(most).clamp(1, 16);
-    let each = n.div_ceil(tasks).max(1);
-    pool::map(tasks, |t| {
-        let from = t.saturating_mul(each).min(n);
-        f((from, from.saturating_add(each).min(n)))
-    })
-}
-
 /// Whether one of two columns holds dates and the other something else: still numbers, but told apart by nothing
 /// here.
 /// Whether one of them is truths, which are compared with numbers by a rule of their own.
@@ -1389,25 +1375,24 @@ pub(super) fn of_ones(x: f64, n: usize) -> bool {
 
 /// How many of `n` rows are in each of `count` cells.
 pub(super) fn counted_by(n: usize, at: &(dyn Fn(usize) -> usize + Sync), count: usize) -> Vec<u32> {
-    let part = |(from, to): (usize, usize)| {
-        let mut k = vec![0u32; count];
-        for i in (from..to).looking() {
-            if let Some(k) = k.get_mut(at(i)) {
+    let part = |rows: &Own<'_>, first: usize, len: usize| {
+        let mut k = vec![0u32; len];
+        rows.each(|i| {
+            if let Some(k) = k.get_mut(at(i).wrapping_sub(first)) {
                 *k = k.saturating_add(1);
             }
-        }
+        });
         k
     };
-    let mut parts = shares(n, count, part)
-        .unwrap_or_else(|| vec![part((0, n))])
-        .into_iter();
-    let mut all = parts.next().unwrap_or_default();
-    for p in parts {
-        for (a, b) in all.iter_mut().zip(p).looking() {
+    let made = by_cells((n, count), at, part, |all, part| {
+        for (a, b) in all.iter_mut().zip(part).looking() {
             *a = a.saturating_add(b);
         }
+    });
+    match made {
+        Some(cells) => cells.joined(),
+        None => part(&Own::Between(0, n), 0, count),
     }
-    all
 }
 
 fn counted(k: &[u32]) -> Column {
@@ -1441,24 +1426,23 @@ fn wholly(
         });
         return Some((own, None));
     }
-    let part = |(from, to): (usize, usize)| {
-        let mut cells = vec![Whole::default(); count];
-        for i in (from..to).filter(|i| shown(*i)) {
-            if let Some(cell) = cells.get_mut(at(i)) {
+    let part = |rows: &Own<'_>, first: usize, len: usize| {
+        let mut cells = vec![Whole::default(); len];
+        rows.each(|i| {
+            if let Some(cell) = cells.get_mut(at(i).wrapping_sub(first)).filter(|_| shown(i)) {
                 cell.add(v.get(i).copied().unwrap_or(0));
             }
-        }
+        });
         cells
     };
-    let mut parts = shares(n, count, part)?.into_iter();
-    let mut cells = parts.next()?;
-    for p in parts {
-        cells.iter_mut().zip(p).for_each(|(a, b)| a.merge(&b));
-    }
+    let cells = by_cells((n, count), at, part, |all: &mut Vec<Whole>, part| {
+        all.iter_mut().zip(part).for_each(|(a, b)| a.merge(&b));
+    })?;
     let made = built(count, |i| {
-        Ok(cells.get(i).and_then(|c| c.told(of, whole)).unwrap_or(V::Blank))
+        let cell = cells.of(i).and_then(|(part, i)| part.get(i));
+        Ok(cell.and_then(|c| c.told(of, whole)).unwrap_or(V::Blank))
     });
-    Some((made, keeps.then_some(Partial::Wholes(whole, cells))))
+    Some((made, keeps.then(|| Partial::Wholes(whole, cells.joined()))))
 }
 
 /// Whole numbers added up.

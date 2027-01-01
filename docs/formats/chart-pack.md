@@ -5,7 +5,7 @@ Sources: our own format. Each visual is a custom visual of BIcraft's, built as
 MIT `powerbi-visuals-api` 5.3.0 types: `IVisual`, `VisualUpdateOptions`, the categorical data
 view, `FormattingModel`, `IVisualHost.persistProperties`), on BIcraft's visual runtime
 ([community-visuals.md](../dev/community-visuals.md) "Runtime"). The chart types come from the M12.1
-needs ledger; the drawings, names and code are BIcraft's (no existing visual's code, text or
+[needs ledger](../history/community-visuals.md#ledger); the drawings, names and code are BIcraft's (no existing visual's code, text or
 image was read or copied). ROADMAP M12.3, part B of the first pack; the Sankey diagram (ledger
 row 12) was added to it on 2026-11-24 at the user's request. The Waterfall+ and Gauge / KPI+,
 built the same way, have their own note ([waterfall-gauge.md](waterfall-gauge.md)).
@@ -388,7 +388,7 @@ field's format; selection by date).
 ### Sankey
 
 Added 2026-11-24 at the user's request (ledger row 12 in
-[community-visuals.md](../dev/community-visuals.md)). The layout is the textbook layered drawing of a
+[community-visuals.md](../history/community-visuals.md#ledger)). The layout is the textbook layered drawing of a
 flow graph: columns by longest path, barycentre ordering, ribbons between cubic Bézier edges; no
 Sankey visual's code, text or drawing was looked at.
 
@@ -500,22 +500,21 @@ identity per row of the categories, as for the Venn diagram); both cross-filter 
 Added 2026-11-24 at the user's request: a scatter chart for many points, with the textbook
 additions (hexagonal binning, marginal distributions, least-squares fit, quadrants); no scatter
 visual's code, text or drawing was looked at. Display name BIcraft Scatter+, guid
-`bicraftScatterPlus4E8A2C6F0B3D5A7C9E1F`, version 2.2.0.0 (zones coloured by thresholds, "Threshold zones" below, G1301, 2026-12-31); before it 2.1.0.0, and 2.0.0.0 (plain by default, Bold, legends: [visual-look.md](visual-look.md), G1212, 2026-12-30); before it 1.0.19.0 (1.0.19.0, how it gives way in a small place (G1016), 2026-12-28; 1.0.18.0, only the shared code it bundles (G151), 2026-12-28; 1.0.17.0, what it leaves out is said under the drawing (G462), 2026-12-24; 1.0.16.0, each value's own dynamic format string (G345), the legend's title and sides (G151), 2026-12-23; 1.0.15.0, G315, a legend that scrolls and says how many entries are out of view; numbers shortened in the reader's language and wide Japanese and Chinese characters (G311), 2026-12-23; 1.0.14.0, G311 seven languages, G312 marks in high contrast, 2026-12-23; 1.0.13.0, the shared runtime's high contrast and selection, 2026-12-23; 1.0.12.0, the reading direction (G274), 2026-12-23; 1.0.11.0, one marker colour and marker colours from a measure (fx, G151), 2026-12-03; 1.0.10.0, the Tooltips well (G151), 2026-12-03; 1.0.9.0, 2026-12-03, the gridlines, axis line, plot area, marker border, density, marginal, trend and quadrant colours in the format pane, G151, "Format panes against Power BI's own" below; 1.0.8.0, only the shared kit it bundles (G151: gridline, plot area and outline helpers), 2026-12-03; 1.0.7.0, 2026-12-02, French marks in its axes, notes, quadrant shares and R², "French marks"; 1.0.6.0, 2026-12-02, only the runtime it bundles, as the org chart; 1.0.5.0, 2026-12-02, the text cards, legend position and axis ranges, G119; 1.0.1.0 and 1.0.0.0 until
+`bicraftScatterPlus4E8A2C6F0B3D5A7C9E1F`, version 2.5.0.0 (a heat map past 10,000 points in place of 2,000, and what it says, G1403, 2026-12-31); before it 2.4.1.0 and 2.2.0.0 (zones coloured by thresholds, "Threshold zones" below, G1301, 2026-12-31), 2.1.0.0, and 2.0.0.0 (plain by default, Bold, legends: [visual-look.md](visual-look.md), G1212, 2026-12-30); before it 1.0.19.0 (1.0.19.0, how it gives way in a small place (G1016), 2026-12-28; 1.0.18.0, only the shared code it bundles (G151), 2026-12-28; 1.0.17.0, what it leaves out is said under the drawing (G462), 2026-12-24; 1.0.16.0, each value's own dynamic format string (G345), the legend's title and sides (G151), 2026-12-23; 1.0.15.0, G315, a legend that scrolls and says how many entries are out of view; numbers shortened in the reader's language and wide Japanese and Chinese characters (G311), 2026-12-23; 1.0.14.0, G311 seven languages, G312 marks in high contrast, 2026-12-23; 1.0.13.0, the shared runtime's high contrast and selection, 2026-12-23; 1.0.12.0, the reading direction (G274), 2026-12-23; 1.0.11.0, one marker colour and marker colours from a measure (fx, G151), 2026-12-03; 1.0.10.0, the Tooltips well (G151), 2026-12-03; 1.0.9.0, 2026-12-03, the gridlines, axis line, plot area, marker border, density, marginal, trend and quadrant colours in the format pane, G151, "Format panes against Power BI's own" below; 1.0.8.0, only the shared kit it bundles (G151: gridline, plot area and outline helpers), 2026-12-03; 1.0.7.0, 2026-12-02, French marks in its axes, notes, quadrant shares and R², "French marks"; 1.0.6.0, 2026-12-02, only the runtime it bundles, as the org chart; 1.0.5.0, 2026-12-02, the text cards, legend position and axis ranges, G119; 1.0.1.0 and 1.0.0.0 until
 2026-11-25; 1.0.2.0 changes only its package icon, G111; 1.0.3.0 only the runtime it bundles, G119; 1.0.4.0,
 2026-11-27, only the runtime's scaling commas after the decimals).
 
 - Roles: `details` (Grouping, required: one point per value), `legend` (Grouping: the point's
   colour, at most 12 groups, the later ones together as a grey Other since 1.0.17.0), `x`, `y` (Measure, required),
   `size` (Measure), since 2.2.0.0 `xThresholds` and `yThresholds` (Measure, up to 4 each, "Threshold zones"), since 1.0.10.0 `tooltips` (Measure, up to 10 fields, shown after a point's
-  own tooltip lines). Data view: categories `details`, `legend` (top 30,000, of which 10,000 are drawn), values `x`, `y`,
+  own tooltip lines). Data view: categories `details`, `legend` (top 30,000), values `x`, `y`,
   `size`, `xThresholds`, `yThresholds`, `tooltips`. A row whose x or y is not a number is not drawn.
-- Every point up to 10,000 (`MAX_POINTS`), none sampled; past it the rows after the first
-  10,000 are left out and a note at the bottom left says so (`First 10,000 of 12,000 points`,
-  `10,000 premiers points sur 12,000`; the digits are grouped the English way in both).
+- Every point one by one up to 10,000 (`MANY`), and as many as are asked for with `density.mode` `off`, up to 100,000 (`MAX_POINTS`), with a note at the bottom left:
+  `48,000 points: slow to draw and hard to read`. In BIcraft the engine cuts the cells and samples the points over every row ([drawing-limits.md](../dev/many-points.md)); in Power BI the visual does over the rows it is given, 30,000 at most.
 - Format objects: `markers` (`size` 2–20, default 5; `fill`, `border` both on by default, both
   off draws them filled; `opacity` of the fill 10–100 %, default 70; the border is the colour
-  mixed 30 % with black, 1.25 px); `density` (`mode` `auto`, `on`, `off`; `threshold` default
-  2,000 points, 100–10,000; `cellSize` the hexagon radius, 4–40 px, default 10); `marginals`
+  mixed 30 % with black, 1.25 px); `density` (`mode` `auto`, `on`, `off`; the pane's Drawing: Automatic, Heat map, Points; `threshold` default
+  10,000 points, 100–10,000, 2,000 until 2.5.0.0; `cellSize` the hexagon radius, 4–40 px, default 10); `marginals`
   (`kind` `none`, `histogram`, `box`); `trend` (`show`); `quadrants` (`show`, `at` `average` or
   `value`, `x`, `y`, and the text labels `topRight`, `topLeft`, `bottomLeft`, `bottomRight`, at
   most 60 characters drawn); `labels` (`mode` `none`, `top`, `selected`; `count` 1–50, default
@@ -537,8 +536,10 @@ visual's code, text or drawing was looked at. Display name BIcraft Scatter+, gui
   points: each point goes to the nearest centre of the two nearest rows of a pointy-top grid
   laid from the plot's top left (rows `1.5 r` apart, columns `√3 r` apart, odd rows shifted by
   half a column); a cell's colour runs from the first colour mixed 82 % with the background to the
-  same colour 15 % darker, by `√(n / largest n)`. A note says `N points, density view`. A cell is
-  one data point: it selects its rows (at most 1,000) and its tooltip gives the count.
+  same colour 15 % darker, by `√(n / largest n)`. A note says `Heat map of 48,000 points`, and beside it `Show the points` draws them until the visual is closed (`Show the heat map` goes back). A cell is
+  one data point: it selects its rows and its tooltip gives the count and the ranges of x and y.
+  Since 2.5.0.0: with several legend values and no `density.color`, a cell takes the colour of the value most of its points have (its tooltip says which and how many; the first of the legend when two are as many), the legend stays and the scale of the counts, in grey, stands beside the note;
+  points far from the others (two at most in a cell, none in the six around it, at most 300 and a twentieth of all) stay points.
 - Marginals: a 40 px strip above and right of the plot. Histograms: 20 bins over each axis's
   domain, bars in the first colour mixed 35 % with the background, scaled to the largest bin of
   both. Box strips: the quartiles (linear interpolation) as a box with the median, whiskers to
@@ -561,7 +562,7 @@ visual's code, text or drawing was looked at. Display name BIcraft Scatter+, gui
   input field `selected` (rows), empty in the snapshot today (docs/gaps.md).
 - **Words kept clear** (G1216, 2026-12-30): a quadrant's name stands in its corner, or at the nearest place of its quadrant,
   along the edge and then line by line, where no point and no trend line is; in a full quadrant it stands on a plate. The R² text
-  takes the first of its places clear of the points and of its line too, then the first clear of the labels. In a density view the
+  takes the first of its places clear of the points and of its line too, then the first clear of the labels. In a heat map of one legend value the
   legend's place holds the scale of the cells, five tones from one point to the fullest cell's, in place of groups that no cell shows.
 - Highlights: a point without a highlighted value is dimmed; a cell is dimmed when none of its
   points is highlighted.
@@ -807,7 +808,7 @@ other map product was looked at or copied.
 
 Since 2026-12-28 each visual gives way as its place gets smaller: axis titles, the legend's row, the axes' values and names,
 the marks' values, then the items, which are counted. The order and the thresholds are in
-[drawing-limits.md](../dev/drawing-limits.md#in-a-small-place). Also since then:
+[render.md](../dev/render.md#in-a-small-place). Also since then:
 
 - **Organization chart**: a box's texts end over its collapse button, which hid the value under the name; a tree that moves
   has boxes a few pixels higher for it.
@@ -823,7 +824,7 @@ the marks' values, then the items, which are counted. The order and the threshol
 Since 2026-12-24 (org chart, Venn and Sankey 1.4.11.0, Marimekko 1.3.19.0, calendar 1.3.17.0, Scatter+ 1.0.17.0,
 Line / Area+ 1.0.18.0) a visual that leaves data out says so on a line under its drawing, and its totals and shares
 are of all the data. Each limit, what happens past it and the words are in
-[drawing-limits.md](../dev/drawing-limits.md#bicrafts-own-visuals).
+[render.md](../dev/render.md#limits-of-bicrafts-own-visuals).
 
 - **The input.** Every layout may be given `unread`, `{"all": n}`: the rows are the first ones of `n`, or of a number
   nobody told (`null`). BIcraft writes it from the result's row count, the packaged visual from the data view's
@@ -1030,7 +1031,7 @@ Power BI Desktop 2.159.1231.0 (2026-11-24) drew the four from a PBIX `bicraft` w
 tooltips, selection and cross-filtering, context menu, landing page, format pane cards (French)
 and the org chart's collapse saved in `tree.toggled` and read back by BIcraft; the Venn circle
 selected one row until 1.0.1.0, and the org chart and calendar were titled "Total" by the renderer
-only ([community-visuals.md](../dev/community-visuals.md) Runtime, "Seen in Desktop"). High contrast
+only ([community-visuals.md](../history/community-visuals.md#seen-in-desktop-215912310-2026-11-24) "Seen in Desktop"). High contrast
 was not checked. A second run the same day (1.1.0.0) saw their roles in French in the Build pane
 (Id, Id du parent, Étiquette, Valeur; Élément, Ensemble; Catégorie, Série, Valeur; Date, Valeur).
 

@@ -1,5 +1,5 @@
-//! The visual header's reader tools, as Power BI Desktop offers them (docs/dev/desktop.md, "Focus
-//! mode, Show as a table, Sort and Spotlight"): **focus mode** shows one visual alone, filling the canvas,
+//! The visual header's reader tools, as Power BI Desktop offers them (docs/dev/interface.md, "The visual header,
+//! focus mode and drill"): **focus mode** shows one visual alone, filling the canvas,
 //! with a Back to report button; **Show as a table** shows it in focus with its data as a table
 //! under it or beside it, as the reader chooses; **Spotlight** dims the page's other visuals (`view.interact` `spotlight`; Escape
 //! or a click outside the visual ends it); the **Sort axis** menu sorts it by one of its fields
@@ -52,14 +52,16 @@ const TABLE_PT: f64 = 14.0;
 /// Most fields the Sort axis menu lists.
 const MAX_SORT_FIELDS: usize = 40;
 
-/// The visual shown in focus mode, whether its data table is shown with it, and whether that
-/// table is beside the visual rather than under it.
+/// The visual shown in focus mode, whether its data table is shown with it, whether that table is beside
+/// the visual rather than under it, and how it lays a legend out.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Focus {
     pub page: String,
     pub visual: String,
     pub table: bool,
     pub beside: bool,
+    /// The table has a column for each value of the legend ([`by_series`]).
+    pub series: bool,
 }
 
 impl Focus {
@@ -74,6 +76,8 @@ impl Focus {
 /// The derived snapshot last built: (snapshot seq, focus) and the snapshot to draw.
 #[derive(Default)]
 pub struct FocusCache {
+    /// The reader asked for a column a series in the data tables.
+    series: bool,
     built: Option<((u64, Focus, Room), Loaded)>,
 }
 
@@ -115,6 +119,49 @@ fn to_top(app: &mut App) {
     app.scroll.remove(TABLE_VISUAL);
 }
 
+/// Whether visual `visual` has a legend its data table could lay out in columns.
+fn has_legend(app: &App, visual: &str) -> bool {
+    visual_of(app, visual)
+        .and_then(|v| v.pointer("/data/columns")?.as_array())
+        .is_some_and(|c| {
+            c.iter()
+                .any(|c| c.get("role").and_then(Value::as_str) == Some("Series"))
+        })
+}
+
+/// Gives the data table a column for each value of the legend, or a row for each point again; refused, and
+/// said so, where the rows are not all there or the legend has too many values.
+fn lay_series(app: &mut App, f: &Focus) {
+    let l = app.lang;
+    let on = !f.series;
+    let can = || {
+        let v = visual_of(app, &f.visual)?;
+        by_series(v, &table_data(v.get("data")?.clone()))
+    };
+    if on && can().is_none() {
+        app.status = l
+            .t(
+                "The table keeps a row for each point: the legend has too many values, or rows are left to read",
+                "Le tableau garde une ligne par point : la légende a trop de valeurs, ou des lignes restent à lire",
+            )
+            .to_string();
+        return;
+    }
+    app.focus_view.series = on;
+    to_top(app);
+    app.status = match on {
+        true => l.t(
+            "The table has a column for each series",
+            "Le tableau a une colonne par série",
+        ),
+        false => l.t(
+            "The table has a row for each point",
+            "Le tableau a une ligne par point",
+        ),
+    }
+    .to_string();
+}
+
 /// Puts the data table beside the visual, or under it (`view.interact` `show_table` `layout`).
 fn lay_out(app: &mut App, f: &Focus, beside: bool) {
     let layout = if beside { "beside" } else { "under" };
@@ -148,6 +195,7 @@ pub fn current(app: &App) -> Option<Focus> {
         visual: f.get("visual")?.as_str()?.to_string(),
         table: i.get("show_table").and_then(Value::as_bool) == Some(true),
         beside: i.get("table_layout").and_then(Value::as_str) == Some("beside"),
+        series: app.focus_view.series,
     })
 }
 
@@ -268,7 +316,8 @@ fn snapshot_in(snap: &Value, page: usize, f: &Focus, room: Room) -> Option<Value
     }
     let mut list = vec![focused];
     if f.table {
-        let mut t = data_table(v);
+        // (a phone's screen is too narrow for a column a series)
+        let mut t = data_table(v, f.series && room.is_none());
         if beside {
             place(&mut t, PAD + vw + GAP, PAD, (w - vw - GAP).max(1.0), h, 1.0);
         } else {
@@ -389,12 +438,185 @@ pub(crate) fn column_fields(v: &Value) -> Vec<Option<(String, bool)>> {
         .collect()
 }
 
+/// A column of the data table beside a visual whose legend is laid out in columns ([`by_series`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Origin {
+    /// The column of the visual's data it shows.
+    pub(crate) column: usize,
+    /// The data column of the legend and the value of it this column is for.
+    pub(crate) series: Option<(usize, Value)>,
+}
+
+/// Most columns a legend is laid out in: with more the table keeps a row for each point.
+const MAX_SERIES_COLUMNS: usize = 40;
+
+/// What a legend's value is written as over its column (`None`: not written the same way everywhere, a
+/// date or a decimal number).
+fn series_text(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) if s.is_empty() => Some("(Blank)".into()),
+        Value::String(s) => Some(s.clone()),
+        Value::Null => Some("(Blank)".into()),
+        Value::Bool(b) => Some(if *b { "True" } else { "False" }.into()),
+        Value::Number(n) if n.is_i64() => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// The table data `data` (of a visual that has a legend) with a column for each value of the legend, a row
+/// for each category; and where its columns come from. `None`: no legend after the categories and before
+/// the values, rows left to read, more columns than are read at a glance, or two values for one cell.
+fn by_series(v: &Value, data: &Value) -> Option<(Value, Vec<Origin>)> {
+    // (the roles are the visual's: the table's columns are all in one)
+    let columns = v.pointer("/data/columns")?.as_array()?;
+    let is = |c: &Value, k: &str, x: &str| c.get(k).and_then(Value::as_str) == Some(x);
+    let legends: Vec<usize> = (0..columns.len())
+        .filter(|i| columns.get(*i).is_some_and(|c| is(c, "role", "Series")))
+        .collect();
+    let &[at] = legends.as_slice() else { return None };
+    let after = at.checked_add(1)?;
+    let grouped = |c: &Value| is(c, "kind", "column");
+    if at == 0
+        || columns.len() == after
+        || !columns.iter().take(after).all(grouped)
+        || columns
+            .iter()
+            .skip(after)
+            .any(|c| grouped(c) || is(c, "kind", "sparkline"))
+        || is(columns.get(at)?, "data_type", "dateTime")
+        || data.get("truncated").and_then(Value::as_bool) != Some(false)
+        || data.get("formats").is_some()
+    {
+        return None;
+    }
+    let rows = data.get("rows")?.as_array()?;
+    let total = data.get("total_rows").and_then(Value::as_u64);
+    if total.is_some_and(|n| u64::try_from(rows.len()) != Ok(n)) {
+        return None;
+    }
+    // the legend's values, by the model's order when it has one, else by their text
+    let mut series: Vec<(Value, String)> = Vec::new();
+    for r in rows {
+        let x = r.get(at)?;
+        if !series.iter().any(|(s, _)| s == x) {
+            series.push((x.clone(), series_text(x)?));
+            if series.len() > MAX_SERIES_COLUMNS {
+                return None;
+            }
+        }
+    }
+    let values = columns.len().checked_sub(after)?;
+    if series.is_empty() || series.len().checked_mul(values)? > MAX_SERIES_COLUMNS {
+        return None;
+    }
+    let keys = columns.get(at)?.get("sort_keys").and_then(Value::as_array);
+    let key = |x: &Value| {
+        let pair = keys?.iter().find(|p| p.get(0) == Some(x))?;
+        pair.get(1)?.as_f64()
+    };
+    series.sort_by(|a, b| {
+        let by_key = match (key(&a.0), key(&b.0)) {
+            (Some(x), Some(y)) => x.total_cmp(&y),
+            _ => std::cmp::Ordering::Equal,
+        };
+        let by_value = match (a.0.as_i64(), b.0.as_i64()) {
+            (Some(x), Some(y)) => x.cmp(&y),
+            _ => a.1.to_lowercase().cmp(&b.1.to_lowercase()),
+        };
+        by_key.then(by_value)
+    });
+    let given = data.get("columns")?.as_array()?;
+    let mut heads: Vec<Value> = given.get(..at)?.to_vec();
+    let mut from: Vec<Origin> = (0..at).map(|column| Origin { column, series: None }).collect();
+    for (x, text) in &series {
+        for column in after..columns.len() {
+            let mut c = given.get(column)?.clone();
+            let own = ["caption", "name"].iter().find_map(|k| c.get(*k)?.as_str());
+            let caption = match values {
+                1 => text.clone(),
+                _ => format!("{text} \u{2013} {}", own.unwrap_or("")),
+            };
+            // (its name still finds its field, whose format it has)
+            c.as_object_mut()?.insert("caption".into(), json!(caption));
+            heads.push(c);
+            from.push(Origin {
+                column,
+                series: Some((at, x.clone())),
+            });
+        }
+    }
+    let mut out: Vec<Vec<Value>> = Vec::new();
+    let mut place: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut filled: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
+    for r in rows {
+        let r = r.as_array()?;
+        let category = r.get(..at)?;
+        let line = *place
+            .entry(Value::Array(category.to_vec()).to_string())
+            .or_insert_with(|| {
+                let mut line = category.to_vec();
+                line.resize(heads.len(), Value::Null);
+                out.push(line);
+                out.len().saturating_sub(1)
+            });
+        let nth = series.iter().position(|(s, _)| Some(s) == r.get(at))?;
+        let first = at.checked_add(nth.checked_mul(values)?)?;
+        if !filled.insert((line, nth)) {
+            return None;
+        }
+        for (k, x) in r.iter().skip(after).take(values).enumerate() {
+            *out.get_mut(line)?.get_mut(first.checked_add(k)?)? = x.clone();
+        }
+    }
+    let mut data = data.clone();
+    let o = data.as_object_mut()?;
+    o.insert("total_rows".into(), json!(out.len()));
+    o.insert("columns".into(), Value::Array(heads));
+    o.insert("rows".into(), json!(out));
+    Some((data, from))
+}
+
+/// Where the columns of the data table drawn come from: empty when they are the visual's own.
+pub(crate) fn table_from(app: &App) -> Vec<Origin> {
+    let built = app.focus_view.built.as_ref().map(|(_, l)| &l.snap);
+    let read = |c: &Value| -> Option<Origin> {
+        Some(Origin {
+            column: usize::try_from(c.get("column")?.as_u64()?).ok()?,
+            series: match c.get("series").and_then(Value::as_u64) {
+                Some(at) => Some((usize::try_from(at).ok()?, c.get("value")?.clone())),
+                None => None,
+            },
+        })
+    };
+    built
+        .and_then(|s| {
+            s.pointer(&format!("/report/pages/{}/visuals", app.active_page()))?
+                .as_array()
+        })
+        .into_iter()
+        .flatten()
+        .filter(|v| v.get("name").and_then(Value::as_str) == Some(TABLE_VISUAL))
+        .filter_map(|v| v.get("from")?.as_array())
+        .flatten()
+        .filter_map(read)
+        .collect()
+}
+
 /// A table visual showing the data of `v` (its columns in the visual's order, its rows as the
-/// visual sorts them, its selected points), with no title.
-fn data_table(v: &Value) -> Value {
+/// visual sorts them, its selected points), with no title; `wide`: a legend is laid out in columns
+/// ([`by_series`]).
+fn data_table(v: &Value, wide: bool) -> Value {
     let data = table_data(v.get("data").cloned().unwrap_or(Value::Null));
-    // the headers' arrows: the visual's sort, by data column
-    let columns = column_fields(v);
+    let (data, from) = match wide.then(|| by_series(v, &data)).flatten() {
+        Some((data, from)) => (data, from),
+        None => (data, Vec::new()),
+    };
+    // the headers' arrows: the visual's sort, by data column (a legend's columns have none: the visual is
+    // sorted by the whole of a measure, not by one of them)
+    let mut columns = column_fields(v);
+    if let Some(at) = from.iter().position(|f| f.series.is_some()) {
+        columns.truncate(at);
+    }
     let sort: Vec<Value> = current_sorts(v)
         .iter()
         .filter_map(|(field, desc)| {
@@ -412,6 +634,16 @@ fn data_table(v: &Value) -> Value {
     t.insert("hidden".into(), json!(false));
     t.insert("fields".into(), as_values(v.get("fields")));
     t.insert("data".into(), data);
+    if !from.is_empty() {
+        let from: Vec<Value> = from
+            .into_iter()
+            .map(|f| match f.series {
+                Some((at, x)) => json!({"column": f.column, "series": at, "value": x}),
+                None => json!({"column": f.column}),
+            })
+            .collect();
+        t.insert("from".into(), Value::Array(from));
+    }
     // its rows are the visual's points: they select in it, and fade as its marks do
     t.insert("points_of".into(), v.get("name").cloned().unwrap_or(Value::Null));
     if let Some(i) = v.get("interaction") {
@@ -464,6 +696,14 @@ pub fn bar(app: &mut App, ui: &mut Ui) {
             widgets::switches(&r, f.beside == beside);
             if r.clicked() && f.beside != beside {
                 lay_out(app, &f, beside);
+            }
+        }
+        if has_legend(app, &f.visual) {
+            let label = l.t("One column per series", "Une colonne par série");
+            let r = widgets::small_button(ui, Icon::Grid, label, true, f.series);
+            widgets::switches(&r, f.series);
+            if r.clicked() {
+                lay_series(app, &f);
             }
         }
         let sorted = visual_of(app, &f.visual).is_some_and(|v| !current_sorts(v).is_empty());

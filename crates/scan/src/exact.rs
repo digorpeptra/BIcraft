@@ -1,7 +1,6 @@
 //! Sums of doubles without an error: the values are added as the whole multiples of a power of two they
 //! are, and the sum is rounded once, to the nearest double. It is then the same whatever the order of the
-//! values, the number of threads and the way they are grouped (`docs/dev/storage-engine.md`, "Sums of
-//! doubles"; G493, G772).
+//! values, the number of threads and the way they are grouped (`docs/dev/engine.md`, "Sums of doubles"; G493, G772).
 //!
 //! - [`RealSum`] adds any doubles one at a time: in 128 bits beside the first one, which nearly every
 //!   column stays within, else in as many bits as doubles span (the accumulator of Kulisch, in 32-bit digits

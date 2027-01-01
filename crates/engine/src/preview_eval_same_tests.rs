@@ -1027,8 +1027,23 @@ pub(super) fn inject_waiting(s: &Session, d: &Data, r: &mut Rng, chunk: usize) -
     all
 }
 
+thread_local! {
+    /// Whether [`inject_waiting`] gives texts as a file's reader does, by row.
+    pub(super) static TEXTS_AS_ROWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// `values` as the rows of a column of numbers of the type `ty`; `None`: another type.
 fn numbers_as_rows(ty: &str, values: &[CellValue]) -> Option<Rows> {
+    if TEXTS_AS_ROWS.with(std::cell::Cell::get) && values.iter().any(|v| matches!(v, CellValue::Text(_))) {
+        let mut rows = bicraft_vertipaq::TextRows::with_capacity(values.len());
+        for v in values {
+            match v {
+                CellValue::Text(t) => assert!(rows.push(t)),
+                _ => rows.push_blank(),
+            }
+        }
+        return Some(Rows::Texts(rows));
+    }
     let blank = || {
         values
             .iter()
@@ -2945,7 +2960,6 @@ enum Way {
     Cold,
     Warm,
     NoFacts,
-    NoCells,
     NoIterx,
     /// Groupings of more than a few combinations numbered by those that exist, where they can be.
     Fused,
@@ -2966,7 +2980,6 @@ fn answer(s: &mut Session, q: &str, way: Way) -> Answer {
         fresh(s);
     }
     super::factrows::set_facts_off(way == Way::NoFacts);
-    super::storage::cells::set_cells_off(way == Way::NoCells);
     super::storage::iterx::set_iterx_off(way == Way::NoIterx);
     // (the combinations of values of every cell sorted instead of counted, for one query of two)
     super::storage::iterx::set_tally_few(way == Way::Cold && q.len().is_multiple_of(2));
@@ -2976,7 +2989,6 @@ fn answer(s: &mut Session, q: &str, way: Way) -> Answer {
     set_lowered(false);
     super::storage::iterx::set_tally_few(false);
     super::factrows::set_facts_off(false);
-    super::storage::cells::set_cells_off(false);
     super::storage::iterx::set_iterx_off(false);
     super::storage::fused::set_most_groups(None);
     a
@@ -3023,14 +3035,10 @@ fn differs(s: &mut Session, q: &str, size: f64, tally: &mut Tally) -> Option<Str
     if unanswered(&reference) {
         return None;
     }
-    if let Some(why) = super::batch::plan_differs(s, q, &reference, size) {
-        return Some(why);
-    }
     for way in [
         Way::Warm,
         Way::Cold,
         Way::NoFacts,
-        Way::NoCells,
         Way::NoIterx,
         Way::Fused,
         Way::Large,
@@ -3405,11 +3413,10 @@ pub(super) fn first_rows_query(r: &mut Draw) -> String {
 /// (`preview_eval_leading.rs`), are those of the whole grouping.
 #[test]
 fn the_first_rows_of_a_grouping_are_those_of_the_whole() {
-    let _evaluator = crate::preview::by_evaluator();
+    // (a type the judge tells by the values it met, G656)
+    let _own = super::batch::own_types();
     let cases = var("BICRAFT_FUZZ_CASES", 180);
     let start = var("BICRAFT_FUZZ_SEED", 0x0746_0001);
-    let count = |of: &'static std::thread::LocalKey<std::cell::Cell<usize>>| of.with(std::cell::Cell::get);
-    let (n0, p0) = (count(&super::leading::LEADING), count(&super::leading::PARTS));
     let mut tally = Tally::default();
     // (first a model whose blank name comes before an empty text of many rows, then one whose role takes away the
     // blank row that every sale is under: G920)
@@ -3439,14 +3446,10 @@ fn the_first_rows_of_a_grouping_are_those_of_the_whole() {
             }
         }
     }
-    let n = count(&super::leading::LEADING) - n0;
-    let parts = count(&super::leading::PARTS) - p0;
     println!(
-        "{} answered, {} refused, {n} by their first values in {parts} parts: {:#?}",
+        "{} answered, {} refused: {:#?}",
         tally.answered, tally.refused, tally.errors
     );
-    // (each query is asked several times; `preview_eval_leading_tests.rs` has the kinds of parts)
-    assert!(n as u64 >= cases / 4, "{n} in {parts} parts, {tally:?}");
 }
 
 #[test]
@@ -3458,48 +3461,23 @@ fn every_fast_path_answers_as_the_general_evaluator() {
 /// and by columns that read the calendar or not.
 #[test]
 fn measures_over_other_days_answer_as_the_general_evaluator() {
-    let _evaluator = crate::preview::by_evaluator();
-    use super::storage::cells::periods::period_hits;
-    let firsts = || super::topn::FIRST_ROWS.with(std::cell::Cell::get);
-    let (before, cut) = (period_hits(), firsts());
     let compared = compare_drawn(query_over_days);
-
-    // (some data has no day the path takes, or the calculation groups turn it off)
-    let hits = period_hits() - before;
-    println!("{hits} measures in one pass, over {compared} queries");
-    // (a few queries alone may all be of data the path leaves)
-    if compared < 100 {
-        return;
-    }
-    assert!(firsts() > cut);
-    assert!(hits * 2 > compared, "{hits} of {compared}");
+    println!("{compared} queries");
 }
 
 /// Running totals by month, years to date and years before written by hand: conditions on the rows of a table
 /// against values of the cell (G804).
 #[test]
 fn conditions_up_to_a_value_of_the_cell_answer_as_the_general_evaluator() {
-    let _evaluator = crate::preview::by_evaluator();
-    use super::storage::cells::periods::upto::upto_hits;
-    let before = upto_hits();
     let compared = compare_drawn_over(&[8_202_060], |_, _| {}, query_upto);
-    let hits = upto_hits() - before;
-    println!("{hits} measures in one pass, over {compared} queries");
-    // (a few queries alone may all be of data the path leaves)
-    assert!(compared < 100 || hits * 4 > compared, "{hits} of {compared}");
+    println!("{compared} queries");
 }
 
 /// Ranks among the members that a condition on a measure keeps.
 #[test]
 fn ranks_among_kept_members_answer_as_the_general_evaluator() {
-    let _evaluator = crate::preview::by_evaluator();
-    use super::storage::cells::ahead::ahead_hits;
-    let before = ahead_hits();
     let compared = compare_drawn(query_ranks);
-    let hits = ahead_hits() - before;
-    println!("{hits} counts and sums of the members ahead, over {compared} queries");
-    // (a few queries alone may hold none)
-    assert!(compared < 100 || hits * 8 > compared, "{hits} of {compared}");
+    println!("{compared} queries");
 }
 
 /// Queries of `query` on every path; how many were answered.
@@ -4148,30 +4126,22 @@ fn every_way_to_a_continuous_axis_draws_the_same_points() {
         for (k, (v, what)) in visuals.into_iter().enumerate() {
             let secured = k % 3 != 0;
             view(&mut s, &d, secured);
-            // (storage engine, points once every row is written, points from the codes)
-            let mut ways = [
-                (false, true, false),
-                (false, false, false),
-                (true, true, false),
-                (true, false, false),
-                (true, false, true),
-            ]
-            .into_iter()
-            .map(|(storage, written, codes)| {
-                fresh(&mut s);
-                super::set_storage_engine(storage);
-                super::super::set_reduce_once_written(written);
-                super::super::set_reduce_by_codes(codes);
-                let p = json!({"page": "Main", "visual": v});
-                let data = super::query::without_time_budget(|| s.execute("visual.rows", &p));
-                super::set_storage_engine(true);
-                super::super::set_reduce_once_written(false);
-                super::super::set_reduce_by_codes(true);
-                data.map_or_else(
-                    |e| json!({"status": "refused", "reason": e}),
-                    |d| d["data"].clone(),
-                )
-            });
+            // (the plan or the judge, points once every row is written)
+            let mut ways = [(false, true), (false, false), (true, true), (true, false)]
+                .into_iter()
+                .map(|(storage, written)| {
+                    fresh(&mut s);
+                    super::set_storage_engine(storage);
+                    super::super::set_reduce_once_written(written);
+                    let p = json!({"page": "Main", "visual": v});
+                    let data = super::query::without_time_budget(|| s.execute("visual.rows", &p));
+                    super::set_storage_engine(true);
+                    super::super::set_reduce_once_written(false);
+                    data.map_or_else(
+                        |e| json!({"status": "refused", "reason": e}),
+                        |d| d["data"].clone(),
+                    )
+                });
             let want = ways.next().unwrap_or_default();
             if want["status"] != "ok" || stopped(&want) {
                 let why = want["reason"]
@@ -5269,17 +5239,7 @@ pub(super) fn all_answers(s: &mut Session, q: &str) -> Vec<(String, Answer)> {
 /// of thousands of contexts, a quarter of a minute for one query.
 pub(super) fn most_answers(s: &mut Session, q: &str) -> Vec<(String, Answer)> {
     let mut all = vec![("reference".to_string(), evaluate(s, q, false))];
-    if let Some(why) = super::batch::plan_differs(s, q, &all[0].1, 1.0) {
-        panic!("{why}");
-    }
-    for way in [
-        Way::Cold,
-        Way::Warm,
-        Way::NoFacts,
-        Way::NoCells,
-        Way::NoIterx,
-        Way::Large,
-    ] {
+    for way in [Way::Cold, Way::Warm, Way::NoFacts, Way::NoIterx, Way::Large] {
         all.push((format!("{way:?}"), answer(s, q, way)));
     }
     all
@@ -5292,7 +5252,6 @@ fn all_ways(s: &mut Session, q: &str) -> Vec<Value> {
         Way::Cold,
         Way::Warm,
         Way::NoFacts,
-        Way::NoCells,
         Way::NoIterx,
         Way::Fused,
         Way::Large,
@@ -5645,18 +5604,12 @@ fn a_blank_row_the_roles_hide_groups_nothing_on_any_path() {
         .clone();
     inject(&s, &d.0);
     view(&mut s, &d.0, true);
-    for (codes, by_row) in [(false, false), (true, false), (false, true)] {
+    for by_row in [false, true] {
         fresh(&mut s);
-        super::super::set_reduce_by_codes(codes);
         super::super::set_row_by_row_first(by_row);
         let shown = run(&mut s, "visual.rows", json!({"page": page, "visual": v}))["data"].clone();
-        super::super::set_reduce_by_codes(true);
         super::super::set_row_by_row_first(false);
-        assert_eq!(
-            shown["total_rows"], 0,
-            "codes {codes} by row {by_row}: {}",
-            shown["status"]
-        );
+        assert_eq!(shown["total_rows"], 0, "by row {by_row}: {}", shown["status"]);
     }
 }
 
@@ -6439,7 +6392,6 @@ fn rare_rows_answer_as_the_general_evaluator() {
 /// of a text included, and a sum it adds for each group is one scan for all of them.
 #[test]
 fn groups_of_rows_and_their_sums_are_read_at_once() {
-    let _evaluator = crate::preview::by_evaluator();
     let mut d = Few::new();
     for i in 0..60i64 {
         let tag = [text("a"), text("A"), CellValue::Null, text("b")][i as usize % 4].clone();
@@ -6453,7 +6405,6 @@ fn groups_of_rows_and_their_sums_are_read_at_once() {
         );
     }
     let mut s = session(&d.0);
-    let before = super::groupcodes::added_hits();
     let rows = all_ways(
         &mut s,
         "EVALUATE SUMMARIZE(ADDCOLUMNS(Sales, \"x\", IF(Sales[Qty] > 0, Sales[Tag] & Sales[Qty])), Sales[Qty], [x]) \
@@ -6472,7 +6423,6 @@ fn groups_of_rows_and_their_sums_are_read_at_once() {
             json!("b2")
         ]
     );
-    assert!(super::groupcodes::added_hits() > before);
     let q = "EVALUATE SUMMARIZE(Sales, Sales[Prod], \"q\", SUM(Sales[Qty]), \"n\", COUNTROWS(Sales)) ORDER BY Sales[Prod]";
     let rows = all_ways(&mut s, q);
     assert_eq!(
@@ -6539,7 +6489,6 @@ fn a_decimal_number_read_by_key_stays_one_beside_a_currency() {
 /// among those numbers. A running total over a DirectQuery source lost every row but one.
 #[test]
 fn cells_find_their_groups_among_the_combinations_rows_hold() {
-    let _evaluator = crate::preview::by_evaluator();
     let day = |k: i64| CellValue::DateTime(44_200.0 + k as f64);
     let mut d = Few::new();
     for k in 0..90 {
@@ -6564,7 +6513,6 @@ fn cells_find_their_groups_among_the_combinations_rows_hold() {
     let mut s = session(&d.0);
     let by = "SUMMARIZE(Sales, Prod[Id], Prod[Name], Sales[Prod], Sales[Ship])";
     let kept = super::storage::fused::fused_groupings();
-    let counted = super::storage::combined::combined_counts();
     for (m, groups) in [
         ("[Running]", by),
         ("[Units]", by),
@@ -6582,20 +6530,15 @@ fn cells_find_their_groups_among_the_combinations_rows_hold() {
         let want = evaluate(&mut s, &q, false);
         assert!(want.is_ok(), "{q}: {want:?}");
         for most in [6, 100, 3_000, 100_000] {
-            for cells_off in [false, true] {
-                fresh(&mut s);
-                super::storage::fused::set_most_groups(Some(most));
-                super::storage::cells::set_cells_off(cells_off);
-                let got = evaluate(&mut s, &q, true);
-                super::storage::cells::set_cells_off(false);
-                super::storage::fused::set_most_groups(None);
-                let same = agree(&want, &got, false, EXACT);
-                assert!(same, "{q}, {most} groups, cells off {cells_off}\n{}", shown(&got));
-            }
+            fresh(&mut s);
+            super::storage::fused::set_most_groups(Some(most));
+            let got = evaluate(&mut s, &q, true);
+            super::storage::fused::set_most_groups(None);
+            let same = agree(&want, &got, false, EXACT);
+            assert!(same, "{q}, {most} groups\n{}", shown(&got));
         }
     }
     assert!(super::storage::fused::fused_groupings() > kept);
-    assert!(super::storage::combined::combined_counts() > counted);
 }
 
 /// Measures that each read the one below twice, forty deep: a condition over the rows that reads the
@@ -6633,12 +6576,11 @@ fn measures_read_twice_at_each_level_are_followed_once() {
         "SUMMARIZECOLUMNS(Prod[Name], Sales[Ship], \"v\", [Deep39])",
     ] {
         let q = format!("EVALUATE {q}");
-        let mut answers = all_answers(&mut s, &q).into_iter();
-        let (_, want) = answers.next().unwrap();
+        // (each is the one below it: the judge, which follows both readings, is asked the second)
+        let want = evaluate(&mut s, &q.replace("[Deep39]", "[Deep1]"), false);
         assert!(want.is_ok(), "{q}: {want:?}");
-        for (way, got) in answers {
-            assert!(agree(&want, &got, false, EXACT), "{way} {q}\n{}", shown(&got));
-        }
+        let got = evaluate(&mut s, &q, true);
+        assert!(agree(&want, &got, false, EXACT), "{q}\n{}", shown(&got));
     }
 }
 

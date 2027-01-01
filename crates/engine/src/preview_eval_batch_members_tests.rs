@@ -189,15 +189,22 @@ fn new_and_returning_members_are_sets() {
 
 /// Sales of the days of a year, no day missing from the calendar.
 fn sales_by_day() -> crate::Session {
+    sales_from(0)
+}
+
+/// The same, the first rows being those of other days.
+fn sales_from(first: usize) -> crate::Session {
     let mut s = crate::Session::new();
     s.execute("model.new", &serde_json::json!({"name": "M"})).unwrap();
-    let sales = "Table.FromColumns({List.Transform({0..5999}, each Number.Mod(_ * 7919 + Number.Mod(_, 13), 701)), \
-                 List.Transform({0..5999}, each Date.AddDays(#date(2021, 1, 3), Number.Mod(_ * 6151, 340)))}, \
-                 type table [Tag = Int64.Type, Date = date])";
+    let sales = format!(
+        "Table.FromColumns({{List.Transform({{0..5999}}, each Number.Mod(_ * 7919 + Number.Mod(_, 13), 701)), \
+         List.Transform({{0..5999}}, each Date.AddDays(#date(2021, 1, 3), Number.Mod((_ + {first}) * 6151, 340)))}}, \
+         type table [Tag = Int64.Type, Date = date])"
+    );
     let cal = "Table.FromColumns({List.Transform({0..364}, each Date.AddDays(#date(2021, 1, 1), _)), \
                List.Transform({0..364}, each Date.Month(Date.AddDays(#date(2021, 1, 1), _)))}, \
                type table [Date = date, Month = Int64.Type])";
-    for (name, m) in [("Sales", sales), ("Cal", cal)] {
+    for (name, m) in [("Sales", sales.as_str()), ("Cal", cal)] {
         s.execute("table.import", &serde_json::json!({"name": name, "m": m}))
             .unwrap();
     }
@@ -341,5 +348,38 @@ fn members_past_what_bits_hold_are_told_by_their_data_ids() {
             told += n;
         }
         assert_eq!(told, first.len() as u64, "{q}");
+    }
+}
+
+/// The sum of the last day of each month reads every day where a filter on these days would skip no row: the month before and the
+/// year to date, asked next, are added up from the same groups.
+#[test]
+fn the_last_days_of_the_months_leave_the_days_for_the_periods() {
+    // (a last day among the first rows: a part of the rows without any is one the filter skips)
+    let mut s = sales_from(241);
+    let last = "EVALUATE SUMMARIZECOLUMNS(Cal[Month], \"l\", CALCULATE(SUM(Sales[Tag]), \
+                LASTNONBLANK(Cal[Date], CALCULATE(COUNTROWS(Sales)))))";
+    let next = "EVALUATE SUMMARIZECOLUMNS(Cal[Month], \"b\", CALCULATE(SUM(Sales[Tag]), DATEADD(Cal[Date], -1, MONTH)), \
+                \"y\", TOTALYTD(SUM(Sales[Tag]), Cal[Date]))";
+    let asked = [last, next].map(|q| {
+        super::ON.with(|o| o.set(true));
+        let made = s.execute("dax.evaluate", &serde_json::json!({"query": q, "detail": true}));
+        super::ON.with(|o| o.set(false));
+        made.unwrap()["detail"]["requests"].clone()
+    });
+    let read = |of: &serde_json::Value| -> u64 {
+        let sums = of.as_array().unwrap().iter().filter(|r| r["function"] == "SUM");
+        sums.map(|r| r["rows_scanned"].as_u64().unwrap()).sum()
+    };
+    assert!(read(&asked[0]) > 0 && read(&asked[1]) == 0, "{asked:#?}");
+    for q in [last, next] {
+        let (got, why) = by_blocks(&mut s, q);
+        assert_eq!(why, None, "{q}");
+        let want = reference(&mut s, q);
+        assert!(
+            agree(&want, &got, false, EXACT),
+            "{q}: {:?}",
+            apart(&want, &got, EXACT)
+        );
     }
 }

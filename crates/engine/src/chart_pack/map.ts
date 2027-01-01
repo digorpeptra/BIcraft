@@ -10,6 +10,7 @@ import { ALONE, Area, Beside, CONTINENT, COUNTRY, MapData, Meaning, Place, Pt, R
 import { Field, Grid, LOOKS, MOST_STEPS, RAMPS, SQRT3, Scale, TILE, beside, cellSize, corners, dot, leastSize, reachOf } from "./map_density";
 import { Along, GLOBE, PLANS, Pose, UNIT, greatCircle, latitude, rowAt, topOf, turned as turnedBy, wrapped } from "./map_plan";
 import { Ink, inked } from "./runtime/contrast";
+import { namedInks } from "./runtime/named";
 import { Cut, MAX_ROWS, cut, namedCut, nothing, sums } from "./runtime/cuts";
 import { Row, wider } from "./runtime/identity";
 import { markOf, marked, owned } from "./runtime/marks";
@@ -1102,7 +1103,8 @@ export function layoutMap(input: any, w: number, h: number, d: MapData = data())
     const shades = scale ? [0].concat(steps).map((_, i) => (scale as Scale).step(i)) : ramp(k, color, steps.length + 1);
     // the legend: the groups' colours, or the steps'
     let names = groups;
-    let colors = groups.map((_, i) => (more > 0 && i + 1 === groups.length ? otherInk(k) : colorOf(k, i)));
+    const byName = namedInks(k);
+    let colors = groups.map((g, i) => (more > 0 && i + 1 === groups.length ? otherInk(k) : byName(g, colorOf(k, i))));
     if (!grouped) {
         names = stepNames(steps, false, (v) => write(v, greatest));
         if (names.reduce((a, n) => a + est(n, tg.set.size) + 28, 2 * PAD) > w) {
@@ -1121,7 +1123,7 @@ export function layoutMap(input: any, w: number, h: number, d: MapData = data())
         const kind: Ink["kind"] = grouped ? "shape" : style === "density" ? "size" : "hatch";
         const inks = names.map((_, i) => (grouped ? i : style === "density" ? told[i] ? told[i][1] : i / Math.max(names.length, 2) : names.length - 1 - i));
         const shape = grouped ? "disc" : "bar";
-        const side = legendAside(out, k, place, title, names, colors, w, h, tg, kind, 0, shape, inks);
+        const side = legendAside(out, input, k, place, title, names, colors, w, h, tg, kind, 0, shape, inks);
         aw -= side;
         // (the map moves itself: the views of the reader count from its place)
         ax = out.moved ? out.moved.by : 0;

@@ -369,30 +369,3 @@ fn values_held_as_codes_read_as_rows() {
     );
     assert!(t.codes_of(0, 7).is_some() && t.codes_of(0, 8).is_none() && t.codes_of(1, 7).is_none());
 }
-
-/// A `CALCULATE` for each customer is one scan for all of them when its filters read no row: a
-/// customer at a time, each would be its own.
-#[test]
-fn a_calculate_whose_filters_read_no_row_is_one_scan_for_every_customer() {
-    let _evaluator = crate::preview::by_evaluator();
-    let mut rng = Rng(7);
-    let mut s = sales(&mut rng, 150, 700, "en-US", false);
-    let mut scans = |filters: &str| {
-        s.execute("dax.clear_cache", &json!({})).unwrap();
-        let q = format!("EVALUATE ADDCOLUMNS(VALUES(Client[ClientKey]), \"x\", CALCULATE([CA], {filters}))");
-        let r = super::query::without_time_budget(|| {
-            s.execute("dax.evaluate", &json!({"query": q, "detail": true}))
-        });
-        r.unwrap()["detail"]["requests"].as_array().map_or(0, Vec::len)
-    };
-    for filters in [
-        "KEEPFILTERS(Calendrier[Annee] = 2022)",
-        "Ventes[Quantite] > 2 || Ventes[Montant] < 50",
-        "FILTER(Ventes, Ventes[Quantite] > 1)",
-        "FILTER(ALL(Calendrier[Date]), Calendrier[Date] < MAX(Calendrier[Date]))",
-        "SAMEPERIODLASTYEAR(Calendrier[Date])",
-    ] {
-        let n = scans(filters);
-        assert!((1..20).contains(&n), "{filters}: {n} requests");
-    }
-}

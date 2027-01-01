@@ -5,7 +5,7 @@
 //! The M error's reason and message are never changed: M code can match on them
 //! (docs/dev/interoperability.md "Power Query error messages"). The context is found by evaluating
 //! the query at each of its steps, from the last one back, until one evaluates without the
-//! error: the step after it is where the error starts (docs/dev/mcp.md "Error context").
+//! error: the step after it is where the error starts (docs/dev/mcp.md "M error context").
 
 use std::time::Instant;
 

@@ -10,7 +10,7 @@ mod arrow;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bicraft_data::connect::Connectors;
+use bicraft_data::connect::{Arg, Connector as _, Connectors};
 use bicraft_data::{CellValue, DataType, Error, SourceOptions, TableData, m::load_m_with};
 use bicraft_databricks::{DatabricksConnector, Settings, Token};
 use fake_databricks::{FakeServer, FakeTable, Warehouse};
@@ -731,4 +731,34 @@ fn odbc_connection_strings_of_the_databricks_driver_run_through_the_connector() 
     let e = load_m_with(&format!("Odbc.Query(\"{cs}\", \"SELECT 1\")"), &o).unwrap_err();
     assert!(e.to_string().contains("names no catalog"), "{e}");
     assert_eq!(server.requests().len(), before);
+}
+
+#[path = "../../../testsupport/told.rs"]
+mod told;
+
+/// Sources of one question, each with a connector of its own, ask the server for a table once between them.
+#[test]
+fn sources_of_a_question_ask_for_a_table_once() {
+    let server = FakeServer::start(warehouse());
+    told::a_question_describes_a_table_once(
+        &|told, right| {
+            let password = "not-the-token";
+            let token = if right { TOKEN } else { password };
+            let c = Arc::try_unwrap(connector(&server, Some(token), settings()))
+                .ok()
+                .unwrap()
+                .with_told(told);
+            c.open(
+                "DatabricksMultiCloud.Catalogs",
+                &[
+                    Arg::Text(HOST.into()),
+                    Arg::Text("/sql/1.0/warehouses/abc123".into()),
+                    Arg::Null,
+                ],
+            )
+            .unwrap()
+        },
+        &["main", "comptes", "dim_categories"],
+        &|| server.statements().len(),
+    );
 }

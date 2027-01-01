@@ -1,5 +1,6 @@
 //! An aggregation of an expression over the rows of a table (`SUMX(Sales, Sales[Qty] * RELATED(Prod[Price]))`), in the
-//! plan by blocks (`docs/dev/batch-evaluation.md`): asked of the store whole, as that of a column is, for every cell at once.
+//! plan by blocks (`docs/dev/engine.md`, "One pass over the rows"): asked of the store whole, as that of a column
+//! is, for every cell at once.
 //! Filter, value, cell and sum are then one pass over blocks, and nothing as long as the table is made between them.
 //!
 //! Role: aggregate row value (fast-path)
@@ -230,8 +231,6 @@ impl Run<'_, '_, '_> {
             fc: base,
             rc: &[],
             env: &env,
-            depth: 0,
-            mdepth: 0,
         };
         #[cfg(not(test))]
         let one_type = true;

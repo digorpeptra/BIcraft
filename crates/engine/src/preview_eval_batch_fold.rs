@@ -1,4 +1,4 @@
-//! Folds over members without their pairs (`docs/dev/batch-evaluation.md`, "Folds by algebra"): `SUMX`, `MAXX`,
+//! Folds over members without their pairs (`docs/dev/engine.md`, "Folds over members"): `SUMX`, `MAXX`,
 //! `COUNTROWS(FILTER(…))` over the values of columns, one in another or not. What a member gives is made a function of a
 //! few aggregations of its rows, whatever the wording: a condition, an `IF`, a variable, a column added and
 //! read again are the same function. The store's groups by cell and member are then folded at once.

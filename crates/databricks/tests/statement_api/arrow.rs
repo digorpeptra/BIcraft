@@ -70,7 +70,7 @@ fn to_arrow() -> ToArrow {
                     scale,
                 },
                 ArrowType::Date { .. } => Cell::Date(millis(&format!("{t}T00:00:00.000")) / 86_400_000),
-                ArrowType::Timestamp { .. } => Cell::Timestamp(millis(t)),
+                ArrowType::Timestamp { .. } => Cell::Timestamp(millis(t) * 10_000),
                 // the binary values of these tests are zeros: "AAAA" is three
                 ArrowType::Binary { .. } => Cell::Bytes(vec![0; t.len() / 4 * 3]),
                 _ => Cell::Text(t.to_string()),
@@ -491,13 +491,25 @@ fn ended_links_are_asked_again_and_files_come_in_order() {
         (2..=links().parallel_files).contains(&most),
         "{most} files at once"
     );
-    // JSON files, one after the other: the same links asked again, the same rows
-    server.set(|w| {
-        w.arrow = None;
-        w.ended = HashMap::from([(0, 1), (3, 2)]);
-    });
+    // JSON files: the same links asked again, the same rows, side by side too, and handed over file by file
+    let server = FakeServer::start(with_table(
+        numbers(200),
+        Warehouse {
+            arrow: None,
+            chunk_rows: 10,
+            ended: HashMap::from([(0, 1), (3, 2)]),
+            file_delay: Duration::from_millis(50),
+            ..warehouse()
+        },
+    ));
+    let c = connector(&server, Some(TOKEN), links());
     let t = load_m_with(TABLE, &options(&c)).unwrap();
     assert_eq!(col(&t, "n"), want);
+    let most = server.most_files();
+    assert!(
+        (2..=links().parallel_files).contains(&most),
+        "{most} JSON files at once"
+    );
 }
 
 /// Files that lose rows, and a link that ends for good once rows were handed over, are errors: no

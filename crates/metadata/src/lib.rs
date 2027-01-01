@@ -80,9 +80,9 @@ pub use structural::data::{
 pub use structural::rename::Renames;
 pub use structural::{ROW_NUMBER_NAME, StructuralEdit, UserHierarchyDef, is_file_of_table, user_hierarchies};
 pub use write::{
-    COMMIT_MARKERS, DATA_CHANGE_MARKER, SqliteRows, StructuralWrite, tables_to_rows, write_sqlitedb,
-    write_sqlitedb_at, write_structural_sqlitedb, write_structural_sqlitedb_at,
-    write_structural_sqlitedb_renamed_at,
+    COMMIT_MARKERS, DATA_CHANGE_MARKER, SqliteRows, StructuralWrite, reculture_at, restate_queries_at,
+    tables_to_rows, write_sqlitedb, write_sqlitedb_at, write_structural_sqlitedb,
+    write_structural_sqlitedb_at, write_structural_sqlitedb_renamed_at,
 };
 
 #[derive(Debug, thiserror::Error)]

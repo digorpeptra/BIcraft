@@ -29,7 +29,8 @@ cargo test -p bicraft-dax some_test_name     # one test
 ```bash
 cargo xtask ci        # fmt --check, layers, docs, temp-dirs, assets, lang, profiles, clippy -D warnings, tests, doctests, wasm check
 cargo xtask ci lint   # one group: lint, test or webui (the GitHub jobs run them side by side)
-cargo xtask heavy     # the nightly path: heavy tests and long fuzz loops (docs/dev/ci.md)
+cargo xtask engine-test save # the engine's unit tests of `save` alone, for quick feedback (docs/dev/checks.md); not the gate
+cargo xtask heavy     # the nightly path: heavy tests and long fuzz loops (docs/dev/checks.md)
 cargo xtask layers    # the layering check alone
 cargo xtask temp-dirs # tests take their temporary folders from testsupport/tempdir.rs, which removes them
 cargo xtask docs      # no Desktop timing in committed Markdown; licenses/ up to date
@@ -44,7 +45,7 @@ request GitHub Actions runs the gate on `ubuntu-latest`; `windows-latest`, macOS
 before each version (`.github/workflows/ci.yml`); `.github/workflows/nightly.yml` runs the heavy
 path. Install [cargo-nextest](https://nexte.st) for a much faster test step (`cargo install
 cargo-nextest --version 0.9.150 --locked`); without it the gate falls back to `cargo test`.
-[docs/dev/ci.md](docs/dev/ci.md) explains the jobs, the caches, the build profiles and the nightly path.
+[docs/dev/checks.md](docs/dev/checks.md) explains the jobs, the caches, the build profiles and the nightly path.
 
 Dependencies are checked by [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) (`deny.toml`:
 permissive licences only, crates.io only, RustSec advisories, duplicate major versions as
@@ -96,7 +97,7 @@ Every input file is treated as hostile.
 - Index with `get()`. Use checked arithmetic. Cap every allocation sized from input, and bound
   every recursion.
 - Every crash fix lands with a regression test.
-- Readers are fuzzed in two layers ([docs/dev/fuzzing.md](docs/dev/fuzzing.md)): stable-Rust smoke
+- Readers are fuzzed in two layers ([docs/dev/checks.md](docs/dev/checks.md#fuzzing)): stable-Rust smoke
   tests (`crates/<crate>/tests/fuzz_smoke.rs`) run with every `cargo test`, and cargo-fuzz
   targets under `fuzz/` run on demand (nightly, Linux). A new reader gets both.
 

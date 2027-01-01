@@ -69,6 +69,13 @@ pub struct Timed<S> {
     limit: Duration,
 }
 
+/// A name of its own for a statement, by which its server is asked to stop it: another client's could not be meant.
+pub fn statement_id() -> String {
+    use std::hash::{BuildHasher as _, RandomState};
+    let half = || RandomState::new().hash_one(Instant::now());
+    format!("bicraft-{:016x}{:016x}", half(), half())
+}
+
 impl<S> Timed<S> {
     /// `inner` without a deadline.
     pub fn new(inner: S) -> Self {

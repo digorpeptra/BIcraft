@@ -1,4 +1,4 @@
-//! Calculation groups in the plan by blocks (`docs/dev/batch-evaluation.md`, "Calculation groups"): a reference to a
+//! Calculation groups in the plan by blocks (`docs/dev/engine.md`, "Calculation groups"): a reference to a
 //! measure is the measure's expression, or that of the item its row of the frame is under, each translated once. The rows
 //! are parted by the item that applies, told by the filter context, and each part is evaluated whole.
 //!

@@ -152,6 +152,7 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         u.cuts.nothing(false);
         return;
     }
+    u.things = Some(boxes.len());
     // (an earlier version of the visual knows its boxes alone)
     match k.since(o.choice("box", "shape", &SHAPES), "boxes") {
         "ranges" => return super::spread::ranges(d, o, &k, &boxes, &fill, w, h, out, u),

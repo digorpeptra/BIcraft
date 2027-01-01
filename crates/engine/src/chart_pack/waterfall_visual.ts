@@ -1,4 +1,4 @@
-// BIcraft Waterfall+ (docs/formats/chart-pack.md "Waterfall+"): the `IVisual` class. The roles
+// BIcraft Waterfall+ (docs/formats/waterfall-gauge.md "Waterfall+"): the `IVisual` class. The roles
 // category, group, subtotal, target and values (up to eight measures); ./waterfall lays out the
 // steps, subtotals, total and target. A step selects its row; with several measures, its measure
 // (`withMeasure`), and broken down by category, its row and its measure. Subtotals, the total and

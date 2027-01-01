@@ -84,6 +84,11 @@ const VISUAL_TARGETS: &[&str] = &[
     "good_color",
     "neutral_color",
     "bad_color",
+    "card_value_color",
+    "card_label_color",
+    "card_fill_color",
+    "card_outline_color",
+    "card_bar_color",
 ];
 
 /// The visual objects' whole-visual colours named as `{object, property}`: (object, property,
@@ -103,6 +108,11 @@ const WHOLE_TARGETS: &[(&str, &str, &str)] = &[
     ("status", "goodColor", "good_color"),
     ("status", "neutralColor", "neutral_color"),
     ("status", "badColor", "bad_color"),
+    ("value", "fontColor", "card_value_color"),
+    ("label", "fontColor", "card_label_color"),
+    ("fillCustom", "fillColor", "card_fill_color"),
+    ("outline", "lineColor", "card_outline_color"),
+    ("accentBar", "color", "card_bar_color"),
 ];
 
 impl Slot {
@@ -219,6 +229,8 @@ struct Rule {
 #[derive(Debug, Clone, Default)]
 pub(super) struct Rules {
     rules: Vec<Rule>,
+    /// How many formats, and conditions of one, are past those a visual draws.
+    past: usize,
 }
 
 fn hex(c: &str) -> Option<[u8; 3]> {
@@ -352,6 +364,8 @@ impl Rules {
         let resolved = crate::visual_conditional::with_resolved_inputs(v);
         let props = crate::visual_props::extract_props(resolved.as_ref().unwrap_or(v));
         let mut rules = Vec::new();
+        let held = |x: Option<&Value>| x.and_then(Value::as_array).map_or(0, Vec::len);
+        let mut past = held(props.get("conditional")).saturating_sub(MAX_RULES);
         let field = |t: Option<&Value>| -> Option<FieldRef> {
             let t = t?.as_str()?;
             // (a visual calculation is a field of no model)
@@ -398,6 +412,7 @@ impl Rules {
             else {
                 continue;
             };
+            past = past.saturating_add(held(r.get("cases")).saturating_sub(MAX_CASES));
             let kind = match name.as_str() {
                 "gradient" => {
                     let stops: Option<Vec<Stop>> = ["min", "mid", "max"]
@@ -498,7 +513,17 @@ impl Rules {
         }
         rules.extend(data_bars(v));
         rules.extend(row_color_rules(v));
-        Rules { rules }
+        Rules { rules, past }
+    }
+
+    /// What is said of the formats past those drawn.
+    pub(super) fn left_out(&self) -> Option<String> {
+        (self.past > 0).then(|| {
+            format!(
+                "a visual takes {MAX_RULES} conditional formats of {MAX_CASES} conditions: {} more are left out",
+                self.past
+            )
+        })
     }
 
     /// Those that read or format a visual calculation ([`super::viscalc::Split::full`]), cell by cell.

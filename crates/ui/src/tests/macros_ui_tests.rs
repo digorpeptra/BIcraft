@@ -149,3 +149,44 @@ fn a_given_macro_is_shown_with_its_questions_and_changed_as_a_copy() {
     steps(&mut h, 6);
     h.get_by_label("● Enregistrement d'une macro");
 }
+
+/// The values of a step are changed in the window: a box for a choice, a text for the others, sent when
+/// the field is left.
+#[test]
+fn the_values_of_a_step_are_changed_in_the_window() {
+    let tmp = TempDir::new("ui-macros-values");
+    let mut h = app("en-US", tmp.path());
+    crate::macros_dialog::intercept(h.state_mut(), "macro.record", &json!({}));
+    steps(&mut h, 4);
+    let params = json!({"page": "Main", "visual": "a", "title": "Old", "show": true});
+    let id = "visual.set_title";
+    h.state_mut().run(Call { id, params }, Then::Nothing);
+    steps(&mut h, 4);
+    crate::macros_dialog::intercept(h.state_mut(), "macro.stop", &json!({}));
+    steps(&mut h, 10);
+    h.get_by_label("Values of step 1").click();
+    steps(&mut h, 3);
+    h.get_by_label("title, step 1").focus();
+    steps(&mut h, 1);
+    h.get_by_label("title, step 1").type_text("New ");
+    steps(&mut h, 2);
+    shot(&mut h, "macros-values.png");
+    h.get_by_label("show, step 1").click();
+    steps(&mut h, 8);
+    let edits: Vec<Value> = h
+        .state()
+        .sent
+        .iter()
+        .filter(|c| c.id == "macro.edit")
+        .map(|c| c.params["set"].clone())
+        .collect();
+    assert!(
+        edits
+            .iter()
+            .any(|e| e["title"].as_str().is_some_and(|t| t.contains("New"))),
+        "{edits:?}"
+    );
+    // it stays open, with what the macro holds now
+    h.get_by_label("title, step 1");
+    h.get_by_label_contains("New");
+}

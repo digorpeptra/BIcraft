@@ -1,5 +1,5 @@
-//! BIcraft's own visuals from 120 x 80 pixels to a whole page (docs/dev/drawing-limits.md "In a small
-//! place"), light and dark, left to right and right to left, over the data of
+//! BIcraft's own visuals from 120 x 80 pixels to a whole page (docs/dev/render.md "In a small place"), light and
+//! dark, left to right and right to left, over the data of
 //! `testsupport/own_sizes.rs` and in each visual's other modes: every one draws its data, no text
 //! leaves the visual, lies over another or is hard to read, no cut name is a letter or two, and the
 //! items without room are counted. The engine's `own_sizes_tests` hold the TypeScript to the same.
@@ -344,9 +344,12 @@ fn own_visuals_count_the_items_without_room() {
             "org" => of("id"),
             // a density cell holds several rows
             "scatter" if c.name.contains("density") => {
-                let rows = c.out.hits.iter().filter_map(|(h, _)| h["rows"].as_array());
-                rows.flatten()
-                    .map(Value::to_string)
+                // (and a point far from the others, its own)
+                let hits = c.out.hits.iter().map(|(h, _)| h);
+                let own = |h: &Value| h["rows"].as_array().cloned().unwrap_or(vec![h["row"].clone()]);
+                hits.filter(|h| h["row"] != -1 || h["rows"].is_array())
+                    .flat_map(own)
+                    .map(|r| r.to_string())
                     .collect::<BTreeSet<_>>()
                     .len()
             }

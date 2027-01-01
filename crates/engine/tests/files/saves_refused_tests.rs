@@ -756,9 +756,9 @@ fn what_a_pbix_cannot_hold_is_refused_with_the_reason() {
     base(&path);
     let bytes = std::fs::read(&path).unwrap();
     let cases: &[Case] = &[
-        // the order and the equality of the stored texts follow them
+        // the order and the equality of the stored texts follow them: a language without an identifier has none
         ("culture changed", |s| {
-            edit(s, |m| m.culture = Some("fr-FR".into()))
+            edit(s, |m| m.culture = Some("tlh-Latn".into()))
         }),
         ("`collation` changed", |s| {
             edit(s, |m| {

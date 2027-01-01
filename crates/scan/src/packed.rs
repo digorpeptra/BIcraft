@@ -636,7 +636,7 @@ pub struct Packed {
     /// First row of each segment.
     starts: Vec<usize>,
     /// Data id → code (0: blank, or an id the column does not use).
-    lut: Lut,
+    pub(crate) lut: Lut,
     /// Per segment, statistics read with the column (small materialized aggregates, Moerkotte,
     /// VLDB 1998), exact since computed from the data: the sum of its data ids, its rows of ids
     /// 0, 1 and 2 (the blank ids), and its largest id.
@@ -645,7 +645,8 @@ pub struct Packed {
     /// segment's start (a zone map, computed in the same pass as the statistics; empty for
     /// segments read on demand).
     zones: Vec<Vec<(u32, u32)>>,
-    /// Segments read on demand (`docs/dev/beyond-ram.md`, lot 3): `segs` then hold only each
+    /// Segments read on demand (`docs/dev/memory-and-files.md`, "Segments on demand"): `segs` then hold only
+    /// each
     /// segment's rows and id range, the data comes from here.
     lazy: Option<Arc<Lazy>>,
     value_ids: ValueIds,
@@ -655,7 +656,7 @@ pub struct Packed {
 
 /// The id table of a column: made with it, or when a code is first asked for.
 #[derive(Debug, Clone)]
-enum Lut {
+pub(crate) enum Lut {
     Made(Box<IdTable>),
     Later(Arc<Numbering>),
 }
@@ -697,8 +698,19 @@ struct ValueIds(Box<OnceLock<Option<Vec<u64>>>>);
 
 /// Per segment, its rows' places in place of their data ids ([`Packed::number`]), made on first use from
 /// the data and the id table: no part of what tells two columns apart either.
-#[derive(Debug, Clone, Default)]
-struct Placed(Box<OnceLock<Option<Vec<SegData>>>>);
+#[derive(Debug, Default)]
+struct Placed(Box<OnceLock<Option<Vec<SegData>>>>, Looked);
+
+/// How many rows' ids were looked for among those held, by scans that found no places kept.
+#[derive(Debug, Default)]
+struct Looked(AtomicUsize);
+
+impl Clone for Placed {
+    fn clone(&self) -> Self {
+        let looked = Looked(AtomicUsize::new(self.1.0.load(Ordering::Relaxed)));
+        Placed(self.0.clone(), looked)
+    }
+}
 
 impl PartialEq for Placed {
     fn eq(&self, _: &Self) -> bool {
@@ -804,7 +816,8 @@ impl Packed {
         }
     }
 
-    /// A column whose segments are read on demand from `lazy` (`docs/dev/beyond-ram.md`, lot 3):
+    /// A column whose segments are read on demand from `lazy` (`docs/dev/memory-and-files.md`, "Segments on demand",
+    /// lot 3):
     /// `segs` give each segment's rows and id range (their data is not read: an empty
     /// placeholder), `stats` each segment's [`Packed::segment_stats`], computed when the column
     /// was read. `None` when the lengths disagree.
@@ -1055,6 +1068,12 @@ impl Packed {
         self.lut.codes()
     }
 
+    /// The code of one place, as [`Packed::lut`] has it: the codes of all of them are not made for it.
+    #[inline]
+    pub fn code_at(&self, place: u32) -> u32 {
+        self.lut.at(place)
+    }
+
     /// Whether the data ids lie far apart, so that their places are not the ids themselves.
     pub fn is_far(&self) -> bool {
         match &self.lut {
@@ -1080,6 +1099,21 @@ impl Packed {
                     None => self.segs.iter().map(of).collect(),
                 }
             });
+        }
+    }
+
+    /// [`Packed::number`] once scans under filters looked for as many ids as it does: each pays for the rows it keeps alone, and
+    /// those after them read the places.
+    pub fn number_when_worn(&self) {
+        if self.placed.1.0.load(Ordering::Relaxed) >= self.rows {
+            self.number();
+        }
+    }
+
+    /// Notes that the ids of so many rows were looked for.
+    fn wear(&self, rows: usize) {
+        if self.is_far() {
+            self.placed.1.0.fetch_add(rows, Ordering::Relaxed);
         }
     }
 
@@ -1113,7 +1147,7 @@ impl Packed {
             Lut::Later(numbering) if !numbering.is_made() && !numbering.is_far() => {
                 (numbering.max_id() as usize).saturating_add(1)
             }
-            _ => self.lut().len(),
+            lut => lut.places_len(),
         }
     }
 
@@ -1137,6 +1171,9 @@ impl Packed {
     /// the blank's: the ids of a column whose dictionary lists the values as the rows meet them.
     pub(crate) fn in_order(&self) -> Option<usize> {
         *self.in_order.0.once(|| {
+            if let Some(below) = self.lut.above() {
+                return Some((below as usize).saturating_add(1));
+            }
             let first = self.lut().iter().position(|c| *c != 0)?;
             let codes = self.lut().get(first..).unwrap_or(&[]);
             let follow = codes.iter().zip(1u32..).all(|(c, want)| *c == want);
@@ -1148,6 +1185,12 @@ impl Packed {
     /// ids of numbers far from one another, in the order the rows meet them. `None`: they do not;
     /// `Some(None)`: no place has it.
     pub(crate) fn place_among_rising(&self, code: u32) -> Option<Option<u32>> {
+        if let Some(below) = self.lut.above() {
+            let place = code
+                .checked_add(below)
+                .filter(|p| code != 0 && (*p as usize) < self.places());
+            return Some(place);
+        }
         let codes = self.lut();
         let rise = || {
             let mut last = 0u32;
@@ -1184,6 +1227,19 @@ impl Packed {
     /// and place 0 holds none: distinct ids are then distinct codes.
     pub fn value_ids(&self) -> Option<&[u64]> {
         let make = || {
+            if let Some(below) = self.lut.above() {
+                // (every id above it, up to the last there is)
+                let (first, end) = ((below as usize).saturating_add(1), self.places());
+                let mut held = vec![u64::MAX; end.div_ceil(64)];
+                for (w, bits) in held.iter_mut().enumerate() {
+                    let start = w.saturating_mul(64);
+                    let below = first.saturating_sub(start).min(64) as u32;
+                    let past = start.saturating_add(64).saturating_sub(end) as u32;
+                    *bits = bits.checked_shl(below).unwrap_or(0);
+                    *bits &= u64::MAX.checked_shr(past).unwrap_or(0);
+                }
+                return Some(held);
+            }
             if self.lut().first().is_none_or(|c| *c != 0) {
                 return None;
             }
@@ -1238,7 +1294,7 @@ impl Packed {
         // (counted before they are made: what holds a column asks once)
         let (places, table) = match &self.lut {
             Lut::Later(n) if !n.is_made() => (self.rows, n.bytes()),
-            lut => (lut.codes().len(), lut.bytes()),
+            lut => (lut.places_len(), lut.bytes()),
         };
         let placed = match self.is_far() {
             true => self
@@ -1531,6 +1587,7 @@ impl Packed {
             None => {
                 self.fill_ids(from, out);
                 self.lut.places(out);
+                self.wear(out.len());
             }
         }
     }
@@ -1542,6 +1599,7 @@ impl Packed {
             None => {
                 self.gather_ids(from, len, rows, out);
                 self.lut.places(out);
+                self.wear(out.len());
             }
         }
     }
@@ -1599,6 +1657,21 @@ impl Packed {
         self.counts_parallel(card, 1)
     }
 
+    /// [`Packed::counts`], `goes_on` asked before each piece of the column: work nobody waits for stops there for what
+    /// somebody does. `None`: it said no.
+    pub fn counts_while(&self, card: usize, goes_on: &mut dyn FnMut() -> bool) -> Option<Vec<u64>> {
+        self.number();
+        let mut out = Counted::new(card, self.places());
+        let mut buf = vec![0u32; super::BLOCK];
+        for p in &self.pieces() {
+            if !goes_on() {
+                return None;
+            }
+            self.count_piece(p, &mut buf, &mut out);
+        }
+        Some(out.total(self.lut()))
+    }
+
     /// The column in pieces of about a morsel's work: the rows of a segment, or its runs.
     fn pieces(&self) -> Vec<(usize, std::ops::Range<usize>)> {
         let mut out = Vec::new();
@@ -1645,7 +1718,7 @@ impl Packed {
             return;
         };
         let code_of = |id: u32| match known {
-            true => self.lut().get(id as usize).copied().unwrap_or(0),
+            true => self.lut.at(id),
             false => self.lut.code(id),
         };
         let first = self.starts.get(*i).copied().unwrap_or(0);
@@ -1810,8 +1883,8 @@ impl<'a> Col<'a> {
                 );
             }
             Col::Packed(p) => {
-                p.gather_ids(start, len, rows, out);
-                p.lut.to_codes(out);
+                p.gather_places(start, len, rows, out);
+                p.lut.codes_at(out);
             }
         }
     }

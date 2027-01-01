@@ -1,5 +1,5 @@
 //! `visual.records`: "See records" of a data point, as Power BI Desktop's right-click on a point
-//! shows the rows behind it (docs/dev/mcp.md "See records"). The point is what the renderer's hit
+//! shows the rows behind it (docs/dev/mcp.md "Data view reads"). The point is what the renderer's hit
 //! map gives a click (`[{c, v}]`: a data column of the visual and its value, as `view.interact`
 //! `select` takes it); the rows are those of the table the visual summarizes (the table its first
 //! measure's expression reads, [`measure_table`], else that measure's home table; else the table
@@ -61,20 +61,7 @@ fn literal(v: &Value, ty: DataType) -> Result<Option<String>, String> {
             let serial =
                 crate::preview::filters::parse_as_of(s).map_err(|_| format!("`{s}` is not a date"))?;
             // the serial date: DAX reads a number as a date where a date is compared
-            let days = serial.floor();
-            let secs = ((serial - days) * 86_400.0).round();
-            let (y, m, d) = bicraft_locale::calendar::civil_from_serial(days as i64);
-            if secs == 0.0 {
-                format!("DATE({y}, {m}, {d})")
-            } else {
-                let s = secs as i64;
-                format!(
-                    "DATE({y}, {m}, {d}) + TIME({}, {}, {})",
-                    s / 3600,
-                    s / 60 % 60,
-                    s % 60
-                )
-            }
+            crate::preview::filters::date_dax(serial).ok_or_else(|| format!("`{s}` is not a date"))?
         }
         Value::String(s) => format!("\"{}\"", s.replace('"', "\"\"")),
         _ => return Err("a point value must be text, a number, true/false or null".into()),

@@ -1,5 +1,5 @@
 //! A measure in a condition over the rows of a fact table that sees a row through a few of its
-//! columns (`docs/dev/storage-engine.md`, "Filters over the fact table"; G239): the sales of the row's
+//! columns (`docs/dev/engine.md`, "Conditions over the rows of a fact"; G239): the sales of the row's
 //! customer, `FILTER(Sales, CALCULATE([Amount], ALLEXCEPT(Sales, Sales[Customer])) > 1000)`.
 //! Role: evaluate measure row (fast-path)
 //!
@@ -32,12 +32,7 @@ use super::super::super::store::Codes;
 use super::super::once::inside;
 use super::super::{Bind, FKind, MAX_EXPR_DEPTH, V, factrows::cond_text};
 use super::blocks::stops;
-use super::cells::CellItem;
 use super::{ColData, ColId, Combos, Engine, Env, FCtx, Fail, Filter, Lut, NONE, Scope, TabId, internal};
-use crate::preview::bound;
-
-/// Combinations evaluated one by one when they cannot be together.
-const ONE_BY_ONE: usize = 1 << 12;
 
 /// Rows of a task and of a block.
 const CHUNK: Seam = Seam::new("keyed::CHUNK", 1 << 16);
@@ -141,14 +136,14 @@ impl Engine<'_, '_> {
                 return Ok(None);
             }
         }
-        let fc = self.calc_ctx(
-            args,
-            &Scope {
-                fc: &seen.fc,
-                rc: &[],
-                ..*s
-            },
-        )?;
+        let around = Scope {
+            fc: &seen.fc,
+            rc: &[],
+            ..*s
+        };
+        let Some(fc) = self.context_by_plan(args, t, &around)? else {
+            return Ok(None);
+        };
         let left = |a: &Arc<Vec<ColId>>| fc.filters.iter().any(|f| Arc::ptr_eq(&f.cols, a));
         let own = seen.own.iter().filter(|(_, a)| left(a)).cloned().collect();
         self.seen_of(t, fc, own).map(Some)
@@ -406,27 +401,13 @@ impl Engine<'_, '_> {
         {
             return Ok(Some(v.into_iter().map(Some).collect()));
         }
-        if let Some((v, _held)) = self.cell_form(CellItem::Expr(e), &sc, base, keys, combos)? {
-            return Ok(Some(v.into_iter().map(Some).collect()));
-        }
-        if combos.len() > bound(ONE_BY_ONE, 2) {
-            return Ok(None);
-        }
-        let mut out = Vec::with_capacity(combos.len());
-        for combo in combos.iter() {
-            let mut fc = base.child();
-            for (c, code) in keys.iter().zip(combo) {
-                let f = self.codes_filter(*c, &[*code])?;
-                fc.filters.push(f);
-            }
-            out.push(self.value_in(e, s, &fc)?);
-        }
-        Ok(Some(out))
+        let made = self.in_cells_by_plan(e, &sc, keys, combos)?;
+        Ok(Some(made.into_iter().map(Result::ok).collect()))
     }
 
     /// `e` in `fc`, no row around it; `None`: its evaluation fails.
     fn value_in(&mut self, e: &Expr, s: &Scope, fc: &FCtx) -> Result<Option<V>, Fail> {
-        match self.scalar(e, &Scope { fc, rc: &[], ..*s }) {
+        match self.value_once(e, &Scope { fc, rc: &[], ..*s }) {
             Ok(v) => Ok(Some(v)),
             Err(f) if stops(&f) => Err(f),
             Err(_) => Ok(None),

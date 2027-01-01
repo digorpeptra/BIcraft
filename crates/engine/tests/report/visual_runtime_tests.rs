@@ -408,7 +408,7 @@ fn the_runtime_behaves_under_node() {
                 "Add fields to Category and Values to draw this visual.",
                 "Ajoutez des champs dans Catégorie et Valeurs pour dessiner ce visuel.",
                 "A, B and C",
-                ["fr", "zh", "en", "en", "en"],
+                ["fr-ca", "zh", "en", "en", "en"],
                 "A、BとC"
             ]),
         ),

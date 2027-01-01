@@ -27,6 +27,10 @@ fn sets() -> Vec<(&'static str, Value)> {
             json!({"legendZone": {"side": "free", "x": 60, "y": 4, "width": 38, "height": 30}}),
         ),
         (
+            "legend with more than its room",
+            json!({"legendZone": {"side": "free", "x": 60, "y": 4, "width": 38, "height": 17}}),
+        ),
+        (
             "legend over",
             json!({"legendZone": {"side": "free", "x": 30, "y": 30, "width": 30, "height": 40, "over": true},
                 "chartZone": {"x": 15, "width": 80}}),

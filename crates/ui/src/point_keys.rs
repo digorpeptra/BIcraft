@@ -1,4 +1,4 @@
-//! Data points from the keyboard (docs/dev/desktop.md "Keyboard"): with a visual selected on the
+//! Data points from the keyboard (docs/dev/interface.md "Moving the focus"): with a visual selected on the
 //! canvas, Ctrl+Right enters its data points; the arrows move between them (in the order the hit
 //! map records them), Enter or Space selects the focused one, Ctrl+Space adds it to the
 //! selection, Escape clears the visual's selection and leaves. The focused point has a ring in the
@@ -7,9 +7,10 @@
 //! live region, says the point reached (its tooltip's rows and its place) and, once the page
 //! shows it, how many points are selected: once each, when a key changed them.
 
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Weak};
 
+use bicraft_render::PageImage;
 use egui::{Context, Id, Key, Modifiers, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::{Value, json};
 
@@ -17,11 +18,16 @@ use crate::App;
 use crate::i18n::Lang;
 use crate::theme::Tokens;
 
-/// Most data points the keyboard walks through in one visual.
-const MAX_TARGETS: usize = 5_000;
+/// Most data points the keyboard walks through in one visual: those of a scatter chart, and the words under it.
+const MAX_TARGETS: usize = bicraft_render::crowd::MANY + 10;
 
 fn id() -> Id {
     Id::unique("bicraft-point-focus")
+}
+
+/// Whether Ctrl+Right enters something of `visual`: a slicer's items or data points.
+pub fn enters(app: &App, visual: &str) -> bool {
+    crate::slicer_items::enters(app, visual) || !targets(app, visual).is_empty()
 }
 
 /// The focused data point: its visual and its index among the visual's points.
@@ -56,14 +62,47 @@ pub struct Target {
 }
 
 /// The distinct `select` actions of `visual` on the page shown (a point, not the background), and the
-/// marks of events over a line chart, which select nothing (`open_link`: Enter opens the event's link).
-pub fn targets(app: &App, visual: &str) -> Vec<Target> {
+/// marks of events over a line chart, which select nothing (`open_link`: Enter opens the event's link), and the
+/// words under a scatter chart that draw its points the other way.
+///
+/// Listed once for a drawing of the page: the keys, the ring and the tooltip of a focused point ask at every
+/// frame, for thousands of points in one chart.
+pub fn targets(app: &App, visual: &str) -> Arc<[Target]> {
     if app.shell.view_only {
-        return Vec::new();
+        return Arc::default();
     }
     let Some((_, Ok(img))) = app.shown.as_ref() else {
-        return Vec::new();
+        return Arc::default();
     };
+    let is_of = |of: &Weak<PageImage>| std::ptr::eq(of.as_ptr(), Arc::as_ptr(img));
+    if let Ok(kept) = app.points.try_borrow()
+        && kept.of.as_ref().is_some_and(is_of)
+        && let Some(list) = kept.lists.get(visual)
+    {
+        return Arc::clone(list);
+    }
+    let list: Arc<[Target]> = listed(img, visual).into();
+    if let Ok(mut kept) = app.points.try_borrow_mut() {
+        if !kept.of.as_ref().is_some_and(is_of) {
+            *kept = KeptTargets {
+                of: Some(Arc::downgrade(img)),
+                lists: HashMap::new(),
+            };
+        }
+        kept.lists.insert(visual.to_string(), Arc::clone(&list));
+    }
+    list
+}
+
+/// The lists already made ([`targets`]), by visual, and the drawing they are of, not kept for them.
+#[derive(Default)]
+pub(crate) struct KeptTargets {
+    of: Option<Weak<PageImage>>,
+    lists: HashMap<String, Arc<[Target]>>,
+}
+
+/// [`targets`], listed from the drawing.
+fn listed(img: &PageImage, visual: &str) -> Vec<Target> {
     let mut out: Vec<Target> = Vec::new();
     let mut seen: HashSet<&Value> = HashSet::new();
     for h in img.hits.iter().filter(|h| h.visual == visual) {
@@ -85,10 +124,12 @@ pub fn targets(app: &App, visual: &str) -> Vec<Target> {
             }
             _ => continue,
         };
-        if action.get("action").and_then(Value::as_str) != Some("select")
-            || action.get("point").is_none_or(Value::is_null)
-            || !seen.insert(action)
-        {
+        let selects = match action.get("action").and_then(Value::as_str) {
+            Some("select") => !action.get("point").is_none_or(Value::is_null),
+            Some("scatter_drawing") => true,
+            _ => false,
+        };
+        if !selects || !seen.insert(action) {
             continue;
         }
         out.push(Target {

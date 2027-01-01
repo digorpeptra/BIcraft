@@ -1,4 +1,4 @@
-//! The sheets of a phone (docs/dev/desktop.md, "On a phone"): they come from its foot, half its height or whole,
+//! The sheets of a phone (docs/dev/interface.md, "On a phone"): they come from its foot, half its height or whole,
 //! pulled by their handle, and hold the page's filters, the list of its pages, or what a reader may take away.
 //!
 //! Role: edit filter page (ui)
@@ -653,6 +653,40 @@ fn choice(app: &mut App, ui: &mut Ui, s: &mut Sheet, c: &Choice) {
             });
             new
         }
+        Kind::Slide { items, rests } => {
+            let at = match &pick {
+                Pick::Values { list, .. } => list.first().and_then(|x| {
+                    items
+                        .iter()
+                        .position(|i| crate::filters_pane::same_value(&i.value, x))
+                }),
+                _ => None,
+            };
+            let to = slide(ui, l, items, at.unwrap_or(*rests));
+            to.and_then(|i| items.get(i)).map(|i| Pick::Values {
+                list: vec![i.value.clone()],
+                not: false,
+            })
+        }
+        Kind::Text => {
+            let mut text = match &pick {
+                Pick::Text(t) => t.clone(),
+                _ => String::new(),
+            };
+            let name = l.t("Text to find", "Texte à rechercher");
+            let edit = crate::text_box::TextEdit::singleline(&mut text)
+                .char_limit(1000)
+                .font(theme::font(16.0))
+                .hint_text(RichText::new(name).font(theme::font(16.0)).color(t.text_faint))
+                .desired_width(ui.available_width())
+                .min_size(vec2(THUMB, THUMB));
+            let r = ui.add(edit);
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, name));
+            r.changed().then(|| match text.is_empty() {
+                true => Pick::All,
+                false => Pick::Text(text),
+            })
+        }
         Kind::Said => {
             let mut new = None;
             if pick == Pick::All {
@@ -1040,6 +1074,51 @@ fn snapped(x: f64, ends: (f64, f64), by: f64) -> f64 {
 }
 
 type Slid = (Option<f64>, Option<f64>);
+
+/// One of `items` (numbers, in order), now the one at `at`: a line with a handle, and a step to the one before
+/// or after; the place touched.
+fn slide(ui: &mut Ui, l: Lang, items: &[Item], at: usize) -> Option<usize> {
+    let num = |i: &Item| i.value.as_f64().filter(|x| x.is_finite());
+    let near = |x: f64| {
+        let far = |i: &Item| num(i).map_or(f64::INFINITY, |v| (v - x).abs());
+        let all = items.iter().enumerate();
+        all.min_by(|a, b| far(a.1).total_cmp(&far(b.1))).map(|(i, _)| i)
+    };
+    let (first, last, now) = (num(items.first()?)?, num(items.last()?)?, num(items.get(at)?)?);
+    let words = |x: f64| {
+        near(x)
+            .and_then(|i| items.get(i))
+            .map(|i| i.label.clone())
+            .unwrap_or_default()
+    };
+    let slid = slider(
+        ui,
+        l,
+        ((first, last), (false, true)),
+        (None, Some(now)),
+        false,
+        &words,
+    );
+    let keys = !ui.input(|i| i.pointer.any_down() || i.pointer.any_released());
+    let mut to = slid.and_then(|(_, b)| {
+        let x = b.unwrap_or(last);
+        // (a step of the keyboard shorter than the next value's goes to it all the same)
+        near(x).map(|i| match i == at && keys {
+            true if x > now => at.saturating_add(1).min(items.len() - 1),
+            true if x < now => at.saturating_sub(1),
+            _ => i,
+        })
+    });
+    ui.horizontal(|ui| {
+        if pill(ui, l.t("Previous value", "Valeur précédente"), false) {
+            to = Some(at.saturating_sub(1));
+        }
+        if pill(ui, l.t("Next value", "Valeur suivante"), false) {
+            to = Some(at.saturating_add(1).min(items.len() - 1));
+        }
+    });
+    to.filter(|i| *i != at)
+}
 
 /// A line with a handle for each end of what is kept (`sets`: which ones there are); what is kept once one
 /// was moved. A handle at its end keeps everything on that side.

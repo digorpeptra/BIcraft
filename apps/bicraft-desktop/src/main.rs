@@ -1,10 +1,10 @@
-//! `bicraft`: the BIcraft desktop app (docs/dev/desktop.md).
+//! `bicraft`: the BIcraft desktop app (docs/dev/interface.md).
 //!
 //! ```text
 //! bicraft [FILE] [--lang TAG]                               a .pbix, .pbit, .pbip (or project folder), .bim
 //! bicraft --server URL --workspace ID [--lang TAG]          a BIcraft server (token: BICRAFT_SERVER_TOKEN)
 //! bicraft --register | --unregister                         Windows: per-user Start menu entry and Open with
-//! bicraft [FILE] --control PORT [--control-file F]          the UI control channel (docs/dev/desktop.md)
+//! bicraft [FILE] --control PORT [--control-file F]          the UI control channel (docs/dev/interface.md)
 //! bicraft [FILE] --renderer wgpu|gl                         the window's renderer (default wgpu)
 //! bicraft [FILE] --play 20s                                 full screen, the pages one after the other in a loop
 //! bicraft [FILE] --render OUT.png [--size WxH] [--scale N] [--set JSON]
@@ -44,7 +44,7 @@ use bicraft_ui::shell::PrefsStore;
 use bicraft_ui::source::Server;
 
 /// Gives back to the system the memory queries free, which the system's allocator keeps
-/// (docs/dev/beyond-ram.md, "What the allocator keeps").
+/// (docs/dev/memory-and-files.md, "What the allocator keeps").
 #[cfg(target_os = "linux")]
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -62,16 +62,16 @@ Usage: bicraft [FILE] [--lang TAG]
   --server URL      a BIcraft server (bicraft-cli serve); the token comes from BICRAFT_SERVER_TOKEN
   --workspace ID    the workspace on that server
   --control PORT    the UI control channel for agents on 127.0.0.1:PORT (0: a free port; also
-                    BICRAFT_CONTROL_PORT), its token in an owner-only file (docs/dev/desktop.md)
+                    BICRAFT_CONTROL_PORT), its token in an owner-only file (docs/dev/interface.md)
   --control-file F  that file (also BICRAFT_CONTROL_FILE; default: control.json next to the
                     settings file)
   --renderer R      how the window is drawn: wgpu (the default: Direct3D 12, Metal or Vulkan) or
                     gl (OpenGL; also BICRAFT_RENDERER). When wgpu cannot open the window, the app
                     starts again once with gl by itself
   --play TIME       full screen, the report's pages one after the other in a loop, TIME each: 20s, 2m
-                    or 1h (5s to 1h); Space pauses, Escape ends (docs/desktop.md)
+                    or 1h (5s to 1h); Space pauses, Escape ends (docs/dev/interface.md)
   --render OUT.png  draws the window with no window, no GPU and no display, once the file is
-                    open, its data computed and its page drawn, then quits (docs/desktop.md)
+                    open, its data computed and its page drawn, then quits (docs/dev/interface.md)
   --size WxH        the window's size in points for --render (default 1366x860)
   --scale N         pixels per point for --render (default 1)
   --set JSON        what to show first for --render: the control channel's ui.set params

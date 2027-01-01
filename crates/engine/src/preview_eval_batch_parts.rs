@@ -1,4 +1,4 @@
-//! An expression of a column that reads only a part of its values is one of that part (`docs/dev/batch-evaluation.md`,
+//! An expression of a column that reads only a part of its values is one of that part (`docs/dev/engine.md`,
 //! "Columns in parts"): the first letters of a code, the piece between two marks, how
 //! many characters it has, the hour of a moment. What it reads is
 //! told from its operators, then shown for every length its texts have: where the characters read are the same for all the

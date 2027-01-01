@@ -480,7 +480,7 @@ impl Codes {
             return None;
         };
         let end = Self::ids_end(values)? as usize;
-        if affine.is_some() || packed.is_lazy() || packed.is_far() || packed.lut().len() != end {
+        if affine.is_some() || packed.is_lazy() || packed.is_far() || packed.places() != end {
             return None;
         }
         let mut codes = packed.lut().iter().zip(0u32..);
@@ -1539,8 +1539,9 @@ pub(crate) struct VertipaqStore {
 }
 
 /// Where a store's backup lives: decompressed in memory, compressed in memory and decompressed
-/// where a column is read (`docs/dev/storage-engine.md`, "Opening a large PBIX"), or decompressed in a
-/// temporary file read by positional reads (under a memory budget, `docs/dev/beyond-ram.md`).
+/// where a column is read (`docs/dev/memory-and-files.md`, "Opening a PBIX"), or decompressed in a
+/// temporary file read by positional reads (under a memory budget, `docs/dev/memory-and-files.md`, "The backup under
+/// a limit").
 #[derive(Debug, Clone)]
 enum Backing {
     /// (shared with what reads it: a loop over a column's file starts outside the lock)
@@ -1696,7 +1697,8 @@ impl VertipaqStore {
     }
 
     /// Decompresses the `DataModel` part (or `cache.abf`) that `open` reads straight to a new
-    /// temporary file in `dir` (`docs/dev/beyond-ram.md`, lot 2: neither the part nor the backup is
+    /// temporary file in `dir` (`docs/dev/memory-and-files.md`, "The backup under a limit": neither the part
+    /// nor the backup is
     /// held whole in memory) and indexes its columns from the file. Returns the store and the
     /// backup's `metadata.sqlitedb` (the model). On any error the file is removed.
     pub fn open_streamed<'a>(
@@ -3676,6 +3678,7 @@ fn load_rows(
 ) -> Result<usize, bicraft_data::Error> {
     use bicraft_data::m::Chunked;
     use bicraft_data::{Chunk, Error};
+    let pool = loading.pool();
     // rows already mapped onto the columns
     let add = |chunk: Chunk, all: &mut crate::pbix_struct::GrowingCols| -> Result<usize, Error> {
         let rows = chunk.row_count();
@@ -3684,14 +3687,14 @@ fn load_rows(
             .into_iter()
             .filter(|c| only.is_none_or(|n| c.name.eq_ignore_ascii_case(n)))
             .map(|c| (c.name, c.values));
-        crate::pbix_struct::append_values(all, values.collect()).map_err(Error::LimitExceeded)?;
+        crate::pbix_struct::append_values(all, values.collect(), pool).map_err(Error::LimitExceeded)?;
         Ok(rows)
     };
     let mapped = |chunk: Chunk, all: &mut crate::pbix_struct::GrowingCols| {
         add(bicraft_data::conform_chunk(chunk, columns)?, all)
     };
     let numbered = |own: crate::pbix_struct::GrowingCols| {
-        crate::pbix_struct::finished(own).map_err(Error::LimitExceeded)
+        crate::pbix_struct::finished(own, pool).map_err(Error::LimitExceeded)
     };
     let mut own: crate::pbix_struct::GrowingCols = Vec::new();
     if let Some(expr) = p.expression.as_deref()
@@ -3860,6 +3863,23 @@ fn read_unsettled<R>(
     f(Cow::Owned(buf))
 }
 
+/// [`read_unsettled`] of each of `ranges`, short ones: in a compressed backup, what leads from them to the blocks
+/// before is followed once ([`bicraft_xpress9::RangedDataModel::read_each`]).
+fn read_each_unsettled(abf: &std::sync::RwLock<Backing>, ranges: &[Range<usize>]) -> Option<Vec<Vec<u8>>> {
+    let backing = abf
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if let Backing::Compressed(ranged, _) = &backing
+        && let Ok(all) = ranged.read_each(ranges)
+    {
+        return Some(all);
+    }
+    // (another backing, or blocks to decode another way: which says what is wrong)
+    let one = |r: &Range<usize>| read_unsettled(abf, r, |b| Ok(b.into_owned())).ok();
+    ranges.iter().map(one).collect()
+}
+
 /// A column's values in code order (code 0 blank), the code of each data id, whether some row is
 /// blank, and the values as an affine function of the ids ([`Codes::Packed`]).
 type CodesOf = (Values, bicraft_scan::IdTable, bool, Option<(i64, i64)>);
@@ -3950,7 +3970,7 @@ fn stream_plan(pool: &bicraft_mem::Pool) -> (Option<(usize, usize)>, usize) {
         return (Some((0, piece)), 0);
     };
     let room = limit.saturating_sub(pool.stats().used) / 2;
-    let auto = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let auto = bicraft_env::threads::processors();
     for t in (1..=auto).rev() {
         let b = bicraft_xpress9::stream_buffer_bytes(t, piece);
         if b <= room {
@@ -4238,7 +4258,7 @@ mod coded_tests {
                     .codes
                     .col_packed()
                     .unwrap_or_else(|| panic!("{name} is not packed"));
-                let segments = packed.bytes() - packed.lut().len() * 4;
+                let segments = packed.bytes() - packed.places() * 4;
                 assert!(segments < plain.codes.len() * 2, "{name}: {segments}");
                 assert_eq!(held.codes.known_blank(), Some(name == "amounts"));
                 assert_eq!(held.values, plain.values, "{name}");

@@ -150,7 +150,7 @@ const SCATTER: &[Rule] = &[
     LEGEND,
 ];
 const TABLE: &[Rule] = &[
-    // headers start from the left (docs/dev/render.md)
+    // headers start from the left (docs/dev/render.md, "Tables and matrices")
     body("columnHeaders", "alignment", Kind::Side, "'Left'", When::Always),
     body("columnHeaders", "columnAdjustment", Kind::Grow, "", When::Always),
 ];
@@ -256,6 +256,13 @@ pub(crate) fn rules<'a>(v: &'a Visual, model: Option<&'a SemanticModel>) -> impl
     frame.chain(body).copied()
 }
 
+/// Every rule of `v`'s type, whether it applies to `v` now or not.
+pub(crate) fn of_type(v: &Visual) -> impl Iterator<Item = Rule> + use<> {
+    let t = v.visual_type.as_deref().unwrap_or("");
+    let column = (t == "tableEx").then_some(&COLUMN);
+    TITLES.iter().chain(body_rules(t)).chain(column).copied()
+}
+
 /// The rule a record's setting is of; `None` for one no version of BIcraft writes.
 pub(crate) fn named(group: usize, object: &str, property: &str) -> Option<Kind> {
     let is = |r: &&Rule| r.group == group && r.object == object && r.property == property;
@@ -305,6 +312,17 @@ pub(crate) fn mirror(kind: Kind, value: &str) -> Option<&'static str> {
 }
 
 impl Rule {
+    /// Whether `v` gives the setting by a measure or a rule, which nothing turns.
+    pub(crate) fn follows(&self, v: &Visual) -> bool {
+        let group = GROUPS.get(self.group).and_then(|g| v.visual_extra.get(*g));
+        let entries = group.and_then(|g| g.get(self.object)).and_then(Value::as_array);
+        entries
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.get("properties")?.get(self.property)?.get("expr"))
+            .any(|e| e.get("Literal").is_none())
+    }
+
     /// The value to write where `v` sets none; `None` when nothing is to be written.
     pub(crate) fn written(&self, v: &Visual, theme: Option<&Theme>) -> Option<&'static str> {
         let from_theme = crate::theme::visual_sources(v, theme, self.object)
@@ -359,7 +377,21 @@ fn column_type(model: Option<&SemanticModel>, table: &str, column: &str) -> Opti
         .map(|c| c.data_type)
 }
 
-/// Whether `f` gives numbers. A measure does unless the model says otherwise.
+/// Whether measure `m` of `table` gives texts: as the model declares, else as its DAX says.
+fn measure_is_text(model: &SemanticModel, table: &str, m: &bicraft_model::Measure) -> bool {
+    use bicraft_dax::types::{ScalarType, ValueType};
+    if let Some(t) = m.extra.get("dataType").and_then(Value::as_str) {
+        return t.eq_ignore_ascii_case("string");
+    }
+    let context = bicraft_dax::Context {
+        model: Some(model),
+        table: Some(table),
+    };
+    let checked = bicraft_dax::validate_as(&m.expression, &context, bicraft_dax::ExprKind::Measure);
+    checked.result_type == Some(ValueType::Scalar(ScalarType::String))
+}
+
+/// Whether `f` gives numbers. A measure does unless it gives texts.
 fn number(f: &FieldRef, model: Option<&SemanticModel>) -> bool {
     match f {
         FieldRef::Column { table, column } => column_type(model, table, column).is_some_and(is_number),
@@ -372,11 +404,12 @@ fn number(f: &FieldRef, model: Option<&SemanticModel>) -> bool {
                 || column_type(model, table, column).is_none_or(is_number)
         }
         FieldRef::Measure { table, measure } => !model
-            .and_then(|m| m.table(table))
-            .and_then(|t| t.measures.iter().find(|m| m.name.eq_ignore_ascii_case(measure)))
-            .and_then(|m| m.extra.get("dataType"))
-            .and_then(Value::as_str)
-            .is_some_and(|t| t.eq_ignore_ascii_case("string")),
+            .and_then(|m| {
+                let t = m.table(table)?;
+                let found = t.measures.iter().find(|m| m.name.eq_ignore_ascii_case(measure))?;
+                Some(measure_is_text(m, t.name.as_str(), found))
+            })
+            .unwrap_or(false),
         FieldRef::Other { .. } => false,
     }
 }

@@ -94,6 +94,10 @@ spec:
             - --max-concurrent-reads
             - {{ int .Values.server.maxConcurrentReads | quote }}
             {{- end }}
+            {{- if gt (int .Values.server.maxWaitingReads) 0 }}
+            - --max-waiting-reads
+            - {{ int .Values.server.maxWaitingReads | quote }}
+            {{- end }}
             {{- if gt (int .Values.server.maxConnections) 0 }}
             - --max-connections
             - {{ int .Values.server.maxConnections | quote }}
@@ -143,6 +147,11 @@ spec:
             - --local-offset
             - {{ . | toString | quote }}
             {{- end }}
+            {{- with .Values.server.language }}
+            # the words of a report for a reader whose browser gives no language BIcraft knows
+            - --lang
+            - {{ . | toString | quote }}
+            {{- end }}
             {{- if .Values.network.proxy.resolves }}
             - --proxy-resolves
             {{- end }}
@@ -164,8 +173,8 @@ spec:
             - --allow-autosave
             {{- end }}
             {{- if .Values.metrics.enabled }}
-            # Prometheus metrics on their own port (no authentication, no model data; docs/dev/kubernetes.md
-            # "Observability"). $(POD_IP) comes from the downward API below.
+            # Prometheus metrics on their own port (no authentication, no model data; docs/dev/web-deployment.md
+            # "Logs and metrics"). $(POD_IP) comes from the downward API below.
             - --metrics-listen
             - {{ printf "%s:%d" .Values.metrics.host (int .Values.metrics.port) | quote }}
             {{- if .Values.metrics.workspaceLabel }}
@@ -175,7 +184,7 @@ spec:
             {{- if not .Values.viewer.enabled }}
             - --no-viewer
             {{- else }}
-            # the live viewer at /w/<id>/view/ (docs/dev/kubernetes.md "Viewer"): read-only copies of saved
+            # the live viewer at /w/<id>/view/ (docs/dev/web-deployment.md "The pages on a server"): read-only copies of saved
             # files for readers, private views per browser page
             - --viewer-copies
             - {{ int .Values.viewer.copies | quote }}

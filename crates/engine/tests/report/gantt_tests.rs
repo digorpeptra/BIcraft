@@ -139,7 +139,63 @@ fn plan() -> (Session, String, String) {
             json!({"page": page, "visual": v, "role": role, "field": field}),
         );
     }
+    // in the order a file without a sort has, whatever the sort a new Gantt is given
+    run(
+        &mut s,
+        "visual.set_sort",
+        json!({"page": page, "visual": v, "field": null}),
+    );
     (s, page, v)
+}
+
+/// The sort a visual holds.
+fn sort_of(s: &Session, name: &str) -> Value {
+    let visuals = &s.report.as_ref().unwrap().pages[0].visuals;
+    let v = visuals.iter().find(|v| v.name == name).unwrap();
+    let query = v.visual_extra.get("query").cloned().unwrap_or_default();
+    query["sortDefinition"].clone()
+}
+
+/// A Gantt whose start is bound lists its tasks earliest first, as Desktop's own Build pane saves it; the
+/// sort follows the start, and one that was chosen stays.
+#[test]
+fn a_gantt_is_sorted_by_its_start_when_it_is_bound() {
+    let (mut s, page, v) = plan();
+    let at = |role: &str, field: &str| json!({"page": page, "visual": v, "role": role, "field": field});
+    run(&mut s, "visual.unbind", at("StartDate", "Min(Tasks[Start])"));
+    assert!(sort_of(&s, &v).is_null());
+    run(&mut s, "visual.bind", at("StartDate", "Tasks[Start]"));
+    let sort = sort_of(&s, &v);
+    assert_eq!(sort["isDefaultSort"], true, "{sort}");
+    assert_eq!(sort["sort"][0]["direction"], "Ascending");
+    assert_eq!(sort["sort"][0]["field"]["Aggregation"]["Function"], 3, "{sort}");
+    let d = snapshot_visual(&s, &v)["data"].clone();
+    let tasks: Vec<&str> = d["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r[0].as_str().unwrap())
+        .collect();
+    assert_eq!(tasks, ["Design", "Code", "Review", "Ship"]);
+    run(&mut s, "visual.unbind", at("StartDate", "Min(Tasks[Start])"));
+    assert!(sort_of(&s, &v).is_null(), "the default sort goes with the start");
+    run(
+        &mut s,
+        "visual.set_sort",
+        json!({"page": page, "visual": v, "field": "Tasks[Task]", "direction": "desc"}),
+    );
+    let chosen = sort_of(&s, &v);
+    run(&mut s, "visual.bind", at("StartDate", "Tasks[Start]"));
+    assert_eq!(sort_of(&s, &v), chosen);
+    // a whole visual at once, by a command or by a description of the report
+    let fields =
+        json!([{"role": "Task", "field": "Tasks[Task]"}, {"role": "StartDate", "field": "Tasks[Start]"}]);
+    let added = run(
+        &mut s,
+        "visual.add",
+        json!({"page": page, "visual_type": "ganttChart", "x": 0, "y": 320, "width": 600, "height": 200, "fields": fields}),
+    );
+    assert_eq!(sort_of(&s, added["visual"].as_str().unwrap()), sort);
 }
 
 #[test]

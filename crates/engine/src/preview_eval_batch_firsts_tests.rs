@@ -208,13 +208,7 @@ fn the_rows_shown_are_the_first_ones_of_the_whole_answer() {
             }
             let shown = 1 + r.below(40);
             let mut ask = |rows: u64| {
-                let mut told = None;
-                super::super::super::by_blocks(|| {
-                    told = Some(
-                        s.execute("dax.evaluate", &json!({"query": q, "max_rows": rows}))
-                            .unwrap(),
-                    );
-                });
+                let told = s.execute("dax.evaluate", &json!({"query": q, "max_rows": rows}));
                 told.unwrap()["results"][0].clone()
             };
             let (all, few) = (ask(100_000), ask(shown));
@@ -362,14 +356,9 @@ fn the_best_groups_by_a_value_read_the_facts_once() {
         let listed = Draw::one("batch::firsts::LEAST", usize::MAX);
         let (want, _) = with(Some(Arc::new(listed)), || by_blocks(&mut s, &q));
         s.execute("dax.clear_cache", &json!({})).unwrap();
-        let mut told = None;
-        super::super::super::by_blocks(|| {
-            told = Some(
-                s.execute("dax.evaluate", &json!({"query": q, "detail": true}))
-                    .unwrap(),
-            );
-        });
-        let told = told.unwrap();
+        let told = s
+            .execute("dax.evaluate", &json!({"query": q, "detail": true}))
+            .unwrap();
         let requests = told["detail"]["requests"].as_array().unwrap();
         let read: u64 = requests.iter().filter_map(|r| r["rows_scanned"].as_u64()).sum();
         assert!(read <= ROWS, "{read} rows read of {ROWS}: {q}\n{requests:#?}");

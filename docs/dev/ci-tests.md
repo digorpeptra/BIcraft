@@ -1,199 +1,27 @@
-# CI quality gates: `bicraft-cli test`
+# Tests in a pipeline: how
 
-`bicraft-cli test` runs a Power BI project's quality gates from a declarative test file kept in the
-repository next to the project. It is built for CI pipelines (GitHub Actions, Azure DevOps,
-GitLab, Jenkins) and works the same way for an agent over MCP (`run_tests`) or through the engine
-command `project.test`.
+How to write the list, every key of every rule, the exit codes and the pipelines: [tests in a pipeline](../agents/ci-tests.md). What this page was before: [the history](../history/ci-tests.md).
 
-It covers what the community asks for in PBI-Inspector issues, Tabular Editor BPA issues and
-pipeline-check requests:
+`bicraft-cli test` (`apps/bicraft-cli/src/test_cmd.rs`) runs the engine command `project.test`; the tool `run_tests` runs the same. The answers come from BIcraft's own engine.
 
-- **DAX assertions.** A measure, expression or query is evaluated over the model's data by
-  BIcraft's own engine, never Power BI Desktop, and compared with an expected value or table.
-- **Model rules.** `model.validate`, Microsoft's BPA rules and your own BPA rule files, and
-  declarative rules: naming, required properties, forbidden functions, expression length.
-- **Report rules.**
-  - `report.validate` findings: fields that do not exist, broken bookmarks, filters, structure,
-    schemas.
-  - Declarative rules: visuals per page, alt text, page size, theme, navigation to hidden pages,
-    contrast of the colours, composition of the pages (grid, gutters, cards of one height, sorts,
-    slicers per page).
-- **Usage rules.** "No unused measures", once `model.unused` is available (see below).
-
-Everything runs on Windows and Linux and needs no Power BI installation.
-
-```text
-bicraft-cli test [PATH] [--tests FILE] [--format text|json|junit|sarif] [--output FILE]
-             [--fail-on error|warning]
-```
-
-| Option | Meaning |
+| Part | Where, in `crates/engine/src` |
 |---|---|
-| `PATH` | A `.pbip`, a project folder, a `.pbix`, a `.pbit` or a `model.bim`. Default: the current folder. |
-| `--tests FILE` | The test file. Default: `bicraft.tests.yaml`, `bicraft.tests.yml` or `bicraft.tests.json` next to the project. |
-| `--format` | `text` (default), `json`, `junit` (JUnit XML) or `sarif` (SARIF 2.1.0). |
-| `--output FILE` | Write the report to FILE. The text summary still goes to stdout for the CI log. |
-| `--fail-on` | The lowest severity of a failed test that fails the run: `error` (default) or `warning`. |
+| the run | `citest.rs` |
+| the DAX assertions; the rules on the model and the report | `citest_dax.rs`; `citest_rules.rs` |
+| the reports, and the line of each finding | `citest_out.rs`; `citest_loc.rs` |
+| the schema of the list, checked strictly | `citest_spec.rs` |
+| the bounded YAML reader, which the [environment profiles](sources-env.md#environment-profiles) use too | `citest_yaml.rs` |
+| the rules on how a page is laid out | `citest_layout.rs` |
 
-Paths in reports are relative to the current folder. In a CI job that is the repository
-checkout, which is what GitHub code scanning expects.
+## What counts as a failure
 
-## Exit codes
+A name the model does not have (`measure: Nope`) is not an error of the list: the test runs, ends with the status `error`, and gives exit code 1. The model is what changes from commit to commit, so a
+measure renamed or removed must fail like any regression, and the other tests still report. Exit code 2 means that nothing could be judged: a wrong argument, a list that does not read or holds an unknown
+key, a wrong type, a duplicate `id` or an invalid regular expression, a missing rule file, a project that does not open.
 
-These codes are stable.
-
-| Code | Meaning |
-|---|---|
-| 0 | Every gate passed. Tests failed below `--fail-on`, and skipped tests, do not count. |
-| 1 | A test failed (`failed`) or could not run (`error`) at or above `--fail-on`. |
-| 2 | Nothing was tested: a usage error, a test file that cannot be read or is not valid (YAML/JSON syntax, unknown keys, wrong types, duplicate ids, an invalid regular expression, a missing BPA rule file), or a project that cannot be opened. |
-
-A valid test file can still name objects the model does not have, for example `measure: Nope`.
-Such a test is **not** a configuration error. It runs, the engine reports the unknown measure,
-and the test ends with status `error`, which gives exit code 1. This is deliberate:
-
-- The model is what changes from commit to commit. A measure that is renamed or removed must
-  fail the gate like any other regression.
-- The other tests of the run still report their results.
-
-Exit code 2 is kept for "the gates could not be evaluated at all".
-
-## The test file
-
-Put it next to the `.pbip` (or `.pbix`) and version it with the project. YAML is preferred:
-
-- it holds comments;
-- multi-line DAX fits naturally with `|`.
-
-JSON is accepted too: `bicraft.tests.json`, or any file ending in `.json`. Both forms follow the
-same schema.
-
-```yaml
-version: 1                       # required: the format version
-name: Sales model gates          # optional, shown in reports (JUnit <testsuites name>)
-defaults:                        # optional, for every DAX assertion
-  tolerance: 0                   # absolute tolerance on numbers
-  relative_tolerance: 1.0e-9     # plus this fraction of |expected|
-  require_data: false            # without loaded data: skip (false) or fail (true)
-  timeout_ms: 60000              # time budget of one assertion (at most 600000)
-
-dax:
-  - name: Total sales
-    measure: Total Sales         # or "[Total Sales]" or "Sales[Total Sales]"
-    expect: 125.5
-    type: number
-  - name: Toys only
-    measure: Total Sales
-    filters:                     # CALCULATE filter arguments, in DAX
-      - Sales[Category] = "Toys"
-      - 'Date'[Year] = 2024
-    expect: 25.5
-    tolerance: 0.01
-  - name: Row count in range
-    expression: COUNTROWS(Sales)
-    min: 1
-    max: 1000000
-  - name: Sales by category
-    query: |
-      EVALUATE SUMMARIZECOLUMNS(Sales[Category], "Total", [Total Sales])
-      ORDER BY Sales[Category]
-    expect:
-      columns: [Category, Total]   # "Sales[Category]" or the bracketed part
-      row_count: 2
-      rows:
-        - [Toys, 25.5]             # positional ...
-        - {Category: Wheels, Total: 100}   # ... or by column
-    ordered: true                  # default; false compares rows as a multiset
-
-model:
-  validate: true                 # model.validate: DAX, M, relationships (default true)
-  bpa:                           # Best Practice Analyzer (model.analyze)
-    default_rules: true          # Microsoft's embedded BPARules.json
-    rules: [rules/team-bpa.json] # more rule files, relative to the test file
-    include: ["DAX_*", "META_*"] # rule ids, * and ? wildcards (default: all)
-    exclude: [DAX_DIVISION_COLUMNS]
-    min_severity: warning        # 1-5, info, warning or error (default warning)
-  rules:
-    - name: Measures in Title Case
-      kind: naming
-      scope: measure             # table, column, measure, hierarchy, role, expression
-      pattern: "^[A-Z]"          # must match (ECMAScript subset, unanchored)
-      forbid_pattern: "  "       # must not match
-    - name: Visible measures are described
-      kind: required
-      property: description      # description, format_string, display_folder
-      scope: measure
-      where: {hidden: false}     # also table: [globs], name: [globs]
-    - name: No IFERROR or EARLIER
-      kind: forbidden_functions
-      functions: [IFERROR, EARLIER]
-      # scope (default every DAX object): measure, calculated_column, calculated_table,
-      # calculation_item, row_filter
-    - name: Readable expressions
-      kind: max_expression_length
-      max: 2000
-      severity: warning          # error (default), warning or info
-
-report:
-  validate:                      # report.validate findings, one test per category
-    exclude: [schema]            # schema, structure, fields, filters, bookmarks
-  rules:
-    - kind: fields_exist         # report.validate "fields" findings
-    - kind: bookmarks_valid      # report.validate "bookmarks" findings
-    - kind: max_visuals_per_page
-      max: 15
-      count_hidden: false
-    - kind: alt_text
-      exclude_types: [textbox, shape, basicShape, actionButton, line]   # the default
-    - kind: page_size
-      allowed: [{width: 1280, height: 720}, {width: 1920, height: 1080}]
-      include_tooltips: false    # tooltip pages are left out by default
-    - kind: theme
-      custom_theme: Corporate    # a name (wildcards allowed) or true for any custom theme
-      base_theme: CY24SU10
-      forbid_hardcoded_colors: true
-    - kind: no_hidden_page_navigation
-      pages: ["Overview*"]       # any report rule: only these pages (name or display name)
-    - kind: contrast             # colours on their background, WCAG 2.1's minimums by default
-      min_text: 4.5
-      min_large_text: 3
-      min_shapes: 3
-      min_series: 3
-      theme: false               # true: the report's theme too, colours no page shows included
-    - kind: grid
-      step: 8                    # edges on multiples of 8 px; 0 for none
-      columns: 12                # left and right edges on 12 columns instead (default: none)
-      gutter: 16                 # between two columns (default 0)
-      margin: 12                 # free along the page's edges (default 0)
-      tolerance: 1
-    - kind: gutters
-      size: 16                   # default: the median of the page's own gutters
-      within: 48                 # farther apart, two visuals are no neighbours
-      tolerance: 4
-    - kind: equal_heights
-      types: [card, cardVisual, multiRowCard, kpi]   # the default
-      tolerance: 1
-    - kind: explicit_sort        # types: the charts judged (default: bars, columns, pies, funnels)
-    - kind: max_slicers_per_page
-      max: 4
-
-usage:
-  no_unused_measures: warning    # true (warning), or a severity
-```
-
-### Common keys
-
-- Every DAX assertion and rule takes an optional `id`: 1 to 200 characters, letters, digits,
-  `-`, `_` or `.`.
-  - Without one, the id is derived from `name` (`Toys only` → `toys-only`).
-  - Ids are unique within a suite. A duplicate is a configuration error.
-  - Reports show `suite/id`, for example `dax/toys-only`. That is also the SARIF rule id.
-- `severity` is `error` (the default), `warning` or `info`.
-  - A failed test fails the run only when its severity reaches `--fail-on`.
-  - A failed test below that level is a *warning*: JUnit shows it as passed, with its findings
-    in `<system-out>`; SARIF and text show its own level.
-- Any section takes `enabled: false`.
-- Unknown keys are errors, so a typo never disables a gate silently.
+- An `id` holds 1 to 200 letters, digits, `-`, `_` or `.`, unique in its suite; without one it is made from `name` (`Toys only` gives `toys-only`). Reports show `suite/id`, which is also the SARIF rule id.
+- A failed test fails the run only when its severity reaches `--fail-on`. Below, it is a *warning*: JUnit shows it as passed, with its findings in `<system-out>`; SARIF and text show its own level.
+- `name`, at the top of the list, is the name of the JUnit report. Paths in reports are relative to the current folder, as GitHub's code scanning expects.
 
 ### DAX assertions
 
@@ -215,26 +43,14 @@ When the data cannot be read (`data not available`), the assertion is **skipped*
 reason. For example, a project committed without its cache whose M sources are databases or
 files. With `require_data: true` it is an **error** instead.
 
-Comparison is typed:
+Comparison is typed (`tolerance + relative_tolerance × |expected|`):
 
-| Expected | Matches |
-|---|---|
-| a number | a number within `tolerance + relative_tolerance × |expected|`; never a text |
-| a text | the same text (case-sensitive) |
-| `true` / `false` | the same boolean |
-| `null` | BLANK only; never 0 or "" |
-| `"2024-01-01"` | a date column at midnight, or the full ISO text (`2024-01-01T12:30:00`) |
+- a number never equals a text, a text is compared with its case, `null` is BLANK only, never 0 nor "";
+- `"2024-01-01"` is a date column at midnight; with a time, the full ISO text (`2024-01-01T12:30:00`);
+- `min` and `max` take `tolerance` into account; a BLANK passes every `type` but `blank`, which asks for one;
+- a query compared with a single value must return one row and one column; without `ordered: false`, rows are compared in order.
 
-Other keys:
-
-- `min` / `max` bound a single numeric value. They take `tolerance` into account.
-- `type` checks the returned type of every value: `number` (integer or decimal), `integer`,
-  `text`, `boolean`, `date`, or `blank` (the value must be BLANK). A BLANK value passes every
-  other type rule.
-- A query compared with a single value (`expect: 3`) must return one row and one column.
-- Without `expect`, `min`, `max` or `type`, the assertion passes when the query runs.
-
-Each assertion runs under its own time budget (`timeout_ms`, default 60 s) and under the same
+Each assertion runs under its own time budget (`timeout_ms`, 60 s unless given, 600 s at most) and under the same
 memory budget and process memory limit (`BICRAFT_MEMORY_LIMIT`) as any query. One slow test
 cannot hang a CI job or a server.
 
@@ -258,8 +74,7 @@ BPA runs `model.analyze`, and each rule that runs becomes its own test (`bpa/<RU
 
 Declarative rules look at model objects:
 
-- `where.hidden` filters on the hidden flag.
-- `where.table` and `where.name` filter with case-insensitive `*` / `?` globs. `where.table` is
+- `where.table` and `where.name` are case-insensitive `*` / `?` globs. `where.table` is
   the table itself for tables and the home table otherwise.
 - `naming` patterns use the same ECMAScript regular-expression subset as PBIR schema patterns:
   classes, groups, alternation, quantifiers, anchors, lookahead. They are unanchored, so write
@@ -282,17 +97,13 @@ Declarative rules look at model objects:
 `report.validate` gives one test per category, and `fields_exist` / `bookmarks_valid` select
 one.
 
-The declarative rules:
+The declarative rules, where the guide does not say it:
 
-- `max_visuals_per_page` counts visuals but not groups. Hidden visuals count only with
-  `count_hidden`.
-- `alt_text` reads `general.altText` and leaves out hidden visuals and `exclude_types`.
-- `page_size` leaves out tooltip pages unless `include_tooltips`.
+- `max_visuals_per_page` counts visuals but not groups.
+- `alt_text` reads `general.altText` and leaves out hidden visuals and `exclude_types` (text boxes, shapes, buttons and lines unless given).
 - `theme` compares the report's `themeCollection` names. `forbid_hardcoded_colors` flags visuals
   whose formatting holds literal colors (`solid.color` literals) instead of theme colors.
-- `no_hidden_page_navigation` flags visible page-navigation buttons whose target page is hidden
-  or missing.
-- `contrast`, and the composition rules: below.
+- `no_hidden_page_navigation` flags visible buttons whose target page is hidden or missing.
 
 #### Contrast
 
@@ -340,12 +151,10 @@ They run only when a test file lists them. Hidden visuals and those of hidden gr
 
 ### Usage rules
 
-`no_unused_measures` runs `model.unused` (see `docs/dev/mcp.md` "Where objects are used, and what is
-unused") over the open model and its report, with the default conservative rules, and reports
+`no_unused_measures` runs `model.unused` (see [mcp.md](mcp.md)) over the open model and its report, with the default conservative rules, and reports
 each measure of `unused.measures` (`[{table, name, why}]`) with its reason, e.g. `measure
 'Sales'[Lines] is not used (used only by unused objects: measure [safe ratio])`. Unused columns,
-tables and shared expressions are not judged by this rule. A build without `model.unused`
-skips the test with a note.
+tables and shared expressions are not judged by this rule.
 
 ## Outputs
 
@@ -386,69 +195,6 @@ The SARIF output is checked structurally by the tests: required properties, leve
 indexes, relative URIs. The OASIS SARIF JSON schema is not vendored: its licence (OASIS IPR
 policy) is not one of the permissive licences this repository takes in.
 
-## In a pipeline
-
-### GitHub Actions, with a release binary
-
-```yaml
-# .github/workflows/powerbi-gates.yml
-name: Power BI gates
-on: [pull_request]
-permissions:
-  contents: read
-  security-events: write          # upload SARIF to code scanning
-jobs:
-  test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install bicraft
-        run: |
-          # the Linux archive of a BIcraft release (docs/dev/releasing.md); pin the version
-          curl -fsSL -o bicraft.tar.gz "$BICRAFT_URL/bicraft-0.1.0-linux-x64.tar.gz"
-          echo "$BICRAFT_SHA256  bicraft.tar.gz" | sha256sum -c -
-          tar -xzf bicraft.tar.gz
-          echo "$PWD/bicraft-0.1.0-linux-x64" >> "$GITHUB_PATH"
-        env:
-          BICRAFT_URL: https://example.com/bicraft/releases   # where you host the archives
-          BICRAFT_SHA256: <sha256 of the archive>
-      - name: Run the gates
-        run: bicraft-cli test Sales/Sales.pbip --format sarif --output bicraft.sarif
-      - name: JUnit report
-        if: always()
-        run: bicraft-cli test Sales/Sales.pbip --format junit --output bicraft-junit.xml || true
-      - uses: github/codeql-action/upload-sarif@v3
-        if: always()
-        with:
-          sarif_file: bicraft.sarif
-          category: bicraft
-```
-
-`bicraft-cli test` exits 1 when a gate fails, which fails the step. The SARIF upload runs anyway
-(`if: always()`), so the findings show up on the pull request at their TMDL / PBIR lines.
-
-### With the Docker image
-
-The image (`deploy/docker/Dockerfile`, `docs/dev/kubernetes.md`) starts `bicraft-cli serve` by default.
-Override the entrypoint to run the gates:
-
-```bash
-docker run --rm -v "$PWD:/work" -w /work --entrypoint /usr/local/bin/bicraft-cli \
-  registry.example.com/bicraft:0.1.0 test Sales/Sales.pbip --format junit --output bicraft-junit.xml
-```
-
-### Any CI system
-
-```bash
-bicraft-cli test path/to/Project.pbip --format junit --output reports/bicraft-junit.xml
-status=$?            # 0 passed, 1 a gate failed, 2 configuration or usage error
-# publish reports/bicraft-junit.xml with the CI's JUnit publisher (Azure DevOps
-# PublishTestResults@2, GitLab artifacts:reports:junit, Jenkins junit step)
-exit $status
-```
-
-On Windows the same commands work with `bicraft-cli.exe` from the Windows archive.
-
 ## MCP and the engine command
 
 - MCP tool `run_tests {path?, tests?, format?, fail_on?, base_dir?}`.
@@ -458,13 +204,13 @@ On Windows the same commands work with `bicraft-cli.exe` from the Windows archiv
     writing a file.
   - `format` is one name, or a list rendered once each into `outputs`.
 
-Server mode:
+On a server:
 
-- **Read-only.** Readers may run it (`docs/dev/auth.md`, "Roles").
+- **Read-only.** Readers may run it.
 - **Isolated.** With `path`, the project opens in a private session; the caller's open file,
   its edits and undo history are untouched. That session counts against the process memory
   limit like any other.
-- **Paths go through the sandbox** (`docs/dev/server-mode.md`).
+- **Paths go through the sandbox** ([server-mode.md](server-mode.md#path-rules)).
   - `path` is resolved by the private session.
   - `tests` and `base_dir` are resolved under the workspace root.
   - BPA rule files named in the test file are resolved under the root, relative to the test file.

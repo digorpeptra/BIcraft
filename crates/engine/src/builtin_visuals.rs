@@ -234,7 +234,7 @@ impl BuiltinVisual {
 
     /// The formatting objects its capabilities declare, written once per process: a command asks for them at each
     /// colour it sets.
-    fn objects(&self) -> Option<&'static Value> {
+    pub(crate) fn objects(&self) -> Option<&'static Value> {
         static OBJECTS: [OnceLock<Value>; VISUALS.len()] = [const { OnceLock::new() }; VISUALS.len()];
         let at = VISUALS.iter().position(|b| b.guid == self.guid)?;
         let declared = || {
@@ -289,6 +289,18 @@ fn registered(r: &Report, b: &BuiltinVisual) -> bool {
 
 /// The version of `b` the report embeds (its `.pbiviz.json`), when it reads.
 fn embedded_version(r: &Report, b: &BuiltinVisual) -> Option<String> {
+    embedded_document(r, b).map(|d| d.0)
+}
+
+/// What the report holds of `b` when its version is an earlier one, or none it says ([`crate::visual_versions`]).
+pub(crate) fn earlier(r: &Report, b: &BuiltinVisual) -> Option<crate::visual_versions::Earlier> {
+    let (version, objects) = embedded_document(r, b)?;
+    (compare(&version, b.version) == Some(Ordering::Less))
+        .then(|| crate::visual_versions::Earlier::new(version, objects))
+}
+
+/// The version of `b` in its `.pbiviz.json` in the report, and the formatting objects its capabilities declare.
+fn embedded_document(r: &Report, b: &BuiltinVisual) -> Option<(String, Option<Value>)> {
     let want = b.metadata_path();
     let res = r
         .resources
@@ -305,12 +317,17 @@ fn embedded_version(r: &Report, b: &BuiltinVisual) -> Option<String> {
     #[derive(serde::Deserialize)]
     struct Document {
         visual: Value,
+        #[serde(default)]
+        capabilities: Capabilities,
+    }
+    #[derive(Default, serde::Deserialize)]
+    struct Capabilities {
+        #[serde(default)]
+        objects: Option<Value>,
     }
     let doc: Document = serde_json::from_slice(body).ok()?;
-    doc.visual
-        .get("version")
-        .and_then(Value::as_str)
-        .map(|v| v.chars().take(40).collect())
+    let version = doc.visual.get("version")?.as_str()?;
+    Some((version.chars().take(40).collect(), doc.capabilities.objects))
 }
 
 /// The first version of the visuals that draws the plainer look (docs/formats/visual-look.md).
@@ -351,6 +368,29 @@ pub(crate) fn draws_icons(r: &Report, b: &BuiltinVisual) -> bool {
         .is_none_or(|o| o != Ordering::Less)
 }
 
+/// The first version of the visuals that draws a small motif over a colour (docs/formats/visual-identity.md,
+/// "A small motif on a colour").
+const MOTIFS: &str = "2.5.0.0";
+
+/// Whether the version of `b` the report holds draws them, as [`draws_identity`].
+pub(crate) fn draws_motifs(r: &Report, b: &BuiltinVisual) -> bool {
+    embedded_version(r, b)
+        .and_then(|v| compare(&v, MOTIFS))
+        .is_none_or(|o| o != Ordering::Less)
+}
+
+/// The first version of the Spec visual that parts a highlighted area and keeps a category's colour from one
+/// independent panel to the next (docs/formats/spec-visual.md).
+const PARTED_AREAS: &str = "2.6.0.0";
+
+/// Whether the version of `b` the report holds does so, as [`draws_identity`]; the other visuals draw no such area.
+pub(crate) fn parts_areas(r: &Report, b: &BuiltinVisual) -> bool {
+    !b.guid.eq_ignore_ascii_case(crate::spec_visual::SPEC_GUID)
+        || embedded_version(r, b)
+            .and_then(|v| compare(&v, PARTED_AREAS))
+            .is_none_or(|o| o != Ordering::Less)
+}
+
 /// `a.b.c.d` versions compared part by part; `None` when one does not read.
 fn compare(a: &str, b: &str) -> Option<Ordering> {
     let parts = |v: &str| {
@@ -387,28 +427,41 @@ pub(crate) fn make_ready<'a>(types: impl Iterator<Item = &'a str>) {
 /// returns whether it did. Refused (before any change) on a legacy report, as
 /// `visual.import_custom` is.
 pub(crate) fn ensure(s: &mut Session, b: &BuiltinVisual) -> Result<bool, String> {
-    let built = (b.package)(b.guid)?;
-    {
-        let r = crate::report::report_ref(s)?;
-        if registered(r, b) {
-            let same = r
-                .resources
-                .iter()
-                .any(|x| x.bytes == built.body() && x.path.replace('\\', "/") == b.metadata_path());
-            // (its version is read, a large file to parse, only when it is another build's)
-            if same {
-                return Ok(false);
-            }
-            let newer = embedded_version(r, b)
-                .and_then(|v| compare(&v, b.version))
-                .is_some_and(|o| o == Ordering::Greater);
-            if newer {
-                return Ok(false);
-            }
-        }
+    if !matches!(held(crate::report::report_ref(s)?, b)?, Held::Older(_)) {
+        return Ok(false);
     }
-    crate::custom_visuals::embed(s, b.guid, &built.files)?;
+    crate::custom_visuals::embed(s, b.guid, &(b.package)(b.guid)?.files)?;
     Ok(true)
+}
+
+/// What a report holds of one of BIcraft's visuals.
+pub(crate) enum Held {
+    /// This build's package.
+    Current,
+    /// A newer version, which is kept.
+    Newer(String),
+    /// Another build's of this version, an earlier one, or none that reads: its version, when it says one.
+    Older(Option<String>),
+}
+
+/// What `r` holds of `b`.
+pub(crate) fn held(r: &Report, b: &BuiltinVisual) -> Result<Held, String> {
+    let built = (b.package)(b.guid)?;
+    if !registered(r, b) {
+        return Ok(Held::Older(None));
+    }
+    let same = r
+        .resources
+        .iter()
+        .any(|x| x.bytes == built.body() && x.path.replace('\\', "/") == b.metadata_path());
+    // (its version is read, a large file to parse, only when it is another build's)
+    if same {
+        return Ok(Held::Current);
+    }
+    Ok(match embedded_version(r, b) {
+        Some(v) if compare(&v, b.version) == Some(Ordering::Greater) => Held::Newer(v),
+        v => Held::Older(v),
+    })
 }
 
 /// Drops the package of every BIcraft visual the session's edited report carries but no visual

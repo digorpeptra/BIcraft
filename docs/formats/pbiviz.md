@@ -64,7 +64,7 @@ embedded and are embedded on first use (docs/dev/community-visuals.md "Built in 
 visual with the icon from its `.pbiviz.json` (`content.iconBase64`); a visual of that type is drawn
 as a labelled placeholder: the icon above the visual's display name, its title and the fields it
 holds, a line per data role (`bicraft_render`, docs/dev/render.md). The snapshot carries them (`report.custom_visuals`, a visual's `custom_visual`,
-docs/dev/view-snapshot.md). The BIcraft Spec visual is the exception: BIcraft wrote its script and draws its
+docs/dev/interface.md). The BIcraft Spec visual is the exception: BIcraft wrote its script and draws its
 spec with the renderer's own layout ([spec-visual.md](spec-visual.md)).
 
 Not checked against Desktop: a package whose `.pbiviz.json` is not named `<guid>.pbiviz.json` (its
@@ -105,7 +105,7 @@ script for it:
   not limit it.
 - `visual.add`, `visual.bind`, `visual.move_field`, `visual.set_aggregation`,
   `visual.bind_hierarchy` and `report.apply` check a binding as for a built-in visual
-  (docs/dev/mcp.md "Roles"): an unknown role, a measure in a `Grouping` role, or more fields than any
+  (docs/dev/mcp.md "Fields and roles"): an unknown role, a measure in a `Grouping` role, or more fields than any
   condition takes are refused unless `force`; too few are a warning. `visual.set_type` moves the
   fields to the roles that take them. The query and the projections are written as a built-in
   visual's.
@@ -227,7 +227,7 @@ The host page runs the package's script, which registers the visual in
   `<guid>.<version>.pbiviz`. `visual.import_custom` reads every exported file back as the package
   `visual.add` would embed, and the capabilities validate against `powerbi-visuals-api` 5.3.0's
   schema (`builtin_visuals_tests.rs`). `bicraft-cli visual export NAME... | --all [--out F|DIR]` and
-  Insert › Visuals › Export a BIcraft visual run it. The release archives carry the nine files
+  Insert › Visuals › Export a BIcraft visual run it. The release archives carry all of them
   under `visuals/` (docs/dev/releasing.md); their TypeScript is in this repository.
 
 ### Seen in Desktop

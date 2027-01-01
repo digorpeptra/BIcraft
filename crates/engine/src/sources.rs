@@ -964,6 +964,21 @@ pub(crate) fn refuse_pbix_with_data(s: &Session) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether `plan` rewrites a query that a table of stored rows reads: DirectQuery tables have none.
+fn moves_rows(now: &SemanticModel, plan: &Plan) -> Result<bool, String> {
+    let mut to = now.clone();
+    plan.apply_to(&mut to)?;
+    let query = to.expressions.iter().zip(&now.expressions).any(|(e, was)| {
+        e.expression != was.expression && !crate::partition::loaded_users(&to, &e.name).is_empty()
+    });
+    let table = to
+        .tables
+        .iter()
+        .zip(&now.tables)
+        .any(|(t, was)| t.partitions != was.partitions && !crate::storage_mode::is_direct_query(&to, t));
+    Ok(query || table)
+}
+
 /// Commits `plan` on a PBIX whose `DataModel` holds the rows: the tables it touches are loaded from their files where
 /// they are now, as Close & Apply loads a query changed (`query.apply`), so no row is kept from another place. Only for
 /// tables that read files, all found: a save reads no database. The tables loaded, with their rows.
@@ -1039,7 +1054,7 @@ pub(crate) fn commit(
     if dry_run || plan.is_empty() {
         return Ok(result);
     }
-    if crate::partition::pbix_with_data(s) {
+    if crate::partition::pbix_with_data(s) && moves_rows(crate::commands::model(s)?, &plan)? {
         let v = reload_pbix(s, &plan)?;
         if let Some(o) = result.as_object_mut() {
             o.insert("reloaded".into(), v);

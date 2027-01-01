@@ -130,6 +130,10 @@ spec:
             - name: BICRAFT_AUTH_READER_GRANTS
               value: {{ join ";" . | quote }}
             {{- end }}
+            {{- with .Values.auth.ownerGrants }}
+            - name: BICRAFT_AUTH_OWNER_GRANTS
+              value: {{ join ";" . | quote }}
+            {{- end }}
             {{- with .Values.auth.oidc.issuers }}
             - name: BICRAFT_OIDC_ISSUERS
               value: {{ join "," . | quote }}

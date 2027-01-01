@@ -1,4 +1,5 @@
-//! The plan of a question evaluated by blocks (`docs/dev/batch-evaluation.md`): one translation of the parsed DAX,
+//! The plan of a question evaluated by blocks (`docs/dev/engine.md`, "Planning, then running"): one translation of
+//! the parsed DAX,
 //! names resolved, into scalars ([`X`]) and tables ([`T`]) whose operators run once for all the rows and cells
 //! that ask. What is not one of them refuses the whole question here, before any data is read.
 //!
@@ -29,9 +30,8 @@ use super::super::{
 };
 use super::cols::{Column, Data, Wrong, computed};
 use super::func::{
-    Kernel, Known, arithmetic, as_currency, bridged, comparison, difference, division, joined as either,
-    kernel, listed, listed_together, of_type, one_after_the_other, path_type_told, turned_in_a_column,
-    turned_to, unary,
+    Kernel, Known, arithmetic, bridged, comparison, difference, division, joined as either, kernel, listed,
+    listed_together, of_type, one_after_the_other, path_type_told, turned_in_a_column, turned_to, unary,
 };
 use super::text::Op;
 use super::{Out, Stop, refuse, undone};
@@ -402,6 +402,16 @@ pub(super) struct Calc {
     pub(super) places: Places,
     /// What is calculated, by the rows of the one table it is filtered by, where that is of columns of several tables.
     pub(super) by_pair: Option<Box<ByPair>>,
+    /// The values of a column that the rows of a table meet, where that table is the one filter and they are counted.
+    pub(super) met: Option<Box<Met>>,
+}
+
+/// How many values of a column of another table the rows of a table lead to: `CALCULATE(DISTINCTCOUNT(Product[Color]), Sales)`.
+pub(super) struct Met {
+    pub(super) home: TabId,
+    pub(super) col: ColId,
+    /// The same counted among the rows: `COUNTROWS(SUMMARIZE(Sales, Product[Color]))`.
+    pub(super) of: X,
 }
 
 impl Calc {
@@ -1420,6 +1430,54 @@ impl<'p, 'c, 'a> Planner<'p, 'c, 'a> {
         }
     }
 
+    /// What `x` is under `calc`, where it counts the different values of a column and the one filter is every row of another table
+    /// that the cell sees. Which of them lead to that column is told at run.
+    fn met(&mut self, calc: &Calc, x: &X) -> Out<Option<Box<Met>>> {
+        let [
+            Kept {
+                table: T::Model(home, false),
+                keeps: Keeps::Rows(on),
+                keep: false,
+                ..
+            },
+        ] = calc.kept.as_slice()
+        else {
+            return Ok(None);
+        };
+        let alone = calc.rows.is_empty()
+            && calc.same.is_empty()
+            && calc.set.is_empty()
+            && calc.when.is_empty()
+            && calc.selected.is_empty()
+            && !calc.of_group;
+        let mut x = x;
+        while let X::Named(_, of) = x {
+            x = of;
+        }
+        let col = match x {
+            X::Agg(Agg::Distinct, c) => *c,
+            X::Count(t) => match t.as_ref() {
+                T::Values(c, _) => *c,
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        let home = *home;
+        if !alone || home != *on || self.eng.col_table(col)? == home {
+            return Ok(None);
+        }
+        let shape = Shape {
+            cols: Vec::new(),
+            model: Some(home),
+        };
+        let (rows, led) = self.within(&shape, |p| {
+            Ok(X::Related(p.contexts.last().map_or(0, |c| c.rows), col))
+        })?;
+        let led = T::Select(Box::new(T::Model(home, false)), rows, false, vec![led]);
+        let of = X::Count(Box::new(T::Distinct(Box::new(led))));
+        Ok(Some(Box::new(Met { home, col, of })))
+    }
+
     /// What `x`, written `body`, is under the one filter `filter` of `calc` as a fold over its rows ([`ByPair`]). `None`: another
     /// expression than an aggregation that such folds give, or a filter that is not of columns of several tables.
     fn by_pair(&mut self, calc: &Calc, (body, x): (&Expr, &X), filter: &Expr) -> Out<Option<Box<ByPair>>> {
@@ -1886,7 +1944,7 @@ impl<'p, 'c, 'a> Planner<'p, 'c, 'a> {
                     amount = self.eng.iterated_amount(src, body, &env);
                 }
                 let x = match amount {
-                    true => X::Fun(as_currency(), vec![x]),
+                    true => X::Fun(std::sync::Arc::clone(&self.known.amount), vec![x]),
                     false => x,
                 };
                 Ok(X::Iter(f, Box::new(t), rows, Box::new(x)))
@@ -1944,6 +2002,7 @@ impl<'p, 'c, 'a> Planner<'p, 'c, 'a> {
                         };
                     }
                     calc.by_pair = self.by_pair(&calc, (body, &x), filter)?;
+                    calc.met = self.met(&calc, &x)?;
                 }
                 Ok(X::Calc(Rc::new(calc), Box::new(x)))
             }
@@ -3892,8 +3951,6 @@ impl<'p, 'c, 'a> Planner<'p, 'c, 'a> {
             fc: &fc,
             rc: &[],
             env: &env,
-            depth: 0,
-            mdepth: 0,
         };
         let mut i = 0usize;
         while let Some(a) = arg(args, i) {

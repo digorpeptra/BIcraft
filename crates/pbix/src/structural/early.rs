@@ -126,6 +126,11 @@ impl EncodedTable {
         self.columns.is_empty()
     }
 
+    /// Takes the columns of `more`, others of the same table.
+    pub fn join(&mut self, more: EncodedTable) {
+        self.columns.extend(more.columns);
+    }
+
     pub fn has(&self, column: &str) -> bool {
         self.get(column).is_some()
     }

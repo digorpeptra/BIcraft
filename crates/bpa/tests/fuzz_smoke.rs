@@ -1,6 +1,6 @@
 //! Fuzz smoke test: mutated best-practice rule files, and rule expressions run over a small
 //! model, must give rules, findings or reasons, never a panic, a hang or unbounded recursion.
-//! Mirrors the `bpa_rules` cargo-fuzz target (docs/dev/fuzzing.md).
+//! Mirrors the `bpa_rules` cargo-fuzz target (docs/dev/checks.md, "The smoke tests").
 
 #[path = "../../../testsupport/smoke.rs"]
 mod smoke;

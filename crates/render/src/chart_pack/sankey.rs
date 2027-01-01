@@ -20,7 +20,9 @@ use super::{
     opt_color, opt_num, options_of, outlined, poly, rect, rows_of, text, text_in,
 };
 use crate::clear::{snug, whole_or_cut, wide, wrapped};
+use crate::inks::Ink;
 use crate::look::text_w;
+use crate::named::Named;
 use crate::visual_words;
 
 /// Most link rows read.
@@ -772,14 +774,17 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     // twelve), else the look's palette colour by its order seen; its links coloured by it follow
     let named = named_colors(o);
     let k = k.led_by(nodes.iter().map(|n| n.label.as_str()));
+    let by_name = Named::of(&k);
     let color = |i: usize| {
         if let Some(c) = nodes.get(i).and_then(|n| named.get(&n.name)) {
-            c.clone()
-        } else if i < NODE_COLORS {
+            return c.clone();
+        }
+        let own = if i < NODE_COLORS {
             opt_color(o, &format!("nodeColor{}", i + 1), &k.color(i))
         } else {
             k.color(i)
-        }
+        };
+        by_name.ink(nodes.get(i).map_or("", |n| n.label.as_str()), own)
     };
     k.push_card(&mut out.prims, w, h);
     // each ribbon's column-to-column pieces, their bounding boxes first: the labels keep clear
@@ -859,10 +864,12 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             continue;
         }
         // highlighted: the full ribbon dimmed and its highlighted part along its top edge
-        out.prims.push(crate::look::dim(full));
+        // (in high contrast the one an outline, the other filled)
+        out.prims.push(crate::look::dim(full).inked(Ink::Empty));
         if let Some(hv) = crate::look::part(l.value, l.hl) {
             out.hit(l.first as i64, hit);
-            out.prims.push(poly(&ribbon(hv * ky), &fill, opacity));
+            out.prims
+                .push(poly(&ribbon(hv * ky), &fill, opacity).inked(Ink::Hatch(0)));
         }
     }
     for &i in &drawn {

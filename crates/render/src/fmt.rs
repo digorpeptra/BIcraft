@@ -196,6 +196,27 @@ fn round_digits(x: f64, d: usize) -> String {
     s
 }
 
+/// Where the currency sign of the section `raw` of a number format string starts, and the sign: one of
+/// the cultures' alone before or after the digits (`\"kr\"`), else a sign no word holds, wherever it is.
+fn currency_sign(raw: &str) -> Option<(usize, &str)> {
+    let signs = bicraft_locale::Locale::currency_signs();
+    let (before, after) = literal_ends(raw);
+    let alone = signs.iter().find(|s| **s == before || **s == after);
+    let anywhere = || {
+        let at = ["€", "$", "£", "¥", "₹", "CHF"].into_iter();
+        let at = at.filter_map(|c| raw.find(c).map(|i| (i, c.len())));
+        // (the block of the currency signs)
+        let others = raw
+            .char_indices()
+            .filter(|(_, c)| matches!(c, '\u{20a0}'..='\u{20cf}' | '฿'));
+        at.chain(others.map(|(i, c)| (i, c.len_utf8()))).min()
+    };
+    let (i, len) = alone
+        .and_then(|s| Some((raw.find(s)?, s.len())))
+        .or_else(anywhere)?;
+    Some((i, raw.get(i..)?.get(..len)?))
+}
+
 /// What a format string says about display.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct FmtParts {
@@ -239,11 +260,7 @@ pub fn fmt_parts(f: &str) -> FmtParts {
             .collect();
         (!tail.is_empty()).then_some(tail)
     });
-    const CURS: [&str; 6] = ["€", "$", "£", "¥", "₹", "CHF"];
-    let cm = CURS
-        .iter()
-        .filter_map(|c| raw.find(c).map(|i| (i, *c)))
-        .min_by_key(|(i, _)| *i);
+    let cm = currency_sign(raw);
     let fi = raw.find(['0', '#']);
     let group = sec.is_empty() || {
         let b: Vec<char> = sec.chars().collect();
@@ -623,7 +640,7 @@ pub fn fmt_label(
 /// [`fmt_label`] for one of a visual's labels whose auto display unit is chosen once, from the
 /// visual's largest value `most`: a smaller value is written in that unit too. Power BI Desktop
 /// 2.161.851.0 wrote a pie's labels 2 001, 200 and 10 as `2K`, `0,2K` and `0,01K` (docs/dev/render.md
-/// "Highlights in ribbon charts, combo lines and pies").
+/// "Highlights and selections").
 pub fn fmt_label_in(
     n: f64,
     col: Option<&ColFmt>,
@@ -945,6 +962,9 @@ pub(crate) fn iso_serial(s: &str) -> Option<f64> {
             .unwrap_or(0.0)
     };
     let secs = if matches!(b.get(10), Some(b'T' | b' ')) {
+        if let Some(day) = s.get(11..).and_then(bicraft_locale::calendar::day_part) {
+            return Some(days + 25_569.0 + day);
+        }
         part(11) * 3600.0 + part(14) * 60.0 + part(17)
     } else {
         0.0
@@ -964,7 +984,7 @@ pub fn iso_days(s: &str) -> Option<f64> {
 }
 
 /// A data cell's value without its formatting, for a table's or matrix's Copy value (G190,
-/// docs/dev/desktop.md "Right-click menus"): a number as its shortest decimal with the culture's
+/// docs/dev/interface.md "Right-click menus"): a number as its shortest decimal with the culture's
 /// decimal separator and no grouping, units, currency or percent sign; a date or date/time as
 /// ISO 8601 (`2024-01-31`, with ` 13:45:00` when it has a time of day); text as it is; True or
 /// False; a blank as nothing.
@@ -985,10 +1005,12 @@ pub fn plain_cell(x: &Value, loc: &Locale) -> String {
         Value::Bool(b) => if *b { "True" } else { "False" }.into(),
         Value::String(s) if is_iso_date(s) => {
             let day = s.get(0..10).unwrap_or(s);
-            match s
-                .get(11..19)
-                .filter(|t| matches!(s.as_bytes().get(10), Some(b'T' | b' ')) && *t != "00:00:00")
-            {
+            // (with the fraction of a second it has)
+            let time = s
+                .get(11..)
+                .map(|t| t.trim_end_matches('Z'))
+                .filter(|t| t.len() >= 8);
+            match time.filter(|t| matches!(s.as_bytes().get(10), Some(b'T' | b' ')) && *t != "00:00:00") {
                 Some(t) => format!("{day} {t}"),
                 None => day.to_string(),
             }
@@ -1294,6 +1316,33 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// An amount keeps the sign of its currency under display units, whichever the culture writes: a word
+    /// (`kr`, `zł`), several characters (`R$`) or a sign of another script.
+    #[test]
+    fn an_amount_keeps_its_sign_under_display_units() {
+        for l in bicraft_locale::Locale::all() {
+            let loc = Locale::new(l.name);
+            let sign = l.currency.symbol;
+            let c = col(&plain_format("Currency".into(), &loc));
+            for n in [1_234_567.0, -1_234_567.0] {
+                let units = Some(1000.0);
+                for s in [
+                    fmt_val(n, Some(&c), &loc, true),
+                    fmt_label(n, Some(&c), &loc, units, None),
+                    fmt_label(n, Some(&c), &loc, units, Some(1)),
+                    fmt_kpi(n, Some(&c), &loc, units, None),
+                    axis_fmt(0.0, n, n / 4.0, Some(&c), &loc)(n),
+                ] {
+                    assert_eq!(s.matches(sign).count(), 1, "{} {sign}: {s}", l.name);
+                    assert!(s.contains('K') || s.contains('M'), "{} {s}", l.name);
+                }
+            }
+        }
+        // a word that is no currency is still left out
+        let en = Locale::new("en-US");
+        assert_eq!(fmt_val(1500.0, Some(&col("0 \"units\"")), &en, true), "2K");
     }
 
     #[test]

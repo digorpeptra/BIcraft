@@ -225,6 +225,44 @@ impl<'m> Renamer<'m> {
         splice(text, edits, 0)
     }
 
+    /// Writes other objects in place of those `text` references, for a formula taken into another
+    /// model: `to` gives the object that stands for each one, `None` where it stays. A column is
+    /// written with its table, a measure alone.
+    pub fn replace(
+        &self,
+        text: &str,
+        site: Site<'_>,
+        to: &dyn Fn(&ObjectRef) -> Option<ObjectRef>,
+    ) -> Rewrite {
+        let Some(hits) = self.hits(text, site, None) else {
+            return Rewrite::Unparsable;
+        };
+        let mut edits: Vec<(Span, String)> = Vec::new();
+        for h in &hits {
+            // (a table that only qualifies a column goes with it)
+            if matches!(h.what, HitKind::Table { qualifier: true, .. })
+                // the column of a date hierarchy, after the column it belongs to
+                || (h.qualifier.is_none() && text.get(..h.span.start).is_some_and(|b| b.ends_with('.')))
+            {
+                continue;
+            }
+            let whole = Span {
+                start: h.qualifier.map_or(h.span.start, |q| q.start),
+                end: h.span.end,
+            };
+            let new = match to(&h.object) {
+                Some(ObjectRef::Column { table, name }) => {
+                    format!("{}{}", table_reference(&table, false, true), bracket(&name))
+                }
+                Some(ObjectRef::Measure { name, .. }) => bracket(&name),
+                Some(ObjectRef::Table { name }) => table_reference(&name, false, false),
+                _ => continue,
+            };
+            edits.push((whole, new));
+        }
+        splice(text, edits, 0)
+    }
+
     /// The model objects `text` references (tables, columns, measures), resolved like
     /// [`Renamer::rewrite`] does; `None` when it does not parse.
     pub fn references(&self, text: &str, site: Site<'_>) -> Option<Vec<ObjectRef>> {

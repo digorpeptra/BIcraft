@@ -1,5 +1,5 @@
 //! An iterator over the rows of a table (`SUMX(Sales, Sales[Qty] * Sales[Price])`) in cells that each see several values of a
-//! column (`docs/dev/batch-evaluation.md`, "Lists of values"): last year, a year to date, a running total. One scan by the
+//! column (`docs/dev/engine.md`, "Lists of values"): last year, a year to date, a running total. One scan by the
 //! stretches of values that no list tells apart, whose totals are added for each cell, exactly.
 //!
 //! Role: aggregate row value (fast-path)
@@ -75,12 +75,7 @@ impl Engine<'_, '_> {
         let [Some(src), Some(body)] = args.as_slice() else {
             return Ok(None);
         };
-        let inner = Scope {
-            fc,
-            env,
-            rc: &[],
-            ..*s
-        };
+        let inner = Scope { fc, env, rc: &[] };
         let Some(it) = self.block_iterator((src, body), (agg, None), &inner)? else {
             return Ok(None);
         };

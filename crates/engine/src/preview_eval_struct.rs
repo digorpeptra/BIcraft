@@ -8,10 +8,9 @@
 //! evaluated once per row of its table, with that row as the row context and no filter. Anything
 //! the evaluator does not support is an error with its reason: the save is then refused.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bicraft_model::{DataType, SemanticModel};
 use bicraft_pbix::structural::EncodedTable;
@@ -22,8 +21,7 @@ use super::super::store::{
     ColData, LateColumn, LiteralTable, Miss, VertipaqStore, keyed_table, literal_key, model_table,
 };
 use super::super::{Ctx, Fail, MAX_BACKUP_BYTES, PreviewLimits, State};
-use super::tuples::Held;
-use super::{Engine, Env, FCtx, RowB, Scope, Tab, V};
+use super::{Engine, V};
 
 /// Longest time spent evaluating one calculated table or column.
 const MAX_TOTAL: Duration = Duration::from_secs(120);
@@ -292,74 +290,11 @@ impl StructEval {
         let t = eng
             .table_id(table)
             .ok_or_else(|| format!("table '{table}' is not in the model"))?;
-        let n = eng.rows(t).map_err(Fail::told)?;
-        let fc = FCtx::default();
-        let env = Env::new();
-        let start = Instant::now();
-        let mut out = CodedColumn::with_capacity(n);
-        // the rows at once, when what the expression asks for each can be (`preview_eval_over.rs`)
-        let all: Vec<u32> = (0..u32::try_from(n).map_err(|_| "too many rows".to_string())?).collect();
-        let around = Scope {
-            fc: &fc,
-            rc: &[],
-            env: &env,
-            depth: 0,
-            mdepth: 0,
-        };
-        let (time, work) = (eng.max_time, eng.max_work);
         (eng.max_time, eng.max_work) = (MAX_TOTAL, u64::MAX);
-        if let Some(made) = eng.rows_by_plan(t, &expr, None) {
-            // (a stored column spells equal texts one way)
-            let pool = eng.ctx.st.memory.process_pool();
-            return made.map_err(Fail::told)?.into_coded(&eng.text_keys(), pool);
-        }
-        let rows = Tab::rows_of(t, all);
-        // an expression of one column: once for each of its values (`preview_eval_made.rs`; an error is said
-        // with its row, below)
-        if let Ok(Some(Held::Made { data, codes })) = eng.held_column(&rows, &expr, &around) {
-            let mut values: Vec<CellValue> = data.values.cells().skip(1).map(Cow::into_owned).collect();
-            super::super::whole::one_kind(&mut values);
-            return CodedColumn::from_codes(values, codes.to_vec()).map_err(|e| e.to_string());
-        }
-        let at_once = eng.each_cells(&rows, &expr, &around);
-        (eng.max_time, eng.max_work) = (time, work);
-        let known = at_once.map_err(Fail::told)?;
-        for (row, v) in known.iter().flatten().enumerate() {
-            out.push(held(v, row)?).map_err(|e| e.to_string())?;
-        }
-        let left = if known.is_some() { 0..0 } else { 0..n };
-        for row in left {
-            if start.elapsed() > MAX_TOTAL {
-                return Err(format!(
-                    "evaluating the column over {n} rows takes more than {} s",
-                    MAX_TOTAL.as_secs()
-                ));
-            }
-            // The evaluator's per-expression budget applies to each row.
-            eng.work = 0;
-            eng.start = Instant::now();
-            let rc = [RowB::Row {
-                table: t,
-                row: u32::try_from(row).map_err(|_| "too many rows".to_string())?,
-            }];
-            let scope = Scope {
-                fc: &fc,
-                rc: &rc,
-                env: &env,
-                depth: 0,
-                mdepth: 0,
-            };
-            let v = eng
-                .scalar(&expr, &scope)
-                .map_err(|f| format!("row {}: {}", row.saturating_add(1), f.told()))?;
-            out.push(held(&v, row)?).map_err(|e| e.to_string())?;
-        }
-        out.map_distinct(|d| {
-            let mut d = d.to_vec();
-            super::super::whole::one_kind(&mut d);
-            d
-        })
-        .map_err(|e| e.to_string())
+        let made = eng.rows_by_plan(t, &expr, None).map_err(Fail::told)?;
+        // (a stored column spells equal texts one way)
+        let pool = eng.ctx.st.memory.process_pool();
+        made.into_coded(&eng.text_keys(), pool)
     }
 }
 
@@ -381,20 +316,7 @@ pub(crate) fn calculated_table(ctx: &mut Ctx<'_>, expression: &str) -> Result<Ev
     let mut eng = Engine::new(ctx);
     eng.ready_to_go_back(expression, &expr);
     let expr = eng.with_variables(expr);
-    let fc = FCtx::default();
-    let env = Env::new();
-    let scope = Scope {
-        fc: &fc,
-        rc: &[],
-        env: &env,
-        depth: 0,
-        mdepth: 0,
-    };
-    let tab = match eng.table_by_plan(&expr) {
-        Some(made) => made,
-        None => eng.table(&expr, &scope),
-    };
-    let tab = tab.map_err(Fail::told)?;
+    let tab = eng.table_by_plan(&expr).map_err(Fail::told)?;
     // Rows of a model table: its columns but the hidden row number, then the added ones.
     let cols = eng.tab_cols(&tab);
     // read column by column: a list of rows would take twice as much again
@@ -460,6 +382,7 @@ fn parse(expression: &str) -> Result<bicraft_dax::ast::Expr, String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::FCtx;
     use super::*;
 
     /// A column reference resolved at an address is not taken for another one later built at

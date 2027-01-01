@@ -2,7 +2,7 @@
 //! (`bicraft_data::m::transform_more`), read from `{kind, …}`, and the date literals of filters
 //! (`{"date": "2024-01-31"}`, `{"datetime": "2024-01-31T10:30:00"}`).
 
-use bicraft_data::m::transform::{FilterOp, Literal};
+use bicraft_data::m::transform::{FilterOp, Literal, MAX_PARTS, SplitAt, SplitTo};
 use bicraft_data::m::transform_more::{
     Argument, Arithmetic, ColumnOp, MAX_ARGUMENTS, MAX_ROWS, MAX_RULES, More, OpArgs, Rule, Stat, Transition,
 };
@@ -118,6 +118,28 @@ pub(crate) fn date_literal(v: &Value, key: &str) -> Result<Literal, String> {
     Err(bad())
 }
 
+/// Where Split column cuts (`at`): everywhere unless told.
+pub(crate) fn split_at(v: &Value) -> Result<SplitAt, String> {
+    let Some(named) = opt_str(v, "at")? else {
+        return Ok(SplitAt::Each);
+    };
+    SplitAt::from_name(named).ok_or_else(|| {
+        let all = SplitAt::ALL.map(SplitAt::name).join(", ");
+        format!("unknown `at` `{named}` (expected {all})")
+    })
+}
+
+/// What Split column makes of the parts: `rows`, or `parts` columns.
+pub(crate) fn split_to(v: &Value) -> Result<SplitTo, String> {
+    if opt_bool(v, "rows")?.unwrap_or(false) {
+        return Ok(SplitTo::Rows);
+    }
+    let parts = count(v, "parts", Some(2), 1)?;
+    let parts = usize::try_from(parts).ok().filter(|n| *n <= MAX_PARTS);
+    let parts = parts.ok_or_else(|| format!("`parts` must be a whole number from 1 to {MAX_PARTS}"))?;
+    Ok(SplitTo::Columns(parts))
+}
+
 fn count(v: &Value, key: &str, default: Option<u64>, min: u64) -> Result<u64, String> {
     match v.get(key) {
         None | Some(Value::Null) => default.ok_or_else(|| format!("`{key}` is required")),
@@ -181,9 +203,9 @@ fn arguments(v: &Value) -> Result<Vec<Argument>, String> {
 fn read(v: &Value, kind: &str) -> Result<More, String> {
     let keys: &[&str] = match kind {
         "to_list" => &["kind", "column"],
-        "split_length" => &["kind", "column", "length", "parts"],
-        "split_positions" => &["kind", "column", "positions"],
-        "split_transition" => &["kind", "column", "transition", "parts"],
+        "split_length" => &["kind", "column", "length", "at", "parts", "rows"],
+        "split_positions" => &["kind", "column", "positions", "rows"],
+        "split_transition" => &["kind", "column", "transition", "parts", "rows"],
         "remove_top_rows" | "remove_bottom_rows" | "keep_top_rows" | "keep_bottom_rows" => &["kind", "count"],
         "keep_range" => &["kind", "first", "count"],
         "remove_alternate_rows" => &["kind", "first", "remove", "keep"],
@@ -209,7 +231,8 @@ fn read(v: &Value, kind: &str) -> Result<More, String> {
         "split_length" => More::SplitLength {
             column: str_param(v, "column")?.to_string(),
             length: count(v, "length", None, 1)?,
-            parts: usize::try_from(count(v, "parts", Some(2), 1)?).unwrap_or(usize::MAX),
+            at: split_at(v)?,
+            to: split_to(v)?,
         },
         "split_positions" => More::SplitPositions {
             column: str_param(v, "column")?.to_string(),
@@ -218,6 +241,7 @@ fn read(v: &Value, kind: &str) -> Result<More, String> {
                 .and_then(Value::as_array)
                 .and_then(|all| all.iter().map(Value::as_u64).collect::<Option<_>>())
                 .ok_or("`positions` must be a list of whole numbers, such as [0, 6, 14]")?,
+            rows: opt_bool(v, "rows")?.unwrap_or(false),
         },
         "split_transition" => {
             let named = str_param(v, "transition")?;
@@ -229,7 +253,7 @@ fn read(v: &Value, kind: &str) -> Result<More, String> {
                         Transition::ALL.map(Transition::name).join(", ")
                     )
                 })?,
-                parts: usize::try_from(count(v, "parts", Some(2), 1)?).unwrap_or(usize::MAX),
+                to: split_to(v)?,
             }
         }
         "remove_top_rows" => More::RemoveTopRows(count(v, "count", None, 1)?),
@@ -402,3 +426,7 @@ mod tests {
         assert!(date_literal(&json!({"date": "２０２４-01-01"}), "v").is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "query_windows_tests.rs"]
+mod windows_tests;

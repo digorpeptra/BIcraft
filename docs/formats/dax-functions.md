@@ -499,7 +499,7 @@ Added on 2026-10-23 (branch `feat/dax-coverage`):
 | `preview_eval_calc.rs` | calculation groups (items applied to measure references, precedence, selection expressions), `SELECTEDMEASURE`, `SELECTEDMEASURENAME`, `ISSELECTEDMEASURE`, `SELECTEDMEASUREFORMATSTRING`, dynamic format strings, `[_<measure> FormatString]` |
 | general evaluator | `IGNORE` (in `SUMMARIZECOLUMNS`), `SAMPLEAXISWITHLOCALMINMAX` (a table not larger than its size), `UTCNOW`/`UTCTODAY` apart from `NOW`/`TODAY` (`utc_offset_minutes`) |
 
-Added on 2026-11-18 (ROADMAP M11, lot 20 of `docs/target-app-parity.md`):
+Added on 2026-11-18 (ROADMAP M11, lot 20 of `docs/history/target-app-parity.md`):
 
 | Module | Functions |
 |---|---|
@@ -983,7 +983,7 @@ settled in Power BI Desktop.
   Where only one of several row contexts holds the column, both are refused.
 - In the condition of a `FILTER` or the expression of an iterator, an `EARLIER` outside any inner row or
   filter context has one value for all the rows: it is read once and stands as a variable, so the
-  condition takes the paths of a comparison with one ([storage-engine.md](../dev/storage-engine.md)
+  condition takes the paths of a comparison with one ([engine.md](../dev/engine.md#conditions-on-one-column)
   "Conditions of a `FILTER`").
 - `ISONORAFTER(a, b [, order], …)` tells whether a row sorts after the values `b`, or at them;
   `ISAFTER` the same without the equal ones. The first pair that differs decides, as `ORDER BY a, …
@@ -1113,7 +1113,7 @@ lists what to try there.
 Added on 2026-12-24 (G584). Blank, empty text, 0, negative, very large and very small numbers, dates before 1900,
 texts that look like numbers, True, empty tables, one row, ties, arguments left out, errors inside and
 totals, each compared with what a separate program works out from the reference pages
-([dax-oracle.md](../dev/dax-oracle.md#every-function-at-its-edges-testsdax_edges-g584-2026-12-24)). Corrected, from
+([dax-oracle.md](../dev/dax-oracle.md#every-function-at-its-edges)). Corrected, from
 the page of each function unless said otherwise:
 
 - **A blank number.** `ROUND`, `ROUNDUP`, `ROUNDDOWN`, `TRUNC` and `SQRT` of a blank are blank, as the engine gave for

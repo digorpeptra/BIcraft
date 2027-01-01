@@ -244,7 +244,7 @@ fn the_packaged_ring_is_read_and_selected() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let got: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
     let want = json!({
-        "landing": ["BIcraft Ring", "Add fields to Category and Value to draw this visual."],
+        "landing": ["BIcraft Ring", "No data yet. This visual is drawn from fields in Category and Value."],
         "labels": ["Channel: Shops, Sales: 46, Share of the total: 46.0%",
                    "Channel: Web, Sales: 34, Share of the total: 34.0%",
                    "Channel: Other (2), Sales: 20, Share of the total: 20.0%"],

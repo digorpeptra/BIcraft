@@ -14,7 +14,8 @@
 //! `DateTime.LocalNow`, `DateTimeZone.UtcNow`, random numbers) is never reused, nor one whose
 //! source is missing, and `model.refresh {full: true}` runs every query again. Nothing is kept
 //! in memory between refreshes: the entries travel in the project's data snapshot as notes, next
-//! to the rows they describe, and a reused table's rows are read back from that snapshot.
+//! to the rows they describe, and a reused table's rows are read back from that snapshot. Those of a
+//! PBIX are in the session and this user's cache folder (`refresh_kept.rs`).
 
 use std::path::{Path, PathBuf};
 
@@ -226,7 +227,7 @@ impl Entry {
 }
 
 /// What the last refresh of a PBIX read: its entries, valid while the file keeps the stamp it
-/// had once written (held in the session, a few paths a table).
+/// had once written (a few paths a table; `refresh_kept.rs` keeps them for the next session).
 #[derive(Debug, Clone)]
 pub(crate) struct PbixReuse {
     pub path: PathBuf,

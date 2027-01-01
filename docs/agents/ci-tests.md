@@ -77,6 +77,13 @@ bicraft-cli test Sales.pbip --format junit --output results.xml
 
 then publish `results.xml` with its JUnit step.
 
+With [the container image](../server/kubernetes.md), name the program instead of the server it starts:
+
+```sh needs-server
+docker run --rm -v "$PWD:/work" -w /work --entrypoint /usr/local/bin/bicraft-cli registry.example.com/bicraft:local \
+  test Sales.pbip --format junit --output results.xml
+```
+
 ## What it answers
 
 | Exit code | Meaning |

@@ -21,7 +21,7 @@ import { turnRoot, turned } from "./runtime/direction";
 import { formatValue } from "./runtime/format";
 import { alignment, card, color, dropdown, group, model, number, textArea, textInput, toggle, withLook } from "./runtime/formatting";
 import { Interactions, Target } from "./runtime/interactions";
-import { landingText, showLanding, showMessage } from "./runtime/landing";
+import { noDataText, showLanding, showMessage } from "./runtime/landing";
 import { Framed, autoTitle } from "./runtime/frame";
 import { LegendScroll } from "./runtime/legend";
 import { HostTheme, decorate, freshData, hostTheme, iconElement, lookSvg, motionAllowed, svgOf } from "./runtime/paint";
@@ -182,7 +182,7 @@ export class Visual implements IVisual {
         if (boundRoles(dataView).length === 0) {
             this.sheet.none();
             const roles = [word(this.locale, "Category"), word(this.locale, "Values")];
-            showLanding(this.root, "BIcraft Spec", landingText(this.locale, roles));
+            showLanding(this.root, "BIcraft Spec", noDataText(this.locale, roles));
             return;
         }
         if (text.trim() === "") {
@@ -231,6 +231,7 @@ export class Visual implements IVisual {
             data.legendFirst = this.legend.first;
             data.unread = unread({ rows: data.cats, unread: unreadOf(dataView) }, MAX_ROWS);
             prims = layout(spec, data, w, h, hits, theme, extra);
+            this.frame.told(extra.zones);
         } catch (e) {
             this.sheet.none();
             showMessage(this.root, word(this.locale, "The spec cannot be drawn: {0}", faultText(this.locale, e)));
@@ -310,7 +311,7 @@ export class Visual implements IVisual {
             ]),
         ]);
         const cards = withText([spec, axis, legend], this.locale, this.shown).concat([plot, outline]);
-        return model(withLook(cards, this.locale, look, this.style.palette, this.style.direction)) as any;
+        return model(withLook(cards, this.locale, look, this.style.palette, this.style.direction, this.frame.lost)) as any;
     }
 
     /** Each text element's settings as drawn, for the format pane. */

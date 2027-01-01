@@ -1,5 +1,5 @@
 //! File › Options and settings › Options: a modal dialog arranged as Power BI Desktop's
-//! (docs/dev/desktop.md, "File › Options and settings"): a list of pages on the left under GLOBAL and
+//! (docs/dev/interface.md, "Options and settings"): a list of pages on the left under GLOBAL and
 //! CURRENT FILE, one page at a time on the right with its title and its sections, OK and Cancel at
 //! the bottom right. Every page is drawn from one table, [`ITEMS`]: each row is an option with its
 //! page, section, label, helper text and control; Desktop's options BIcraft does not apply are rows
@@ -36,7 +36,8 @@ pub const FIREWALL: &str = "source.firewall";
 /// The command the Network page opens the form of.
 pub const NETWORK_PROXY: &str = "source.proxy";
 
-/// Type scale (docs/dev/design.md §3): the dialog's title is `Heading`, a page title and a section
+/// Type scale (docs/dev/interface.md, "Fonts and text sizes"): the dialog's title is `Heading`, a page title and
+/// a section
 /// heading are semibold, the rest `Body` and `Small`.
 const TITLE_PT: f32 = 18.0;
 const PAGE_PT: f32 = 16.0;
@@ -258,6 +259,8 @@ pub enum Target {
     Firewall,
     /// The window preference Get data sends as `source.navigate {detect_types}`.
     TypeDetection,
+    /// `Prefs::format_on_commit`.
+    FormatDax,
     /// The window preference that shows command ids and revision numbers.
     Developer,
     /// `view.kept {kind, keep}`: this user's setting, for every file.
@@ -277,7 +280,7 @@ impl Target {
             Target::Firewall => Some((FIREWALL, "ignore_privacy_levels")),
             Target::Kept(_) => Some((KEPT, "keep")),
             Target::KeptLimit => Some((KEPT, "limit_mb")),
-            Target::TypeDetection | Target::Developer => None,
+            Target::TypeDetection | Target::FormatDax | Target::Developer => None,
         }
     }
 }
@@ -370,6 +373,7 @@ use crate::kept_page::{self, KEPT};
 use crate::widgets::Why;
 use Page as P;
 
+const FORMULAS: EnFr = ("Formulas", "Formules");
 const DEVELOPERS: EnFr = ("Developers", "Développeurs");
 const TYPE_DETECTION: EnFr = ("Type detection", "Détection des types");
 const BETWEEN: EnFr = ("Between two sessions", "D'une session à l'autre");
@@ -526,6 +530,16 @@ pub const ITEMS: &[Item] = &[
             "Répond avant de relire un grand fichier en entier. Sommes de contrôle seulement.",
         )),
         Control::Kept("checked_files"),
+    ),
+    it(
+        P::Kept,
+        BETWEEN,
+        ("What refreshes read", "Ce que les actualisations ont lu"),
+        Some((
+            "Refreshes only the tables of a report whose files changed. File paths only, no rows.",
+            "N'actualise que les tables d'un rapport dont les fichiers ont changé. Chemins de fichiers seulement, aucune ligne.",
+        )),
+        Control::Kept("refreshes"),
     ),
     it(
         P::Kept,
@@ -752,6 +766,19 @@ pub const ITEMS: &[Item] = &[
             "Save As asks for the folder each time.",
             "Enregistrer sous demande le dossier à chaque fois.",
         ),
+    ),
+    it(
+        P::GlobalReport,
+        FORMULAS,
+        (
+            "Format each formula when it is saved",
+            "Mettre en forme chaque formule à l'enregistrement",
+        ),
+        Some((
+            "The formula bar lays out the DAX of a measure, a column or a table as its Format DAX button does. A formula with an error stays as you typed it.",
+            "La barre de formule met en forme le DAX d'une mesure, d'une colonne ou d'une table comme son bouton Mettre en forme le DAX. Une formule qui contient une erreur reste telle que vous l'avez saisie.",
+        )),
+        check(Target::FormatDax),
     ),
     note(
         P::GlobalReport,
@@ -1442,6 +1469,7 @@ fn has_report(s: &Value) -> bool {
 fn read(app: &App, target: Target) -> Option<Value> {
     match target {
         Target::TypeDetection => return Some(json!(!app.prefs.no_type_detection)),
+        Target::FormatDax => return Some(json!(app.prefs.format_on_commit)),
         Target::Developer => return Some(json!(app.prefs.developer)),
         Target::Kept(kind) => return kept_page::keeps(app, kind),
         Target::KeptLimit => return kept_page::limit(app),
@@ -1475,7 +1503,11 @@ fn read(app: &App, target: Target) -> Option<Value> {
                 == Some(true);
             Some(json!(asked && confirmed))
         }
-        Target::Kept(_) | Target::KeptLimit | Target::TypeDetection | Target::Developer => None,
+        Target::Kept(_)
+        | Target::KeptLimit
+        | Target::TypeDetection
+        | Target::FormatDax
+        | Target::Developer => None,
     }
 }
 
@@ -1535,6 +1567,10 @@ fn apply(app: &mut App, d: &Dialog) {
     let mut prefs = false;
     if let Some(on) = d.pending.get(&Target::TypeDetection).and_then(Value::as_bool) {
         app.prefs.no_type_detection = !on;
+        prefs = true;
+    }
+    if let Some(on) = d.pending.get(&Target::FormatDax).and_then(Value::as_bool) {
+        app.prefs.format_on_commit = on;
         prefs = true;
     }
     if let Some(on) = d.pending.get(&Target::Developer).and_then(Value::as_bool) {
@@ -1816,7 +1852,7 @@ fn row(ui: &mut Ui, id: Id, label: &str, name: &str, selected: bool, t: &Tokens)
     let w = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(vec2(w, ROW_H), Sense::hover());
     let r = ui.interact(rect, id, Sense::click());
-    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, selected, name));
+    crate::widgets::is_tab(&r, selected, name);
     let p = ui.painter();
     if selected {
         p.rect_filled(rect, 3.0, t.selected);
@@ -2027,6 +2063,9 @@ fn page(
                 .into_iter()
                 .partition(|(_, i)| i.control == Control::NotApplied);
             items_ui(app, ui, d, &applied, None, l, t, now, open_sources);
+            if pg == Page::Kept {
+                kept_page::elsewhere(app, ui);
+            }
             if !notes.is_empty() {
                 let n = notes.len();
                 let title = crate::trn!(

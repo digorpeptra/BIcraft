@@ -749,6 +749,7 @@ dependencies = [
 name = "bicraft-duckdb"
 version = "0.16.2"
 dependencies = [
+ "bicraft-env",
  "ruzstd",
  "thiserror 2.0.21",
 ]
@@ -835,16 +836,19 @@ dependencies = [
 name = "bicraft-env"
 version = "0.16.2"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.22.1",
  "crc32fast",
  "icu_normalizer",
  "icu_properties",
+ "md5",
  "rustix 1.1.6",
  "rustls",
  "rustls-native-certs",
  "rustls-webpki",
  "ureq",
  "webpki-roots",
+ "winauth",
 ]
 
 [[package]]
@@ -1134,6 +1138,7 @@ dependencies = [
 name = "bicraft-parquet"
 version = "0.16.2"
 dependencies = [
+ "bicraft-env",
  "brotli-decompressor",
  "flate2",
  "ruzstd",

@@ -1,4 +1,4 @@
-//! Randomized differential tests of the storage engine (`docs/dev/storage-engine.md`): star schemas
+//! Randomized differential tests of the storage engine (`docs/dev/engine.md`, "Tests of the store"): star schemas
 //! generated at random from a seed (a few thousand sales, segments of a few sizes, compressed
 //! columns, orphan keys, blanks, negative and whole numbers, Currency, doubles, an inactive and
 //! sometimes a bidirectional relationship), queries generated from the shapes of the engine bench

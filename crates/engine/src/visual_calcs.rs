@@ -38,8 +38,8 @@ pub(crate) const DEFAULT_NAME: &str = "Calculation";
 /// Per field of `v`: the names a visual calculation refers to it by, the first canonical (a
 /// calculation's name; a field's `nativeQueryRef`, its display name, its default name).
 pub(crate) fn field_names(v: &Visual) -> Vec<Vec<String>> {
-    let q = query::effective(v);
-    let meta = projection_meta(q.as_ref());
+    let q = query::current(v);
+    let meta = projection_meta(q.as_deref());
     let aligned = meta.len() == v.fields.len();
     v.fields
         .iter()
@@ -77,8 +77,8 @@ pub(crate) fn hidden(v: &Visual, i: usize) -> bool {
 
 /// Per field of `v`: whether it is hidden (kept in the visual matrix, not shown).
 pub(crate) fn hidden_fields(v: &Visual) -> Vec<bool> {
-    let q = query::effective(v);
-    let meta = projection_meta(q.as_ref());
+    let q = query::current(v);
+    let meta = projection_meta(q.as_deref());
     let aligned = meta.len() == v.fields.len();
     (0..v.fields.len())
         .map(|i| aligned && meta.get(i).is_some_and(|m| m.1))

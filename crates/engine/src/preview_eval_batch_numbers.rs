@@ -1,4 +1,5 @@
-//! Expressions of numbers in the plan by blocks (`docs/dev/batch-evaluation.md`): arithmetic, comparisons, conditions and
+//! Expressions of numbers in the plan by blocks (`docs/dev/engine.md`, "Columns and exact sums"): arithmetic,
+//! comparisons, conditions and
 //! branches of columns of decimal numbers, each operation over a whole block of an array at a time. A block in which one
 //! of them meets something else (a number a double may not hold, a kind of its own beside a blank) is computed the
 //! general way instead, so an answer never depends on which of the two ran.
@@ -11,7 +12,7 @@ use std::sync::Arc;
 use bicraft_scan::pool;
 
 use super::super::V;
-use super::super::tuples::Numbers;
+use super::super::tuples::BLANK;
 use super::blocks::{BLOCK, Leaf, Node, Source};
 use super::cols::{Args, Codes, Data};
 use super::func::Kernel;
@@ -81,11 +82,11 @@ pub(super) fn number_blocks_left() -> usize {
     LEFT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-const BLANK: f64 = f64::from_bits(Numbers::BLANK);
+const BLANK_NUMBER: f64 = f64::from_bits(BLANK);
 
 #[inline]
 fn is_blank(x: f64) -> bool {
-    x.to_bits() == Numbers::BLANK
+    x.to_bits() == BLANK
 }
 
 impl Program {
@@ -150,7 +151,7 @@ impl Program {
                         // (one place read for each row, not two)
                         if let Some(blank) = blank {
                             let of = |i: usize| match (v.get(i), blank.get(i)) {
-                                (_, Some(true)) | (None, _) => BLANK,
+                                (_, Some(true)) | (None, _) => BLANK_NUMBER,
                                 (Some(x), _) => *x,
                             };
                             self.with_blanks.push((*k, pool::table(v.len(), of)));
@@ -231,7 +232,7 @@ impl Program {
     fn constant(&mut self, v: &V) -> Option<(Of, usize)> {
         let x = match v {
             V::Num(x) if x.is_finite() => *x,
-            V::Blank => BLANK,
+            V::Blank => BLANK_NUMBER,
             _ => return None,
         };
         let to = self.number();
@@ -283,7 +284,7 @@ impl Program {
                         _ => return None,
                     };
                     let out = held.nums.get_mut(*to)?.get_mut(..n)?;
-                    read(v, leaf.at.as_ref(), from, BLANK, out)?;
+                    read(v, leaf.at.as_ref(), from, BLANK_NUMBER, out)?;
                 }
                 Step::Truth(k) => {
                     let leaf = leaves.get(*k)?;
@@ -386,7 +387,7 @@ fn makes(op: char, f: &Kernel, (a, b): (&[f64], &[f64]), out: &mut [f64]) -> Opt
             false => V::Num(x),
         };
         *o = match f(&Args::of(&[Ok(Cow::Owned(value(*x))), Ok(Cow::Owned(value(*y)))])).ok()? {
-            V::Blank => BLANK,
+            V::Blank => BLANK_NUMBER,
             V::Num(x) if x.is_finite() => x,
             _ => return None,
         };

@@ -1,6 +1,6 @@
 //! L0: compiles a custom visual's TypeScript to JavaScript and bundles its modules into one
 //! script, with the swc crates from crates.io (Apache-2.0) and no Node (ROADMAP M11.30,
-//! docs/formats/pbiviz.md "Building a visual").
+//! docs/formats/pbiviz.md "Visual projects").
 //!
 //! The sources come in memory, as a map of project-relative paths (`src/visual.ts`) to text, so
 //! the bundler never touches the file system: a relative import resolves only to another entry

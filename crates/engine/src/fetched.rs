@@ -25,12 +25,13 @@ use bicraft_data::store::StoredColumn;
 use bicraft_env::deadline;
 use bicraft_mem::{Class, Pool, Reservation};
 use bicraft_model::{SemanticModel, Table};
-use bicraft_vertipaq::GrowingColumn;
+use bicraft_vertipaq::{CodedColumn, GrowingColumn};
 use serde_json::{Value, json};
 
 use crate::params::{opt_bool, opt_str};
 use crate::pbix_struct::{Cols, GrowingCols, LoadError};
 use crate::preview::store::{LiteralTable, WaitingColumn};
+use crate::query_diagnostics::For;
 use crate::refresh_parallel::{Halt, Within};
 use crate::server_limits::stoppable;
 use crate::write_memory::Loading;
@@ -78,6 +79,28 @@ pub(crate) struct Stored {
     pub rows: usize,
     pub columns: Cols,
     pub parts: Vec<u64>,
+}
+
+/// The rows a table was given, where they are: a save makes its own of a few columns at a time ([`ToWrite::column`]).
+pub(crate) struct ToWrite {
+    pub rows: usize,
+    pub parts: Vec<u64>,
+    columns: Vec<(String, Arc<WaitingColumn>)>,
+}
+
+impl ToWrite {
+    /// The name of each column and the bytes held for it, about.
+    pub fn columns(&self) -> impl Iterator<Item = (&str, usize)> {
+        self.columns.iter().map(|(name, c)| (name.as_str(), c.bytes()))
+    }
+
+    /// The column at `place`, as reading it again would give it: it stays held here too.
+    pub fn column(&self, place: usize) -> Result<(String, CodedColumn), String> {
+        let (name, c) = self.columns.get(place).ok_or("its rows are no longer held")?;
+        let mut c = c.stored().map_err(|e| format!("column `{name}`: {e}"))?;
+        c.shrink_to_fit();
+        Ok((name.clone(), c))
+    }
 }
 
 impl Fetched {
@@ -177,16 +200,26 @@ impl Fetched {
         })
     }
 
+    /// The rows of `t` for a save, each column made when it is asked for.
+    pub fn to_write(&self, model: &SemanticModel, t: &Table) -> Option<ToWrite> {
+        self.of(model, t, |h, columns| ToWrite {
+            rows: h.rows,
+            parts: h.parts.clone(),
+            columns,
+        })
+    }
+
     /// The rows of `t` for a save, as reading them again would give them.
     pub fn stored(&self, model: &SemanticModel, t: &Table) -> Option<Result<Stored, String>> {
-        let (rows, parts, columns) = self.of(model, t, |h, columns| (h.rows, h.parts.clone(), columns))?;
-        let made = columns.into_iter().map(|(name, c)| {
-            let mut c = c.stored().map_err(|e| format!("column `{name}`: {e}"))?;
-            c.shrink_to_fit();
-            Ok((name, c))
-        });
-        let columns = made.collect::<Result<Cols, String>>();
-        Some(columns.map(|columns| Stored { rows, columns, parts }))
+        let held = self.to_write(model, t)?;
+        let columns = (0..held.columns.len())
+            .map(|i| held.column(i))
+            .collect::<Result<Cols, String>>();
+        Some(columns.map(|columns| Stored {
+            rows: held.rows,
+            columns,
+            parts: held.parts,
+        }))
     }
 }
 
@@ -288,19 +321,24 @@ pub(crate) fn in_no_file(s: &Session) -> bool {
         && !matches!(s.source, Some(Source::Package { .. } | Source::Project { .. }))
 }
 
-/// The rows held for `t`, as a refresh of a project has those it read, with those of each partition.
+/// The rows held for `t`, as a refresh of a project has those it read, with those of each partition. `shelf` takes each
+/// column as it is made.
 pub(crate) fn stored_columns(
     s: &Session,
     model: &SemanticModel,
     t: &Table,
+    shelf: &crate::refresh_rows::Shelf,
 ) -> Result<(Vec<StoredColumn>, Vec<usize>), String> {
     let gone = || "its rows are no longer held".to_string();
-    let held = stoppable(|| s.read_rows.fetched.stored(model, t).ok_or_else(gone)?)?;
+    let held = s.read_rows.fetched.to_write(model, t).ok_or_else(gone)?;
     let mut columns = Vec::with_capacity(held.columns.len());
-    for (name, rows) in held.columns {
+    for i in 0..held.columns.len() {
+        let (name, rows) = stoppable(|| held.column(i))?;
         let of = t.columns.iter().find(|c| c.name == name).ok_or_else(gone)?;
         let rows = crate::pbix_struct::stored_coded(model, true, rows)?;
-        columns.push(StoredColumn::new(name, of.data_type, rows));
+        let mut one = [StoredColumn::new(name, of.data_type, rows)];
+        shelf.take(&mut one).map_err(|e| e.to_string())?;
+        columns.extend(one);
     }
     let parts = held
         .parts
@@ -402,8 +440,15 @@ fn read(
         crate::clock::set_on(&mut opts, asked.clock, asked.offset_minutes);
         opts.cancel = Some(halt.cancel());
         opts.trace = Some(trace.clone());
-        let loading = Loading::to_be_asked(pool);
-        let part = crate::pbix_struct::load_m_growing(t, &mut m, query, &opts, loading, true);
+        let mut loading = Loading::to_be_asked(pool);
+        let named = (t.partitions.len() > 1).then_some(p.name.as_str());
+        let part = s.query_diagnostics.load(
+            For::Page,
+            (&t.name, named),
+            &opts,
+            |(rows, _): &(usize, GrowingCols)| *rows,
+            |opts| crate::pbix_struct::load_m_growing(t, &mut m, query, opts, &mut loading, true),
+        );
         parts.push(part.map_err(|e| match e {
             LoadError::Source(e) => {
                 halt.note(&e);
@@ -422,7 +467,7 @@ fn read(
     if rows > crate::pbix_struct::MAX_ROWS {
         return Err(format!("more than {} rows", crate::pbix_struct::MAX_ROWS));
     }
-    let columns = stoppable(|| together(parts))?;
+    let columns = stoppable(|| together(parts, pool))?;
     if let Some((name, _)) = columns.iter().find(|(_, c)| c.len() != rows) {
         return Err(format!("partitions disagree on column '{name}'"));
     }
@@ -465,13 +510,16 @@ fn read(
 }
 
 /// The rows of the partitions one after the other: those of one are as they were read.
-fn together(mut parts: Vec<(usize, GrowingCols)>) -> Result<GrowingCols, String> {
+fn together(
+    mut parts: Vec<(usize, GrowingCols)>,
+    pool: &'static bicraft_mem::Pool,
+) -> Result<GrowingCols, String> {
     if parts.len() == 1 {
         return Ok(parts.pop().map(|(_, columns)| columns).unwrap_or_default());
     }
     let mut all: GrowingCols = Vec::new();
     for (_, columns) in parts {
-        let numbered = crate::pbix_struct::finished(columns)?;
+        let numbered = crate::pbix_struct::finished(columns, pool)?;
         for (name, column) in numbered {
             let at = match all.iter().position(|(n, _)| *n == name) {
                 Some(at) => at,
