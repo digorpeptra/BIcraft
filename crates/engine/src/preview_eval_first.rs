@@ -1052,7 +1052,7 @@ impl<'f> Met<'f> {
         eng.members_of = self.members.clone().filter(|_| narrowed.is_some());
         let cells = eng.listing(true, |eng| {
             let fc = narrowed.unwrap_or(self.base);
-            eng.combos(fc, self.groups, Narrowed::OwnWithPartner, Some(&self.behind))
+            eng.combos_shown(fc, self.groups, Narrowed::OwnWithPartner, Some(&self.behind))
         });
         eng.members_of = None;
         eng.max_candidates = most;

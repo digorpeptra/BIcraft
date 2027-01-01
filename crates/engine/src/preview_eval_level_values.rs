@@ -191,7 +191,8 @@ impl Engine<'_, '_> {
             Item::Format(_) => None,
         });
         let behind = self.rows_behind(of, &Env::new(), base, groups);
-        let list = |eng: &mut Self| eng.combos(base, groups, Narrowed::OwnWithPartner, behind.as_deref());
+        let list =
+            |eng: &mut Self| eng.combos_shown(base, groups, Narrowed::OwnWithPartner, behind.as_deref());
         let made = self.listing(true, list).ok()?;
         (made.len() <= MOST_CELLS).then_some(made)
     }

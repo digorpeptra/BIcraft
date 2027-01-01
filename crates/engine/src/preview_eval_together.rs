@@ -22,7 +22,11 @@ use std::sync::Arc;
 
 use super::comboset::{ComboSet, Read};
 use super::tuples::{Held, Tuples};
-use super::{ColId, Combos, Engine, FCtx, FKind, Fail, Filter, TCol, Tab, TabId, V, hops_to, lineage_at};
+use super::{
+    CCond, ColData, ColId, Combos, Engine, FCtx, FKind, Fail, Filter, Narrowed, TCol, Tab, TabId, V, hops_to,
+    lineage_at, val_v,
+};
+use crate::preview::filters::{Cond, Item, Operand, Val};
 use crate::preview::limit;
 
 /// Most different values of one side of a filter across a bridge: the filters around are read once for each.
@@ -678,7 +682,104 @@ impl Engine<'_, '_> {
                 out.push(combo);
             }
         }
-        Ok(out)
+        // (all of them: with the groups they were listed from)
+        Ok(if out.len() == combos.len() { combos } else { out })
+    }
+
+    /// The filters of the rows `listed` over the columns `cols` of several tables, a selection or what a measure filter keeps:
+    /// those the same rows give in a query, where a measure that changes one of these columns leaves the others their own values
+    /// (G1328).
+    pub(super) fn listed_filters(
+        &mut self,
+        cols: &[ColId],
+        listed: &[Vec<Val>],
+    ) -> Result<Vec<Filter>, Fail> {
+        let rows: Vec<Vec<V>> = listed.iter().map(|r| r.iter().map(val_v).collect()).collect();
+        match self.crossed_filters(cols, &rows)? {
+            Some(filters) => Ok(filters),
+            None => self.together_filters(&FCtx::default(), cols, &rows),
+        }
+    }
+
+    /// Takes note of the conditions of `items` over columns of several tables that list no values: no filter of the context
+    /// tells their combinations.
+    pub(super) fn keep_over_tables(&mut self, items: &[Item]) -> Result<(), Fail> {
+        let mut over = Vec::new();
+        for it in items {
+            let Item::Cond(c) = it else { continue };
+            let of = c.operands().into_iter().map(|o| match o {
+                Operand::Col { table, column } => self.col_id(table, column),
+                _ => None,
+            });
+            let Some(cols) = of.collect::<Option<Vec<ColId>>>() else {
+                continue;
+            };
+            let mut tables = HashSet::new();
+            for c in &cols {
+                tables.insert(self.col_table(*c)?);
+            }
+            if tables.len() > 1 && !matches!(c, Cond::In { .. }) {
+                over.push((cols, c.clone()));
+            }
+        }
+        self.over_tables = Arc::new(over);
+        Ok(())
+    }
+
+    /// [`Self::combos`] of a visual's groups, those that its conditions over columns of several tables hold. The rows of the
+    /// facts are filtered by these conditions, and a measure that goes back to what is selected, or reads none of these rows,
+    /// has a value for the other groups too: `SUMMARIZECOLUMNS` gives none of them (G1328).
+    pub(super) fn combos_shown(
+        &mut self,
+        fc: &FCtx,
+        groups: &[ColId],
+        narrowed: Narrowed,
+        behind: Option<&[TabId]>,
+    ) -> Result<Combos, Fail> {
+        let combos = self.combos(fc, groups, narrowed, behind)?;
+        let mut combos = self.combos_together(fc, groups, combos)?;
+        let over = Arc::clone(&self.over_tables);
+        for (cols, cond) in over.iter() {
+            // (where the visual groups by all of them: a group of some of them may hold what the condition keeps)
+            let at = |c: &ColId| groups.iter().position(|g| g == c);
+            let Some(places) = cols.iter().map(at).collect::<Option<Vec<usize>>>() else {
+                continue;
+            };
+            if let Some(held) = self.compiled(cond, &cond.operands()) {
+                combos = self.combos_held(groups, combos, &places, &held)?;
+            }
+        }
+        Ok(combos)
+    }
+
+    /// Those of `combos`, of the columns `groups`, whose values at `places` the condition `held` holds.
+    fn combos_held(
+        &mut self,
+        groups: &[ColId],
+        combos: Combos,
+        places: &[usize],
+        held: &CCond,
+    ) -> Result<Combos, Fail> {
+        self.tick(combos.len().saturating_mul(places.len()))?;
+        let mut of = Vec::with_capacity(places.len());
+        for i in places {
+            if let Some(c) = groups.get(*i) {
+                of.push((*i, self.col_values(*c)?));
+            }
+        }
+        let mut out = Combos::with_capacity(groups.len(), combos.len());
+        let mut values = Vec::with_capacity(of.len());
+        for combo in combos.iter() {
+            values.clear();
+            let value =
+                |(i, d): &(usize, Arc<ColData>)| combo.get(*i).map(|code| V::of_code(&d.values, *code));
+            values.extend(of.iter().filter_map(value));
+            if held.holds(&values) {
+                out.push(combo);
+            }
+        }
+        // (all of them: with the groups they were listed from)
+        Ok(if out.len() == combos.len() { combos } else { out })
     }
 }
 

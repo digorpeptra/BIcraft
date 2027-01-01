@@ -1900,6 +1900,8 @@ struct Engine<'c, 'a> {
     blank_assumed: Vec<TabId>,
     /// Those of a visual's cells that were listed so, until their values tell.
     blank_untold: Vec<TabId>,
+    /// The visual's conditions over columns of several tables, and these columns ([`Engine::combos_shown`]).
+    over_tables: Arc<Vec<(Vec<ColId>, Cond)>>,
     measures: HashMap<String, Option<Rc<MeasureDef>>>,
     /// Column references already resolved, by the name written ([`Engine::known_ref`]):
     /// looked up for each reference on each row, hence the quick hash.
@@ -2491,6 +2493,7 @@ impl<'c, 'a> Engine<'c, 'a> {
             by_keys: false,
             blank_assumed: Vec::new(),
             blank_untold: Vec::new(),
+            over_tables: Arc::default(),
             measures: HashMap::new(),
             refs: HashMap::default(),
             group_cols: Vec::new(),
@@ -8338,20 +8341,17 @@ impl Engine<'_, '_> {
             return Ok(Err("a condition without a column".into()));
         };
         let t = self.col_table(first)?;
-        let model = self.model;
-        let texts = |o: &Operand| match o {
-            Operand::Col { table, .. } => Matched {
-                listed: Some(crate::datasrc::relationship_keys(model)),
-                compared: column_texts(model, table),
-            },
-            _ => Matched::default(),
-        };
-        let Some(cc) = CCond::compile(c, &|o| ops.iter().position(|x| *x == o), &texts, self.lang) else {
+        let Some(cc) = self.compiled(c, &ops) else {
             return internal();
         };
         for x in &cols {
             if self.col_table(*x)? != t {
-                return self.cross_filters(&cc, &cols);
+                return match c {
+                    Cond::In { exprs, rows } if exprs.len() == cols.len() => {
+                        self.listed_filters(&cols, rows).map(Ok)
+                    }
+                    _ => self.cross_filters(&cc, &cols),
+                };
             }
         }
         if cols.len() == 1 {
@@ -8390,6 +8390,19 @@ impl Engine<'_, '_> {
             cols: Arc::new(cols),
             kind: FKind::Rows(Arc::new(m)),
         }]))
+    }
+
+    /// The condition `c` on columns, `ops` of it in the order of the values it is given.
+    fn compiled(&self, c: &Cond, ops: &[&Operand]) -> Option<CCond> {
+        let model = self.model;
+        let texts = |o: &Operand| match o {
+            Operand::Col { table, .. } => Matched {
+                listed: Some(crate::datasrc::relationship_keys(model)),
+                compared: column_texts(model, table),
+            },
+            _ => Matched::default(),
+        };
+        CCond::compile(c, &|o| ops.iter().position(|x| *x == o), &texts, self.lang)
     }
 
     /// A condition over columns of several tables (a data-point selection's whole tuples,
@@ -8694,6 +8707,7 @@ impl Engine<'_, '_> {
     /// (G1109).
     fn outer_ctx(&mut self, items: &[Item]) -> Result<FCtx, Fail> {
         let mut fc = FCtx::default();
+        self.keep_over_tables(items)?;
         for it in items {
             if let Item::Cond(c) = it {
                 match self.cond_filter(c)? {
@@ -8981,7 +8995,7 @@ fn evaluate_assuming(
     }
     eng.blank_assumed.clone_from(&untold);
     let candidates = eng.listing(valued, |eng| {
-        eng.combos(&base, &groups, narrowed, behind.as_deref())
+        eng.combos_shown(&base, &groups, narrowed, behind.as_deref())
     });
     eng.blank_assumed.clear();
     let assumed = !untold.is_empty();
