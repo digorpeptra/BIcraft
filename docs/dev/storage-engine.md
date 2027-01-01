@@ -2662,7 +2662,7 @@ and their values typed as soon as they are many. A `.pbix` keeps the segments an
 
 ## What is kept on this computer (`crates/engine/src/kept_here.rs`, 2026-12-28, G976)
 
-Four kinds of things stay between two sessions of a user. One command says, limits and removes them, `view.kept {kind, keep, forget, limit_mb}`: on the
+Five kinds of things stay between two sessions of a user. One command says, limits and removes them, `view.kept {kind, keep, forget, limit_mb}`: on the
 command line, for agents, and behind File › Options › Global › Kept on this computer ([desktop.md](desktop.md)).
 
 | `kind` | Holds | Folder | Variable |
@@ -2671,16 +2671,17 @@ command line, for agents, and behind File › Options › Global › Kept on thi
 | `aggregations` | the sums and counts made for a report, and the [facts of its columns](#facts-of-a-column-cratesenginesrcpreview_factsrs-preview_eval_factsrs-2026-12-28-g952) ([above](#kept-between-sessions-cratesenginesrcpreview_eval_aggs_diskrs-2026-12-01)) | `aggregations` | `BICRAFT_AGG_CACHE` |
 | `last_state` | what a window on a report last showed ([below](#the-last-state-of-a-report-cratesenginesrcpreview_lastrs-2026-12-27-g936)) | `last-state` | `BICRAFT_LAST_STATE` |
 | `checked_files` | checksums of the files read whole and found right ([above](#only-the-blocks-a-query-reads-2026-12-23)) | `checked-files` | `BICRAFT_CHECKED_FILES` |
+| `refreshes` | which files the tables of a refreshed `.pbix` were read from ([data-sources.md](../formats/data-sources.md#cache-between-refreshes-g126-cratesenginesrcrefresh_cachers)): paths and a fingerprint a table, no row | `refreshes` | `BICRAFT_REFRESH_CACHE` |
 
 - **Where.** In the user's own cache folder: `%LOCALAPPDATA%\bicraft` on Windows, `~/Library/Caches/BIcraft` on macOS, `$XDG_CACHE_HOME/bicraft` (else
   `~/.cache/bicraft`) elsewhere. A kind's variable names another folder, or keeps nothing (`off`, `0`). On Linux and macOS the folders are made for their owner
   only (0700), the files too (0600), and a folder others may write in is not used: the user's own is closed to them first (0.15.2 made `aggregations` with the system's rights, open to the group under the mask 002) and
   what was in it goes, one a variable names stays as it is. On Windows the files take the permissions of the folder.
 - **When nothing is.** Where the user turned a kind off (an empty file in the settings folder, `tables-off` and so on), which removes what there was. In a portable copy, in
-  server mode, and when the folder is inside a Git repository, unless the variable names a folder; the rows of tables and the last states are never kept
+  server mode, and when the folder is inside a Git repository, unless the variable names a folder; the rows of tables, the last states and what refreshes read are never kept
   in server mode. Before 2026-12-28 a portable copy kept aggregations and checksums in its own folder, and a server its aggregations in its user's: the first are removed when a
   report is opened, the second when the user's own window is.
-- **How much.** 8 GiB for the four together, or what `limit_mb` set (`kept-limit-mb` in the settings folder), or `BICRAFT_KEPT_MAX_MB`, which goes first. After each file written, what was used
+- **How much.** 8 GiB for all of them together, or what `limit_mb` set (`kept-limit-mb` in the settings folder), or `BICRAFT_KEPT_MAX_MB`, which goes first. After each file written, what was used
   longest ago goes first, of whatever kind; reading a file is using it. A kind may have a smaller limit of its own: its variable followed by `_MAX_MB`.
   What was not used for 30 days goes too, and what a writer that stopped left, after a day.
 - **It does not outlive what it came from.** A file begins with the paths of what it was made of, and goes once one of them is not there any more or is closed to this user:
@@ -2694,6 +2695,9 @@ command line, for agents, and behind File › Options › Global › Kept on thi
   | A source has another content | not given, removed when the project is opened | not concerned | not concerned |
   | The rows of a project are removed (`model.forget_data`) | stay (`cache: true` removes them) | removed at once | not concerned |
   | A sign-in to a database is withdrawn | never kept: only rows of local files are | a file's own data stays as long as the file | not concerned |
+
+  What the refreshes of a `.pbix` read goes with that file, or with any of the files it names; saved with another model or by another
+  program, it is not used, and the next refresh writes it over.
 
   This is looked at once in the life of the program, by a thread nobody waits for, when a window opens a report or something is written; and by
   `model.forget_data`. A disk or a server that gives another error than "not there" or "not allowed" says nothing: the file stays. So does a drive or a share that is not there: what was

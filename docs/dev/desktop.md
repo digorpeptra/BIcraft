@@ -615,7 +615,7 @@ programs use the folders of the table above, write one line on stderr and show "
 is off: … cannot be written" on the start screen. The marker is read once per process.
 
 The order, for each folder: an explicit variable first (`BICRAFT_RECOVERY_DIR` for the
-journals; `BICRAFT_AGG_CACHE`, `BICRAFT_TABLE_CACHE`, `BICRAFT_LAST_STATE` and `BICRAFT_CHECKED_FILES` for
+journals; `BICRAFT_AGG_CACHE`, `BICRAFT_TABLE_CACHE`, `BICRAFT_LAST_STATE`, `BICRAFT_CHECKED_FILES` and `BICRAFT_REFRESH_CACHE` for
 [what is kept between sessions](storage-engine.md#what-is-kept-on-this-computer-cratesenginesrckept_herers-2026-12-28-g976), which a portable copy keeps only there), then the portable `data` folder, then
 the user's folder. Sign-ins are the exception: they stay in the Windows Credential Manager, or
 the user's own `sign-ins` folder elsewhere, also in portable mode, because a removable drive may

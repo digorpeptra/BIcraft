@@ -196,7 +196,11 @@ const TEST_TARGETS: &[&str] = &["--lib", "--bins", "--tests"];
 /// visual has a minute instead of five seconds: on a busy machine its refusal was compared with data.
 fn test_cargo() -> std::process::Command {
     let mut c = cargo();
-    for cache in ["BICRAFT_TABLE_CACHE", "BICRAFT_AGG_CACHE"] {
+    for cache in [
+        "BICRAFT_TABLE_CACHE",
+        "BICRAFT_AGG_CACHE",
+        "BICRAFT_REFRESH_CACHE",
+    ] {
         c.env(cache, "off");
     }
     c.env("BICRAFT_VISUAL_SECONDS", "60");

@@ -203,6 +203,7 @@ mod redact_wide;
 mod refresh;
 mod refresh_cache;
 mod refresh_info;
+mod refresh_kept;
 mod refresh_parallel;
 mod refresh_pbix;
 mod refresh_policy;
@@ -802,7 +803,8 @@ pub struct Session {
     /// Refresh state of the open file's backup, per revision (`refresh_info.rs`).
     refresh: refresh_info::Cache,
     /// What the last refresh of a PBIX read, so the next one keeps the tables whose sources did
-    /// not change (`refresh_cache.rs`); a project keeps it in its data snapshot instead.
+    /// not change (`refresh_cache.rs`), also kept for the next session (`refresh_kept.rs`); a project keeps it in
+    /// its data snapshot instead.
     refresh_reuse: Option<refresh_cache::PbixReuse>,
     /// Server mode (`sandbox.rs`, `docs/dev/server-mode.md`): the workspace root every path parameter is
     /// resolved under, and the command policy. `None` (the default): local mode, as before. Set

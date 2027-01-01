@@ -133,8 +133,8 @@ what BIcraft lacks against Power BI or has not verified). Each is described in
   elements.
 - Earlier, numbered when they were gaps: a **live M preview** as the formula bar is edited
   (G120, done 2026-12-31), **clearer M errors** (G124, mostly done: the editor's preview still shows
-  an error value as null) and a **cache between refreshes** (G126, mostly done: the editor's
-  preview and database sources still run every time).
+  an error value as null) and a **cache between refreshes** (G126, mostly done: database
+  sources still run every time, and every query after a save of a PBIX's model).
 
 ## Milestones (done)
 

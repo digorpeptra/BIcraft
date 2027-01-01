@@ -3456,6 +3456,12 @@ way. Sources: none beyond this repository: the cache is our own design.
   session, valid while the file keeps the size and modification time it had once written; a
   reused table keeps its storage byte for byte, and when every table is reused the file is not
   written (`written: false`). Nothing else is held in memory between refreshes.
+- **A PBIX opened again** (`crates/engine/src/refresh_kept.rs`). Its entries are also in this user's cache folder
+  ([storage-engine.md](../dev/storage-engine.md#what-is-kept-on-this-computer-cratesenginesrckept_herers-2026-12-28-g976), kind `refreshes`), never in the
+  file, which travels: they are paths of this computer. They are used by the same version of BIcraft, while the file
+  keeps its size and modification time, and only when it is the file the session opened: a session that holds older rows does not
+  take them for the new ones. A save of the report alone leaves the tables as they are stored, so the entries follow the
+  file; a save that writes the model drops them, and the next refresh runs every query.
 - **Limits.** A source changed without changing its size or modification time (a tool that
   restores the time) is not seen; `full: true` covers that case.
 

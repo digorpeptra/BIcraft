@@ -529,6 +529,16 @@ pub const ITEMS: &[Item] = &[
     ),
     it(
         P::Kept,
+        BETWEEN,
+        ("What refreshes read", "Ce que les actualisations ont lu"),
+        Some((
+            "Refreshes only the tables of a report whose files changed. File paths only, no rows.",
+            "N'actualise que les tables d'un rapport dont les fichiers ont changé. Chemins de fichiers seulement, aucune ligne.",
+        )),
+        Control::Kept("refreshes"),
+    ),
+    it(
+        P::Kept,
         ROOM,
         ("At most, all together", "Au plus, en tout"),
         Some((

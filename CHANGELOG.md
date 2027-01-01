@@ -10,6 +10,13 @@ files.
 
 ## [Unreleased]
 
+### Added
+
+- **A `.pbix` opened again refreshes only the tables whose files changed**, as it did within one session, also after a save of
+  the report alone. Which files each table was read from is kept in your own cache folder, never in the report: File › Options ›
+  Kept on this computer, or `view.kept {kind: "refreshes"}`, says so, turns it off and removes it. After a save that
+  changes the model, every query runs once more. Databases and web sources are read each time, as before (G126, #63, #64, by Dhruv Patel).
+
 ## [0.16.2] - 2027-01-01
 
 ### Fixed: figures that were wrong, or shown without a warning

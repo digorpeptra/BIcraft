@@ -4286,13 +4286,13 @@ returns {as_of}; for reproducible previews; the model and report are not changed
 
 **Changes.** Say, limit or remove what BIcraft keeps on this computer between sessions.
 
-- `kind?: tables | aggregations | last_state | checked_files`: default: all four
+- `kind?: tables | aggregations | last_state | checked_files | refreshes`: default: all
 - `keep?: bool`: this user's setting; false also removes what is kept
 - `forget?: bool`: (default false): removes what is kept
-- `limit_mb?: int`: (1 to 1048576; this user's setting, 8192 without one): the most all four take together
+- `limit_mb?: int`: (1 to 1048576; this user's setting, 8192 without one): the most they all take together
 - `those used longest ago go first`
 
-without parameters, only reads. tables: rows of tables loaded from local files; aggregations: sums and counts made ahead for a report; last_state: the page, the slicers and the values a window on a report last showed (no command ever gives one); checked_files: checksums of the files read whole and found right. All in this user's cache folder, never in a report or a project; what a project keeps beside it is model.forget_data's.
+without parameters, only reads. tables: rows of tables loaded from local files; aggregations: sums and counts made ahead for a report; last_state: the page, the slicers and the values a window on a report last showed (no command ever gives one); checked_files: checksums of the files read whole and found right; refreshes: which files the tables of a refreshed .pbix were read from, so that the next refresh runs only the queries whose files changed. All in this user's cache folder, never in a report or a project; what a project keeps beside it is model.forget_data's.
 
 Returns {limit_mb, limit_by: setting | variable | default, files, bytes, kinds: [{kind, for, keep, why_not: setting | variable | portable | git | no_folder | null, folder, files, bytes}], removed?: {files, bytes}}. Not available in server mode
 

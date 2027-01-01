@@ -438,6 +438,12 @@ fn save_package(
     } else {
         None
     };
+    // the tables stay as they are stored: what they were read from still says when to run their queries again
+    let read_from = if !unchanged && now.is_none() && built.model.is_none() {
+        crate::refresh_kept::entries(s, path)
+    } else {
+        Vec::new()
+    };
     let gone = Cell::new(false);
     let check = |tmp: &Path| {
         gone.set(disk::check(seen, source)? == disk::State::Gone);
@@ -460,7 +466,10 @@ fn save_package(
     out.insert("backup".into(), json!(bak.map(|b| b.display().to_string())));
     out.insert("unchanged".into(), json!(unchanged));
     out.insert("warnings".into(), json!(warnings));
-    out.extend(adopt_package(s, path, built));
+    out.extend(adopt_package(s, path.clone(), built));
+    if !read_from.is_empty() {
+        crate::refresh_kept::remember(s, &path, read_from);
+    }
     Ok(Value::Object(out))
 }
 

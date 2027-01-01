@@ -381,14 +381,9 @@ fn refresh_file(s: &mut Session, req: Request) -> Result<Value, String> {
     ld.ranges = day.ranges;
     let mut warnings = day.warnings;
     let by_ranges = |n: &str| ld.ranges.iter().any(|r| r.table.eq_ignore_ascii_case(n));
-    // the import tables whose query, options and sources did not change since this session's
-    // last refresh of the file keep their storage (refresh_cache.rs)
-    let valid: Vec<crate::refresh_cache::Entry> = s
-        .refresh_reuse
-        .as_ref()
-        .and_then(|r| r.valid_for(&path))
-        .map(<[_]>::to_vec)
-        .unwrap_or_default();
+    // the import tables whose query, options and sources did not change since the file's last
+    // refresh, by this session or one before, keep their storage (refresh_cache.rs, refresh_kept.rs)
+    let valid = crate::refresh_kept::entries(s, &path);
     let mut entries: Vec<crate::refresh_cache::Entry> = Vec::new();
     let mut reused: Vec<String> = day.whole;
     for name in plan.refresh.iter().filter(|n| !req.full && !by_ranges(n)) {
@@ -649,13 +644,7 @@ fn refresh_file(s: &mut Session, req: Request) -> Result<Value, String> {
         crate::model_props::mark_options_only(s);
     }
     s.refresh = Default::default();
-    s.refresh_reuse = bicraft_data::stamp::stamp(bicraft_data::stamp::SourceKind::File, &path).map(|file| {
-        crate::refresh_cache::PbixReuse {
-            path: path.clone(),
-            file,
-            entries,
-        }
-    });
+    crate::refresh_kept::remember(s, &path, entries);
     let bytes_now = std::fs::metadata(&path).map(|m| m.len()).ok();
     let tables: Vec<Value> = stats
         .iter()

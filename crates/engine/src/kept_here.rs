@@ -1,7 +1,7 @@
 //! What BIcraft keeps on this computer for this user between two sessions, in one place (`docs/dev/storage-engine.md`,
-//! "What is kept on this computer"): the tables loaded, the aggregations, what reports last showed and which files
-//! were checked. Each kind has its folder, its writer and its reader (`preview_kept.rs`, `preview_eval_aggs_disk.rs`,
-//! `preview_last.rs`, `preview_store_known.rs`); this module says for all of them where that folder is and whether
+//! "What is kept on this computer"): the tables loaded, the aggregations, what reports last showed, which files
+//! were checked and what the refreshes of reports read. Each kind has its folder, its writer and its reader (`preview_kept.rs`, `preview_eval_aggs_disk.rs`,
+//! `preview_last.rs`, `preview_store_known.rs`, `refresh_kept.rs`); this module says for all of them where that folder is and whether
 //! anything is kept there, keeps them together within one size, removes what lost its source, and is the
 //! command `view.kept`.
 //!
@@ -53,17 +53,26 @@ pub(crate) enum Kind {
     LastState,
     /// The files read whole and found right.
     CheckedFiles,
+    /// What the tables of the PBIX files refreshed were read from.
+    Refreshes,
 }
 
 /// Their names in the command, in the order of [`Kind::ALL`].
-pub(crate) const KINDS: &[&str] = &["tables", "aggregations", "last_state", "checked_files"];
+pub(crate) const KINDS: &[&str] = &[
+    "tables",
+    "aggregations",
+    "last_state",
+    "checked_files",
+    "refreshes",
+];
 
 impl Kind {
-    pub const ALL: [Kind; 4] = [
+    pub const ALL: [Kind; 5] = [
         Kind::Tables,
         Kind::Aggregations,
         Kind::LastState,
         Kind::CheckedFiles,
+        Kind::Refreshes,
     ];
 
     fn id(self) -> &'static str {
@@ -72,6 +81,7 @@ impl Kind {
             Kind::Aggregations => "aggregations",
             Kind::LastState => "last_state",
             Kind::CheckedFiles => "checked_files",
+            Kind::Refreshes => "refreshes",
         }
     }
 
@@ -92,6 +102,9 @@ impl Kind {
             Kind::CheckedFiles => {
                 "checksums of the files read whole and found right, to answer before reading them whole again"
             }
+            Kind::Refreshes => {
+                "which files the tables of a report were read from, to refresh only those whose files changed"
+            }
         }
     }
 
@@ -102,6 +115,7 @@ impl Kind {
             Kind::Aggregations => "aggregations",
             Kind::LastState => "last-state",
             Kind::CheckedFiles => "checked-files",
+            Kind::Refreshes => "refreshes",
         }
     }
 
@@ -112,6 +126,7 @@ impl Kind {
             Kind::Aggregations => "BICRAFT_AGG_CACHE",
             Kind::LastState => "BICRAFT_LAST_STATE",
             Kind::CheckedFiles => "BICRAFT_CHECKED_FILES",
+            Kind::Refreshes => "BICRAFT_REFRESH_CACHE",
         }
     }
 
@@ -127,6 +142,7 @@ impl Kind {
             Kind::Aggregations => "aggs",
             Kind::LastState => "last",
             Kind::CheckedFiles => "checked",
+            Kind::Refreshes => "reads",
         }
     }
 
@@ -148,6 +164,7 @@ impl Kind {
             Kind::Aggregations => aggs_sources(path),
             Kind::LastState => last::sources_of(path),
             Kind::CheckedFiles => Some(Vec::new()),
+            Kind::Refreshes => crate::refresh_kept::sources_of(path),
         }
     }
 }
@@ -615,11 +632,13 @@ impl Session {
     }
 
     /// Forgets what is kept of `kind`, in this session and on the disk.
-    pub(crate) fn forget_kept(&self, kind: Kind) -> (Option<PathBuf>, Size) {
+    pub(crate) fn forget_kept(&mut self, kind: Kind) -> (Option<PathBuf>, Size) {
         // what is being written now goes too
         match kind {
             Kind::Tables => self.kept_tables.finish(),
             Kind::LastState => self.last_state.forget(),
+            // (the next save would write it again)
+            Kind::Refreshes => self.refresh_reuse = None,
             Kind::Aggregations | Kind::CheckedFiles => {}
         }
         self.kept_home().clear(kind)

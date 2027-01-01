@@ -68,11 +68,13 @@ done and what is left; a finished one moves, whole, to the end of this file.
   before reading) did not change keeps its rows and is listed in `reused`; a query that read a
   connector or the clock, or a missing source, always runs; `full: true` (CLI `--full`, MCP
   `refresh_model {full}`, the `full` box of Refresh's form) runs every query. A project keeps
-  the entries in its data snapshot (they last across sessions); a PBIX in the session, and a
+  the entries in its data snapshot (they last across sessions); a PBIX in the session and, since 2026-12-31, in this user's cache folder
+  (`view.kept`, kind `refreshes`; `crates/engine/src/refresh_kept.rs`), so that a report opened again refreshes only the
+  tables whose files changed, also after a save of the report alone; a
   refresh where every table is reused does not write the file. Measured (indicative): a project over a 1 M-row CSV file (18 MB, four columns), release build of `bicraft-cli run`, this Windows laptop: a full refresh 1.32 to 1.49 s, a refresh with nothing changed 0.10 s (the stamps checked, the snapshot read, not written; 3 and 4 runs).
-- **Left.** The Power Query editor's preview (`query.preview`, the profile) still runs its
-  query each time; database sources have no stamp (no cheap, reliable one is used), so they
-  always run; a PBIX's entries do not outlast the session.
+- **Left.** Database sources have no stamp (no cheap, reliable one is used), so they always run, in a refresh and in
+  the Power Query editor's preview, whose steps over local files are kept in the session (G221); a save of a PBIX that writes
+  the model drops its entries, so the next refresh runs every query.
 - **Effort.** S for what is left.
 
 ### G120. Live M preview (2026-12-02, done 2026-12-31)
