@@ -755,6 +755,12 @@ fn date_from_text(interp: &mut Interp, a: &[Value]) -> Res<Value> {
 }
 
 fn datetime_from_text(interp: &mut Interp, a: &[Value]) -> Res<Value> {
+    if let Some(s) = text_read(arg(a, 0))?
+        && let (None, c) = options(interp, a, true)?
+        && let Some(ticks) = convert::local_from_text(s, &c)
+    {
+        return Ok(Value::DateTime(ticks));
+    }
     match text_to_ticks(interp, a)? {
         None => Ok(Value::Null),
         Some(Some((ticks, _))) => Ok(Value::DateTime(ticks)),
