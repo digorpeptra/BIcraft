@@ -112,9 +112,6 @@ pub(crate) fn written_part(
     model: &SemanticModel,
     ld: &Load<'_>,
 ) -> Result<FileBytes, String> {
-    if part.len() > bicraft_opc::MAX_PART_BYTES {
-        return Err(bicraft_pbix::Error::DataModelTooLargeToWrite(part.len()).to_string());
-    }
     let pool = ld.pool.unwrap_or_else(bicraft_mem::global);
     let stored = StoredPart::of(part);
     let (memory, editor) = WriteMemory::open(pool, part, &stored).map_err(unwritten)?;
@@ -1838,6 +1835,14 @@ fn literal_data(
             let rows = read.rows;
             let (columns, _held, pool) = read.into_counted();
             let mut cols = finished(columns, pool)?;
+            cols.iter_mut().for_each(|(_, c)| c.shrink_to_fit());
+            return Ok(Some((rows, stored_cols(m, true, cols)?, Vec::new())));
+        }
+        // (or as a question holds them since)
+        if let Some((read, privacy)) = ld.read
+            && let Some((rows, mut cols)) =
+                read.taken((m, t), privacy, root, ld.pool.unwrap_or_else(bicraft_mem::global))
+        {
             cols.iter_mut().for_each(|(_, c)| c.shrink_to_fit());
             return Ok(Some((rows, stored_cols(m, true, cols)?, Vec::new())));
         }

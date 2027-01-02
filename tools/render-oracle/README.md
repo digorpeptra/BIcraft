@@ -37,7 +37,7 @@ both folders have the `NN-<page>.json` files (`bicraft-cli render --text-json` w
 `cargo xtask oracle-gen uilang OUT.pbix CMDS.json LAYOUT.json [CULTURE]` writes the UI-language report
 (M10.2: auto titles, aggregation names, (Blank), Total, empty visuals, formats; pages
 Titles,Aggs,Blanks,Empty,Formats); run it for en-US and fr-FR and capture both under one Desktop
-UI language (`docs/dev/interface.md`, "UI language").
+UI language (`docs/dev/viewer.md`, "UI language").
 
 The generators are `cargo xtask oracle-gen <set>` (xtask/src/oracles; each file's header has its
 steps). They only write `bicraft-cli run` command and layout JSON:

@@ -67,6 +67,7 @@ export class Visual extends TableVisual implements IVisual {
                 cardPadding: this.value("cards", "padding", NaN),
                 rankShow: this.value("ranking", "show", false),
                 rankOrder: this.value("ranking", "first", "highest"),
+                rankGap: this.value("ranking", "gap", true),
                 rankUp: this.value("ranking", "wonColor", ""),
                 rankDown: this.value("ranking", "lostColor", ""),
                 outlineShow: this.value("outline", "show", false),
@@ -137,6 +138,7 @@ export class Visual extends TableVisual implements IVisual {
                 group("ranking_group", this.say("Ranking"), [
                     toggle("ranking", "show", this.say("Show"), this.value("ranking", "show", false)),
                     dropdown("ranking", "first", this.say("First place"), this.value("ranking", "first", "highest"), this.items(FIRST)),
+                    toggle("ranking", "gap", this.say("Gap to the first"), this.value("ranking", "gap", true)),
                     color("ranking", "wonColor", this.say("Color of places won"), this.value("ranking", "wonColor", k.night ? "#6FDCC4" : "#0B6B58")),
                     color("ranking", "lostColor", this.say("Color of places lost"), this.value("ranking", "lostColor", k.night ? "#FFA79B" : "#B0261C")),
                 ]),

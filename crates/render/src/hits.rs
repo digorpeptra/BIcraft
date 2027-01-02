@@ -2,7 +2,7 @@
 //! does, so a native front end (`apps/bicraft-desktop`) behaves like the live viewer. The
 //! regions and their actions are the ones `crates/view/src/page.html` registers (`ixHit`,
 //! `ixMark`, `ixRect`, `slActs`): the same `view.interact` actions
-//! (`docs/dev/interface.md`, "Selecting data points"), the same tooltip rows. Rules stay in the engine:
+//! (`docs/dev/viewer.md`, "Selecting data points"), the same tooltip rows. Rules stay in the engine:
 //! a hit only says what was clicked.
 
 use std::cell::RefCell;
@@ -476,7 +476,7 @@ impl Hit {
         }
     }
 
-    /// The hit as the live viewer's page reads it (`drawing.hits`, docs/dev/interface.md
+    /// The hit as the live viewer's page reads it (`drawing.hits`, docs/dev/viewer.md
     /// "The older HTML page"): its shape (`rect`, `circle` or `poly`; a sector as its bounds), the
     /// `view.interact` action of a click and whether Ctrl adds, the tooltip rows, and a slicer
     /// item's `check` (G175). A `scroll_view` region (#35) comes as its shape and its `scroll`

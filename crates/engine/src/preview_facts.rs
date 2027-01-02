@@ -1,4 +1,4 @@
-//! What is known of a column until its data change (`docs/dev/engine.md`, "Facts of a column", G952): what it
+//! What is known of a column until its data change (`docs/dev/kept-results.md`, "Facts of a column", G952): what it
 //! adds up to over every row, its average, its median, how many values and blanks it has. Imported data change
 //! only when they are refreshed, so a question over the whole column is answered once.
 //!
@@ -593,15 +593,53 @@ fn write_to(path: &Path, place: &Place, columns: &Columns) -> std::io::Result<()
     let f = owner_only().open(path)?;
     let mut w = Out::new(std::io::BufWriter::new(f), MOST_BYTES);
     place.head(&mut w)?;
+    write_columns(&mut w, columns)?;
+    w.finish()?.flush()
+}
+
+fn write_columns(w: &mut Out<impl std::io::Write>, columns: &Columns) -> std::io::Result<()> {
     w.bytes(MAGIC)?;
     w.u64(columns.len() as u64)?;
     for ((table, column), (rows, facts)) in columns {
         w.str(table)?;
         w.str(column)?;
         w.u64(*rows)?;
-        write_known(&mut w, facts)?;
+        write_known(w, facts)?;
     }
-    w.finish()?.flush()
+    Ok(())
+}
+
+/// The fuzzers' entry ([`crate::fuzz`]): `data` as what follows the head of a file, as it is and with the CRC-32 it
+/// should have.
+pub(crate) fn fuzz(data: &[u8]) {
+    let read = |bytes: &[u8]| {
+        let mut r = In::new(bytes, bytes.len() as u64, LONGEST);
+        read_columns(&mut r).filter(|_| r.ends_well())
+    };
+    for bytes in [data, &super::crc_file::with_its_crc(data)] {
+        let Some(columns) = read(bytes) else { continue };
+        for (rows, facts) in columns.values() {
+            assert!(facts.len() <= MOST);
+            for (agg, v) in facts {
+                // (an answer a question gives as it is: a count of more rows than there are would be told)
+                if let (Agg::Count | Agg::CountRows | Agg::Distinct, V::Num(n)) = (agg, v) {
+                    assert!(*n <= *rows as f64);
+                }
+            }
+        }
+        // written, it reads back as itself
+        let mut w = Out::new(Vec::new(), u64::MAX);
+        let written = write_columns(&mut w, &columns).and_then(|()| w.finish());
+        let again = written.ok().and_then(|w| read(&w));
+        assert!(again.is_some_and(|again| {
+            again.len() == columns.len()
+                && columns.iter().all(|(k, known)| {
+                    again
+                        .get(k)
+                        .is_some_and(|a| format!("{a:?}") == format!("{known:?}"))
+                })
+        }));
+    }
 }
 
 /// Writes the facts of one column.
@@ -651,6 +689,11 @@ fn load(path: &Path) -> Option<Columns> {
 
 fn read_from(r: &mut In<impl std::io::Read>) -> Option<Columns> {
     aggs::disk::read_from(r)?;
+    read_columns(r)
+}
+
+/// What [`write_columns`] wrote.
+fn read_columns(r: &mut In<impl std::io::Read>) -> Option<Columns> {
     if r.array::<8>()? != *MAGIC {
         return None;
     }
@@ -734,6 +777,7 @@ fn agg_of(tag: u64, k: u64) -> Option<Agg> {
             k,
             exclusive: kind & 1 != 0,
             iterated: kind & 2 != 0,
+            zeros: false,
         }));
     }
     let all = [
@@ -765,4 +809,4 @@ pub(crate) fn fill_now(s: &Session) -> usize {
 
 #[cfg(test)]
 #[path = "preview_facts_tests.rs"]
-mod tests;
+pub(crate) mod tests;

@@ -1,4 +1,4 @@
-//! Per-visual viewer fields beyond the M8.2 ones (`docs/dev/interface.md`, "Visual details"):
+//! Per-visual viewer fields beyond the M8.2 ones (`docs/dev/viewer.md`, "Visual details"):
 //! text box paragraphs, button text and icon, slicer mode and selection, series and category
 //! colors, table column styles, reference lines and small multiples. Every field is optional
 //! and only present when the visual sets it.

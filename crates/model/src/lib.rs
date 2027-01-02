@@ -18,6 +18,7 @@
 use serde::{Deserialize, Serialize};
 
 pub mod order;
+pub mod rows_kept;
 
 /// Unmodelled properties, keyed by TMSL name, in source order.
 pub type Properties = serde_json::Map<String, serde_json::Value>;

@@ -1,4 +1,4 @@
-//! The Filters pane's commands (docs/dev/interface.md, "Filter cards", ROADMAP M11.13): filters on the page
+//! The Filters pane's commands (docs/dev/viewer.md, "Filter cards", ROADMAP M11.13): filters on the page
 //! (`page.filter`, `page.clear_filters`), on every page (`report.filter`,
 //! `report.clear_filters`), the empty filter card a field dropped on a section adds, clearing a
 //! card's condition while keeping the card, and the values a basic filter lists
@@ -461,7 +461,7 @@ fn card_type(card: Option<&Value>, field: &FieldRef) -> String {
 }
 
 /// A reader's change of one filter card in `cfg` (`view.interact` `filter` and `filter_clear`,
-/// docs/dev/interface.md "Filters changed by a reader"): the card on `p.field` gets the condition `p` states,
+/// docs/dev/viewer.md "Filters changed by a reader"): the card on `p.field` gets the condition `p` states,
 /// or loses its condition with `clear`, as Power BI's reading view lets a reader change a filter.
 /// Refused: a card the author locked or hid in view mode, a field without a card (on a visual, a
 /// bound field counts as one, as the Filters pane lists it), the view-mode flags, and a change of

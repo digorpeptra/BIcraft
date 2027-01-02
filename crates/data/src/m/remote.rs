@@ -356,6 +356,7 @@ pub(crate) fn flow(e: ConnectError) -> Flow {
             parameters: Value::Null,
             code: Value::Null,
             view: false,
+            file: None,
             described: false,
         })),
         ConnectErrorKind::Limit => Flow::Fatal(Error::LimitExceeded(e.message)),

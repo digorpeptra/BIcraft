@@ -104,17 +104,24 @@ rows of a ranking by the first field of Values, the highest first (`ranking.firs
 - **Ties** share a rank, written `4=`, and the next one counts them: 4=, 4=, 6. **A blank** has no rank (`–`) and comes last.
 - **Nothing to compare with** is said at the foot, on two lines at most: no field in Previous value, or one without a value. A
   ranking without a category draws the cards as before and says that it needs one.
+- **Without the gap** (`ranking.gap`, Gap to the first, on by default, since 2.7.0.0): its column is left out and its room goes to the others.
 - **In a narrow visual** the gap gives way first, then the places. Rows are 26 to 52 px high and scroll when they do not fit.
 - The tooltip adds the rank, the previous rank and the previous value; a click selects the item, as a card does.
 - `cards.background`, `cards.spacing` (default 4 here), `outline`, the fonts of the title, the values and the labels apply. Only the first
   field of Values is ranked and drawn; the others stay in the tooltip.
 
+**Sizes** (since 2.7.0.0, with and without a ranking): a figure is measured in the font an identity names for the values, and is written smaller, one
+size for all, before it is cut, even where a size is set: a figure cut short is another figure. The labels take one smaller size, 8 px at least, before one of them is cut.
+
+**In BIcraft's app** the List slicer, and the cards of a category, read the rows past those a page gives as the reader scrolls
+(`crates/render/src/further.rs`, the layout's `window`: `{offset, all}`), with a pale line where a value has not come. A ranking ranks the rows given, and says so.
+
 ## List slicer
 
 - **Items**: the distinct values of the field in the order the data gives, as a list of check boxes, or as buttons
   in columns (`items.mode`; as many columns as fit at 110 px, or `items.columns`). A whole number without a format
-  string has no thousands separators (a year). At most 30,000 items, the most a data view may ask for.
-- **Choice**, as the built-in slicer's ([interface.md](../dev/interface.md#slicers-and-the-apply-button), Interactions): a click chooses that
+  string has no thousands separators (a year). At most 30,000 items in Power BI, the most a data view may ask for; every one in BIcraft's app.
+- **Choice**, as the built-in slicer's ([viewer.md](../dev/viewer.md#slicers-and-the-apply-button), Interactions): a click chooses that
   item alone, or clears the choice when it was the only one; Ctrl adds or takes away;
   with `selection.singleSelect` off a plain click does. `selection.strictSingleSelect` allows one item only: radio
   buttons, no Select all, and one item stays chosen once there is one. Select all, over every value, clears the choice;
@@ -128,8 +135,8 @@ rows of a ranking by the first field of Values, the highest first (`ranking.firs
   its items as check boxes or radio buttons.
 - **Search box** (`search.show`): in Power BI a real text box laid over the drawn one, so any keyboard layout
   and input method works; the items that hold the text stay, whatever its case; Escape empties it, the down arrow goes to
-  the items. It searches the items the data view holds. In BIcraft's app a click on it opens the list of values with
-  its own search.
+  the items. It searches the items the data view holds. In BIcraft's app a click on it takes the text in its
+  place, with the values that hold it in a list under it.
 - **No scroll bar when everything can fit** (since G1214): the lines close up, to 6 px over the text in a list (18 px a
   line at least) and 8 px in buttons, and buttons whose columns are automatic take more columns while every name stays
   whole (56 px at least), before the items scroll. A padding or a number of columns set in the report is kept.
@@ -163,11 +170,19 @@ rows of a ranking by the first field of Values, the highest first (`ranking.firs
   columns on their own; a bar under zero starts on the other side of the zero, in `negative` (`#D64545`), hatched in
   high contrast, and its figures keep their sign. The grand total has no bar. The scale is that of every row, in view or
   not. A name that is no value of the matrix is said under the drawing.
+- **Colors and icons by rule** (`rules`: `show`, `value`, `paint`, `limit1`, `limit2`, `low`, `middle`, `high`; off by default, since 2.7.0.0): the cells of one value, chosen as for the bars, take a
+  ground (`ground`), a text (`text`) in a colour, or an `icon` before the figure: a triangle down, a dot, a triangle up. With two limits they have three parts, with one two (`low` under it, `high` from it);
+  without a limit the colours run along the values of the rows, and the icons cut them in three equal parts. Totals have none. A figure on a ground, and one coloured, is
+  turned black or white where it would not read at 4.5:1. The rule is in the visual's own settings, so both drawers and Power BI follow it without a measure. Not with the values on rows.
 - **A line for each row** (`rowLine`: `show`, `color`; off by default, since G1214): when the last field of Columns is
   a date, its columns become one small line for each row and value, under their first and last dates; the columns'
   total, asked of the engine as before, stays beside it. Each line has its own vertical scale (it shows a shape, not a
   size), its horizontal one is the time; a blank breaks it, a dot marks the last value; the tooltip gives the first and
   the last value. Without a date there, the columns stay and the line under the drawing says what is needed. The dates count in the 1,000 columns read.
+- **Sorting by a header** (since 2.7.0.0). A click on a value's name sorts the rows by it, from its highest; on the name of the rows, by their first field; a second click turns the
+  sort. An arrow stands beside the name. In BIcraft it is the reader's sort of the view (`view.interact` `sort`), and the report's while it is edited (`visual.set_sort`). In Power BI the package
+  declares `sorting.custom` and asks the host (`applyCustomSort`, Learn's [sorting options](https://learn.microsoft.com/power-bi/developer/visuals/sort-options)); that Desktop sorts a matrix's data view so was not seen. With a single value
+  under a field of Columns, no header names the value, so there is none to click.
 - **Expand and collapse.** In Power BI the rows' buttons ask the host (`toggleExpandCollapse`, with
   `expandCollapse` in the capabilities, Learn's
   [Understand data view mapping](https://learn.microsoft.com/power-bi/developer/visuals/dataview-mappings#expand-and-collapse-row-headers)),

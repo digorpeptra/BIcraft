@@ -212,16 +212,37 @@ export function shapeOf(f: string, locale?: string | null): Shape | null {
     return { before: text(s.tokens.slice(0, digits)), after: text(s.tokens.slice(digits)), percent: s.percent, thousands: s.scale };
 }
 
+/** The first 15 digits of `|x|`, a finite number but 0, or fewer when the others are zeros, and how many of them stand before the decimal point (-1: a zero stands after it, before them). */
+function digitsOf(x: number): [string, number] {
+    // (the shortest text that reads as a number has at most 15 digits only when they are those)
+    const s = String(Math.abs(x));
+    if (s.length <= 16 && s.indexOf("e") < 0) {
+        const dot = s.indexOf(".");
+        if (dot < 0 && s.length <= 15) {
+            return [s, s.length];
+        }
+        if (dot > 0 && s[0] !== "0") {
+            return [s.slice(0, dot) + s.slice(dot + 1), dot];
+        }
+        if (dot === 1) {
+            let from = 2;
+            while (s[from] === "0") {
+                from++;
+            }
+            return [s.slice(from), 2 - from];
+        }
+    }
+    const [mant, exp] = Math.abs(x).toExponential(14).split("e");
+    return [mant.replace(".", ""), Number(exp) + 1];
+}
+
 /** The decimal digits of `|x|` from its first 15 (1.005 is 1.00499… in binary), rounded half away from zero to `d` decimals: [integer without leading zeros, fraction]. The twin of crates/locale/src/number.rs `fixed_digits`. */
 function fixedDigits(x: number, d: number): [string, string] {
     const places = Math.max(0, Math.min(MAX_DECIMALS, Math.floor(d)));
     if (x === 0 || !isFinite(x)) {
         return ["", "0".repeat(places)];
     }
-    const [mant, exp] = Math.abs(x).toExponential(14).split("e");
-    let digits = mant.replace(".", "");
-    // the digits before the decimal point
-    let point = Number(exp) + 1;
+    let [digits, point] = digitsOf(x);
     const keep = point + places;
     if (keep < 0) {
         return ["", "0".repeat(places)];
@@ -337,14 +358,19 @@ function general(v: number, c: Culture): string {
         return "0";
     }
     const sign = v < 0 ? "-" : "";
-    const [mant, exp] = Math.abs(v).toExponential(14).split("e");
-    const e = Number(exp);
-    if (e < -4 || e >= 15) {
-        return sign + mant.replace(/\.?0+$/, "").replace(".", c.decimal) + "E" + (e < 0 ? "-" : "+") + pad2(Math.abs(e), 2);
+    const [digits, point] = digitsOf(v);
+    let last = digits.length;
+    while (last > 1 && digits[last - 1] === "0") {
+        last--;
     }
-    const [int, frac] = fixedDigits(v, 14 - e);
-    const rest = frac.replace(/0+$/, "");
-    return sign + (int || "0") + (rest !== "" ? c.decimal + rest : "");
+    const e = point - 1;
+    if (e < -4 || e >= 15) {
+        return sign + digits[0] + (last > 1 ? c.decimal + digits.slice(1, last) : "") + "E" + (e < 0 ? "-" : "+") + pad2(Math.abs(e), 2);
+    }
+    if (point <= 0) {
+        return sign + "0" + c.decimal + "0".repeat(-point) + digits.slice(0, last);
+    }
+    return sign + digits.slice(0, point) + "0".repeat(Math.max(point - digits.length, 0)) + (last > point ? c.decimal + digits.slice(point, last) : "");
 }
 
 /** A section's text with the commas right after its last decimal placeholder moved before its decimal point. */
@@ -485,35 +511,75 @@ function numberAsDate(v: number, f: string, c: Culture): string | null {
     }
 }
 
+/** What a number format says, read once for every number written with it. */
+interface Plan {
+    /** The format, mended; the other parts are of one that writes digits. */
+    f: string;
+    kind: "general" | "currency" | "word" | "date" | "digits";
+    /** The first of the two words of a format in words. */
+    word: number;
+    sections: Section[];
+}
+
+/** The plans of the formats met: a visual writes thousands of numbers with a few formats. */
+const PLANS = new Map<string, Plan>();
+const MAX_PLANS = 200;
+
+function planOf(format: string): Plan {
+    let p = PLANS.get(format);
+    if (!p) {
+        p = planned(format.trim());
+        if (PLANS.size >= MAX_PLANS) {
+            PLANS.clear();
+        }
+        PLANS.set(format, p);
+    }
+    return p;
+}
+
+function planned(format: string): Plan {
+    const name = format.toLowerCase();
+    const plan = (kind: Plan["kind"], f: string = format): Plan => ({ f, kind, word: 0, sections: [] });
+    if (GENERAL.indexOf(name) >= 0) {
+        return plan("general");
+    }
+    if (name === "currency") {
+        return plan("currency");
+    }
+    if (Object.prototype.hasOwnProperty.call(WORDED, name)) {
+        return Object.assign(plan("word"), { word: WORDED[name] });
+    }
+    const f = mended(Object.prototype.hasOwnProperty.call(NAMED_NUMBERS, name) ? NAMED_NUMBERS[name] : format);
+    if (f === "") {
+        return plan("general");
+    }
+    if (isDateFormat(f)) {
+        return plan("date", f);
+    }
+    return Object.assign(plan("digits", f), { sections: sections(scaleCommas(f)).map(readSection) });
+}
+
 /** Writes a number with a custom or named number format. */
 export function formatNumber(v: number, format: string, locale?: string | null): string {
     const c = cultureOf(locale);
     if (!isFinite(v)) {
         return isNaN(v) ? "NaN" : (v > 0 ? "∞" : "-∞");
     }
-    let f = format.trim();
-    const name = f.toLowerCase();
-    if (GENERAL.indexOf(name) >= 0) {
+    const p = planOf(format);
+    if (p.kind === "general") {
         return general(v, c);
     }
-    if (name === "currency") {
+    if (p.kind === "currency") {
         return currency(v, c);
     }
-    if (Object.prototype.hasOwnProperty.call(WORDED, name)) {
-        return c.words[WORDED[name] + (v !== 0 ? 0 : 1)];
+    if (p.kind === "word") {
+        return c.words[p.word + (v !== 0 ? 0 : 1)];
     }
-    if (Object.prototype.hasOwnProperty.call(NAMED_NUMBERS, name)) {
-        f = NAMED_NUMBERS[name];
-    }
-    f = mended(f);
-    if (f === "") {
-        return general(v, c);
-    }
-    if (isDateFormat(f)) {
-        const s = numberAsDate(v, f, c);
+    if (p.kind === "date") {
+        const s = numberAsDate(v, p.f, c);
         return s !== null ? s : general(v, c);
     }
-    const [pos, neg, zero] = sections(scaleCommas(f)).map(readSection);
+    const [pos, neg, zero] = p.sections;
     let s: string;
     if (neg === undefined) {
         s = writeIn(v, pos, true, c);
@@ -522,7 +588,7 @@ export function formatNumber(v: number, format: string, locale?: string | null):
         const own = v < 0 ? neg : pos;
         s = showsZero(Math.abs(v), own) ? writeIn(0, zero || pos, true, c) : writeIn(Math.abs(v), own, false, c);
     }
-    return withoutBarePoint(s, f, c);
+    return withoutBarePoint(s, p.f, c);
 }
 
 
@@ -985,4 +1051,21 @@ export function formatDate(d: Date, format: string, locale?: string | null): str
     }
     const date = `${pad2(p.y, 4)}-${pad2(p.M, 2)}-${pad2(p.d, 2)}`;
     return p.H !== 0 || p.m !== 0 || p.s !== 0 ? `${date} ${pad2(p.H, 2)}:${pad2(p.m, 2)}:${pad2(p.s, 2)}` : date;
+}
+
+/** `v` written with format string `f`; null without one, for a date's or for one that writes nothing. The twin of `number_text` in crates/render/src/bvis.rs. */
+export function numberText(v: number, f: string, lang: string): string | null {
+    if (f.trim() === "" || isDateFormat(f)) {
+        return null;
+    }
+    const s = formatNumber(v, f, lang);
+    return s !== "" ? s : null;
+}
+
+/** The label of tick `v` of an axis of numbers that are names (a year, a rank), as their format `f` writes it: "" for a part of a whole number the format does not write (2017.5 in `0`), null without a format. The twin of `tick_as` in crates/render/src/chart_pack.rs. */
+export function tickText(v: number, f: string, lang: string): string | null {
+    const s = numberText(v, f, lang);
+    // (half away from zero, as the renderer rounds)
+    const whole = v < 0 ? -Math.round(-v) : Math.round(v);
+    return s !== null && Math.abs(v - whole) >= 1e-9 && numberText(whole, f, lang) === s ? "" : s;
 }

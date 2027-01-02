@@ -5,7 +5,7 @@
 //! fit, and the "+" of the last level. Geometry and colours: Power BI Desktop observed as a black
 //! box (the decomposition tree oracle, docs/dev/render.md, "Decomposition tree"; 2.161.732.0's geometry since
 //! 2026-12-17,
-//! first measured on 2.159); data: `data.decomp` of the snapshot (docs/dev/interface.md, "Decomposition tree data").
+//! first measured on 2.159); data: `data.decomp` of the snapshot (docs/dev/viewer.md, "Decomposition tree data").
 
 use serde_json::{Value, json};
 use tiny_skia::PathBuilder;

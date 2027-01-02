@@ -92,6 +92,7 @@ impl Run<'_, '_, '_> {
             from: None,
             parts: None,
             rows: None,
+            of_cell: false,
         };
         Ok(Some((lists, t.failing(f.n))))
     }

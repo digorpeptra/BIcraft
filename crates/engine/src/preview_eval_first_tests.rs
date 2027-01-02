@@ -535,10 +535,11 @@ fn shop_of(both: bool, several: bool) -> (Session, Vec<String>) {
         ),
         (
             "Prod",
-            "Id = Int64.Type, Name = text",
+            "Id = Int64.Type, Name = text, Shelf = Int64.Type",
             list(60, &|i| {
                 let id = if several { i % 37 } else { 60 - i };
-                format!("{{{id}, \"p{}\"}}", i * 11 % 41)
+                let name = i * 11 % 41;
+                format!("{{{id}, \"p{name}\", {}}}", name / 10)
             }),
         ),
     ] {
@@ -610,6 +611,124 @@ fn listed_by_first_values((mut s, asked): (Session, Vec<String>)) {
             assert_eq!(first[1]["rows"], whole[1]["rows"], "{what}: {first}");
         }
         assert!(by_values() >= before + asked.len(), "listed whole");
+    }
+}
+
+/// Values that each row of sales bounds from below, or from above, and some that none does, with whether the first groups are told
+/// by these rows from the least and from the largest.
+const BOUNDED: [(&str, &str, [bool; 2]); 9] = [
+    ("Mean weight", "AVERAGE(Sales[Weight])", [true, true]),
+    ("Weights", "SUM(Sales[Weight])", [true, true]),
+    (
+        "Worth",
+        "SUMX(Sales, Sales[Weight] * (Sales[Qty] + 1))",
+        [true, true],
+    ),
+    (
+        "Rate",
+        "VAR w = SUM(Sales[Weight]) RETURN DIVIDE(w - SUM(Sales[Qty]), w)",
+        [true, true],
+    ),
+    (
+        "Mean worth",
+        "AVERAGEX(Sales, Sales[Weight] * Sales[Qty] - 7)",
+        [true, true],
+    ),
+    // (some sales have none, and the largest is on many: every group may have as much)
+    ("Tips", "SUM(Sales[Tip])", [true, false]),
+    // (a divisor is zero in some sales; numbers on both sides of zero)
+    (
+        "By piece",
+        "DIVIDE(SUM(Sales[Weight]), SUM(Sales[Qty]))",
+        [false, false],
+    ),
+    ("Left", "SUMX(Sales, Sales[Qty] - 3)", [false, false]),
+    ("Count of sales", "COUNTROWS(Sales)", [false, false]),
+];
+
+/// From the least or the largest average, sum by row or ratio, a table past what is evaluated at once shows its first rows, those of the
+/// whole table, from the groups of the rows of the least or the largest numbers alone. Every group was made, and the blank ones looked
+/// for among as many, until the time was over (G1176).
+#[test]
+fn a_long_table_from_the_least_value_makes_the_groups_of_the_least_rows() {
+    let near = || super::leading::near::NEAR.with(std::cell::Cell::get);
+    for both in [false, true] {
+        let (mut s, _) = shop(both);
+        for (name, dax, _) in BOUNDED {
+            let p = json!({"table": "Sales", "name": name, "expression": dax});
+            run(&mut s, "measure.add", p);
+        }
+        let page = s.report.as_ref().map(|r| r.pages[0].name.clone());
+        s.report.as_mut().unwrap().pages[0].visuals.clear();
+        for (name, _, told) in BOUNDED {
+            for (direction, told) in ["asc", "desc"].into_iter().zip(told) {
+                // (beside another value, a table of one that some rows lack shows rows without it)
+                for beside in [None, Some("[Units]")] {
+                    let value = format!("[{name}]");
+                    let fields = ["Cal[Day]", "Prod[Name]", "Sales[Weight]", &value];
+                    let list = fields.iter().copied().chain(beside);
+                    let list: Vec<Value> = list.map(|f| json!({"role": "Values", "field": f})).collect();
+                    let p = json!({"page": page, "visual_type": "tableEx", "x": 0, "y": 0, "width": 300, "height": 200, "fields": list});
+                    let v = run(&mut s, "visual.add", p)["visual"].clone();
+                    let p = json!({"page": page, "visual": v, "field": value, "direction": direction});
+                    run(&mut s, "visual.set_sort", p);
+                    let whole = shown(&mut s, 7, false);
+                    let before = near();
+                    super::set_candidates_cap(Some(100));
+                    let first = shown(&mut s, 7, true);
+                    super::set_candidates_cap(None);
+                    let what = format!("{name} {direction} beside {beside:?}, both ways: {both}");
+                    assert_eq!(whole[0][1]["status"], "ok", "{what}: {}", whole[0]);
+                    assert_eq!(first[0][1]["rows"], whole[0][1]["rows"], "{what}: {}", first[0]);
+                    let told = told && !both && (beside.is_none() || name != "Tips");
+                    if !both {
+                        assert_eq!(near() > before, told, "{what}");
+                    }
+                    s.report.as_mut().unwrap().pages[0].visuals.clear();
+                }
+            }
+        }
+    }
+}
+
+/// A table past what is evaluated at once, sorted by a value beside a name that two products share: where it is the only value no row
+/// lacks it, so that none is looked for in an order where these tie, and beside another every value is made. It was refused (G1114, G159).
+#[test]
+fn a_long_table_by_its_value_beside_names_that_tie_shows_its_first_rows() {
+    let (mut s, _) = shop(false);
+    let by = json!({"table": "Prod", "name": "Name", "sort_by_column": "Shelf"});
+    run(&mut s, "column.set", by);
+    let p = json!({"table": "Sales", "name": "Tips", "expression": "SUM(Sales[Tip])"});
+    run(&mut s, "measure.add", p);
+    let page = s.report.as_ref().map(|r| r.pages[0].name.clone());
+    s.report.as_mut().unwrap().pages[0].visuals.clear();
+    for (value, direction, beside) in [
+        ("[Units]", "asc", None),
+        ("[Units]", "desc", None),
+        ("[Buys]", "asc", None),
+        // (some rows have the other value alone)
+        ("[Tips]", "asc", Some("[Units]")),
+        ("[Tips]", "desc", Some("[Units]")),
+    ] {
+        let fields = ["Prod[Name]", "Cal[Day]", "Sales[Weight]", value];
+        let list: Vec<Value> = (fields.iter().copied().chain(beside))
+            .map(|f| json!({"role": "Values", "field": f}))
+            .collect();
+        let p = json!({"page": page, "visual_type": "tableEx", "x": 0, "y": 0, "width": 300, "height": 200, "fields": list});
+        let v = run(&mut s, "visual.add", p)["visual"].clone();
+        let p = json!({"page": page, "visual": v, "field": value, "direction": direction});
+        run(&mut s, "visual.set_sort", p);
+        let whole = shown(&mut s, 7, false);
+        super::set_candidates_cap(Some(100));
+        let first = shown(&mut s, 7, true);
+        super::set_candidates_cap(None);
+        assert_eq!(whole[0][1]["status"], "ok", "{value} {direction}: {}", whole[0]);
+        assert_eq!(
+            first[0][1]["rows"], whole[0][1]["rows"],
+            "{value} {direction}: {}",
+            first[0]
+        );
+        s.report.as_mut().unwrap().pages[0].visuals.clear();
     }
 }
 
@@ -687,10 +806,8 @@ const MOVED: [(&str, &str); 9] = [
     ("Both", "[Last year] + [Month before]"),
 ];
 
-/// A table past what is evaluated at once whose value is last year's, or of any days that the cell's are moved to, shows its first
-/// rows: those of the whole table, a day without a sale of its own among them. It was refused (G1176).
-#[test]
-fn a_long_table_of_last_years_values_shows_its_first_rows() {
+/// A report over the sales that [`MOVED`] are of.
+fn years() -> Session {
     let mut s = Session::new();
     run(&mut s, "model.new", json!({"name": "Years"}));
     let list = |n: usize, f: &dyn Fn(usize) -> String| (0..n).map(f).collect::<Vec<_>>().join(", ");
@@ -735,6 +852,14 @@ fn a_long_table_of_last_years_values_shows_its_first_rows() {
         run(&mut s, "measure.add", p);
     }
     run(&mut s, "report.new", json!({}));
+    s
+}
+
+/// A table past what is evaluated at once whose value is last year's, or of any days that the cell's are moved to, shows its first
+/// rows: those of the whole table, a day without a sale of its own among them. It was refused (G1176).
+#[test]
+fn a_long_table_of_last_years_values_shows_its_first_rows() {
+    let mut s = years();
     let page = s.report.as_ref().map(|r| r.pages[0].name.clone());
     let mut asked = Vec::new();
     for (value, _) in &MOVED[1..] {
@@ -808,6 +933,195 @@ fn a_long_table_of_last_years_values_shows_its_first_rows() {
     super::set_candidates_cap(None);
     assert_eq!(near, whole);
     assert_eq!(super::super::window_counters(&s).0 - made, 1);
+}
+
+/// The same where the value of other days is under a condition on a column that the table shows, which then has the value in each of
+/// that column's rows, and where a filter reaches the calendar from a table of its own. Every combination was listed (G1176).
+#[test]
+fn other_days_beside_a_condition_on_a_shown_column_show_their_first_rows() {
+    let mut s = years();
+    for (name, dax) in [
+        (
+            "Third last year",
+            "CALCULATE([Units], SAMEPERIODLASTYEAR(Cal[Date]), Sales[Weight] = 3)",
+        ),
+        (
+            "Third or all",
+            "[Units] - CALCULATE([Units], DATEADD(Cal[Date], -1, MONTH), Sales[Weight] = 3)",
+        ),
+    ] {
+        let p = json!({"table": "Sales", "name": name, "expression": dax});
+        run(&mut s, "measure.add", p);
+    }
+    let m = "#table(type table [Year = Int64.Type, Era = Int64.Type], {{2022, 1}, {2023, 2}})";
+    run(&mut s, "table.import", json!({"name": "Eras", "m": m}));
+    let p = json!({"from": "Cal[Year]", "to": "Eras[Year]"});
+    run(&mut s, "relationship.add", p);
+    let page = s.report.as_ref().map(|r| r.pages[0].name.clone());
+    for (columns, value, era, told) in [
+        (
+            &["Cal[Date]", "Prod[Name]", "Sales[Weight]"][..],
+            "[Third last year]",
+            None,
+            true,
+        ),
+        (
+            &["Sales[Weight]", "Cal[Date]", "Prod[Name]"],
+            "[Third last year]",
+            None,
+            true,
+        ),
+        (
+            &["Cal[Date]", "Prod[Name]", "Sales[Weight]"],
+            "[Third or all]",
+            None,
+            true,
+        ),
+        (
+            &["Prod[Name]", "Cal[Month]", "Sales[Weight]"],
+            "[Third or all]",
+            None,
+            true,
+        ),
+        // (two columns of the sales: which pairs there are is not told by each alone)
+        (
+            &["Cal[Date]", "Sales[Qty]", "Sales[Weight]"],
+            "[Third last year]",
+            None,
+            false,
+        ),
+        (&["Cal[Date]", "Prod[Name]"], "[Month before]", Some(2), true),
+        (
+            &["Prod[Name]", "Cal[Date]", "Sales[Weight]"],
+            "[Third or all]",
+            Some(1),
+            true,
+        ),
+    ] {
+        let list: Vec<Value> = (columns.iter().chain([&value]))
+            .map(|f| json!({"role": "Values", "field": f}))
+            .collect();
+        let p = json!({"page": page, "visual_type": "tableEx", "x": 0, "y": 0, "width": 300, "height": 200, "fields": list});
+        let v = run(&mut s, "visual.add", p)["visual"].clone();
+        if let Some(era) = era {
+            let p = json!({"page": page, "visual": v, "field": "Eras[Era]", "op": "=", "value": era});
+            run(&mut s, "visual.filter", p);
+        }
+        for rows in [5, 90] {
+            let whole = shown(&mut s, rows, false).remove(0)[1].clone();
+            let before = BY_VALUES.with(std::cell::Cell::get);
+            super::set_candidates_cap(Some(100));
+            let first = shown(&mut s, rows, true).remove(0)[1].clone();
+            super::set_candidates_cap(None);
+            let what = format!("{columns:?} {value} {era:?}, {rows} rows");
+            assert_eq!(whole["status"], "ok", "{what}: {whole}");
+            assert!(whole["rows"].as_array().is_some_and(|r| !r.is_empty()), "{what}");
+            let listed = BY_VALUES.with(std::cell::Cell::get) > before;
+            assert_eq!(listed, told, "{what}: {first}");
+            if told {
+                assert_eq!(first["rows"], whole["rows"], "{what}: {first}");
+            }
+        }
+        s.report.as_mut().unwrap().pages[0].visuals.clear();
+    }
+}
+
+/// A model that has a calculation group shows the first rows of a table that no item of it is under as one that has none: by its
+/// columns, by its value, and by days. Every crossing of its columns was listed, and the table refused (G1114).
+#[test]
+fn a_calculation_group_elsewhere_leaves_the_first_rows_as_they_are() {
+    let mut s = years();
+    run(
+        &mut s,
+        "calculation_group.add",
+        json!({"name": "Periods", "column": "Period"}),
+    );
+    for (name, dax) in [
+        ("Current", "SELECTEDMEASURE()"),
+        ("Double", "2 * SELECTEDMEASURE()"),
+    ] {
+        let p = json!({"group": "Periods", "name": name, "expression": dax});
+        run(&mut s, "calculation_item.add", p);
+    }
+    let doubled = json!({"table": "Sales", "name": "Doubled", "expression": "CALCULATE([Units], Periods[Period] = \"Double\")"});
+    run(&mut s, "measure.add", doubled);
+    let page = s.report.as_ref().map(|r| r.pages[0].name.clone());
+    let by_values = || BY_VALUES.with(std::cell::Cell::get);
+    let near = || super::leading::near::NEAR.with(std::cell::Cell::get);
+    let columns = ["Cal[Date]", "Prod[Name]", "Sales[Weight]"];
+    for (value, sort, filter, told) in [
+        ("[Units]", "Cal[Date]", false, true),
+        ("[Last year]", "Cal[Date]", false, true),
+        ("[Units]", "[Units]", false, true),
+        // (under an item: its expression may be anything)
+        ("[Doubled]", "Cal[Date]", false, false),
+        ("[Units]", "Cal[Date]", true, false),
+    ] {
+        let list: Vec<Value> = (columns.iter().chain([&value]))
+            .map(|f| json!({"role": "Values", "field": f}))
+            .collect();
+        let p = json!({"page": page, "visual_type": "tableEx", "x": 0, "y": 0, "width": 300, "height": 200, "fields": list});
+        let v = run(&mut s, "visual.add", p)["visual"].clone();
+        let p = json!({"page": page, "visual": v, "field": sort, "direction": "asc"});
+        run(&mut s, "visual.set_sort", p);
+        if filter {
+            let p =
+                json!({"page": page, "visual": v, "field": "Periods[Period]", "op": "=", "value": "Double"});
+            run(&mut s, "visual.filter", p);
+        }
+        let whole = shown(&mut s, 7, false).remove(0)[1].clone();
+        let before = by_values() + near();
+        super::set_candidates_cap(Some(100));
+        let first = shown(&mut s, 7, true).remove(0)[1].clone();
+        super::set_candidates_cap(None);
+        let what = format!("{value} by {sort}, filtered: {filter}");
+        assert_eq!(whole["status"], "ok", "{what}: {whole}");
+        assert_eq!(by_values() + near() > before, told, "{what}: {first}");
+        if told {
+            assert_eq!(first["rows"], whole["rows"], "{what}: {first}");
+        }
+        s.report.as_mut().unwrap().pages[0].visuals.clear();
+    }
+}
+
+/// Sorted by two values, one from the least, beside another: past the groups that are held, those without a value there are found
+/// with every value made, and the rows are those of the whole. It was refused (G159).
+#[test]
+fn a_long_table_by_two_values_beside_another_shows_its_first_rows() {
+    let (mut s, _) = shop(false);
+    let p = json!({"table": "Sales", "name": "Tips", "expression": "SUM(Sales[Tip])"});
+    run(&mut s, "measure.add", p);
+    let page = s.report.as_ref().map(|r| r.pages[0].name.clone());
+    // (fewer groups than these are all counted and looked at)
+    let few = std::sync::Arc::new(bicraft_env::seams::Draw::one("first::MAX_COUNTED", 50));
+    let every = || super::first::EVERY_VALUE.with(std::cell::Cell::get);
+    let before = every();
+    for (values, then) in [
+        (&["[Tips]", "[Units]"][..], true),
+        (&["[Tips]", "[Units]", "[Buys]"], true),
+        (&["[Tips]", "[Buys]"], false),
+    ] {
+        s.report.as_mut().unwrap().pages[0].visuals.clear();
+        let columns = ["Cal[Day]", "Prod[Name]", "Sales[Weight]"];
+        let list: Vec<Value> = (columns.iter().chain(values))
+            .map(|f| json!({"role": "Values", "field": f}))
+            .collect();
+        let p = json!({"page": page, "visual_type": "tableEx", "x": 0, "y": 0, "width": 300, "height": 200, "fields": list});
+        let v = run(&mut s, "visual.add", p)["visual"].clone();
+        let mut p = json!({"page": page, "visual": v, "field": "[Tips]", "direction": "asc"});
+        if then {
+            p["then"] = json!([{"field": "[Units]", "direction": "desc"}]);
+        }
+        run(&mut s, "visual.set_sort", p);
+        let whole = shown(&mut s, 7, false).remove(0)[1].clone();
+        super::set_candidates_cap(Some(100));
+        let first = || shown(&mut s, 7, true).remove(0)[1].clone();
+        let first = bicraft_env::seams::with(Some(few.clone()), first);
+        super::set_candidates_cap(None);
+        assert_eq!(whole["status"], "ok", "{values:?}: {whole}");
+        assert_eq!(first["rows"], whole["rows"], "{values:?}: {first}");
+    }
+    assert!(every() > before, "no value made at once");
 }
 
 /// A sum or an average made row by row, or under a condition, reads the rows of the first values alone, as a plain sum does: it read
@@ -1259,11 +1573,11 @@ fn readings(rows: usize, columns: &[&str], dax: &str, nothing: bool) -> Session 
     for (name, of, rows) in [
         (
             "Readings",
-            "Moment = Int64.Type, Sensor = Int64.Type, Pressure = number",
+            "Moment = Int64.Type, Sensor = Int64.Type, Pressure = number, Kind = Int64.Type",
             list(rows, &|i| {
                 // (a few of one moment, the last: they are none of the first rows)
                 let moment = if i < 390 { i * 7 % 401 } else { 900 };
-                format!("{{{}, {}, {}.5}}", moment, i * 31 % 40, i * 13 % 397)
+                format!("{{{}, {}, {}.5, {}}}", moment, i * 31 % 40, i * 13 % 397, i % 2)
             }),
         ),
         (
@@ -1345,6 +1659,35 @@ fn a_crossing_too_large_is_refused_before_its_rows_are_read() {
                 assert!(why.ends_with(super::CANDIDATES_CAP), "{dax}: {past}");
                 assert_eq!(before, after, "{dax}: rows were read");
             }
+        }
+    }
+}
+
+/// The columns of one table on either side of another's are read once for many moments, whatever the sensors between them: the first
+/// rows are shown in the work of a few readings. The rows were read once for each sensor of each moment, and the table refused (G1190).
+#[test]
+fn a_crossing_whose_columns_come_apart_reads_its_rows_a_few_times() {
+    for (columns, rows) in [
+        (["Readings[Moment]", "Sensor[Name]", "Readings[Pressure]"], 300),
+        (["Sensor[Name]", "Readings[Moment]", "Sensor[Id]"], 300),
+        // (many readings of one moment come first)
+        (["Readings[Kind]", "Sensor[Name]", "Readings[Pressure]"], 300),
+    ] {
+        for dax in [
+            "AVERAGE(Readings[Pressure]) + 1",
+            "COALESCE(SUM(Readings[Pressure]), 0)",
+        ] {
+            let mut s = readings(400, &columns, dax, false);
+            let whole = shown(&mut s, rows, false).remove(0)[1].clone();
+            assert_eq!(whole["status"], "ok", "{columns:?}: {whole}");
+            let before = WALKED.with(std::cell::Cell::get);
+            super::set_candidates_cap(Some(1_000));
+            let past = shown(&mut s, rows, true).remove(0)[1].clone();
+            super::set_candidates_cap(None);
+            let walked = WALKED.with(std::cell::Cell::get) - before;
+            assert_eq!(past["rows"], whole["rows"], "{columns:?}: {past}");
+            println!("{columns:?}: {walked} readings");
+            assert!(walked < 60, "{columns:?}: {walked} readings");
         }
     }
 }

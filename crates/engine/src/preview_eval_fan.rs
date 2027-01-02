@@ -1,5 +1,5 @@
 //! Groupings by columns that a row of the facts leads to several values of: through a many-to-many
-//! relationship, a bridge table, or a relationship filtered both ways (`docs/dev/engine.md`,
+//! relationship, a bridge table, or a relationship filtered both ways (`docs/dev/column-store.md`,
 //! "Relationships and big dimensions").
 //! Role: group relationship row (fast-path)
 //!

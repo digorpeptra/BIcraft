@@ -32,8 +32,12 @@ The rule: **nobody's work is lost without being told, and nobody is asked for no
   it: saving under another name, or over the file, writes the session's model and report with the rows the file has now,
   and says so.
 - **The window does it by itself.** The app looks at its files every 150 ms, every second once nothing has moved for a minute, and
-  waits until they have been still for 300 ms (`watch.rs`). It asks only when it was refused because both changed the same thing. A file that
+  waits until they have been still for 300 ms (`watch.rs`). A project that is being written is waited for longer: 1.5 s once its files were seen
+  in two states, or when a change came in less than 5 s before, and 10 s while Git holds its lock (`.git/index.lock`, that of the worktree too). It asks only when it was refused because both changed the same thing. A file that
   does not read is told once, tried again for about a minute, and read at its next change.
+- **The window of a server does it too.** `serve` looks each second at the files of the sessions an editor's open page shows
+  (`crates/mcp/src/http/outside.rs`), once more before it says anything, and the snapshot then has `view.changed_outside`: the window runs `file.take_changes` itself, once for each change,
+  and asks when both changed the same thing. A session that is busy is looked at the next time. Readers are not told: they read the saved file.
 - **The files that count** are the project's own. `.pbi` (data kept on this machine), hidden files
   (`.git`, `.DS_Store`, an editor's swap file), `desktop.ini`, `Thumbs.db` and `~$…` are nobody's change.
 
@@ -59,6 +63,8 @@ The rule: **nobody's work is lost without being told, and nobody is asked for no
 | Two of BIcraft's programs on a project | One opens it, takes its changes in or saves it at the moment the other saves | It waits for the other's save, then reads it whole; of two saves the second is told that the file changed | One save, whole | `crates/engine/tests/files/while_saving_tests.rs` |
 | Git, Power BI Desktop or a synchronising client, and BIcraft | It takes a folder of the project away while BIcraft lists it | An opening reads the project again (three times, 0.1 s apart); a save is told that the file changed | Theirs | the same file |
 | Two tabs on `serve`, and a program beside the server | The second tab saves; then a program changes the file on the server's disk | Refused (`file_conflict`, then the changed file), taken in, saved | All three | `S` `a_second_save_goes_through_once_the_others_changes_are_in` |
+| An editor's page on `serve`, and a program beside the server | The program saves while the page has unsaved edits | The page brings its changes in and says so, before any save | Both, once the page saves | `S` `an_editor_hears_that_another_program_changed_the_file`, `crates/ui/src/tests/reading_ui_tests.rs` `a_file_changed_beside_the_server_is_brought_in` |
+| Git | A checkout writes a project in several moments | Nothing until it has ended, then the whole of it | The branch's | `watch.rs` `a_checkout_is_waited_for`, `a_project_written_slowly_comes_in_whole` |
 | Readers on `serve` | Any of them saves | The saved file, whole, at their next request | – | `crates/mcp/tests/http_roles.rs` `read_only_servers_share_a_folder_and_write_nothing` |
 | Synchronised folder | The same file is fetched again, or the system writes files of its own beside it | Nothing: no question, no refused save | The app's edits, once saved | `T` `a_file_that_holds_what_it_held_asks_nothing` |
 | Synchronised folder | The file is there half-written for a moment | The error, and what the app had; then both, by itself | Both, once saved | `W` `a_file_that_does_not_read_for_a_moment_costs_nothing`, `T` `a_file_that_does_not_read_leaves_the_session_as_it_was` |

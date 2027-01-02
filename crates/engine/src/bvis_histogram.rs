@@ -10,7 +10,7 @@ pub(super) const DEF: Def = Def {
     guid: "bicraftHistogram4C8E1A7D3F9B2E6A0D5C",
     name: "bicraftHistogram",
     display_name: "BIcraft Histogram",
-    version: "2.6.1.0",
+    version: "2.7.0.0",
     description: "Counts the values of a numeric column in bins (BIcraft, docs/formats/bicraft-visuals.md)",
     roles: &[
         Role {
@@ -48,6 +48,12 @@ pub(super) const DEF: Def = Def {
                 int: false,
             },
             display: "Bin size",
+        },
+        Prop {
+            object: "bins",
+            property: "time",
+            kind: PropKind::Enum(&bicraft_render::bvis::histogram::TIMES),
+            display: "Durations in",
         },
         Prop {
             object: "bins",

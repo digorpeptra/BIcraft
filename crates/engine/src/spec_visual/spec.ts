@@ -7,10 +7,10 @@
 "use strict";
 
 import { DIRECTIONS, mirror, turned } from "./runtime/direction";
-import { dateLabel, formatNumber, isDateFormat, shapeOf } from "./runtime/format";
+import { dateLabel, formatNumber, numberText, shapeOf, tickText } from "./runtime/format";
 import { cultureOf, langOf, word } from "./runtime/strings";
 import { Ink, inked } from "./runtime/contrast";
-import { nothing, roomOver, sayCuts, sayEmpty, unitCut, unplaced, unread, whyEmpty, withRows } from "./runtime/cuts";
+import { nothing, roomOver, sayCuts, sayEmpty, unitCut, unplaced, unread, whyEmpty, withImages, withRows } from "./runtime/cuts";
 import { Key, LegendView, keyOf, legendFirst, legendRowOf, legendTitleBefore, mirrorLegend, pushKey, reach, settleRow } from "./runtime/legend";
 import { Clear } from "./runtime/clear";
 import { Taken, everyTick, legendIn, nameIn, titled } from "./runtime/room";
@@ -154,12 +154,16 @@ export interface SpecData {
     names?: string[];
     /** The `facet` role's value of each row (absent or empty: no small multiples). */
     facets?: Cat[];
+    /** That column's format string. */
+    facetFormat?: string;
     /** The text of each value cell that is not a number (a measure returning text), by value column then row; absent or empty when every value is a number or blank. A text mark's label shows it (G146). */
     texts?: (string | null)[][];
     /** The legend's first entry, as the reader scrolled it. */
     legendFirst?: number;
     /** Each value's own format string, when its measure's is dynamic, by value column then row; absent or empty without one. */
     formats?: (string | null)[][];
+    /** The format string of each value column. */
+    valueFormats?: string[];
     /** How many rows are read, and of how many when that is known, when some are not. */
     unread?: number[] | null;
     /** The tags of its values that have an icon (./runtime/value_icons). */
@@ -832,7 +836,7 @@ export function dataFromJson(v: any): SpecData {
     const formats = someTexts(v && Array.isArray(v.formats)
         ? v.formats.slice(0, MAX_VALUES).map((c: any) => (Array.isArray(c) ? c.slice(0, MAX_ROWS).map(textCell) : []))
         : []);
-    return { cats, values, highlights, catFormat: formatOf(v ? v.categoryFormat : ""), lang: langOf(v && typeof v.locale === "string" ? v.locale : ""), locale: v && typeof v.locale === "string" ? v.locale : "", catName: name(v ? v.categoryName : ""), names, facets, texts, formats, legendFirst: legendFirst(v ? v.legendFirst : 0), unread: unread({ rows: given, unread: v ? v.unread : null }, MAX_ROWS) };
+    return { cats, values, highlights, catFormat: formatOf(v ? v.categoryFormat : ""), lang: langOf(v && typeof v.locale === "string" ? v.locale : ""), locale: v && typeof v.locale === "string" ? v.locale : "", catName: name(v ? v.categoryName : ""), names, facets, facetFormat: formatOf(v ? v.facetFormat : ""), texts, formats, valueFormats: v && Array.isArray(v.valueFormats) ? v.valueFormats.slice(0, MAX_VALUES).map(formatOf) : [], legendFirst: legendFirst(v ? v.legendFirst : 0), unread: unread({ rows: given, unread: v ? v.unread : null }, MAX_ROWS) };
 }
 
 /** A format string as the layout reads it (its first 200 characters). */
@@ -871,15 +875,24 @@ function valueText(d: SpecData, k: number, i: number): string | null {
     return typeof t === "string" ? t : null;
 }
 
-/** Value `v`, `k` at row `i`, written with its own format string (as `SpecData::own_text`), null without one. */
+/** The format string of value column `k` ("": none). */
+function formatAt(d: SpecData, k: number): string {
+    const f = d.valueFormats ? d.valueFormats[k] : "";
+    return typeof f === "string" ? f : "";
+}
+
+/** The unit of the measures `of`, for their axis: the one they all have, else none. */
+function unitFor(d: SpecData, of: number[]): FormatUnit {
+    const all = of.map((k) => new FormatUnit(formatAt(d, k), d.lang));
+    return all.length > 0 && all.every((u) => u.same(all[0])) ? all[0] : new FormatUnit("", d.lang);
+}
+
+/** Value `v`, `k` at row `i`, written with its own format string (as `SpecData::own_text`), else with its measure's; null without one. */
 function ownText(d: SpecData, k: number, i: number, v: number): string | null {
     const c = d.formats ? d.formats[k] : undefined;
     const f = c ? c[i] : undefined;
-    if (typeof f !== "string" || isDateFormat(f)) {
-        return null;
-    }
-    const s = formatNumber(v, f, d.lang);
-    return s !== "" ? s : null;
+    const s = typeof f === "string" ? numberText(v, f, d.lang) : null;
+    return s !== null ? s : numberText(v, formatAt(d, k), d.lang);
 }
 
 function value(d: SpecData, k: number, i: number): number | null {
@@ -1199,17 +1212,20 @@ function catName(d: SpecData, i: number): string {
     return c && c.kind === "text" ? tagged(d.tags, c.s, catLabel(d, i)) : catLabel(d, i);
 }
 
-/** A category as a label: a date written with the category's format string (`dateLabel`, as `cat_label` in spec.rs), else as catText writes it. */
+/** A category as a label: a date or a number written with the category's format string (`dateLabel`, as `cat_label` in spec.rs), else as catText writes it. */
 function catLabel(d: SpecData, i: number): string {
-    const c = d.cats[i];
+    return labelIn(d.cats[i], d.catFormat, d.lang);
+}
+
+/** Value `c` of a column whose format string is `f`, as a label. */
+function labelIn(c: Cat | undefined, f: string, lang: string): string {
     if (c && c.kind === "date") {
-        const l = dateLabel(c.n, d.catFormat, d.lang);
-        if (l !== null) {
-            return l;
-        }
+        const l = dateLabel(c.n, f, lang);
+        return l !== null ? l : catText(c);
     }
     if (c && c.kind === "num") {
-        return localNum(fmtAuto(c.n), d.lang);
+        const s = numberText(c.n, f, lang);
+        return s !== null ? s : localNum(fmtAuto(c.n), lang);
     }
     return catText(c);
 }
@@ -1507,7 +1523,15 @@ class Frame {
         if (own !== null) {
             return own;
         }
-        return numText(v, d, unitOf(typeof t.units === "number" ? t.units : null, maxAbs), this.data.lang);
+        const lang = this.data.lang;
+        if (typeof t.units !== "number" && typeof d !== "number") {
+            return localNum(fmtAuto(v), lang);
+        }
+        const unit = unitFor(this.data, [r.i]);
+        if (unit.counts() && typeof d !== "number") {
+            return numberText(v, formatAt(this.data, r.i), lang) || "";
+        }
+        return withUnit(unit, v, d, typeof t.units === "number" ? t.units : null, maxAbs, lang);
     }
 }
 
@@ -1716,6 +1740,21 @@ export class FormatUnit {
         }
     }
 
+    /** Whether the format counts otherwise than the number: in percent, in thousands. Display units do not go with it. */
+    public counts(): boolean {
+        return this.percent || this.thousands > 0;
+    }
+
+    /** Whether its unit is a word (`GWh`). */
+    public worded(): boolean {
+        return /\p{L}/u.test(this.before + this.after);
+    }
+
+    /** Whether `o` says the same of a number. */
+    public same(o: FormatUnit): boolean {
+        return this.before === o.before && this.after === o.after && this.percent === o.percent && this.thousands === o.thousands;
+    }
+
     /** `v` as the format counts it: in percent, in thousands. */
     public count(v: number): number {
         return (this.percent ? v * 100 : v) / Math.pow(1000, this.thousands);
@@ -1742,7 +1781,7 @@ export class FormatUnit {
         }
         const s = unitText(t, v, most, this.lang, "");
         // (without display units the number is alone but for its currency: that is how one drops `GWh`)
-        const alone = t.units === 1 && /\p{L}/u.test(this.before + this.after);
+        const alone = t.units === 1 && this.worded();
         return alone || this.thousands > 0 ? s : this.wrap(s);
     }
 
@@ -1870,9 +1909,66 @@ export function resolve(spec: Spec, data: SpecData, pal: string[]): { spec: Spec
 }
 
 /** Whether a value axis's labels, written in full, pass the 36 px beside the plot and the padding before them: they are then written short (`10bn`). */
-function tooWide(ticks: number[], d: number, lang: string, size: number, tick: number): boolean {
+function tooWide(ticks: string[], size: number, tick: number): boolean {
     const room = (40 * size) / tick;
-    return ticks.some((v) => est(numText(v, d, 1, lang), size) > room);
+    return ticks.some((s) => est(s, size) > room);
+}
+
+/** `v` with `d` decimals and the unit its format says, in display units `units` (automatic from `maxAbs`) unless the format counts in percent or in thousands itself. */
+function withUnit(unit: FormatUnit, v: number, d: number | null, units: number | null, maxAbs: number, lang: string): string {
+    const s = numText(unit.count(v), d, unitOf(unit.counts() ? null : units, maxAbs), lang);
+    // (without display units a number is alone but for its currency: that is how one drops `GWh`)
+    return units === 1 && unit.worded() && !unit.counts() ? s : unit.wrap(s);
+}
+
+/** The labels of the ticks of value axis `y`, in the display units and decimals of its text settings `set`, with the unit of its measures; short (`10bn`) where they are too wide. `percent`: the axis of a 100 % stack. */
+function valueTicks(y: Domain, set: any, unit: FormatUnit, percent: boolean, lang: string, size: number, tick: number): string[] {
+    const units = !percent && typeof set.units === "number" ? set.units : null;
+    const most = Math.max(Math.abs(y.lo), Math.abs(y.hi));
+    const u = unitOf(unit.counts() ? null : units, most);
+    const d = typeof set.decimals === "number" ? set.decimals : tickDecimals(unit.count(y.step) / u);
+    const all = y.ticks.map((v) => {
+        const s = withUnit(unit, v, d, units, most, lang);
+        return percent ? percentText(s, lang) : s;
+    });
+    if (percent || typeof set.units === "number" || !tooWide(all, size, tick)) {
+        return all;
+    }
+    return y.ticks.map((v) => unit.wrap(compact(unit.count(v), null, lang)));
+}
+
+/** The measures the encodings `ends` read. */
+function measuresOf(ends: (Enc | null)[]): number[] {
+    const out: number[] = [];
+    for (const e of ends) {
+        if (e && e.f && e.f.k === "v") {
+            out.push(e.f.i);
+        }
+    }
+    return out;
+}
+
+/** The measures of the marks of one value axis, the right one or the left. */
+function axisMeasures(spec: Spec, right: boolean): number[] {
+    const ends: (Enc | null)[] = [];
+    for (const m of spec.marks.filter((x) => x.right === right)) {
+        ends.push(m.y, m.y2);
+    }
+    return measuresOf(ends);
+}
+
+/** The label of tick `v` of a linear x axis whose ticks are `step` apart: as the format of the category or of the measures it is of writes it; null for a part of a whole number (2017.5 on an axis of years in `0`). */
+function numberTick(spec: Spec, data: SpecData, v: number, step: number): string | null {
+    const ends: (Enc | null)[] = [];
+    for (const m of spec.marks) {
+        ends.push(m.x, m.x2);
+    }
+    const s = ends.some((e) => !!e && !!e.f && e.f.k === "c") ? tickText(v, data.catFormat, data.lang) : null;
+    if (s !== null) {
+        return s !== "" ? s : null;
+    }
+    const unit = unitFor(data, measuresOf(ends));
+    return unit.wrap(localNum(fmtFixed(unit.count(v), tickDecimals(unit.count(step))), data.lang));
 }
 
 /** The line saying how many bound measures the spec leaves undrawn. */
@@ -1893,7 +1989,7 @@ export function layout(given: Spec, data: SpecData, w: number, h: number, hits?:
     const zone = noticeOf(k, w, h);
     const rtl = turned(given.style && given.style.direction, data.locale);
     // the rows not read are said on a line under the drawing
-    const cuts = withRows([], data.unread);
+    const cuts = withImages(withRows([], data.unread), k);
     if (rows(data) === 0) {
         nothing(cuts, false);
     }
@@ -2371,7 +2467,7 @@ function pushLegend(out: Prim[], look: Look, title: string, items: Item[], pad: 
     const height = 18 + (TL.size - name);
     const before = out.length;
     const x0 = legendTitleBefore(out, look, title, pad, ly + 9, w - pad, TL.size, (p) => styled(TL.color === look.text ? p : Object.assign(p, { fill: TL.color }), TL));
-    const at = { x0, right: w - pad, top: head, height, bar: head + height - 4, gap: 12, size: TL.size, key: reach(keyFor(items)) };
+    const at = { x0, right: w - pad, top: head, height, bar: head + height - 1, gap: 12, size: TL.size, key: reach(keyFor(items)) };
     const row = legendRowOf(items.map((i) => i[0]), (s) => clipTo(s, 30), at, first, look.text);
     if ((row.entries.length === 0 || (row.squeezed && !look.earlier)) && title !== "") {
         // the title left too little room for the entries: the entries alone
@@ -2620,27 +2716,24 @@ function layoutRows(given: Spec, data: SpecData, w: number, h: number, hits: Hit
     }
     if (spec.y.axis) {
         const ty = spec.text.y || {};
-        const u = percent ? 1 : unitOf(typeof ty.units === "number" ? ty.units : null, Math.max(Math.abs(f.y.lo), Math.abs(f.y.hi)));
-        const d = typeof ty.decimals === "number" ? ty.decimals : tickDecimals(f.y.step / u);
-        const short = !percent && typeof ty.units !== "number" && tooWide(f.y.ticks, d, data.lang, TY.size, tick);
+        // (a 100 % stack is in percent of its own)
+        const all = valueTicks(f.y, ty, unitFor(data, percent ? [] : axisMeasures(spec, false)), percent, data.lang, TY.size, tick);
         const every = everyTick(f.y, bottom - top, TY.size);
-        for (const t of f.y.ticks.filter((_, i) => i % every === 0)) {
-            let s = short ? compact(t, null, data.lang) : numText(t, d, u, data.lang);
-            if (percent) {
-                s = percentText(s, data.lang);
+        f.y.ticks.forEach((t, i) => {
+            if (i % every === 0) {
+                out.push(styled(text(left - 4, f.ys(t), all[i], TY.size, TY.color, "end", 0), TY));
             }
-            out.push(styled(text(left - 4, f.ys(t), s, TY.size, TY.color, "end", 0), TY));
-        }
+        });
     }
     if (raxis && y2dom !== null) {
         const ty = spec.text.y || {};
-        const u = unitOf(typeof ty.units === "number" ? ty.units : null, Math.max(Math.abs(y2dom.lo), Math.abs(y2dom.hi)));
-        const d = typeof ty.decimals === "number" ? ty.decimals : tickDecimals(y2dom.step / u);
-        const short = typeof ty.units !== "number" && tooWide(y2dom.ticks, d, data.lang, TY.size, tick);
+        const all = valueTicks(y2dom, ty, unitFor(data, axisMeasures(spec, true)), false, data.lang, TY.size, tick);
         const every = everyTick(y2dom, bottom - top, TY.size);
-        for (const t of y2dom.ticks.filter((_, i) => i % every === 0)) {
-            out.push(styled(text(right + 4, f.ysIn(y2dom, t), short ? compact(t, null, data.lang) : numText(t, d, u, data.lang), TY.size, TY.color, "start", 0), TY));
-        }
+        y2dom.ticks.forEach((t, i) => {
+            if (i % every === 0) {
+                out.push(styled(text(right + 4, f.ysIn(y2dom, t), all[i], TY.size, TY.color, "start", 0), TY));
+            }
+        });
     }
     if (spec.x.axis) {
         out.push(line(left, bottom, right, bottom, spec.axisColor !== null ? spec.axisColor : look.axis, 1));
@@ -2673,12 +2766,14 @@ function layoutRows(given: Spec, data: SpecData, w: number, h: number, hits: Hit
                 }
             });
         } else {
-            const d = tickDecimals(dx.step);
             let end = -Infinity;
             for (const t of dx.ticks) {
                 // a tick of days or more: in the category's date format
                 const label = spec.x.scale === "time" && dx.step >= MS_PER_DAY ? dateLabel(t, data.catFormat, data.lang) : null;
-                const s = spec.x.scale === "time" ? (label !== null ? label : dateText(t, dx.step < MS_PER_DAY)) : localNum(fmtFixed(t, d), data.lang);
+                const s = spec.x.scale === "time" ? (label !== null ? label : dateText(t, dx.step < MS_PER_DAY)) : numberTick(spec, data, t, dx.step);
+                if (s === null) {
+                    continue;
+                }
                 const x = inside(f.xs(t), s, TX.size, w);
                 const half = est(s, TX.size) / 2;
                 if (x - half < end + 2) {
@@ -2726,11 +2821,6 @@ function giveWay(spec: Spec, panel: Panel, w: number, h: number): { spec: Spec; 
         out.legendSide = place;
     }
     return { spec: out, legendAt: place !== "" };
-}
-
-/** A small multiple's title: its `facet` value. */
-function facetLabel(c: Cat, lang: string): string {
-    return c.kind === "num" ? localNum(fmtAuto(c.n), lang) : catText(c);
 }
 
 /** The line saying how many small multiples of `total` are left out where at most `most` are drawn. */
@@ -2918,7 +3008,7 @@ function layoutFacets(given: Spec, data: SpecData, w: number, h: number, hits: H
         const cols = Math.min(Math.max(given.facet.columns !== null ? given.facet.columns : Math.ceil(Math.sqrt(count)), 1), Math.max(count, 1));
         return [gy, cols, (w - pad) / cols, (foot - half - gy) / Math.max(Math.ceil(count / cols), 1)];
     };
-    const panelAt = (p: number): Panel => ({ title: keys[p] ? facetLabel(keys[p], data.lang) : "", y: shared.y, y2: shared.y2, x: shared.x, beside: false, count: shown });
+    const panelAt = (p: number): Panel => ({ title: keys[p] ? labelIn(keys[p], data.facetFormat || "", data.lang) : "", y: shared.y, y2: shared.y2, x: shared.x, beside: false, count: shown });
     // the most panels that have the room for a plot (every panel of a grid has the same)
     const fits = (notice: boolean, lg: boolean): number => {
         for (let count = shown; count > 0; count--) {

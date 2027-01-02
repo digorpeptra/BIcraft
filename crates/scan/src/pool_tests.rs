@@ -1,5 +1,5 @@
 //! The worker pool: results in order, panics caught, the background pool kept apart, and the
-//! micro-benches behind its design (`docs/dev/engine.md`, "The worker pool"):
+//! micro-benches behind its design (`docs/dev/column-store.md`, "The worker pool"):
 //! `cargo test --release -p bicraft-scan pool_ -- --ignored --nocapture`.
 
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]

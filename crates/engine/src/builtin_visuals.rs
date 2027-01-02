@@ -509,15 +509,21 @@ fn unused(s: &Session) -> Vec<&'static str> {
         .collect()
 }
 
-/// `report.custom_visuals`' `bicraft` list: every BIcraft visual, whether the report embeds it
-/// and which of its visuals use it.
+/// `report.custom_visuals`' `bicraft` list: every BIcraft visual, whether the report embeds it, whether what it
+/// embeds is this build's package ([`held`]: another build's of the same version is not, and is replaced when the
+/// visual is next put on a page) and which of its visuals use it.
 pub(crate) fn report_json(r: &Report) -> Value {
     Value::Array(
         VISUALS
             .iter()
             .map(|b| {
                 let embedded = registered(r, b);
-                let version = embedded.then(|| embedded_version(r, b)).flatten();
+                let current = embedded && matches!(held(r, b), Ok(Held::Current));
+                // (this build's: its file, large, is not parsed to read the version)
+                let version = match current {
+                    true => Some(b.version.to_string()),
+                    false => embedded.then(|| embedded_version(r, b)).flatten(),
+                };
                 json!({
                     "name": b.name,
                     "guid": b.guid,
@@ -525,7 +531,7 @@ pub(crate) fn report_json(r: &Report) -> Value {
                     "version": b.version,
                     "embedded": embedded,
                     "embedded_version": version,
-                    "current": version.as_deref() == Some(b.version),
+                    "current": current,
                     "roles": b.role_names(),
                     "used_by": crate::custom_visuals::used_by(r, b.guid),
                 })

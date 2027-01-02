@@ -1783,7 +1783,7 @@ impl VertipaqStore {
         home: Option<&Home>,
     ) -> Result<(Self, Vec<u8>), String> {
         let file = part::FilePart::open(part, home);
-        let ranged = match &file {
+        let mut ranged = match &file {
             Some(file) => bicraft_xpress9::RangedDataModel::new(file.clone()),
             None => {
                 let bytes = part.bytes().map_err(|e| e.to_string())?.into_owned();
@@ -1791,6 +1791,9 @@ impl VertipaqStore {
             }
         }
         .map_err(|e| e.to_string())?;
+        // (a small part of the memory there is)
+        let room = bicraft_mem::holdable_bytes().map_or(0, |b| b / BLOCKS_PART);
+        ranged.keep_at_most(usize::try_from(room).unwrap_or(usize::MAX));
         bicraft_env::timings::mark("store: blocks listed");
         let len = ranged.len();
         if len > max_bytes {
@@ -2052,6 +2055,19 @@ impl VertipaqStore {
             && let Backing::Compressed(r, _) = &*b
         {
             r.forget();
+        }
+    }
+
+    /// Bytes of the blocks kept though no column is read: those that others lead back to, in a file whose blocks read one another
+    /// ([`bicraft_xpress9::RangedDataModel::forget`]).
+    pub fn blocks_bytes(&self) -> usize {
+        self.compressed().map_or(0, |r| r.held_bytes())
+    }
+
+    /// Lets go of them: they are decompressed again for the next column.
+    pub fn let_blocks_go(&self) {
+        if let Some(r) = self.compressed() {
+            r.let_go();
         }
     }
 
@@ -2718,6 +2734,9 @@ const BACKUP_END: usize = 512 << 10;
 /// Bytes of the files of columns whose blocks are decompressed together, before any of them is read: they are held
 /// beside the columns made of them.
 const LOT: usize = 48 << 20;
+
+/// The part of the memory there is that the blocks which others lead back to may take while they are kept.
+const BLOCKS_PART: u64 = 32;
 
 /// The dictionary file from which its texts are counted when it is about to be read.
 const LARGE_DICTIONARY: usize = 16 << 20;

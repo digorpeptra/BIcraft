@@ -165,7 +165,7 @@ fn shapes_screenshots() {
         let page = h.state().page_names()[0].0.clone();
         bicraft_ui::canvas::select(h.state_mut(), &page, &[heart]);
         steps(&mut h, 3);
-        h.get_by_role_and_label(Role::Button, format).click();
+        h.get_by_role_and_label(Role::Tab, format).click();
         steps(&mut h, 3);
         h.get_by_label(visual_cards).click();
         steps(&mut h, 4);

@@ -1,13 +1,13 @@
 //! L5: the live viewer page and its loopback server (no engine dependency: `bicraft-cli serve`
 //! serves the same page from the MCP HTTP endpoint, [`server_page`]). Serves an embedded web page
 //! on localhost and pushes session
-//! snapshots (docs/dev/interface.md, "The viewer server") to it as they are published.
+//! snapshots (docs/dev/viewer.md, "The viewer server") to it as they are published.
 //!
 //! The server is plain `std`: a loopback-only [`TcpListener`], one short-lived thread per
 //! connection (capped), and a tiny HTTP/1.1 `GET`-only handler. Routes:
 //!
 //! - `GET /`: the embedded single-page viewer (`page.html`, compiled in).
-//! - `GET /app/`: the browser build of the egui app (docs/dev/interface.md, "Serving", [`webui`]), with its files
+//! - `GET /app/`: the browser build of the egui app (docs/dev/browser-app.md, "Serving", [`webui`]), with its files
 //!   `/app/boot.js`, `/app/bicraft_web.js` and `/app/bicraft_web_bg.wasm` (gzip when accepted,
 //!   revalidated by entity tag); 404 in a build without it.
 //! - `GET /api/state`: the latest snapshot JSON (`null` before the first publish).
@@ -406,10 +406,14 @@ type Assets = Arc<HashMap<String, (&'static str, Arc<[u8]>)>>;
 struct Shared {
     /// The page as served (with the token when the open action or interactions are enabled).
     page: Arc<str>,
-    /// The browser app's page (`/app/`, docs/dev/interface.md, "Serving"), with the same tokens.
+    /// The browser app's page (`/app/`, docs/dev/browser-app.md, "Serving"), with the same tokens.
     app_page: Arc<str>,
     /// `/` serves the HTML page, not a redirect to the app ([`ViewOptions::html`]).
     html: bool,
+    /// Somebody opened the HTML page of a viewer that opens the app (`?ui=html`).
+    html_opened: AtomicBool,
+    /// The same, until the publisher was told ([`ViewHandle::html_just_opened`]).
+    html_news: AtomicBool,
     open: Option<OpenAction>,
     /// The per-run token of the POST routes (`None`: neither is enabled).
     token: Option<String>,
@@ -465,6 +469,18 @@ impl ViewHandle {
     pub fn page_url(&self) -> String {
         let app = webui::opens_app(self.shared.html, None);
         format!("{}{}", self.url(), if app { "app/" } else { "" })
+    }
+
+    /// Whether somebody looks at the HTML page, or may: it is sent the pictures of what it does not draw itself,
+    /// which the app never asks for.
+    pub fn shows_html(&self) -> bool {
+        !webui::opens_app(self.shared.html, None) || self.shared.html_opened.load(Ordering::SeqCst)
+    }
+
+    /// Whether the HTML page was opened for the first time since the last call, on a viewer that opens the app: what
+    /// was published has no pictures for it yet.
+    pub fn html_just_opened(&self) -> bool {
+        self.shared.html_news.swap(false, Ordering::SeqCst)
     }
 
     /// Publishes a new snapshot; connected pages update immediately.
@@ -820,6 +836,8 @@ pub fn start_with(addr: SocketAddr, options: ViewOptions) -> io::Result<ViewHand
         page,
         app_page,
         html: options.html,
+        html_opened: AtomicBool::new(false),
+        html_news: AtomicBool::new(false),
         open,
         token,
         interact,
@@ -922,6 +940,9 @@ fn handle_connection(mut stream: TcpStream, shared: &Shared) {
             webui::write_to_app(&mut stream, "/app/");
         }
         "/" | "/index.html" => {
+            if webui::opens_app(shared.html, None) && !shared.html_opened.swap(true, Ordering::SeqCst) {
+                shared.html_news.store(true, Ordering::SeqCst);
+            }
             let _ = write_response(
                 &mut stream,
                 Status::Ok,

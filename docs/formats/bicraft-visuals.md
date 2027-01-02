@@ -97,6 +97,7 @@ checked: an unknown option or a value out of range is refused):
 |---|---|---|---|
 | `histogram` | `bins.count` | whole number 1–200 | 10 |
 | | `bins.size` | number ≥ 0 (0: from `bins.count`) | 0 |
+| | `bins.time` | `none`, `days`, `hours`, `minutes`, `seconds`: what the values count; but for `none` the axis and the tooltips write them in hours and minutes, with their seconds where a step is under a minute, on steps of whole minutes, hours or days (since 2.7.0.0) | `none` |
 | | `bins.cumulative` | bool: each bar counts its bin and the bins before it | false |
 | | `bins.density` | bool: bars of density, their areas adding up to 1 (cumulative: shares of the total) | false |
 | | `bins.curve` | bool: the density curve over the bars (not when cumulative) | false |
@@ -112,6 +113,7 @@ checked: an unknown option or a value out of range is refused):
 | | `box.violin` | bool: a violin behind each box | false |
 | | `box.shape` | `boxes`, `ranges`, `values` ("Ranges and each value" below) | `boxes` |
 | | `box.center` | `median`, `mean`: what the dot of a range or the stroke of a shape marks | `median` |
+| | `box.order` | `data` (as the report sorts them), `highest`, `lowest`: the groups by the middle value drawn, the mean where `center` draws it; equal ones, and those without a value, keep their order (since 2.7.0.0) | `data` |
 | | `box.key` | bool: a key says what the marks of these two shapes stand for | true |
 | | `colors.low`, `colors.middle`, `colors.high` | colours of the ranges' scale | from the boxes' colour |
 | | `colors.fill` | colour | `#1F6F8B` |

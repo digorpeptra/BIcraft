@@ -12,6 +12,7 @@ use super::ast::{
 };
 use super::collate::Coll;
 use super::lex::{Tok, Token, tokens};
+use super::parts::Part;
 use super::{Dialect, SqlError, refused};
 
 /// The deepest nesting of expressions and parentheses.
@@ -352,10 +353,15 @@ impl<'a> Parser<'a> {
             self.pos += 1;
             limit = Some(self.expr(0)?);
             if self.op_is(",") {
-                return Err(refused("LIMIT with a comma (write LIMIT n OFFSET m)"));
+                // SQLite: `LIMIT a, b` is `LIMIT b OFFSET a`
+                if self.dialect == Dialect::Duckdb {
+                    return Err(refused("LIMIT with a comma (write LIMIT n OFFSET m)"));
+                }
+                self.pos += 1;
+                offset = limit.replace(self.expr(0)?);
             }
         }
-        if self.word_is("OFFSET") {
+        if offset.is_none() && self.word_is("OFFSET") {
             self.pos += 1;
             offset = Some(self.expr(0)?);
         }
@@ -420,8 +426,9 @@ impl<'a> Parser<'a> {
 
     /// The queries of a `WITH`, after the word.
     fn with(&mut self) -> Result<Vec<Cte>, SqlError> {
-        if self.word_is("RECURSIVE") {
-            return Err(refused("WITH RECURSIVE"));
+        let recursive = self.word_is("RECURSIVE");
+        if recursive {
+            self.pos += 1;
         }
         let mut ctes: Vec<Cte> = Vec::new();
         loop {
@@ -458,6 +465,7 @@ impl<'a> Parser<'a> {
                 name,
                 columns,
                 materialized,
+                recursive: recursive || self.dialect == Dialect::Sqlite,
                 query: Rc::new(query),
             });
             if self.op_is(",") {
@@ -958,8 +966,9 @@ impl<'a> Parser<'a> {
                         }
                     }
                     "COLLATE" if !duck => Ok(Some((10, Infix::Collate, 1))),
-                    "GLOB" | "REGEXP" | "MATCH" | "SIMILAR" | "ESCAPE" | "COLLATE" | "ISNULL" | "NOTNULL"
-                    | "ILIKE" => Err(refused(w)),
+                    "GLOB" | "REGEXP" | "MATCH" | "SIMILAR" | "COLLATE" | "ISNULL" | "NOTNULL" | "ILIKE" => {
+                        Err(refused(w))
+                    }
                     _ => Ok(None),
                 }
             }
@@ -1034,13 +1043,15 @@ impl<'a> Parser<'a> {
                 }
                 Infix::Like(insensitive, not) => {
                     let pattern = self.expr(lvl + 1)?;
-                    if self.word_is("ESCAPE") {
-                        return Err(refused("LIKE … ESCAPE"));
-                    }
+                    let escape = match self.word_is("ESCAPE") {
+                        true => Some(self.escape()?),
+                        false => None,
+                    };
                     Expr::Like {
                         expr: Box::new(left),
                         pattern: Box::new(pattern),
                         insensitive,
+                        escape,
                         not,
                     }
                 }
@@ -1203,6 +1214,12 @@ impl<'a> Parser<'a> {
                         };
                         Ok(Expr::Cast(Box::new(text), ty))
                     }
+                    "LEFT" | "RIGHT"
+                        if self.dialect == Dialect::Duckdb
+                            && matches!(self.peek_at(1), Some(Tok::Op("("))) =>
+                    {
+                        self.name_expr()
+                    }
                     _ if reserved(&up) => self.unexpected(),
                     _ => self.name_expr(),
                 }
@@ -1212,16 +1229,71 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// The character of an `ESCAPE`, from the word on.
+    fn escape(&mut self) -> Result<String, SqlError> {
+        self.pos += 1;
+        let Some(Tok::Str(s)) = self.peek().cloned() else {
+            return Err(refused("LIKE … ESCAPE with anything but a text"));
+        };
+        self.pos += 1;
+        match s.chars().count() {
+            0 if self.dialect == Dialect::Duckdb => Ok(s),
+            1 if s != "%" && s != "_" => Ok(s),
+            _ => Err(refused(format!("LIKE … ESCAPE '{s}'"))),
+        }
+    }
+
+    /// DuckDB's `EXTRACT(part FROM x)`, after its `(`: a call of `extract` with the part's text.
+    fn extract(&mut self) -> Result<Expr, SqlError> {
+        // (DuckDB names a word of its grammar in the singular, any other text as it is written)
+        let (named, word) = match self.peek() {
+            Some(Tok::Word(w)) => (w.clone(), Part::keyword(w)),
+            Some(Tok::Str(w) | Tok::Quoted(w)) => (w.clone(), None),
+            _ => return self.unexpected(),
+        };
+        if Part::named(&named).is_none() {
+            return Err(refused(format!("EXTRACT({named} FROM …)")));
+        }
+        self.pos += 1;
+        self.expect_word("FROM")?;
+        let x = self.expr(0)?;
+        self.expect_op(")")?;
+        Ok(Expr::Func {
+            name: "extract".into(),
+            args: vec![Expr::Str(word.map_or(named, String::from)), x],
+            star: false,
+            over: None,
+            mods: None,
+        })
+    }
+
     /// A column (`name`, `t.name`) or a function call (`f(…)`; DuckDB writes some as
     /// `"nullif"(…)` or `main."substring"(…)` in a view's SQL).
     fn name_expr(&mut self) -> Result<Expr, SqlError> {
-        let mut parts = vec![self.name()?];
+        // (`LEFT` and `RIGHT` are words of a join, and DuckDB's functions)
+        let side = (self.word_is("LEFT") || self.word_is("RIGHT"))
+            && self.dialect == Dialect::Duckdb
+            && matches!(self.peek_at(1), Some(Tok::Op("(")));
+        let first = match self.peek() {
+            Some(Tok::Word(w)) if side => {
+                let w = w.clone();
+                self.pos += 1;
+                w
+            }
+            _ => self.name()?,
+        };
+        let mut parts = vec![first];
         while self.op_is(".") {
             self.pos += 1;
             parts.push(self.name()?);
         }
         if self.op_is("(") {
             self.pos += 1;
+            if self.dialect == Dialect::Duckdb
+                && matches!(parts.as_slice(), [f] if f.eq_ignore_ascii_case("extract"))
+            {
+                return self.extract();
+            }
             let name = match parts.as_slice() {
                 [f] => f.to_ascii_lowercase(),
                 [schema, f] if self.dialect == Dialect::Duckdb && schema.eq_ignore_ascii_case("main") => {

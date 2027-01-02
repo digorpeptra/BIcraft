@@ -306,6 +306,15 @@ pub(super) fn count(v: &V) -> Result<i64, Wrong> {
     Ok(x.trunc() as i64)
 }
 
+/// [`count`] of `LEFT`, `RIGHT` and `MID` ([`pieces::nearest`]).
+pub(super) fn nearest(v: &V) -> Result<i64, Wrong> {
+    let x = num(v)?.unwrap_or(0.0);
+    if !x.is_finite() || x.abs() > 1.0e9 {
+        return wrong("a number out of range");
+    }
+    Ok(super::super::pieces::nearest(x) as i64)
+}
+
 /// The function `up` of values, called on any thread; `with`: its arguments that are constants; `of`: the types of
 /// the first two by their expressions, where they are known. `None`: it is asked of the evaluator ([`bridged`]).
 pub(super) fn kernel(

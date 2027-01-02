@@ -1,4 +1,4 @@
-//! Cross-report drillthrough (`docs/dev/interface.md`, "Drillthrough to another report"). In the
+//! Cross-report drillthrough (`docs/dev/viewer.md`, "Drillthrough to another report"). In the
 //! Power BI service a visual of one report drills through to a page of another report of the
 //! same workspace or app when the source report allows it ("Allow visuals in this report to use
 //! drillthrough targets from other reports", the report setting `useCrossReportDrillthrough` of

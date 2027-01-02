@@ -1,4 +1,4 @@
-//! Row expressions computed on vectors of one type, inside the grouped scan (`docs/dev/engine.md`,
+//! Row expressions computed on vectors of one type, inside the grouped scan (`docs/dev/column-store.md`,
 //! "Expressions computed by blocks"): the usual bodies and conditions of an iterator, `IF`, `SWITCH`,
 //! `DIVIDE`, comparisons, logic and arithmetic on whole numbers, Currency and doubles; the functions of these and of dates
 //! are in `preview_eval_vectors_functions.rs`.
@@ -1242,7 +1242,7 @@ fn rounded(y: f64) -> i64 {
 #[inline(always)]
 fn two<A: Copy, B: Copy, T: Copy + Default>(a: &[A], b: &[B], out: &mut Vec<T>, f: impl Fn(A, B) -> T) {
     out.resize(a.len().min(b.len()), T::default());
-    for ((o, x), y) in out.as_mut_slice().iter_mut().zip(a).zip(b) {
+    for ((o, x), y) in out.iter_mut().zip(a).zip(b) {
         *o = f(*x, *y);
     }
 }
@@ -1250,7 +1250,7 @@ fn two<A: Copy, B: Copy, T: Copy + Default>(a: &[A], b: &[B], out: &mut Vec<T>, 
 #[inline(always)]
 fn one<A: Copy, T: Copy + Default>(a: &[A], out: &mut Vec<T>, f: impl Fn(A) -> T) {
     out.resize(a.len(), T::default());
-    for (o, x) in out.as_mut_slice().iter_mut().zip(a) {
+    for (o, x) in out.iter_mut().zip(a) {
         *o = f(*x);
     }
 }
@@ -1313,7 +1313,7 @@ fn read<T: Copy + Default>(bits: &[u64], codes: &[u32], out: &mut Vec<T>, of: im
         return codes.is_empty();
     };
     // (no place past the last: a loop the compiler has no way out of, and turns into vectors)
-    for (o, c) in out.as_mut_slice().iter_mut().zip(codes) {
+    for (o, c) in out.iter_mut().zip(codes) {
         *o = of(bits.get((*c as usize).min(last)).copied().unwrap_or_default());
     }
     codes.iter().fold(0, |most, c| (*c).max(most)) as usize <= last
@@ -1323,7 +1323,7 @@ fn read<T: Copy + Default>(bits: &[u64], codes: &[u32], out: &mut Vec<T>, of: im
 #[inline(always)]
 fn choose<T: Copy + Default>(c: &[u8], a: &[T], b: &[T], out: &mut Vec<T>) {
     out.resize(c.len().min(a.len()).min(b.len()), T::default());
-    for (o, (c, (a, b))) in out.as_mut_slice().iter_mut().zip(c.iter().zip(a.iter().zip(b))) {
+    for (o, (c, (a, b))) in out.iter_mut().zip(c.iter().zip(a.iter().zip(b))) {
         *o = if *c != 0 { *a } else { *b };
     }
 }

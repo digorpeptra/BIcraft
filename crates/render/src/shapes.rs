@@ -1,6 +1,6 @@
 //! The shape visual's body (Insert â€º Shapes): the tile shapes of Microsoft's public report theme
 //! schema (`visual-shape`, `shape.tileShape`) with their fill, outline and rotation, from the
-//! snapshot's `shape` object (`docs/dev/interface.md`, "Visual details"). The geometry and the
+//! snapshot's `shape` object (`docs/dev/viewer.md`, "Visual details"). The geometry and the
 //! defaults of the adjustments (slants, snips, roundings, arrowheads) are BIcraft's own reading
 //! of the property names, not measured against Desktop (`docs/gaps.md` G54).
 

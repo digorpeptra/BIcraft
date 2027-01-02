@@ -110,11 +110,8 @@ function laid(input: any, w: number, h: number, row: boolean, asked: { full: boo
     const groups: string[] = [];
     // the groups past the last place are one, Other
     const [across, up] = [new Scale(o, "x"), new Scale(o, "y")];
-    const on = (v: any, s: Scale) => cellNum(v) !== null && s.holds(cellNum(v) as number);
-    const places = placesOf(rows.filter((r) => on(r[2], across) && on(r[3], up)).map((r) => cellText(r[1])), MAX_GROUPS);
-    const other = (g: number) => places.more > 0 && g + 1 === MAX_GROUPS;
-    cut(cuts, "Series grouped as Other: {0}", places.more);
-    const pts: Pt[] = [];
+    const shown: { i: number; x: number; y: number }[] = [];
+    const names: string[] = [];
     let unplaced = 0;
     for (let i = 0; i < rows.length; i++) {
         const x = cellNum(rows[i][2]);
@@ -126,7 +123,16 @@ function laid(input: any, w: number, h: number, row: boolean, asked: { full: boo
             unplaced++;
             continue;
         }
-        const g = places.at.get(cellText(rows[i][1])) as number;
+        shown.push({ i, x, y });
+        names.push(cellText(rows[i][1]));
+    }
+    const places = placesOf(names, MAX_GROUPS);
+    const other = (g: number) => places.more > 0 && g + 1 === MAX_GROUPS;
+    cut(cuts, "Series grouped as Other: {0}", places.more);
+    const pts: Pt[] = [];
+    for (let n = 0; n < shown.length; n++) {
+        const { i, x, y } = shown[n];
+        const g = places.at.get(names[n]) as number;
         if (g === groups.length) {
             groups.push(other(g) ? word(lang, "Other") : cellLabel(input, 1, rows[i][1]));
         }
@@ -434,7 +440,13 @@ function laid(input: any, w: number, h: number, row: boolean, asked: { full: boo
             radius[i] = r;
         }
         const order = alone.slice();
-        order.sort((a, b) => radius[b] - radius[a] || a - b);
+        if (sized || useDensity) {
+            order.sort((a, b) => radius[b] - radius[a] || a - b);
+        }
+        const edgeSet = optColor(o, "markerBorderColor", "");
+        // (the edge of each fill, mixed once)
+        const edges: { [fill: string]: string } = {};
+        const edgeOf = (c: string) => edgeSet || edges[c] || (edges[c] = mix(c, "#000000", 0.3));
         for (const i of order) {
             const q = pts[i];
             // a colour from a measure on the point's row, else its group's
@@ -442,9 +454,9 @@ function laid(input: any, w: number, h: number, row: boolean, asked: { full: boo
             const zone = zones === null ? -1 : zones.zone(q.x, q.y);
             const c = zones !== null && zones.points ? zones.zones[zone].color : fx !== null ? fx : colors[q.g];
             const m = marked(circle(sx(q.x), sy(q.y), radius[i], c, fill ? fillOpacity : 0), "dot");
-            let edge = border ? optColor(o, "markerBorderColor", mix(c, "#000000", 0.3)) : "";
+            let edge = border ? edgeOf(c) : "";
             // (an edge the reader chose stays theirs)
-            if (zones !== null && (!border || optColor(o, "markerBorderColor", "") === "")) {
+            if (zones !== null && (!border || edgeSet === "")) {
                 edge = zones.edge(k, zone, c, fill ? fillOpacity : 0, edge);
             }
             if (edge !== "") {

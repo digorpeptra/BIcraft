@@ -44,6 +44,9 @@ pub(in crate::preview) use agg::valued_by_rows;
 pub(super) mod codes;
 #[path = "preview_dq_counted.rs"]
 mod counted;
+#[path = "preview_dq_firsts.rs"]
+mod firsts;
+pub(in crate::preview) use firsts::{MOST_KEYS, answer as first_rows};
 #[path = "preview_dq_runs.rs"]
 mod runs;
 
@@ -897,6 +900,13 @@ fn m_literal(ty: DataType, src: Src, value: &Val) -> Option<(String, f64)> {
 /// condition `op value`, when it keeps every row DAX keeps: blank compares as 0 (or FALSE, or
 /// 1899-12-30) in DAX and as null in M, so the condition must exclude 0 itself.
 fn condition(column: &str, ty: DataType, src: Option<Src>, op: CmpOp, value: &Val) -> Option<Pushed> {
+    let (sent, keeps_blank) = compared(column, ty, src, op, value)?;
+    (!keeps_blank).then_some(sent)
+}
+
+/// [`condition`], with whether DAX keeps a blank, which the source never does: to be sent beside another condition on the same column
+/// that drops it.
+fn compared(column: &str, ty: DataType, src: Option<Src>, op: CmpOp, value: &Val) -> Option<(Pushed, bool)> {
     let field = format!("[#{}]", m_text(column));
     let (lit, x) = m_literal(ty, src?, value)?;
     let keeps_blank = match op {
@@ -906,7 +916,7 @@ fn condition(column: &str, ty: DataType, src: Option<Src>, op: CmpOp, value: &Va
         CmpOp::Lt => x > 0.0,
         CmpOp::Le => x >= 0.0,
     };
-    if keeps_blank || (matches!(value, Val::Bool(_)) && op != CmpOp::Eq) {
+    if matches!(value, Val::Bool(_)) && op != CmpOp::Eq {
         return None;
     }
     let sym = match op {
@@ -916,11 +926,12 @@ fn condition(column: &str, ty: DataType, src: Option<Src>, op: CmpOp, value: &Va
         CmpOp::Lt => "<",
         CmpOp::Le => "<=",
     };
-    Some(Pushed {
+    let sent = Pushed {
         column: column.to_string(),
         m: format!("{field} {sym} {lit}"),
         roles: false,
-    })
+    };
+    Some((sent, keeps_blank))
 }
 
 /// `List.Contains({values}, [column])` for a DAX `IN` list of one column, when every value is

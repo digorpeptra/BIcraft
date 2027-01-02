@@ -446,7 +446,7 @@ pub fn of_rows(a: &Asked, rows: &dyn Rows) -> Option<Found> {
         .collect();
     let colors: Vec<Option<f64>> = cells
         .values()
-        .map(|c| (c.color.1 > 0).then(|| c.color.0 / c.color.1 as f64))
+        .map(|c| (c.color.1 > 0).then_some(c.color.0 / c.color.1 as f64))
         .collect();
     let mut told = told(
         a,

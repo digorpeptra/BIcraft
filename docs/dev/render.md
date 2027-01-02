@@ -551,7 +551,7 @@ filtered by a measure totals the groups that the filter keeps.
 
 ### Limits of BIcraft's own visuals
 
-They are given 30,000 rows (`cuts::MAX_ROWS`, the most Power BI gives a visual at once), the Spec visual 1,000; four of them show [the figures of every row](many-points.md#figures-of-every-row). Past their own limits:
+They are given 30,000 rows (`cuts::MAX_ROWS`, the most Power BI gives a visual at once), the Spec visual 1,000; four of them show [the figures of every row](many-points.md#figures-of-every-row), and the List slicer and the cards of a category [read on](#many-rows) as they scroll. In Power BI a package draws 20,000 marks (the chart pack 40,000) and counts the others, its axes and words apart. Past their own limits:
 
 | Visual | Limit | Past it |
 |---|---|---|

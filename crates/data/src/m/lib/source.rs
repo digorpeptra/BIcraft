@@ -11,6 +11,7 @@ use std::sync::Arc;
 use super::csv_forms::{self, Ends, Form};
 use super::misc::{Split, binary, decode, positions};
 use super::{Builtin, arg, b, conv_err, names, opt_number};
+use crate::codepage;
 use crate::csvscan::{self, Dialect, Quoting, Rec, Scan, Stop};
 use crate::m::cols::{Cells, Col, Rows, moved, span};
 use crate::m::convert::CultureInfo;
@@ -262,10 +263,8 @@ fn first_records(
     let max = interp.limits.max_bytes;
     // as `csv_records` with a count: at least the first record, which gives the width
     let n = n.max(1);
-    let byte_wise = matches!(
-        encoding.map(|c| c as i64),
-        None | Some(65001 | 1252 | 28591 | 20127)
-    );
+    let page = encoding.map(|c| c as i64);
+    let byte_wise = page.is_none_or(|p| p == 65001 || codepage::one_byte(p));
     let mut size = FIRST_READ.min(max);
     if byte_wise {
         loop {
@@ -393,6 +392,7 @@ pub(crate) fn csv_of(interp: &mut Interp, a: &[Value], text: Option<String>) -> 
                 parameters: Value::Null,
                 code: Value::Null,
                 view: false,
+                file: None,
                 described: false,
             }));
             if let Some(last) = row.last_mut() {
@@ -2117,6 +2117,7 @@ pub(crate) fn cell_value(c: &CellRef<'_>, book: (&[Rc<str>], &[bool], i64), cult
             parameters: Value::Null,
             code: Value::Null,
             view: false,
+            file: None,
             described: false,
         })),
         ("d", Some(v)) => match crate::m::convert::datetime_from_text(v, culture) {

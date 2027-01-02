@@ -30,6 +30,10 @@ export function itemKey(v: any): string {
 
 /** A text as a search reads it, without its accents and vowel marks (`crates/env/src/letters.rs` says the same). */
 export function searched(s: string): string {
+    // (most texts have none: a list of thousands is read at each drawing)
+    if (/^[\u0000-\u007f]*$/.test(s)) {
+        return s.toLowerCase();
+    }
     const marks = /[\u0300-\u036f\u0591-\u05bd\u05bf\u05c1\u05c2\u05c4\u05c5\u05c7\u0610-\u061a\u0640\u064b-\u065f\u0670\u06d6-\u06dc\u06df-\u06e4\u06e7\u06e8\u06ea-\u06ed]/g;
     const typed: { [letter: string]: string } = {
         "\u0142": "l", "\u00f8": "o", "\u0111": "d", "\u0131": "i", "\u00e6": "ae", "\u0153": "oe", "\u00df": "ss", "\u0671": "\u0627",

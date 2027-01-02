@@ -34,7 +34,7 @@ desktop app and the web app show the same picture. The analysis lives in the eng
 
 ## Snapshot fields
 
-Every `keyDriversVisual` in the snapshot carries `key_influencers` ([interface.md](interface.md#custom-visuals-and-bicrafts-visuals)):
+Every `keyDriversVisual` in the snapshot carries `key_influencers` ([interface.md](viewer.md#custom-visuals-and-bicrafts-visuals)):
 
 ```json
 "key_influencers": {
@@ -75,7 +75,7 @@ How the options are read (the public theme schema `reportThemeSchema-2.157.json`
 
 ## The estimate's method (`bicraft-1`)
 
-The data comes from the preview evaluator ([interface.md](interface.md#the-rows-of-a-visual), "Data"). Each
+The data comes from the preview evaluator ([interface.md](viewer.md#the-rows-of-a-visual), "Data"). Each
 analysis step is a synthetic grouped query of the visual's fields. The report, page and visual
 filters, slicers and the reader's cross-filters apply, and relationships are followed, as for
 any visual.

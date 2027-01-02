@@ -515,3 +515,137 @@ fn an_identity_wins_over_the_base_theme() {
     }
     assert_eq!(s.report.as_ref().unwrap().pages, set.as_ref().unwrap().pages);
 }
+
+/// A visual's title that an identity put in its drawing is the container's again once the identity goes, by whichever way it came and
+/// went; a title its author had hidden stays hidden.
+#[test]
+fn a_title_comes_back_when_the_identity_that_hid_it_goes() {
+    let by_command = |name: &str, p: &str, v: Option<&str>| {
+        let mut o = json!({"name": name});
+        if let Some(v) = v {
+            o["page"] = json!(p);
+            o["visual"] = json!(v);
+        }
+        ("identity.apply", o)
+    };
+    let by_pane = |on: bool, p: &str, v: &str| {
+        let of = json!([{"object": "idTitle", "property": "show", "value": on}]);
+        ("visual.format", json!({"page": p, "visual": v, "objects": of}))
+    };
+    let mut s = session();
+    let p = page(&s);
+    for (v, _) in drawn(&mut s) {
+        for title in [
+            json!({"title": "Sales by city"}),
+            json!({"show": true}),
+            json!({"show": false}),
+        ] {
+            run(&mut s, "visual.set_title", s_title(&p, &v, &title));
+            let held = |s: &Session| {
+                let all = &s.report.as_ref().unwrap().pages[0].visuals;
+                let v = all.iter().find(|x| x.name == v).unwrap();
+                v.visual_extra["visualContainerObjects"]["title"].clone()
+            };
+            let before = held(&s);
+            let one = Some(v.as_str());
+            for steps in [
+                vec![by_command("Poster", &p, one), by_command("Plain", &p, one)],
+                vec![by_command("Poster", &p, one), by_command("Plain", &p, None)],
+                vec![
+                    by_command("Poster", &p, None),
+                    by_command("Press", &p, one),
+                    by_command("Plain", &p, None),
+                ],
+                vec![
+                    by_command("Press", &p, one),
+                    by_command("Poster", &p, one),
+                    by_command("Plain", &p, one),
+                ],
+                vec![by_pane(true, &p, &v), by_command("Plain", &p, None)],
+                vec![
+                    by_pane(true, &p, &v),
+                    by_pane(true, &p, &v),
+                    by_pane(false, &p, &v),
+                    by_command("Plain", &p, one),
+                ],
+            ] {
+                let told = json!(steps.iter().map(|(_, p)| p).collect::<Vec<_>>());
+                for (id, params) in steps {
+                    run(&mut s, id, params);
+                }
+                assert_eq!(held(&s), before, "{title}: {told}");
+            }
+        }
+    }
+}
+
+fn s_title(page: &str, visual: &str, title: &Value) -> Value {
+    let mut t = json!({"page": page, "visual": visual});
+    for (k, x) in title.as_object().unwrap() {
+        t[k] = x.clone();
+    }
+    t
+}
+
+/// Under the report's identity, a visual made plain again keeps one title, with its words.
+#[test]
+fn a_plain_visual_under_the_reports_identity_keeps_the_words_of_its_title() {
+    let mut s = session();
+    let p = page(&s);
+    let v = drawn(&mut s)[0].0.clone();
+    let title = json!({"page": p, "visual": v, "title": "Sales by city"});
+    run(&mut s, "visual.set_title", title);
+    run(&mut s, "identity.apply", json!({"name": "Poster"}));
+    let one = |s: &mut Session| {
+        let snap = s.snapshot();
+        let l = snap["report"]["pages"][0]["visuals"].as_array().unwrap().clone();
+        let x = l.into_iter().find(|x| x["name"] == json!(v)).unwrap();
+        (
+            x["format"]["title"]["show"].clone(),
+            x["identity"]["title"]["text"].clone(),
+        )
+    };
+    let told = (json!(false), json!("Sales by city"));
+    assert_eq!(one(&mut s), told);
+    run(
+        &mut s,
+        "identity.apply",
+        json!({"name": "Plain", "page": p, "visual": v}),
+    );
+    assert_eq!(one(&mut s), told);
+}
+
+/// A copy of a visual whose title went into the drawing has its own back too.
+#[test]
+fn a_copied_visual_has_its_title_back() {
+    let mut s = session();
+    let p = page(&s);
+    let v = drawn(&mut s)[0].0.clone();
+    let title = json!({"page": p, "visual": v, "title": "Sales by city"});
+    run(&mut s, "visual.set_title", title);
+    run(
+        &mut s,
+        "identity.apply",
+        json!({"name": "Poster", "page": p, "visual": v}),
+    );
+    let before: Vec<String> = drawn(&mut s).into_iter().map(|(n, _)| n).collect();
+    run(&mut s, "visual.duplicate", json!({"page": p, "visual": v}));
+    let copy = drawn(&mut s)
+        .into_iter()
+        .map(|(n, _)| n)
+        .find(|n| !before.contains(n))
+        .unwrap();
+    run(&mut s, "identity.apply", json!({"name": "Plain"}));
+    let all = &s.report.as_ref().unwrap().pages[0].visuals;
+    let held = |name: &str| {
+        let v = all.iter().find(|x| x.name == name).unwrap();
+        v.visual_extra["visualContainerObjects"]["title"].clone()
+    };
+    for name in [&v, &copy] {
+        let title = held(name).to_string();
+        assert!(
+            title.contains("Sales by city") && !title.contains("false"),
+            "{title}"
+        );
+    }
+}

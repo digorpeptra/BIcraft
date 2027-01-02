@@ -30,7 +30,7 @@ FROM rust:1.100.1-alpine3.22@sha256:f7a4adc938a20534620b9dc4f109444e28f0f2e23e2c
 # AWS-LC (crate aws-lc-sys, under rustls) compiles C and assembly with the C compiler alone
 # (its cc build and prebuilt bindings: no cmake, perl or bindgen).
 RUN apk add --no-cache musl-dev gcc
-# The browser app (docs/dev/interface.md) is part of every release binary: the wasm32 target and the
+# The browser app (docs/dev/browser-app.md) is part of every release binary: the wasm32 target and the
 # wasm-bindgen CLI of exactly the version in Cargo.lock (`cargo xtask deploy check` compares them).
 ARG WASM_BINDGEN_VERSION=0.2.129
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
@@ -66,7 +66,7 @@ COPY --from=bin /bicraft-cli /layout/usr/local/bin/bicraft-cli
 # The notices the licences of the embedded third-party material require (THIRD_PARTY_NOTICES.md).
 COPY LICENSE-MIT LICENSE-APACHE NOTICE THIRD_PARTY_NOTICES.md /layout/usr/share/doc/bicraft/
 COPY licenses/ /layout/usr/share/doc/bicraft/licenses/
-# The checks: the binary runs, and it embeds the browser app (docs/dev/interface.md; a release binary
+# The checks: the binary runs, and it embeds the browser app (docs/dev/browser-app.md; a release binary
 # without it is refused, prebuilt ones too).
 RUN set -eu; \
     /layout/usr/local/bin/bicraft-cli --version; \

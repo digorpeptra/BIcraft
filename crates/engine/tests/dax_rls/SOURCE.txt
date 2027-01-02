@@ -1,0 +1,9 @@
+rls.bim, rls_i2.bim, rls_sr.bim: synthetic models, ours: regions, products and sales, some that match nothing, and about
+twenty roles. Three, because the engine refuses some roles together.
+
+expected.json: 510 DAX queries, ours, each with its model and the roles the engine was connected with, and the columns and
+rows Microsoft's Analysis Services engine returned. The file says with which version (`engine`: that of Power BI
+Desktop 2.160.1151.0, locale 1033) and when (`recorded`: 2026-12-02).
+Black box only: our file in, the engine's answers out; no engine message is kept, a refused question has `error` alone.
+How the answers are compared: docs/dev/dax-oracle.md.
+Read by `rls_oracle_matches_the_engine`, crates/engine/tests/model/dax_query_tests.rs.

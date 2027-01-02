@@ -1,4 +1,4 @@
-//! L0: the kernels of bicraft's storage engine (`docs/dev/engine.md`, "The column store").
+//! L0: the kernels of bicraft's storage engine (`docs/dev/column-store.md`).
 //!
 //! The DAX evaluator (`bicraft-engine`, the formula engine) turns the "scan, filter, group,
 //! aggregate" parts of a query into storage requests, and these kernels run them over the

@@ -87,6 +87,57 @@ fn drawing(s: &mut Session, v: &str, to: &str) {
     );
 }
 
+/// The number of points a theme sets for Power BI's chart is read as the chart's own is, which wins; BIcraft's Scatter+
+/// shows them all whatever it says.
+#[test]
+fn a_theme_says_how_many_points_are_shown() {
+    let shown = |s: &Session, v: &str| {
+        let v = visual(s, v);
+        (
+            v["data"]["rows"].as_array().unwrap().len(),
+            v["data"]["scatter"]["mode"].clone(),
+            v["format"]["scatter"]["data_volume"].clone(),
+        )
+    };
+    let theme = |s: &mut Session, n: Value| {
+        let p =
+            json!({"visual_type": "scatterChart", "object": "general", "property": "dataVolume", "value": n});
+        run(s, "theme.set_visual_style", p);
+    };
+    let (mut s, v) = session(5_000, "scatterChart");
+    let usual = shown(&s, &v);
+    assert!(
+        usual.0 < 4_000 && usual.1 == "sample" && usual.2.is_null(),
+        "{usual:?}"
+    );
+    theme(&mut s, json!(8_000));
+    assert_eq!(shown(&s, &v), (5_000, Value::Null, json!(8_000)));
+    theme(&mut s, json!(1_000));
+    let few = shown(&s, &v);
+    assert!(few.0 < usual.0 && few.1 == "sample", "{few:?}");
+    let one = json!({"object": "general", "property": "dataVolume", "value": 6_000});
+    let p = json!({"page": "Main", "visual": v, "objects": [one]});
+    run(&mut s, "visual.format", p);
+    assert_eq!(
+        shown(&s, &v),
+        (5_000, Value::Null, json!(6_000)),
+        "the chart's own"
+    );
+    let one = json!({"object": "general", "property": "dataVolume", "value": null});
+    run(
+        &mut s,
+        "visual.format",
+        json!({"page": "Main", "visual": v, "objects": [one]}),
+    );
+    assert_eq!(shown(&s, &v), few);
+    theme(&mut s, Value::Null);
+    assert_eq!(shown(&s, &v), usual);
+
+    let (mut s, v) = session(5_000, PACK);
+    theme(&mut s, json!(1_000));
+    assert_eq!(shown(&s, &v).0, 5_000);
+}
+
 /// Both scatter charts: ten thousand points one by one, one more a heat map of every row, forced either way by the
 /// setting, which Power BI's chart keeps apart from its own number of points.
 #[test]

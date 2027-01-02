@@ -64,7 +64,7 @@ embedded and are embedded on first use (docs/dev/community-visuals.md "Built in 
 visual with the icon from its `.pbiviz.json` (`content.iconBase64`); a visual of that type is drawn
 as a labelled placeholder: the icon above the visual's display name, its title and the fields it
 holds, a line per data role (`bicraft_render`, docs/dev/render.md). The snapshot carries them (`report.custom_visuals`, a visual's `custom_visual`,
-docs/dev/interface.md). The BIcraft Spec visual is the exception: BIcraft wrote its script and draws its
+docs/dev/viewer.md). The BIcraft Spec visual is the exception: BIcraft wrote its script and draws its
 spec with the renderer's own layout ([spec-visual.md](spec-visual.md)).
 
 Not checked against Desktop: a package whose `.pbiviz.json` is not named `<guid>.pbiviz.json` (its

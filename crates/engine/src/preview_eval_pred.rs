@@ -1,5 +1,5 @@
 //! Row predicates over a one-column table of values, evaluated without the formula engine's
-//! per-row machinery (`docs/dev/engine.md`, "Conditions on one column").
+//! per-row machinery (`docs/dev/column-store.md`, "Conditions on one column").
 //!
 //! A slicer or a `CALCULATE` filter on a column with millions of distinct values (a customer
 //! key, a date-time) is a `FILTER` over the column's values: `CALCULATE([CA], Client[ClientKey]

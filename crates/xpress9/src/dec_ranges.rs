@@ -41,6 +41,14 @@ const JOB_BYTES: usize = 256 << 10;
 /// through those before it.
 const KEPT_BYTES: usize = 32 << 20;
 
+/// The same where the matches of some blocks lead back to others, as in the files Power BI Desktop writes: a column leads to the blocks
+/// of those before it, and the next column to the same ones, which were decoded again for each. Some 70 MiB for a table of 10 million
+/// rows.
+const LINKED_BYTES: usize = 128 << 20;
+
+/// Jobs that only the matches of others led to, from which blocks are taken to read one another.
+const LINKED_FROM: usize = 8;
+
 /// Bytes of a range decoded at once: a longer one goes piece by piece, whose jobs make room for the
 /// next one's, so that a dictionary of 200 MiB does not take as much again, and its matches as much
 /// too, beside the bytes it gives.
@@ -138,6 +146,8 @@ pub struct RangedDataModel<'s> {
     len: usize,
     /// [`KEPT_BYTES`]; tests keep less.
     kept: usize,
+    /// [`LINKED_BYTES`], or less ([`RangedDataModel::keep_at_most`]).
+    kept_linked: usize,
     /// [`PIECE_BYTES`]; tests read by less.
     piece: usize,
     /// Whether blocks were found to lead back to earlier ones ([`RangedDataModel::read_in_place`]).
@@ -208,8 +218,9 @@ struct State {
     coming: BTreeSet<usize>,
     /// Ranges read.
     clock: u64,
-    /// Jobs decoded, over the reader's life.
+    /// Jobs decoded, over the reader's life, and those of them that only matches led to.
     decoded: usize,
+    led: usize,
     /// The most bytes of them held at once (tests).
     #[cfg(test)]
     most: usize,
@@ -382,6 +393,7 @@ impl<'s> RangedDataModel<'s> {
             list,
             len,
             kept: KEPT_BYTES,
+            kept_linked: LINKED_BYTES,
             piece: PIECE_BYTES,
             lead_back: AtomicBool::new(false),
             heads,
@@ -457,7 +469,7 @@ impl<'s> RangedDataModel<'s> {
                 state.most = state.most.max(held);
             }
             let kept = match last {
-                true => self.kept,
+                true => self.most_kept(&state),
                 false => self.kept.min(BETWEEN_PIECES),
             };
             state.trim(kept);
@@ -583,7 +595,8 @@ impl<'s> RangedDataModel<'s> {
             parts.push((Arc::clone(&slot.bytes), r));
             Ok(())
         })?;
-        state.trim(self.kept);
+        let kept = self.most_kept(&state);
+        state.trim(kept);
         Ok(Pieces { parts, len })
     }
 
@@ -613,7 +626,8 @@ impl<'s> RangedDataModel<'s> {
             })?;
             out.push(bytes);
         }
-        state.trim(self.kept);
+        let kept = self.most_kept(&state);
+        state.trim(kept);
         Ok(out)
     }
 
@@ -634,7 +648,8 @@ impl<'s> RangedDataModel<'s> {
             }
         }
         let mut state = self.lock();
-        state.trim(self.kept);
+        let kept = self.most_kept(&state);
+        state.trim(kept);
         let clock = state.clock;
         let mut kept = Vec::with_capacity(jobs.len());
         let keep = |state: &mut State, kept: &mut Vec<usize>, j: usize| {
@@ -672,6 +687,19 @@ impl<'s> RangedDataModel<'s> {
         Awaited(kept)
     }
 
+    /// Keeps `most` bytes at most of the blocks that others lead back to: for who has little memory for them.
+    pub fn keep_at_most(&mut self, most: usize) {
+        self.kept_linked = most.clamp(self.kept, LINKED_BYTES);
+    }
+
+    /// The bytes of decoded jobs kept for the next range.
+    fn most_kept(&self, state: &State) -> usize {
+        match state.led > LINKED_FROM {
+            true => self.kept_linked.max(self.kept),
+            false => self.kept,
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -700,7 +728,8 @@ impl<'s> RangedDataModel<'s> {
                 slot.awaited = slot.awaited.saturating_sub(1);
             }
         }
-        state.trim(self.kept);
+        let kept = self.most_kept(&state);
+        state.trim(kept);
     }
 
     /// Whether every block decoded so far said the checksum of its bytes, and they had it ([`crate::sums`]): what was
@@ -725,11 +754,30 @@ impl<'s> RangedDataModel<'s> {
     }
 
     /// Lets go of the jobs kept for the next range: the reads that follow one another are done. A
-    /// read under way, on another thread, keeps them.
+    /// read under way, on another thread, keeps them. Where blocks lead back to others, those are kept: the next columns lead to them
+    /// too ([`RangedDataModel::held_bytes`], [`RangedDataModel::let_go`]).
     pub fn forget(&self) {
+        if let Ok(mut state) = self.state.try_lock() {
+            if state.led > LINKED_FROM {
+                let kept = self.most_kept(&state);
+                state.trim(kept);
+                return;
+            }
+            state.slots.retain(|_, s| s.awaited > 0);
+        }
+    }
+
+    /// Lets go of every job kept, but those that a read waits for.
+    pub fn let_go(&self) {
         if let Ok(mut state) = self.state.try_lock() {
             state.slots.retain(|_, s| s.awaited > 0);
         }
+    }
+
+    /// Bytes of the jobs kept; 0 while they are read.
+    pub fn held_bytes(&self) -> usize {
+        let state = self.state.try_lock();
+        state.map_or(0, |s| s.slots.values().map(Slot::size).sum())
     }
 
     /// Jobs decoded so far, of how many.
@@ -815,6 +863,9 @@ impl<'s> RangedDataModel<'s> {
                 let same = |k: &usize| self.job_of(*k).is_some_and(|job| job.session_start == start);
                 missing.extend(before.take_while(same));
                 self.decode(state, &missing)?;
+                if rounds > 1 {
+                    state.led = state.led.saturating_add(missing.len());
+                }
             }
             let (Some(mut asked), Some(job), Some(slot)) =
                 (needs.remove(&j), self.job_of(j), state.slots.get_mut(&j))
@@ -1428,6 +1479,36 @@ mod tests {
         assert!(ranged.read_each(&[]).unwrap().is_empty());
         ranges.push(5..input.len() + 1);
         assert!(ranged.read_each(&ranges).is_err());
+    }
+
+    /// Columns whose blocks read those of the columns before them lead to the same ones, which are kept from one column to the next: they
+    /// were decoded again for each (G852).
+    #[test]
+    fn blocks_that_columns_lead_back_to_are_decoded_once_for_all_of_them() {
+        let mut r = 31u64;
+        // (stretches of one text, each row of a column a few of them: matches go back a long way)
+        let words: Vec<Vec<u8>> = (0..40_000)
+            .map(|_| (0..90).map(|_| splitmix(&mut r) as u8).collect())
+            .collect();
+        let mut input: Vec<u8> = Vec::new();
+        while input.len() < 24_000_000 {
+            input.extend(&words[splitmix(&mut r) as usize % words.len()]);
+        }
+        let part = part(&input, CompressionMode::Exact, 300_000);
+        let decoded = |most: usize| {
+            let mut ranged = RangedDataModel::new(part.clone()).unwrap();
+            (ranged.kept, ranged.kept_linked) = (1 << 20, 1 << 20);
+            ranged.keep_at_most(most);
+            for from in (8_000_000..24_000_000).step_by(2_000_000) {
+                let column = from..from + 1_500_000;
+                assert!(ranged.read(column.clone()).unwrap() == input[column]);
+            }
+            ranged.decoded_jobs()
+        };
+        let ((few, jobs), (many, _)) = (decoded(0), decoded(usize::MAX));
+        println!("{few} decoded of {jobs}, {many} with more kept");
+        assert!(many <= jobs * 5 / 4, "{many} decoded of {jobs}");
+        assert!(few > many * 3 / 2, "{few} decoded, {many} with more kept");
     }
 
     /// The chunks of the default mode do not read one another: texts in the last of many are read from theirs alone.

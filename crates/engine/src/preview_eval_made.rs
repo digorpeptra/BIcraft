@@ -1,4 +1,4 @@
-//! Columns made of an expression of one other column (`docs/dev/engine.md`, "Columns made of an expression"):
+//! Columns made of an expression of one other column (`docs/dev/column-store.md`, "Columns made of an expression"):
 //! `SELECTCOLUMNS(Sales, "start", LEFT(Sales[Order], 2))`, `ADDCOLUMNS(…, "hour",
 //! HOUR(Sales[At]))`. The expression has one answer for each different value of the column: it is computed once
 //! for each of those the rows hold, by blocks on the worker pool ([`super::ofone`]), the answers are numbered as

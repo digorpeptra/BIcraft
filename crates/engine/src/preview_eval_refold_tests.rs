@@ -186,3 +186,54 @@ fn a_slicers_next_choices_read_no_row() {
         "{read_again} of {asked} questions read the rows again"
     );
 }
+
+/// A visual grouped by a month or a category, under a slicer of another table clicked several times after the other pages of its
+/// report were shown, whose scans are kept too: the second choice reads the rows once, not for a scan by every choice and again
+/// for its own, and the next ones read none (G1510).
+#[test]
+fn a_grouped_visual_reads_the_rows_once_for_all_the_choices() {
+    let mut r = Rng(20_270_101);
+    let mut sp = spec(&mut r);
+    sp.rows = 40_000;
+    let seed = r.next();
+    for by in [
+        "Calendrier[Mois]",
+        "Calendrier[Annee]",
+        "Produit[Categorie]",
+        "Calendrier[Annee], Calendrier[Mois]",
+    ] {
+        let (mut s, mut apart) = (model(&sp, seed), model(&sp, seed));
+        for other in [
+            "Calendrier[Date]",
+            "Produit[Categorie]",
+            "Ventes[Quantite]",
+            "Calendrier[Annee]",
+            "Calendrier[Mois]",
+            "Produit[ProduitKey]",
+        ] {
+            let q = format!("EVALUATE SUMMARIZECOLUMNS({other}, \"ca\", [CA])");
+            evaluate(&mut s, &q, true).unwrap();
+        }
+        for (k, regions) in ["R1\", \"R2", "R2\", \"R3", "R1\", \"R3", "R3\", \"R4"]
+            .into_iter()
+            .enumerate()
+        {
+            let q = format!(
+                "EVALUATE SUMMARIZECOLUMNS({by}, TREATAS({{\"{regions}\"}}, Magasin[Region]), \"ca\", [CA])"
+            );
+            let asked = json!({"query": q, "detail": true});
+            let got = s.execute("dax.evaluate", &asked).unwrap();
+            let want = evaluate(&mut apart, &q, false).unwrap();
+            let rows = |v: &Value| v["results"][0]["rows"].clone();
+            assert!(same(&rows(&want), &rows(&got)), "{q}\n{want}\n{got}");
+            let requests = got["detail"]["requests"].as_array().unwrap();
+            let facts = requests.iter().filter(|x| x["table"] == "Ventes");
+            let read: u64 = facts.filter_map(|x| x["rows_scanned"].as_u64()).sum();
+            let most = if k < 2 { sp.rows } else { 0 };
+            assert!(
+                read <= most,
+                "choice {k} by {by}: {read} rows read\n{requests:#?}"
+            );
+        }
+    }
+}

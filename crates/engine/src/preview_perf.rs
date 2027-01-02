@@ -26,7 +26,7 @@ use serde_json::Value;
 
 use super::filters::{self, Applied, CmpOp, Cond, Item, Operand, TextOp, Val};
 use super::general::trace::Trace;
-use super::{PreviewLimits, State, agg_label, at_drill_level, compute, status};
+use super::{PreviewLimits, State, agg_label, as_evaluated, compute, status};
 use crate::Session;
 
 /// Longest query text written; a longer one is left out with a note.
@@ -75,7 +75,7 @@ pub(crate) fn evaluate_page(
             continue;
         }
         let applied = filters::collect(report, page, v, now);
-        let drilled = at_drill_level(v);
+        let drilled = as_evaluated(s, v);
         let v = drilled.as_ref().unwrap_or(v);
         let mut trace = None;
         let mut run = |st: &mut State| {

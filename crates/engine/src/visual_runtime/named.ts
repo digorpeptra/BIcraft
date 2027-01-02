@@ -35,14 +35,20 @@ export function pairs(text: string): [string, string][] {
     return out;
 }
 
+/** The key of a name: as an icon's, a whole number without the marks between its thousands (a year written `2,017` is 2017). The twin of `named_key` in named.rs. */
+function namedKey(name: string): string {
+    const key = keyOf(name);
+    return /^[0-9]{1,3}(?:[,. \u00a0\u202f\u2019'][0-9]{3})+$/.test(key) ? key.replace(/[^0-9]/g, "") : key;
+}
+
 /** The colour look `k` gives the value drawn as `label` by its name, `other` without one. */
 export function namedInks(k: Look): (label: string, other: string) => string {
     const of = new Map<string, string>();
     for (const [name, color] of pairs(setting(k.id, "fills", "named", ""))) {
-        const key = keyOf(name);
+        const key = namedKey(name);
         if (!of.has(key)) {
             of.set(key, color);
         }
     }
-    return (label, other) => (of.size > 0 && of.get(keyOf(bare(label)))) || other;
+    return (label, other) => (of.size > 0 && of.get(namedKey(bare(label)))) || other;
 }

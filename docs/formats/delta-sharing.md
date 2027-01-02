@@ -1,9 +1,11 @@
 # Delta Sharing connector (`crates/deltasharing`)
 
-Status: implemented 2026-12-16 (G21). **It has not been tried against a real sharing server or
-compared with Power BI.** No sharing server was available. The protocol is implemented from the
-sources below, and the connector is tested only against the scripted HTTP server of
-`crates/deltasharing/src/fake.rs`.
+Status: implemented 2026-12-16 (G21). **It has not been compared with Power BI.** The protocol is
+implemented from the sources below, and the connector is tested against the scripted HTTP server of
+`crates/deltasharing/src/fake.rs` and against the project's own server, `deltaio/delta-sharing-server` 0.6.7 (2027-01-01,
+`crates/deltasharing/tests/real_sharing.rs`, `oracles/real-servers/delta-sharing.sh`): the listings, a table of three Parquet
+files with a partition column, a null partition and a column added later, each file read at the address the server signed, and a
+row limit. Azurite holds the files there; a provider's Databricks was not tried.
 
 It runs `DeltaSharing.Contents(host, [options])`, the function of Power Query's *Delta Sharing*
 connector, in BIcraft's Power Query evaluator. It speaks the open Delta Sharing REST protocol,

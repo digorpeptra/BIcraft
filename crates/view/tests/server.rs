@@ -919,7 +919,7 @@ fn interactions_need_the_token_this_origin_and_a_json_body() {
     assert_eq!(json_body(&bad), json!({"ok": false, "error": "no such action"}));
 }
 
-/// `/app/`: the browser build of the egui app (docs/dev/interface.md, "Serving") with the page's tokens, its files,
+/// `/app/`: the browser build of the egui app (docs/dev/browser-app.md, "Serving") with the page's tokens, its files,
 /// or 404 in a build without it.
 #[test]
 fn serves_the_browser_app() {

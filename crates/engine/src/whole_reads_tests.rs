@@ -111,18 +111,18 @@ fn a_redacted_copy_that_does_not_fit_is_refused_by_name() {
 }
 
 #[test]
-fn the_statistics_of_a_project_are_the_same_read_as_they_come() {
+fn the_statistics_of_a_project_are_the_same_with_little_memory() {
     let dir = TempDir::new("whole-statistics");
     let (mut s, _, _) = stock(&dir, 400_000);
     let to = dir.join("copy").join("Copy.pbip");
     run(&mut s, "file.save_as", &json!({"path": to, "cache": true}));
     let mut s = Session::new();
     run(&mut s, "file.open", &json!({"path": to}));
-    let mut whole = run(&mut s, "model.storage_stats", &json!({}));
+    let whole = run(&mut s, "model.storage_stats", &json!({}));
     assert_eq!(whole["streamed"], false);
     s.preview.set_memory_pool(pool(1 << 20));
+    // (the blocks that hold them are read, which takes little: nothing is streamed any more)
     let little = run(&mut s, "model.storage_stats", &json!({}));
-    whole["streamed"] = json!(true);
     assert_eq!(little, whole);
 }
 

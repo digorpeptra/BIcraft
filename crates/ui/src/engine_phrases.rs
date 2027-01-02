@@ -30,6 +30,10 @@ pub(crate) const SAID: &[(&str, &str)] = &[
         "De retour sans leurs lignes, qu'un enregistrement ou une actualisation a remplacées et que rien n'a gardées : {names}. Une actualisation les charge depuis leur source ; {path} est le fichier d'avant le dernier enregistrement",
     ),
     (
+        "Back without their rows, which are in the file this one was saved from: {names}. A refresh loads them from their source; {path} is that file",
+        "De retour sans leurs lignes, qui sont dans le fichier dont celui-ci est l'enregistrement : {names}. Une actualisation les charge depuis leur source ; {path} est ce fichier",
+    ),
+    (
         "cannot redo `{name}`: {why}",
         "impossible de rétablir “{name}” : {why}",
     ),
@@ -247,6 +251,15 @@ pub(crate) const SAID: &[(&str, &str)] = &[
     ),
     // The system's errors, as `bicraft_env::files` words them.
     ("no such file or folder", "ce fichier ou ce dossier n'existe pas"),
+    // A tab of the browser whose view the server closed (apps/bicraft-web/src/protocol.rs).
+    (
+        "the file is not open again on the server yet: nothing was done, try again",
+        "le fichier n'est pas encore rouvert sur le serveur : rien n'a été fait, réessayez",
+    ),
+    (
+        "the server closed this file, which is open again as it was last saved: nothing was done; recover the edits that were not saved, then do this again",
+        "le serveur avait fermé ce fichier, rouvert tel qu'il a été enregistré : rien n'a été fait ; récupérez les modifications non enregistrées, puis recommencez",
+    ),
     // The reports of a server (crates/mcp/src/http/reports.rs).
     (
         "no such report in this workspace",

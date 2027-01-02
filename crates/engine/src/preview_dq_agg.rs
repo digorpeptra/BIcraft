@@ -159,6 +159,7 @@ pub(super) mod others;
 mod periods;
 #[path = "preview_dq_query.rs"]
 pub(super) mod query;
+pub(super) use query::constant;
 #[path = "preview_dq_row.rs"]
 mod row;
 
@@ -2318,33 +2319,15 @@ fn grouped<'m>(
             let b = row::bind(model, t, value, filter.as_ref(), &mut asked)?;
             let mut of =
                 |func: Func, m: &str, kind: row::Kind| dax_ref(&t.name, &g.hidden_row(func, m, kind));
-            let expr = match (m.func.as_str(), &b.cur) {
-                ("SUM", None) => format!("SUM({})", of(Func::Sum, &b.m, b.kind)),
-                ("MIN", None) => format!("MIN({})", of(Func::Min, &b.m, b.kind)),
-                ("MAX", None) => format!("MAX({})", of(Func::Max, &b.m, b.kind)),
-                ("COUNT", _) => format!("SUM({})", of(Func::Count, &b.m, b.kind)),
-                ("AVERAGE", None) => {
+            let expr = match m.func.as_str() {
+                "SUM" => format!("SUM({})", of(Func::Sum, &b.m, b.kind)),
+                "MIN" => format!("MIN({})", of(Func::Min, &b.m, b.kind)),
+                "MAX" => format!("MAX({})", of(Func::Max, &b.m, b.kind)),
+                "COUNT" => format!("SUM({})", of(Func::Count, &b.m, b.kind)),
+                "AVERAGE" => {
                     let sum = of(Func::Sum, &b.m, b.kind);
                     let count = of(Func::Count, &b.m, b.kind);
                     format!("DIVIDE(SUM({sum}), SUM({count}))")
-                }
-                // rows of a Currency and of a double: the Currency aggregate of the
-                // Currency values where every value of the group is one, else the double one of
-                // every value (`iterate_agg`); a minimum or maximum keeps the winning row's type
-                // in the evaluator, which no column of the groups follows: the rows
-                ("SUM" | "AVERAGE", Some(cur)) => {
-                    let all = of(Func::Count, &b.m, b.kind);
-                    let curs = of(Func::Count, cur, row::Kind::Currency);
-                    let double = of(Func::Sum, &b.m, b.kind);
-                    let currency = of(Func::Sum, cur, row::Kind::Currency);
-                    if m.func == "SUM" {
-                        format!("IF(SUM({all}) > SUM({curs}), SUM({double}), SUM({currency}))")
-                    } else {
-                        format!(
-                            "IF(SUM({all}) > SUM({curs}), DIVIDE(SUM({double}), SUM({all})), \
-                             DIVIDE(SUM({currency}), SUM({all})))"
-                        )
-                    }
                 }
                 _ => return None,
             };
@@ -2846,7 +2829,7 @@ const SLOW_JOINS: &[&str] = &["mysql", "mariadb"];
 const JOINED_ROWS: usize = 1_000_000;
 
 /// Whether every connector of the query of `t` is one of `names`.
-fn runs_on(s: &Session, t: &Table, names: &[&str]) -> bool {
+pub(super) fn runs_on(s: &Session, t: &Table, names: &[&str]) -> bool {
     let Some(expr) = crate::direct_query::source_query(t) else {
         return false;
     };
@@ -3805,10 +3788,27 @@ fn each_way(
     (limits, mut ask): (&PreviewLimits, Option<&mut Asking<'_>>),
     why: &mut Option<&'static str>,
 ) -> Option<Value> {
+    // (the first rows of an export: the first groups alone, where the source orders them)
+    if ask.is_none() && having::may_cut(model, v, applied, limits) {
+        let way = Way::Joined(Reading::Groups);
+        let told = from_groups(s, st, model, v, applied, (limits, None, true), (way, &mut None));
+        if told.is_some() {
+            *why = None;
+            return told;
+        }
+    }
     for way in WAYS {
         let mut stopped = None;
         let asking = ask.as_deref_mut();
-        let told = from_groups(s, st, model, v, applied, (limits, asking), (way, &mut stopped));
+        let told = from_groups(
+            s,
+            st,
+            model,
+            v,
+            applied,
+            (limits, asking, false),
+            (way, &mut stopped),
+        );
         if told.is_some() {
             *why = None;
             return told;
@@ -3832,7 +3832,7 @@ fn from_groups(
     model: &SemanticModel,
     v: &Visual,
     applied: &Applied,
-    (limits, mut ask): (&PreviewLimits, Option<&mut Asking<'_>>),
+    (limits, mut ask, cut): (&PreviewLimits, Option<&mut Asking<'_>>, bool),
     (way, why): (Way, &mut Option<&'static str>),
 ) -> Option<Value> {
     let first = grouped(s, st, model, v, applied, (way, 0), why)?;
@@ -3851,7 +3851,7 @@ fn from_groups(
     for g in &mut gs {
         let counts = joins(s, model, g, why)?;
         periods::find(s, model, g, (v, applied), &pushed);
-        if (passes == 1 || several) && !s.direct_query.joined && way != Way::Counts {
+        if (passes == 1 || several) && !s.direct_query.joined && way != Way::Counts && !cut {
             fewer_joins(s, model, g, &counts, &pushed);
         }
         slim(g);
@@ -3876,12 +3876,17 @@ fn from_groups(
         return None;
     };
     if let [g] = gs.as_mut_slice() {
-        g.after = having::of(s, model, v, applied, g);
+        g.after = match cut {
+            true => having::first_groups(s, model, (v, applied), g, &pushed, limits.rows_per_visual)?,
+            false => having::of(s, model, v, applied, g),
+        };
+    } else if cut {
+        return None;
     }
     let beside = |gs: &[Grouped<'_>]| {
         way != Way::Joined(Reading::Groups) && gs.iter().any(|g| super::counted::large(s, model, g.table))
     };
-    if way != Way::Counts && gs.iter().any(|g| spread(s, model, g, &pushed, beside(&gs))) {
+    if way != Way::Counts && !cut && gs.iter().any(|g| spread(s, model, g, &pushed, beside(&gs))) {
         *why = Some(SPREAD);
         return None;
     }
@@ -3889,6 +3894,11 @@ fn from_groups(
     let mut answers: Vec<Answer> = super::together(model, &gs, |g| answer(s, model, g, &pushed))
         .into_iter()
         .collect::<Option<_>>()?;
+    // (the last of the groups sent may have others beside it in the order)
+    let more = match (cut, gs.as_slice(), answers.as_mut_slice()) {
+        (true, [g], [a]) => having::those_before_the_last(g, a, limits.rows_per_visual)?,
+        _ => false,
+    };
     // a list under a filter on a measure leaves out the member of the rows without a match (`listed_with_values`), which
     // only the key tells from a row whose columns are blank
     let list = v
@@ -4243,6 +4253,16 @@ fn from_groups(
     }
     if !ok {
         return None;
+    }
+    if more {
+        // (groups without a value are no row: too few of the others may be left)
+        let o = d.as_object_mut()?;
+        if o.get("rows")?.as_array()?.len() < limits.rows_per_visual {
+            return None;
+        }
+        o.insert("truncated".into(), json!(true));
+        o.insert("total_rows".into(), Value::Null);
+        o.insert("total_rows_over".into(), json!(limits.rows_per_visual));
     }
     *why = None;
     if formats::has_any(model, v) || (gs.first()?.parts.itemed && items::has_formats(model)) {

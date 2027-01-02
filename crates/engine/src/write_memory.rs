@@ -123,7 +123,7 @@ fn work_beside() -> usize {
 /// questions can be asked of it.
 pub(crate) fn by_ranges() -> bicraft_pbix::DataModelLimits {
     bicraft_pbix::DataModelLimits {
-        max_bytes: crate::preview::MAX_BACKUP_BYTES,
+        max_bytes: crate::preview::RANGED_BACKUP_BYTES,
         ..bicraft_pbix::DataModelLimits::default()
     }
 }
@@ -177,6 +177,9 @@ impl WriteMemory {
                 };
                 return Ok((memory, editor));
             }
+        }
+        if !crate::preview::may_hold(part) {
+            return Err(bicraft_pbix::Error::DataModelTooLargeToWrite(part.len()).to_string());
         }
         let mut memory = Self::new(pool, part.len())?;
         let editor = {
