@@ -220,7 +220,7 @@ fn buttons_screenshots() {
         let name = go["name"].as_str().unwrap().to_string();
         bicraft_ui::canvas::select(h.state_mut(), &page, std::slice::from_ref(&name));
         steps(&mut h, 3);
-        h.get_by_role_and_label(Role::Button, format).click();
+        h.get_by_role_and_label(Role::Tab, format).click();
         steps(&mut h, 3);
         h.get_by_label(action).click();
         steps(&mut h, 6);
@@ -232,7 +232,7 @@ fn buttons_screenshots() {
         let sh = sh["name"].as_str().unwrap().to_string();
         bicraft_ui::canvas::select(h.state_mut(), &page, &[sh]);
         steps(&mut h, 3);
-        h.get_by_role_and_label(Role::Button, format).click();
+        h.get_by_role_and_label(Role::Tab, format).click();
         steps(&mut h, 3);
         h.get_by_label(visual_cards).click();
         steps(&mut h, 4);

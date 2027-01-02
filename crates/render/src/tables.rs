@@ -402,7 +402,7 @@ pub struct Head {
 /// Most columns of a matrix's column groups: the snapshot's rows of a visual
 /// (`SnapshotLimits::data_rows_per_visual`, 1,000) hold at most as many column members, each
 /// expanded one adding its subtotal. Past [`WINDOW_FROM`] only a window of them gets its cells.
-const MAX_MATRIX_COLUMNS: usize = 2 * MAX_GRID_ROWS;
+pub const MAX_MATRIX_COLUMNS: usize = 2 * MAX_GRID_ROWS;
 /// Columns of column groups whose cells a matrix builds, every one (the cap before the column
 /// window, #35); past them, the columns in view and the last ones ([`ColWindow`]).
 const WINDOW_FROM: usize = 60;

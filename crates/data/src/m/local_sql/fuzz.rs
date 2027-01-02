@@ -9,6 +9,7 @@ use std::rc::Rc;
 use super::ast::TableRef;
 use super::collate::Coll;
 use super::exec::{Catalog, ColMeta, Fam, Found, Rel, TableKey, ViewDef, run_query};
+use super::store::Store;
 use super::val::{IntTy, Val};
 use super::{Dialect, parse, parse_view};
 use crate::m::eval::Interp;
@@ -32,6 +33,10 @@ const VIEWS: &[(&str, &str)] = &[
     (
         "win",
         "CREATE VIEW win AS WITH x AS (SELECT a, b FROM t) SELECT a, rank() OVER (ORDER BY b) FROM x",
+    ),
+    (
+        "rec",
+        "CREATE VIEW rec AS WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5) SELECT n FROM r",
     ),
 ];
 
@@ -83,17 +88,17 @@ impl Catalog for Fixed {
     fn read(&self, interp: &mut Interp, key: &TableKey) -> Res<Rel> {
         let int = |v: i128| Val::Int(v, IntTy::I32, false);
         let text = |s: &str| Val::Text(Rc::from(s));
-        let rel = if key.name == "t" {
+        let (cols, mut rows) = if key.name == "t" {
             let duck = self.0 == Dialect::Duckdb;
-            Rel {
-                cols: vec![
+            (
+                vec![
                     col("a", Fam::Int, 'i'),
                     col("b", Fam::Text, 't'),
                     col("c", Fam::Double, 'r'),
                     col("d", if duck { Fam::Dec } else { Fam::Any }, 'n'),
                     col("e", if duck { Fam::Date } else { Fam::Any }, ' '),
                 ],
-                rows: vec![
+                vec![
                     vec![
                         int(1),
                         text("Ann"),
@@ -111,21 +116,20 @@ impl Catalog for Fixed {
                     ],
                     vec![Val::Null, text("Ćao%_"), Val::Null, Val::Null, Val::Date(-1)],
                 ],
-            }
+            )
         } else {
-            Rel {
-                cols: vec![col("a", Fam::Int, 'i'), col("b", Fam::Text, 't')],
-                rows: vec![
+            (
+                vec![col("a", Fam::Int, 'i'), col("b", Fam::Text, 't')],
+                vec![
                     vec![int(1), text("x")],
                     vec![int(1), Val::Null],
                     vec![Val::Null, text("")],
                 ],
-            }
+            )
         };
-        let mut rel = rel;
         if self.0 == Dialect::Sqlite {
             // SQLite holds any storage class in any column
-            for r in &mut rel.rows {
+            for r in &mut rows {
                 for v in r.iter_mut() {
                     *v = match std::mem::replace(v, Val::Null) {
                         Val::Int(i, ..) => Val::Int(i, IntTy::I64, false),
@@ -136,8 +140,9 @@ impl Catalog for Fixed {
                 }
             }
         }
-        interp.check_rows(rel.rows.len())?;
-        Ok(rel)
+        interp.check_rows(rows.len())?;
+        let rows = Store::of(cols.len(), rows);
+        Ok(Rel { cols, rows })
     }
 }
 

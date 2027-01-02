@@ -1202,8 +1202,9 @@ impl Run<'_, '_, '_> {
         }
         let k = match &l.with {
             _ if up == "MEDIANX" => {
-                // (the median of whole numbers past what a double holds is told by them)
-                if !of_numbers(self.dict(c)?.all()) {
+                // (the median of whole numbers past what a double holds is told by them, and that of a column with a blank by
+                // its rows: the blank is 0)
+                if !of_numbers(self.dict(c)?.all()) || self.eng.col(c)?.codes.holds_blank() {
                     return Ok(None);
                 }
                 Column::constant(V::Num(0.5))
@@ -1290,6 +1291,10 @@ impl Run<'_, '_, '_> {
                 .iter()
                 .filter_map(|r| numbers.at(*r as usize))
                 .collect();
+            if up == "MEDIANX" && !xs.is_empty() {
+                // (a blank is 0 among numbers)
+                xs.resize(list(&rows, k).len(), 0.0);
+            }
             let sorted = own.len() > FEW_PLACES.get();
             if sorted {
                 let looks = pool::Looks::default();
@@ -1324,8 +1329,12 @@ impl Run<'_, '_, '_> {
             .unwrap_or_else(|| (0..t.count).filter(|k| !many(*k)).map(one).collect());
         for k in (0..t.count).filter(|k| many(*k)) {
             let own = list(&rows, k);
-            let held = numbers.of_rows(own);
+            let mut held = numbers.of_rows(own);
             let empty = held.iter().all(Vec::is_empty);
+            if up == "MEDIANX" {
+                let met: usize = held.iter().map(Vec::len).sum();
+                held.push(vec![0.0; own.len().saturating_sub(met)]);
+            }
             let mut made = Vec::new();
             for i in list(&asks, k) {
                 self.eng.tick(own.len())?;

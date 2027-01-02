@@ -934,7 +934,7 @@ mod tests {
                 "fabric/item/report/localSettings/1.1.0/schema.json",
             ],
             None,
-            &["2.157", "2.158"],
+            &["2.159", "2.160"],
         );
         let p = row(&r, "gitIntegration/platformProperties");
         assert_eq!((p.status, p.action), (Status::NewerMinor, false));
@@ -947,7 +947,7 @@ mod tests {
         assert_eq!(exit_code(&r), EXIT_OK);
         let n = newer(&r);
         assert!(n.contains(&("gitIntegration/platformProperties".into(), v("2.0.0"), v("2.1.0"))));
-        assert!(n.iter().any(|(k, _, to)| k == THEME_KEY && *to == v("2.158")));
+        assert!(n.iter().any(|(k, _, to)| k == THEME_KEY && *to == v("2.160")));
     }
 
     #[test]

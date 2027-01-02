@@ -374,6 +374,55 @@ fn merged_bitmaps_hold_the_values_of_their_groups() {
     );
 }
 
+/// Groups left out of a union add nothing to it, as bitmaps and as lists, whether the lists put together are marked or sorted.
+#[test]
+fn groups_left_out_add_nothing_to_a_union() {
+    for (groups, card, rows) in [
+        (50usize, 30usize, 4_000u64),
+        (400, 90_000, 6_000),
+        (9, 70_000, 60_000),
+    ] {
+        let coarse = 4;
+        let map: Vec<usize> = (0..groups as u64)
+            .map(|g| match splitmix(g) % 5 {
+                4 => crate::NO_GROUP,
+                c => c as usize,
+            })
+            .collect();
+        let mut dense = Distinct::new(groups, card, usize::MAX).expect("room");
+        let mut held = vec![std::collections::BTreeSet::new(); groups];
+        let mut merged = vec![std::collections::BTreeSet::new(); coarse];
+        for i in 0..rows {
+            let (g, v) = (splitmix(i) as usize % groups, splitmix(!i) as usize % card);
+            dense.add(g, v as u32, 0);
+            held[g].insert(v as u32);
+            if let Some(m) = merged.get_mut(map[g]) {
+                m.insert(v as u32);
+            }
+        }
+        let mut lists = SparseDistinct {
+            card,
+            offsets: vec![0],
+            codes: Vec::new(),
+            ids: false,
+        };
+        for h in &held {
+            lists.codes.extend(h);
+            lists.offsets.push(lists.codes.len());
+        }
+        let bits = dense.coarsen(&map, coarse, usize::MAX).expect("merged");
+        let lists = lists.coarsen(&map, coarse).expect("merged");
+        for (c, want) in merged.iter().enumerate() {
+            assert_eq!(
+                bits.count(c),
+                (want.len() as u64, want.contains(&0)),
+                "{groups}: {c}"
+            );
+            assert!(lists.group(c).iter().eq(want), "{groups}: {c}");
+        }
+    }
+}
+
 /// The groups of each code are those whose bitmap holds it, for as many groups as a word has bits and no
 /// more.
 #[test]

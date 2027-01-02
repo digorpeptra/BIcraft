@@ -1,4 +1,4 @@
-//! One visual over a phone's whole screen (docs/dev/interface.md, "On a phone"): focus mode in the phone's
+//! One visual over a phone's whole screen (docs/dev/browser-app.md, "On a phone"): focus mode in the phone's
 //! frames ([`crate::phone`]). A touch opens it, a finger slid along it reads each value in large, the
 //! arrow, a swipe or the browser's back closes it.
 //!

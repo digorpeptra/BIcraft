@@ -1164,7 +1164,8 @@ impl<'a> Differ<'a> {
     }
 
     /// The name, the query group, the plain properties, the annotations and the nested objects of the
-    /// partitions are metadata; any other difference is new data.
+    /// partitions are metadata, and so is the query of a table that keeps its rows
+    /// ([`bicraft_model::rows_kept`]); any other difference is new data.
     fn partitions(&mut self, o: &Table, t: &Table, at: At, object: &str) -> Result<(), Error> {
         let nested = |k: &str| {
             k == "annotations"
@@ -1172,10 +1173,14 @@ impl<'a> Differ<'a> {
                 || handles(spec::PARTITION_CHILDREN, k)
                 || scalars::find(scalars::PARTITION, k).is_some()
         };
+        let kept = bicraft_model::rows_kept::same_queries(o, t);
         let plain = |p: &Partition| {
             let mut p = p.clone();
             p.extra.retain(|k, _| !nested(k));
             p.name.clear();
+            if kept {
+                p.expression = None;
+            }
             p
         };
         let rows: Vec<At> = sorted(self.base, "Partition")
@@ -1200,6 +1205,11 @@ impl<'a> Differ<'a> {
                 if a.name != b.name {
                     self.ed
                         .set("Partition", row.pos, "Name", b.name.as_str().into())?;
+                }
+                if a.expression != b.expression {
+                    let text = b.expression.as_deref().unwrap_or_default();
+                    self.ed
+                        .set("Partition", row.pos, "QueryDefinition", text.into())?;
                 }
                 self.scalars("Partition", row.pos, scalars::PARTITION, extras, &object)?;
                 let group = |p: &Partition| {

@@ -94,6 +94,8 @@ pub struct Popup {
     pub keys: bool,
     /// The search typed in a dropdown slicer's list (`crate::slicer_dropdown`).
     pub search: String,
+    /// The drawn search box that the list's own lies over, on screen (`in_place`): the reader types where they clicked.
+    pub over: Option<Rect>,
 }
 
 impl Popup {
@@ -134,6 +136,7 @@ impl Popup {
             fresh: true,
             keys: false,
             search: String::new(),
+            over: None,
         }
     }
 
@@ -1540,8 +1543,14 @@ impl App {
                     self.kept.keep(&l.assets);
                 }
                 crate::same_page::keep(self, &l);
+                // said in each snapshot until the changes are in: taken once
+                let told = |l: &Loaded| crate::other_program::told(&l.snap);
+                let outside = told(&l) && !self.loaded.as_ref().is_some_and(told);
                 if let Some(l) = crate::play::hold(self, l) {
                     self.loaded = Some(l);
+                }
+                if outside && self.outside.is_none() {
+                    crate::other_program::bring_in(self);
                 }
                 // the server answers again: its failure is over (a refused command's `✕` stays, and
                 // a file that does not open, whose empty session follows)
@@ -2306,6 +2315,9 @@ impl App {
             ui.ctx().request_discard("the theme applies from the next pass");
             ui.ctx().request_repaint();
             return;
+        }
+        if std::mem::take(&mut self.keyboard.close_top) {
+            crate::keyboard::press_escape(ui.ctx());
         }
         let playing = crate::play::frame(self, ui.ctx());
         crate::phone_home::follow(self, ui.ctx());
@@ -4743,6 +4755,18 @@ impl App {
                     return None;
                 }
                 self.popup = None;
+                // a header that sorts: the report's own sort while it is edited, as the Sort menu's
+                if a.get("action").and_then(Value::as_str) == Some("sort")
+                    && !self.reads_only()
+                    && let Some(c) = crate::registry::find("visual.set_sort")
+                {
+                    let mut p = a.clone();
+                    if let Some(o) = p.as_object_mut() {
+                        o.shift_remove("action");
+                    }
+                    crate::ribbon::send(self, c, p);
+                    return Some(a);
+                }
                 self.interact(a.clone());
                 Some(a)
             }
@@ -4760,7 +4784,17 @@ impl App {
                 None
             }
             HitAction::Popup(spec) => {
-                self.popup = Some(Popup::new(spec.clone(), screen));
+                let (x, y, w, h) = hit.shape.bounds();
+                let over = self
+                    .placed
+                    .filter(|_| spec.get("in_place") == Some(&Value::Bool(true)));
+                let over = over.map(|p| {
+                    Rect::from_min_size(p.rect.min + Vec2::new(x, y) * p.zoom, Vec2::new(w, h) * p.zoom)
+                });
+                self.popup = Some(Popup {
+                    over,
+                    ..Popup::new(spec.clone(), screen)
+                });
                 None
             }
             // a matrix row header: a click selects its member (the right click opens its menu)
@@ -4996,8 +5030,10 @@ impl App {
         let at = if sheet {
             crate::phone::sheet(ctx)
         } else {
+            let margin = egui::Frame::popup(&ctx.global_style()).inner_margin.left_top();
+            let under = p.at + Vec2::new(0.0, 8.0);
             egui::Area::new(egui::Id::unique("bicraft-popup"))
-                .fixed_pos(p.at + Vec2::new(0.0, 8.0))
+                .fixed_pos(p.over.map_or(under, |o| o.min - margin))
                 .order(egui::Order::Foreground)
         };
         let area = at.show(ctx, |ui| {

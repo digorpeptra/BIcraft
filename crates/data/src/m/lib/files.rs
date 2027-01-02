@@ -12,6 +12,9 @@
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use bicraft_env::paged::{KEPT_BYTES, Paged};
+
+use super::misc::binary;
 use super::{Builtin, arg, b, text};
 use crate::m::convert::CultureInfo;
 use crate::m::eval::{Interp, TICKS_PER_DAY, TICKS_PER_MINUTE};
@@ -118,17 +121,36 @@ pub(crate) fn file_contents(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     lazy_contents(interp, path, full)
 }
 
-/// [`file_contents`] of a database file (DuckDB, SQLite), whose tables are read from its bytes: it
-/// is held whole for the evaluation, so it counts against the memory a load may take
-/// (`Limits::max_load_bytes`, the process-wide limit) rather than the cap of a text source.
-pub(crate) fn database_contents(interp: &mut Interp, path: &str) -> Res<Value> {
+/// The largest database file held whole for the evaluation: a larger one is read where its tables are (none is held in the
+/// unit tests, so that small files are read that way too).
+const DATABASE_HELD: u64 = if cfg!(test) { 1 } else { 32 << 20 };
+
+/// The bytes of a database file (DuckDB, SQLite), whose tables are read from it: what of it is held counts against the
+/// memory a load may take (`Limits::max_load_bytes`, the process-wide limit) rather than the cap of a text source.
+pub(crate) fn database_file(interp: &mut Interp, path: &str) -> Res<Paged> {
     let (shown, _) = sandboxed(interp, "File.Contents", path)?;
     interp.fw_access("file", &shown.to_string_lossy())?;
-    database_companion(interp, path)
+    let (full, len) = file_to_stream(interp, path)?;
+    if len <= DATABASE_HELD {
+        let bytes = binary(&database_companion(interp, path)?)?;
+        return Ok(Rc::try_unwrap(bytes).unwrap_or_else(|b| (*b).clone()).into());
+    }
+    let mut budget = crate::csvscan::Budget::new(&interp.limits);
+    let held = usize::try_from(len).map_or(KEPT_BYTES, |n| n.min(KEPT_BYTES));
+    if let Err(e) = budget.need(held, &format!("reading the database file `{path}`")) {
+        return fatal(e);
+    }
+    interp.held.push(budget);
+    Paged::open(&full).or_else(|e| unread(path, e))
 }
 
-/// [`database_contents`] of a file that belongs to a database already read (the log or the journal
-/// beside it), without a privacy source of its own: the privacy firewall sees the database only.
+/// The error of a file that could not be read.
+pub(crate) fn unread<T>(path: &str, e: std::io::Error) -> Res<T> {
+    err("DataSource.Error", format!("Could not read file '{path}': {e}."))
+}
+
+/// The bytes of a file that belongs to a database already read (the log or the journal
+/// beside it), held whole, without a privacy source of its own: the privacy firewall sees the database only.
 pub(crate) fn database_companion(interp: &mut Interp, path: &str) -> Res<Value> {
     let (full, len) = file_to_stream(interp, path)?;
     let mut budget = crate::csvscan::Budget::new(&interp.limits);

@@ -13,9 +13,9 @@
 //! function by its continued fraction (8.17.22), the gamma function by Stirling's series (5.11.1);
 //! the inverses by Newton's method kept between two bounds.
 //!
-//! Left open by the pages, so refused: degrees of freedom of the t distribution that are not whole,
-//! and parameters of the beta distribution that are not (its pages say that every argument is
-//! rounded, which no probability could be). A blank is 0; a result that is not a finite number is an
+//! Degrees of freedom that are not whole are rounded by `T.DIST`, and the parameters of the beta distribution are taken as they are
+//! (Power BI Desktop 2.161.851.0, 2027-01-01; `BETA.INV` is the inverse, its page says). Left open by the pages, so refused: such
+//! degrees in the other functions of the t distribution. A blank is 0; a result that is not a finite number is an
 //! error ([`super::math`]).
 
 use bicraft_dax::ast::Expr;
@@ -59,6 +59,9 @@ const TINY: f64 = 1e-300;
 
 /// Most events, degrees of freedom, `alpha` or `beta`: [`MAX_TERMS`] are not enough past it.
 const MOST: f64 = 1e10;
+
+/// Most events of a Poisson distribution: a double holds one more of them.
+const MOST_EVENTS: f64 = 1e15;
 
 /// From this argument on, Stirling's series gives the gamma function to the last digits.
 const LARGE: f64 = 15.0;
@@ -166,6 +169,22 @@ fn gamma_parts(a: f64, z: f64) -> (f64, f64) {
         let q = head * a * h;
         (1.0 - q, q)
     }
+}
+
+/// `Q(a, z)` of an `a` above [`MOST`], by the expansion that holds whatever `z` is (dlmf.nist.gov, 8.12.4 and 8.12.7): half the
+/// complementary error function of `η √(a/2)`, `η²/2` being `μ - ln(1 + μ)` and `μ` what `z/a` is more than 1, and a rest whose
+/// first term is enough for such an `a`.
+fn gamma_above(a: f64, z: f64) -> f64 {
+    if z <= 0.0 {
+        return 1.0;
+    }
+    let mu = (z - a) / a;
+    let half = away(mu);
+    let eta = (2.0 * half).sqrt().copysign(mu);
+    // (`1/μ - 1/η`, by its series around 0: farther away the exponential leaves nothing of it)
+    let first = -1.0 / 3.0 + eta * (1.0 / 12.0 - eta * (2.0 / 135.0 - eta / 864.0));
+    let rest = (-a * half).exp() * first / (std::f64::consts::TAU * a).sqrt();
+    (normal(-eta * a.sqrt()) + if rest.is_finite() { rest } else { 0.0 }).clamp(0.0, 1.0)
 }
 
 /// `ln(x^a y^b / B(a, b))`, `y` being `1 - x`.
@@ -405,7 +424,9 @@ fn distribution(up: &str, a: &[f64], flag: bool) -> Result<f64, Fail> {
             found(chi_inverse(n(0), chi_freedom(n(1))?, up == "CHISQ.INV.RT"))
         }
         "T.DIST" => {
-            let v = freedom(n(1))?;
+            // (rounded: 2.5 degrees are 3 in Power BI Desktop; the other functions were not asked)
+            check(n(1) >= 1.0, "the degrees of freedom are less than 1")?;
+            let v = round_half_away(n(1));
             let tail = t_tails(n(0), v) / 2.0;
             match flag {
                 false => t_density(n(0), v),
@@ -442,12 +463,6 @@ fn distribution(up: &str, a: &[f64], flag: bool) -> Result<f64, Fail> {
             let (alpha, beta) = (n(1), n(2));
             let (low, high) = (n(3), a.get(4).copied().unwrap_or(1.0));
             check(alpha > 0.0 && beta > 0.0, "alpha and beta must be above 0")?;
-            if alpha.fract() != 0.0 || beta.fract() != 0.0 {
-                return unsupported(format!(
-                    "{up}() with an alpha or a beta that is not whole: the reference says that every \
-                     argument is rounded, which a probability cannot be"
-                ));
-            }
             if alpha > MOST || beta > MOST {
                 return unsupported(format!("{up}() with an alpha or a beta above 10^10"));
             }
@@ -462,8 +477,12 @@ fn distribution(up: &str, a: &[f64], flag: bool) -> Result<f64, Fail> {
                 if flag {
                     beta_part(alpha, beta, x, y)
                 } else {
-                    // at a bound, the power of 0 is 0, or 1 when it is the power 0
+                    // at a bound, the power of 0 is 0 when it is above 0, and infinite below
                     let density = match (x == 0.0, y == 0.0) {
+                        (true, _) if alpha < 1.0 => f64::NAN,
+                        (_, true) if beta < 1.0 => f64::NAN,
+                        // (an error in Power BI Desktop, though the density is 1 everywhere; no other was asked at a bound)
+                        (true, _) if alpha == 1.0 && beta == 1.0 => f64::NAN,
                         (true, _) if alpha == 1.0 => beta,
                         (_, true) if beta == 1.0 => alpha,
                         (true, _) | (_, true) => 0.0,
@@ -491,10 +510,12 @@ fn distribution(up: &str, a: &[f64], flag: bool) -> Result<f64, Fail> {
             let x = round_half_away(n(0));
             check(x >= 0.0, "the number of events is negative")?;
             check(n(1) >= 0.0, "the mean is negative")?;
-            if x > MOST {
-                return unsupported("POISSON.DIST() of more than 10^10 events");
+            if x > MOST_EVENTS {
+                return unsupported("POISSON.DIST() of more than 10^15 events");
             }
-            if flag {
+            if flag && x > MOST {
+                gamma_above(x + 1.0, n(1))
+            } else if flag {
                 gamma_parts(x + 1.0, n(1)).1
             } else {
                 poisson(x, n(1))

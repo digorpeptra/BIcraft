@@ -332,6 +332,10 @@ fn cut(a: [f64; 4], side: &str, size: f64) -> ([f64; 4], [f64; 4]) {
     }
 }
 
+/// What is lost of the legend's zone where no legend is drawn: the names stand at the ends of the lines, or beside the
+/// parts, or it is switched off.
+pub const NO_LEGEND: &str = "noLegend";
+
 /// Whether a zone inside the drawing is set (the title's is `identity::frame_of`'s).
 pub(crate) fn inside(k: &Look) -> bool {
     k.pass == Pass::Whole
@@ -397,6 +401,9 @@ pub(crate) fn arrange<T: Drawing>(
         out.notice = Some(notice.band());
     }
     let key = lay(Pass::Key, area[2], area[3]).take_key();
+    if key.is_none() && z.sets("legendZone") {
+        out.lose(NO_LEGEND);
+    }
     let pass = if key.is_some() { Pass::Chart } else { Pass::Alone };
     let inset = z
         .num("chartZone", "margin")

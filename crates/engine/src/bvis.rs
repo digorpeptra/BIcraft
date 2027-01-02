@@ -229,6 +229,19 @@ const SHAPE_ITEMS: &[(&str, &str)] = &[
     ("values", "Each value"),
 ];
 const CENTER_ITEMS: &[(&str, &str)] = &[("median", "Median"), ("mean", "Mean")];
+/// The order of its boxes, and what the values of a histogram count when they are durations.
+const ORDER_ITEMS: &[(&str, &str)] = &[
+    ("data", "As in the data"),
+    ("highest", "Highest value"),
+    ("lowest", "Lowest value"),
+];
+const TIME_ITEMS: &[(&str, &str)] = &[
+    ("none", "None"),
+    ("days", "Days"),
+    ("hours", "Hours"),
+    ("minutes", "Minutes"),
+    ("seconds", "Seconds"),
+];
 
 /// The display name of a value of a drop-down list.
 fn enum_display(v: &str) -> &'static str {
@@ -240,6 +253,8 @@ fn enum_display(v: &str) -> &'static str {
         .chain(PLACE_ITEMS)
         .chain(SHAPE_ITEMS)
         .chain(CENTER_ITEMS)
+        .chain(ORDER_ITEMS)
+        .chain(TIME_ITEMS)
         .chain(ALIGN_ITEMS)
         .find(|(value, _)| *value == v)
         .map_or("", |(_, name)| *name)
@@ -706,7 +721,7 @@ fn color_measure(
                 .get("solid")?
                 .get("color")?
                 .get("expr")?;
-            match bicraft_report::query::field_ref(Some(expr)) {
+            match crate::preview::own::named(Some(expr)) {
                 f @ FieldRef::Measure { .. } => Some(f),
                 _ => None,
             }
@@ -976,7 +991,12 @@ pub(crate) fn visual_set_bicraft_visual(s: &mut Session, p: &Value) -> Result<Va
             kinds()
         )
     })?;
-    let opts = checked_options(d, p, s.model.as_ref())?;
+    let own = crate::report_measures_bind::Own::of_session(s);
+    let model = own.as_ref().map(|o| o.model()).or(s.model.as_ref());
+    let mut opts = checked_options(d, p, model)?;
+    if let Some(own) = &own {
+        opts.iter_mut().for_each(|o| own.mark(&mut o.2));
+    }
     // everything that can be refused is checked before the report changes
     {
         let (_, r) = parts(s)?;

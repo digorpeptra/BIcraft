@@ -216,6 +216,12 @@ pub(crate) fn merge(
         Some(f) => [&f.base, &f.ours, &f.theirs],
         None => [&base.files, &ours.files, &theirs.files],
     };
+    let pages = items.report.as_ref().map(|d| format!("{d}/definition/pages/"));
+    let moved = pages.and_then(|p| folders_followed(&p, [base_files, ours_files, theirs_files]));
+    let [base_files, ours_files, theirs_files] = match &moved {
+        Some(files) => files.each_ref(),
+        None => [base_files, ours_files, theirs_files],
+    };
     let merged = Merge::run(&items, base_files, ours_files, theirs_files);
     let way = |w: OnConflict| -> &Files {
         match w {
@@ -312,6 +318,109 @@ fn names_followed(
     };
     let (base, ours, theirs) = (side(b, base), side(o, ours), side(t, theirs));
     merge_names::follow(&at, &base, &ours, &theirs)
+}
+
+/// Each folder of a list of pages or visuals, by the name its file says.
+type Folders = BTreeMap<String, String>;
+
+/// The folders directly in `at` that hold `file`, by the `name` in it, else their own. `None`: two have one name.
+fn folders_in(files: &Files, at: &str, file: &str) -> Option<Folders> {
+    let mut out = Folders::new();
+    for (path, bytes) in files
+        .range(at.to_string()..)
+        .take_while(|(p, _)| p.starts_with(at))
+    {
+        let Some((folder, rest)) = path.get(at.len()..).and_then(|p| p.split_once('/')) else {
+            continue;
+        };
+        if rest != file {
+            continue;
+        }
+        let text = std::str::from_utf8(bytes).unwrap_or_default();
+        let doc: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_default();
+        let name = doc.get("name").and_then(Value::as_str).unwrap_or(folder);
+        if out.insert(name.to_string(), folder.to_string()).is_some() {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// The folder each name has in the merge: the one a side gave it, ours' when both did. `None`: two would share one, or
+/// both sides added one of a name.
+fn folders_merged([base, ours, theirs]: [&Folders; 3]) -> Option<Folders> {
+    let names: BTreeSet<&String> = base.keys().chain(ours.keys()).chain(theirs.keys()).collect();
+    let mut taken = HashSet::new();
+    let mut out = Folders::new();
+    for name in names {
+        let was = base.get(name);
+        // (added on both sides: two objects, whatever their name)
+        if was.is_none()
+            && ours
+                .get(name)
+                .is_some_and(|o| theirs.get(name).is_some_and(|t| t != o))
+        {
+            return None;
+        }
+        let changed = [ours, theirs].map(|side| side.get(name).filter(|f| Some(*f) != was));
+        let folder = changed.into_iter().flatten().next().or(was)?;
+        if !taken.insert(names::key(folder)) {
+            return None;
+        }
+        out.insert(name.clone(), folder.clone());
+    }
+    Some(out)
+}
+
+/// The three versions with each page and each visual in one folder, the new one where a side renamed it by hand:
+/// the `name` in its file says which it is. `None`: none was renamed, or they cannot be told apart.
+fn folders_followed(pages: &str, versions: [&Files; 3]) -> Option<[Files; 3]> {
+    let read = |files: &Files| folders_in(files, pages, "page.json");
+    let [b, o, t] = versions.map(read);
+    let own = [b?, o?, t?];
+    let merged = folders_merged(own.each_ref())?;
+    // (the folder in a version, with its final `/`; the one it has in the merge)
+    let mut moves: [BTreeMap<String, String>; 3] = Default::default();
+    for (name, folder) in &merged {
+        let to = format!("{pages}{folder}/");
+        let at = own
+            .each_ref()
+            .map(|f| f.get(name).map(|f| format!("{pages}{f}/")));
+        let mut visuals: [Folders; 3] = Default::default();
+        for ((files, at), list) in versions.iter().zip(&at).zip(&mut visuals) {
+            if let Some(at) = at {
+                *list = folders_in(files, &format!("{at}visuals/"), "visual.json")?;
+            }
+        }
+        let inside = folders_merged(visuals.each_ref())?;
+        for ((moves, at), list) in moves.iter_mut().zip(&at).zip(&visuals) {
+            let Some(at) = at else { continue };
+            moves.insert(at.clone(), to.clone());
+            for (visual, own) in list {
+                let new = inside.get(visual)?;
+                moves.insert(format!("{at}visuals/{own}/"), format!("{to}visuals/{new}/"));
+            }
+        }
+    }
+    if moves.iter().flatten().all(|(from, to)| from == to) {
+        return None;
+    }
+    let moved = |files: &Files, moves: &BTreeMap<String, String>| -> Files {
+        let new = |path: &String| {
+            // the visual's folder, else its page's
+            let ends = path.match_indices('/').rev().map(|(i, _)| i.saturating_add(1));
+            let (rest, to) = ends
+                .filter_map(|i| path.split_at_checked(i))
+                .find_map(|(folder, rest)| Some((rest, moves.get(folder)?)))?;
+            Some(format!("{to}{rest}"))
+        };
+        let all = files.iter();
+        all.map(|(p, b)| (new(p).unwrap_or_else(|| p.clone()), b.clone()))
+            .collect()
+    };
+    let [b, o, t] = versions;
+    let [mb, mo, mt] = &moves;
+    Some([moved(b, mb), moved(o, mo), moved(t, mt)])
 }
 
 /// What `result` changes in `ours`: `[{file, change: added|removed|changed}]`.

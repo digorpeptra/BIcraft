@@ -83,6 +83,18 @@ impl Distinct {
         }
     }
 
+    /// Makes the numbers of a pool those of `kind` ([`NumberPool::turn_into`]); `false`: they are as they were.
+    pub fn turn_into(&mut self, kind: NumberKind) -> bool {
+        let Distinct::Numbers(p) = self else {
+            return false;
+        };
+        let done = p.numbers.turn_into(kind);
+        if done {
+            p.cells.take();
+        }
+        done
+    }
+
     /// Makes the numbers of a pool cells.
     fn write_out(&mut self) {
         if let Distinct::Numbers(p) = self {

@@ -289,7 +289,7 @@ blanks, read another table, or have the permission `none`.
 - `rls_several_roles_keep_a_blank_row_only_for_a_blank_key` holds answers for roles taken together.
 - `rls_on_the_one_side_of_a_both_direction_security_filter_is_refused`: the engine refuses a model where a role filters the one side of a relationship whose security goes both ways.
 
-How roles are applied: [interface](interface.md#view-as) and [engine](engine.md#roles).
+How roles are applied: [interface](viewer.md#view-as) and [engine](engine.md#roles).
 
 ## Visual calculations
 

@@ -8,11 +8,11 @@
 "use strict";
 
 import { Cut, MAX_ROWS, cut, nothing } from "./runtime/cuts";
-import { GRID_STYLES, MS_PER_DAY, PAD, langOf, cellNum, circle, dressed, est, fit, gridLine, line, linkInk, lookOfInput, optBool, optColor, optEnum, optNum, optText, optionsOf, parseIso, r2, rect, shownOr, styledLine, textIn } from "./kit";
+import { GRID_STYLES, MS_PER_DAY, PAD, langOf, cellNum, circle, dressed, est, fit, gridLine, line, linkInk, lookOfInput, optBool, optColor, optEnum, optNum, optText, optionsOf, parseIso, poly, r2, rect, shownOr, styledLine, textIn } from "./kit";
 import { TextOpts } from "./spec";
 import { inked } from "./runtime/contrast";
 import { dateLabel } from "./runtime/format";
-import { bold, color, mix, onColor, pushCard, seen, textW } from "./runtime/style";
+import { bold, color, mix, onColor, pushCard, reads, seen, textW } from "./runtime/style";
 import { based } from "./runtime/marks";
 import { tagged } from "./runtime/value_icons";
 import { BAR, Drawn, anchored, firstOf, heading, lineOf, namesIn, optsOf, scrollBar, valueText, whole, zone } from "./parts";
@@ -37,8 +37,60 @@ const LINE_W = 110;
 const BAR_W = 64;
 /** How much higher a row grows in a visual with room for it. */
 const ROOMIER = 8;
+/** The room of the arrow beside the header the rows are sorted by. */
+const ARROW = 11;
 /** The colour of a bar under zero (the waterfall's fall). */
 export const NEGATIVE = "#D64545";
+/** What is said of a value to colour that is none of the matrix's. */
+const NO_RULED = "The value to color by rule is not one of the matrix's.";
+/** The room of an icon before the figure of its cell. */
+const ICON_W = 14;
+/** What the rule of the cells colours. */
+const PAINTS = ["ground", "text", "icon"];
+/** Its colours: under zero's, one between, the rise's. */
+export const RULED = [NEGATIVE, "#E3A93C", "#1F9D55"];
+
+/** The colours and icons of the cells of one value (options `rules…`): by the author's limits, else along the values of its members' columns. Totals have none: they are no members. */
+interface Rules {
+    /** The value's place. */
+    v: number;
+    /** `ground`, `text` or `icon`. */
+    paint: string;
+    /** The colours from the lowest to the highest. */
+    inks: string[];
+    /** The limits set, in their order. */
+    limits: number[];
+    /** The least and the greatest value. */
+    lo: number;
+    hi: number;
+}
+
+/** The part of value `v`: 0 the lowest, 2 the highest. One limit makes two parts; none, three equal ones. */
+function partOf(u: Rules, v: number): number {
+    const third = (u.hi - u.lo) / 3;
+    if (u.limits.length === 0) {
+        return v < u.lo + third ? 0 : v < u.hi - third ? 1 : 2;
+    }
+    return v < u.limits[0] ? 0 : u.limits.length > 1 && v < u.limits[1] ? 1 : 2;
+}
+
+/** The colour of value `v`: its part's, or along the three without a limit. */
+function ruleInk(u: Rules, v: number): string {
+    if (u.limits.length === 0 && u.hi > u.lo) {
+        const t = Math.min(Math.max(((v - u.lo) / (u.hi - u.lo)) * 2, 0), 2);
+        return t <= 1 ? mix(u.inks[0], u.inks[1], t) : mix(u.inks[1], u.inks[2], t - 1);
+    }
+    return u.inks[partOf(u, v)];
+}
+
+/** The icon of value `v` at `x`, `cy`: a triangle down, a dot, a triangle up, each in its part's colour. */
+function ruleIcon(u: Rules, v: number, x: number, cy: number): any {
+    const part = partOf(u, v);
+    const a = part === 0 ? cy - 3.5 : cy + 3.5;
+    const b = part === 0 ? cy + 3.5 : cy - 3.5;
+    return part === 1 ? circle(x + 4, cy, 3.5, u.inks[1], 1) : poly([[x, a], [x + 8, a], [x + 4, b]], u.inks[part], 1);
+}
+
 /** The least time between two dates written by their months alone. */
 const TWO_MONTHS = 62 * MS_PER_DAY;
 const NO_DATES = "A line for each row needs a date field last in Columns.";
@@ -206,6 +258,35 @@ export function layoutMatrix(input: any, w: number, h: number): Drawn {
             scale[2] = Math.max(scale[2], i >= 0 ? est(cell(rowOf(input, body[i]), s.at), vs) : 0);
         }
     }
+    const ruleName = optText(o, "rulesValue", 200).trim();
+    let ruleV = -1;
+    if (optBool(o, "rulesShow", false)) {
+        ruleV = ruleName === "" ? 0 : names.findIndex((n) => n.trim().toLowerCase() === ruleName.toLowerCase());
+        cut(cuts, NO_RULED, ruleV < 0 ? 1 : 0);
+    }
+    const ruled = (s: Shown) => ruleV >= 0 && s.line.length === 0 && cols[s.at].ids.indexOf(TOTAL) < 0 && cols[s.at].v === ruleV;
+    const rules: Rules = {
+        v: ruleV,
+        paint: optEnum(o, "rulesPaint", PAINTS, "ground"),
+        inks: ["rulesLow", "rulesMiddle", "rulesHigh"].map((key, i) => optColor(o, key, seen(k, RULED[i]))),
+        limits: [o.rulesLimit1, o.rulesLimit2].map(cellNum).filter((v): v is number => v !== null).sort((a, b) => a - b),
+        lo: Infinity,
+        hi: -Infinity,
+    };
+    for (const s of shown.filter(ruled)) {
+        for (let i = 0; i < m; i++) {
+            const v = cellNum(body[i] && Array.isArray(body[i].cells) ? body[i].cells[s.at] : null);
+            if (v !== null) {
+                rules.lo = Math.min(rules.lo, v);
+                rules.hi = Math.max(rules.hi, v);
+            }
+        }
+    }
+    if (rules.lo > rules.hi) {
+        rules.lo = 0;
+        rules.hi = 0;
+    }
+    const iconed = (s: Shown) => (rules.paint === "icon" && ruled(s) ? ICON_W : 0);
     const measured: Row[] = body.slice(0, Math.min(m, MEASURED, Math.max(Math.floor(MEASURED_CELLS / Math.max(cols.length, 1)), 8))).map((r) => rowOf(input, r));
     for (let i = m; i < Math.min(n, m + MAX_VALUES + 1); i++) {
         measured.push(rowOf(input, body[i]));
@@ -236,7 +317,7 @@ export function layoutMatrix(input: any, w: number, h: number): Drawn {
             return LINE_W;
         }
         const widest = measured.reduce((a, r) => Math.max(a, est(cell(r, s.at), vs)), est(head(cols[s.at]), cs));
-        return Math.min(Math.max(widest + 16, COL_MIN), COL_MAX) + (barred(s) ? BAR_W : 0);
+        return Math.min(Math.max(widest + 16, COL_MIN), COL_MAX) + (barred(s) ? BAR_W : 0) + iconed(s);
     });
     let sum = wide.reduce((a, b) => a + b, 0);
     // the bars each take room the other then lacks
@@ -321,9 +402,24 @@ export function layoutMatrix(input: any, w: number, h: number): Drawn {
     const headFill = optColor(o, "colHeadFill", bold(k) ? color(k, 0) : soft);
     const headInk = bold(k) ? onColor(k, headFill, headFill) : k.label;
     back(top, y0 - top, headFill);
-    const corner = fit(rowName, cs, hw - 8);
+    // what the headers sort by, where a click on one can (`sort`: the value, or -1 for the rows, and its direction)
+    const sort: any = input.sort && typeof input.sort === "object" ? input.sort : null;
+    const sorted = (v: number): boolean | null => (sort && sort.v === v && typeof sort.desc === "boolean" ? sort.desc : null);
+    const arrow = (x: number, cy: number, desc: boolean) => {
+        const d = desc ? 2.5 : -2.5;
+        put(poly([[x - 7, cy - d], [x, cy - d], [x - 3.5, cy + d]], headInk, 1), null);
+    };
+    const rowsBy = sorted(-1);
+    const corner = fit(rowName, cs, hw - 8 - (rowsBy !== null ? ARROW : 0));
+    if (sort && rowName !== "" && hw > 8) {
+        const z = put(zone(x0, top, hw, y0 - top), null);
+        out.hits.push({ row: -1, prim: z, with: corner === "" ? [] : [z + 1], part: "corner", r: -1, c: -1, sort: -1, label: rowName });
+    }
     if (corner !== "") {
         put(textW(x0 + 4, y0 - headH / 2, corner, cs, headInk, "start", 0, 600), ct);
+        if (rowsBy !== null) {
+            arrow(x0 + hw - 6, y0 - headH / 2, rowsBy);
+        }
     }
     for (let l = 0; l < heads; l++) {
         const y = top + l * headH;
@@ -351,17 +447,26 @@ export function layoutMatrix(input: any, w: number, h: number): Drawn {
                 const to = dateLabel(b, f, langOf(input));
                 label = from !== null && to !== null ? from + " – " + to : label;
             }
-            const s = fit(label, cs, xb - xa - 12);
+            const marked = last1 && sort ? sorted(c.v) : null;
+            const side = marked !== null ? ARROW : 0;
+            const s = fit(label, cs, xb - xa - 12 - side);
             if (label !== "") {
                 const z = put(zone(xa, y, xb - xa, headH), null);
                 const more: number[] = [];
-                const [hx, ha] = anchored(headAlign !== "auto" ? headAlign : j - i > 1 || dates ? "center" : "end", xa + 8, xb - 8);
+                const [hx, ha] = anchored(headAlign !== "auto" ? headAlign : j - i > 1 || dates ? "center" : "end", xa + 8, xb - 8 - side);
                 if (s !== "") {
                     more.push(put(textW(hx, y + headH / 2, s, cs, headInk, ha, 0, 600), ct));
                 }
+                if (marked !== null) {
+                    arrow(xb - 8, y + headH / 2, marked);
+                }
                 // (the header of a line is no member's)
                 if (!dates) {
-                    out.hits.push({ row: -1, prim: z, with: more, part: "col", r: -1, c: s1.at, level: l, label });
+                    const hit: any = { row: -1, prim: z, with: more, part: "col", r: -1, c: s1.at, level: l, label };
+                    if (last1 && sort) {
+                        hit.sort = c.v;
+                    }
+                    out.hits.push(hit);
                 }
                 if (l < heads - 1) {
                     put(line(xa + 4, y + headH, xb - 4, y + headH, k.grid, 1), null);
@@ -429,20 +534,34 @@ export function layoutMatrix(input: any, w: number, h: number): Drawn {
                 smallLine(out, r, at, sh, [xs[i], y, ws[i], rowH], lineFill);
                 continue;
             }
-            const s = fit(cell(r, sh.at), vs, ws[i] - 12);
+            const given = ruled(sh) && !r.total ? cellNum(r.cells[sh.at]) : null;
+            const lead = iconed(sh);
+            const s = fit(cell(r, sh.at), vs, ws[i] - 12 - lead);
             if (s === "") {
                 continue;
             }
+            let ink = "";
+            if (given !== null && rules.paint === "ground") {
+                const fill = ruleInk(rules, given);
+                back(y, rowH, fill, xs[i], xs[i] + ws[i]);
+                ink = onColor(k, fill, fill);
+            }
             const z = put(zone(xs[i], y, ws[i], rowH), null);
             const summed = cols[sh.at].ids.indexOf(TOTAL) >= 0;
-            const [vx, va] = anchored(valueAlign === "auto" || barred(sh) ? "end" : valueAlign, xs[i] + 8, xs[i] + ws[i] - 8);
+            const [vx, va] = anchored(valueAlign === "auto" || barred(sh) ? "end" : valueAlign, xs[i] + 8 + lead, xs[i] + ws[i] - 8);
             const more: number[] = [];
+            if (given !== null && rules.paint === "icon" && ws[i] >= lead + 16) {
+                more.push(put(ruleIcon(rules, given, xs[i] + 8, cy), null));
+            } else if (given !== null && rules.paint === "text") {
+                const on = valueFill !== "" ? valueFill : k.surface;
+                ink = reads(k, ruleInk(rules, given), on, on);
+            }
             const v = barred(sh) && !r.total ? cellNum(r.cells[sh.at]) : null;
             if (v !== null) {
                 const [lo, hi, texts] = scales[summed ? 1 : 0];
-                const wide = ws[i] - 8 - texts - 16;
+                const wide = ws[i] - 8 - lead - texts - 16;
                 if (hi > lo && wide >= 8 && v !== 0) {
-                    const xOf = (q: number) => xs[i] + 8 + ((q - lo) / (hi - lo)) * wide;
+                    const xOf = (q: number) => xs[i] + 8 + lead + ((q - lo) / (hi - lo)) * wide;
                     const a = Math.min(xOf(0), xOf(v));
                     const high = Math.min(Math.max(rowH - 8, 4), 16);
                     const b = based(rect(a, cy - high / 2, Math.max(xOf(0), xOf(v)) - a, high, v < 0 ? lowFill : barFill, 1), v < 0 ? "r" : "l");
@@ -452,7 +571,11 @@ export function layoutMatrix(input: any, w: number, h: number): Drawn {
                     more.push(put(v < 0 ? inked(b, "hatch", 1) : b, null));
                 }
             }
-            more.push(put(totalled(textW(vx, cy, s, vs, k.label, va, 0, strong || summed ? heavy : 400), vt, r.total || summed), null));
+            const value = totalled(textW(vx, cy, s, vs, k.label, va, 0, strong || summed ? heavy : 400), vt, r.total || summed);
+            if (ink !== "") {
+                value.fill = ink;
+            }
+            more.push(put(value, null));
             out.hits.push({ row: at, prim: z, with: more, part: "cell", r: at, c: sh.at });
         }
     };

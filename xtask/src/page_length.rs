@@ -23,7 +23,7 @@ pub const CODE: &str = "docs/dev/";
 
 /// The pages of the code already longer, with their length. The list only shrinks: a page that grows
 /// fails, and so does one that lost more than [`SLACK`] lines until its number here follows it.
-const LONG_CODE: &[(&str, usize)] = &[("docs/dev/engine.md", 1283), ("docs/dev/interface.md", 1202)];
+const LONG_CODE: &[(&str, usize)] = &[];
 
 /// How many lines a listed page may lose before its number is written again, so that small corrections
 /// on parallel branches do not all touch the list.

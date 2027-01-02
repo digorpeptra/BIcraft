@@ -86,7 +86,8 @@ it.
 
 - **A slicer clicked again** (`Engine::by_choices`, `preview_eval_refold.rs`). When a question filters a column otherwise than the one before (`Choices`), the scan is made once by the columns of
   the slicers that were clicked beside those asked for, and kept; this choice and the next ones are cut from it by a fold. Not taken: more than a group for 16 rows, less memory to spare
-  than twice the groups take, distinct counts, sums of doubles, first and last values not in order yet. Test: `a_slicers_next_choices_read_no_row`.
+  than twice the groups take, first and last values not in order yet, distinct values of more than 8 bytes a row or 64 MB (`BYTES_A_ROW`, `dense_distinct_limit`). Several sums read in one scan
+  (`prefetch_sums_scan`) go by the same columns (`choices_of`). Tests: `a_slicers_next_choices_read_no_row`, `every_kind_of_value_follows_a_slicer_without_the_rows`.
 - **Rows looked for among those known** (`PredSet::among_known`): where some filters keep one row in 32 or fewer, a measure's own condition is looked for among these. Test:
   `a_condition_beside_slicers_reads_the_rows_they_keep`.
 - **A save that changes no figure** keeps the visuals' answers: `before_save` notes their version, `after_save` says the file just written is the same (`Answers::version_of`). Not for a
@@ -145,11 +146,11 @@ classes:
   margin for them.
 - **The undo steps** are counted from 1 MiB on and take at most 256 MB, and under a limit a quarter of it (16 MiB at least): the oldest go first (`History::trim`, `crates/engine/src/history.rs`). The
   rows that a save of a `.pbix` drops are kept apart, [on the disk](#temporary-files).
-- **A command that reads the stored data whole** reserves what it will take before it reads: a redacted copy, which writes the tables as a save does and then cleans and searches the whole (`Outcome::room`, `redact.rs`), a project's `cache.abf`. One that only copies it, as a conversion to a
+- **A command that reads the stored data whole** reserves what it will take before it reads: a redacted copy, which writes the tables as a save does and then cleans and searches what it wrote a range at a time (`Outcome::room`, `redact.rs`; twice its largest dictionary is counted), a project's `cache.abf`. One that only copies it, as a conversion to a
   project, sends it to a temporary file instead (`as_stored`, `convert.rs`). Storage statistics read it as it comes where it does not fit.
 - **What is really held** counts too on a server and under the limit that follows the machine (`Watch`): what the process holds beyond what is reserved, past a quarter of the limit,
   takes room of it.
-- What grows without being reserved calls `bicraft_mem::fits_in_fact`: the new `DataModel` of a save, the rows of a calculated table.
+- What grows without being reserved calls `bicraft_mem::fits_in_fact`: the new `DataModel` of a save, a computed column, the texts an expression makes.
 - `cargo run --release -p bicraft-engine --example memory_count -- FILE QUERIES.json` shows what each question allocates beside what it reserves. Run it after adding a structure that
   grows with the rows.
 - What is not counted right yet: [G750](../history/gaps-done.md#g750-memory-held-while-questions-are-answered-2026-12-24-closed-2027-01-01).
@@ -230,7 +231,7 @@ scanned one range at a time (`grouping_top_ranges`; `scan_groups_range` in `crat
 
 A change must respect:
 - The kernel is chosen for the whole grouping, never for a range. Another kernel could give other bits.
-- Sums of doubles are exact and rounded once, so neither the range nor the threads change a bit of them ([engine.md](engine.md#sums-of-doubles)).
+- Sums of doubles are exact and rounded once, so neither the range nor the threads change a bit of them ([engine.md](column-store.md#sums-of-doubles)).
 - Every combination is offered once, and ties follow the positions in the whole grouping.
 - What needs every group at once (a `SUMMARIZECOLUMNS` returned whole) is not cut: it is refused when it does not fit.
 
@@ -279,6 +280,8 @@ the columns and reads those it needs.
 back to the bytes they copy, and only those are decoded.
 
 - Decoded blocks are kept until the question ends, within a bound, then dropped (`forget_blocks`).
+- Where blocks lead back to others, as in the files Power BI Desktop writes, one column leads to the blocks of those before it, and the next column to the same ones. Those are kept from one question to the
+  next: 128 MB at most, and a thirty-second of the memory there is. They count with what the session keeps, and go first when memory is short.
 - A long range goes piece by piece: a large dictionary is not held twice.
 - Whatever this decoder cannot vouch for goes to the reference decoder, which reads the part whole and gives the error.
 - A damaged or hostile part gives an error or its true bytes, never a panic (`package_ranges` in `fuzz/`).
@@ -338,6 +341,7 @@ A save that adds or changes rows, and a refresh, load each table into coded colu
 
 - **Load.** CSV, Parquet and other files that can be read by chunks are typed and coded a chunk at a time (`bicraft_data::load_m_chunked`). Partitions are joined by `JoinedColumn`:
   texts that never repeat stay where they were read, and values that come back from one partition to another are told apart together, on every thread.
+- **Calculated tables and columns** are held by their codes too: [below](#columns-computed-in-the-session).
 - **Rows held** of a database (`crates/engine/src/fetched.rs`) are made into a save's own columns some at a time, encoded and let go of before the next ones (`held_by_turns`).
 - **Encode.** A table is encoded once its rows are there, and lets go of them while the others load (`DataModelEditor::encode_table`, `crates/pbix/src/structural/early.rs`). What the
   write asks for again stays: the unique end of a relationship, the levels of a hierarchy, a column another is sorted by. A column of several partitions gets its dictionary once and its
@@ -358,6 +362,15 @@ A change must respect:
 
 What a metadata save leaves in place is in [pbix-package.md](../formats/pbix-package.md). Tests: `pbix_struct_tests.rs`, `refresh_pbix_tests.rs`,
 `crates/pbix/tests/structural_synthetic.rs`. Left to do: [G438](../gaps-open.md#g438-a-save-and-a-refresh-hold-the-whole-datamodel-2026-12-23).
+
+### Columns computed in the session
+
+A calculated column or table is evaluated by the [plan by blocks](engine.md), then goes to the write as a loaded one does: a `CodedColumn`, never a value for each cell.
+
+- **`RowValues::into_coded`** (`preview_eval_batch_callers.rs`) makes the column. What the plan holds by codes, of few values, keeps them. The rest is numbered row by row by `ComputedRows` (`computed_rows.rs`), where numbers and texts are read where they are.
+- **The type asked for** goes with it: in a column of decimal numbers, whole ones and amounts are made decimal as they come, for a column of several kinds is held as cells. `CodedColumn::turn_into` changes the kind of a column's numbers without listing them (`pbix_struct.rs`, `coerce_typed`).
+- **Memory.** What the column takes as it grows is reserved in the process' pool, and looked at beside what the process really holds (`fits_in_fact`). Texts made by an expression look at it too, as they come and before they are numbered (`preview_eval_batch_text.rs`).
+- Try a change on a small machine: the operations `column` and `table` of `cargo xtask small-machine`.
 
 ## BIcraft's own data snapshot
 

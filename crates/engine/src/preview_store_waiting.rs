@@ -59,6 +59,8 @@ pub(crate) struct WaitingColumn {
     facts: Arc<Facts>,
     /// Of rows only this session has: a save is to write them as they were read ([`WaitingColumn::stored`]).
     only_here: bool,
+    /// The ready column has one value for two that were read, which are not two writings of one text, and nothing tells which.
+    merged: AtomicBool,
     /// Its rows with every value, when the ready column has one value for two of them.
     exact: Mutex<Option<Exact>>,
 }
@@ -86,6 +88,7 @@ impl WaitingColumn {
             ready_bytes: OnceLock::new(),
             facts: Arc::default(),
             only_here: false,
+            merged: AtomicBool::new(false),
             exact: Mutex::default(),
         }
     }
@@ -117,6 +120,13 @@ impl WaitingColumn {
             None => ready.to_coded(),
         };
         made.map_err(|e| e.to_string())
+    }
+
+    /// [`WaitingColumn::stored`] of rows that their source would give again; `None`: they are not all told apart any more.
+    pub fn stored_again(&self) -> Option<CodedColumn> {
+        let made = self.stored().ok()?;
+        // (looked at once they are made: it is told as they are)
+        (!self.merged.load(Ordering::Acquire)).then_some(made)
     }
 
     /// What is known of the whole column.
@@ -274,8 +284,13 @@ impl WaitingColumn {
             let values = chunks.distinct_len();
             let made = ColData::of_chunks(chunks, &self.storage)?;
             // (texts stored as one are made one by the save too, which takes no time to speak of)
-            if self.only_here && made.values.len() != values {
-                self.keep_exact(Exact::Rows(Arc::clone(&rows)));
+            if made.values.len() != values {
+                match self.only_here {
+                    true => self.keep_exact(Exact::Rows(Arc::clone(&rows))),
+                    // (the save makes texts one in the same way)
+                    false if matches!(made.values.held(), super::Held::Texts(_)) => {}
+                    false => self.merged.store(true, Ordering::Release),
+                }
             }
             drop(rows);
             *held() = None;
@@ -301,8 +316,11 @@ impl WaitingColumn {
             column.and_then(|c| c.canonicalize(&self.storage))
         });
         let column = column.map_err(|e| Miss::Error(e.to_string()))?;
-        if self.only_here && !super::kept_apart(&column) {
-            self.keep_exact(Exact::Column(column.clone()));
+        if !super::kept_apart(&column) {
+            match self.only_here {
+                true => self.keep_exact(Exact::Column(column.clone())),
+                false => self.merged.store(true, Ordering::Release),
+            }
         }
         let made = pool::unstopped(|| ColData::of_loaded(column)).map(Arc::new);
         ready();

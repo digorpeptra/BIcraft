@@ -2,7 +2,7 @@
 //! does, so a native front end (`apps/bicraft-desktop`) behaves like the live viewer. The
 //! regions and their actions are the ones `crates/view/src/page.html` registers (`ixHit`,
 //! `ixMark`, `ixRect`, `slActs`): the same `view.interact` actions
-//! (`docs/dev/interface.md`, "Selecting data points"), the same tooltip rows. Rules stay in the engine:
+//! (`docs/dev/viewer.md`, "Selecting data points"), the same tooltip rows. Rules stay in the engine:
 //! a hit only says what was clicked.
 
 use std::cell::RefCell;
@@ -476,7 +476,7 @@ impl Hit {
         }
     }
 
-    /// The hit as the live viewer's page reads it (`drawing.hits`, docs/dev/interface.md
+    /// The hit as the live viewer's page reads it (`drawing.hits`, docs/dev/viewer.md
     /// "The older HTML page"): its shape (`rect`, `circle` or `poly`; a sector as its bounds), the
     /// `view.interact` action of a click and whether Ctrl adds, the tooltip rows, and a slicer
     /// item's `check` (G175). A `scroll_view` region (#35) comes as its shape and its `scroll`
@@ -719,6 +719,23 @@ impl Ix {
             let visual = s.visual.clone();
             s.grids.push(GridRows { visual, ..rows });
         }
+    }
+
+    /// How many grids are recorded.
+    pub(crate) fn grids_held(&self) -> usize {
+        self.scope.borrow().grids.len()
+    }
+
+    /// The grids recorded after the first `n`.
+    pub(crate) fn grids_since(&self, n: usize) -> Vec<GridRows> {
+        self.scope.borrow().grids.get(n..).unwrap_or_default().to_vec()
+    }
+
+    /// Records the grids of a visual whose picture is kept.
+    pub(crate) fn put_grids(&self, grids: &[GridRows]) {
+        let mut s = self.scope.borrow_mut();
+        let room = MAX_GRIDS.saturating_sub(s.grids.len());
+        s.grids.extend(grids.iter().take(room).cloned());
     }
 
     /// The grids recorded ([`Ix::grid`]), taken.

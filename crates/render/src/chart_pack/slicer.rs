@@ -161,8 +161,8 @@ fn check_box(out: &mut Out, k: &Look, x: f64, y: f64, state: u8, single: bool, i
     (at..out.prims.len()).collect()
 }
 
-/// Lays out `{rows: [[value]…], formats, options, selected, inverted, query, first}` in a `w`×`h`
-/// visual.
+/// Lays out `{rows: [[value]…], formats, options, selected, inverted, query, first, window}` in a `w`×`h`
+/// visual; of an item past the rows given (`super::window_of`) only the place is there.
 pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let mut out = Out::default();
     if !(w >= 24.0 && h >= 24.0 && w.is_finite() && h.is_finite()) {
@@ -235,14 +235,31 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         .iter()
         .filter(|i| q.is_empty() || i.find.contains(&q))
         .collect();
+    // the items of a window have their places among all of them
+    let (offset, windowed) = super::window_of(input);
+    let windowed = windowed.filter(|n| q.is_empty() && *n > items.len());
+    let held = |i: usize| -> Option<&Item> {
+        let at = match windowed {
+            Some(_) => {
+                let row = i.checked_sub(offset)?;
+                items.binary_search_by_key(&row, |x| x.row).ok()?
+            }
+            None => i,
+        };
+        items.get(at).copied()
+    };
+    let every = windowed.unwrap_or(all.len());
     // "Select all" first, over every value
     let lead = usize::from(opt_bool(o, "selectAll", false) && !single && q.is_empty());
-    let on = if lead > 0 {
-        all.iter().filter(|i| is_on(i)).count()
-    } else {
-        0
+    let on = match (lead, windowed) {
+        (0, _) => 0,
+        (_, None) => all.iter().filter(|i| is_on(i)).count(),
+        // (each value chosen is one of them)
+        (_, Some(_)) if chosen.is_empty() => 0,
+        (_, Some(n)) if inverted => n.saturating_sub(chosen.len()),
+        (_, Some(n)) => chosen.len().min(n),
     };
-    let n = items.len() + lead;
+    let n = windowed.unwrap_or(items.len()) + lead;
     let room = h - y - 4.0;
     if n == 0 || room < size + 2.0 {
         let s = if n == 0 {
@@ -258,16 +275,16 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         }
         return out;
     }
-    let entry = |i: usize| -> (&str, u8, i64) {
-        match i.checked_sub(lead).and_then(|i| items.get(i)) {
-            Some(x) => (&x.label, u8::from(is_on(x)), x.row as i64),
+    let entry = |i: usize| -> Option<(&str, u8, i64)> {
+        match i.checked_sub(lead) {
+            Some(i) => held(i).map(|x| (x.label.as_str(), u8::from(is_on(x)), x.row as i64)),
             None => {
                 let state = match on {
                     0 => 0,
-                    n if n == all.len() => 1,
+                    n if n == every => 1,
                     _ => 2,
                 };
-                (word(lang, "Select all"), state, -1)
+                Some((word(lang, "Select all"), state, -1))
             }
         }
     };
@@ -299,8 +316,16 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let width = if vis < total { w - PAD - BAR } else { inner };
     let from = (whole(input.get("first"), 1_000_000_000, 0) / c).min(total.saturating_sub(vis));
     for i in from * c..((from + vis) * c).min(n) {
-        let (label, state, row) = entry(i);
         let top = y + (i / c - from) as f64 * pitch;
+        // its value is being read: a pale line
+        let Some((label, state, row)) = entry(i) else {
+            let bw = width / c as f64;
+            let x = PAD + (i % c) as f64 * bw;
+            let (long, high) = ((bw * 0.5).min(120.0), (size * 0.5).max(2.0));
+            let y = top + (pitch - gap - high) / 2.0;
+            out.prims.push(rect(x + 6.0, y, long, high, &k.grid, 1.0));
+            continue;
+        };
         let at = out.prims.len();
         let part = if i < lead { "all" } else { "item" };
         let mut with = Vec::new();
@@ -418,7 +443,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     out
 }
 
-/// The slicer's own input: the selection the snapshot gives (`slicer`, docs/dev/interface.md, "Slicer fields").
+/// The slicer's own input: the selection the snapshot gives (`slicer`, docs/dev/viewer.md, "Slicer fields").
 pub(crate) fn add_input(input: &mut Value, v: &Value) {
     let sl = get(v, "slicer");
     input["selected"] = get(sl, "selected").clone();
@@ -436,7 +461,9 @@ pub(crate) fn hits(cv: &mut Canvas, input: &Value, out: &Out, ds: &Dataset, ctx:
     let single = opt_bool(o, "single", false);
     let items = items_of(input);
     let lead = usize::from(opt_bool(o, "selectAll", false) && !single);
-    let count = items.len() + lead;
+    let (offset, every) = super::window_of(input);
+    let every = every.unwrap_or(items.len()).max(items.len());
+    let count = every + lead;
     let per_row = out.scroll.first().map_or(1, |s| s.per).max(1);
     let chosen = chosen_of(input, &items);
     let inverted = input.get("inverted") == Some(&Value::Bool(true));
@@ -476,7 +503,8 @@ pub(crate) fn hits(cv: &mut Canvas, input: &Value, out: &Out, ds: &Dataset, ctx:
                     .collect();
                 ctx.ix.popup(
                     "dropdown",
-                    json!({"items": list, "offset": 0, "all": items.len(), "select_all": Value::Null, "single": single}),
+                    json!({"items": list, "offset": offset, "all": every, "select_all": Value::Null, "single": single,
+                           "in_place": true}),
                 )
             }
         };

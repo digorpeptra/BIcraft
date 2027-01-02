@@ -75,6 +75,11 @@ const LOOKUPS: &[&str] = &[
     "Table.AddColumn(T, \"x\", (r) => Table.SelectRows(O, each [k] = Text.Upper(r[a]))[v])",
     "Table.AddColumn(T, \"x\", (r) => Table.SelectRows(O, each [k] = [l] and [k] = r[a])[i])",
     "Table.AddColumn(T, \"x\", (r) => Table.SelectRows(O, each [nope] = r[a])[i])",
+    "Table.AddColumn(T, \"x\", (r) => Table.SelectRows(O, each [k] = r[a] or [l] = r[b])[i])",
+    "Table.AddColumn(T, \"x\", (r) => Table.SelectRows(O, each [k] = r[a] and [l] > r[b] or [k] = r[b] or [k] = \"A\")[i])",
+    "Table.AddColumn(T, \"x\", (r) => Table.SelectRows(O, each ([k] = r[a] or [l] = r[a]) and [l] > r[b])[i])",
+    "Table.AddColumn(T, \"x\", (r) => Table.SelectRows(O, each [k] = r[a] or [l] > r[b])[i])",
+    "Table.AddColumn(T, \"x\", (r) => try Table.SelectRows(O, each [k] = r[a] or [k] = r[nope])[i] otherwise -1)",
     "Table.AddColumn(T, \"x\", (r) => try Table.SelectRows(O, each [k] = r[nope])[i] otherwise -1)",
     "Table.AddColumn(T, \"x\", (r) => Table.SelectRows(Table.SelectRows(O, each [i] > 2), each [k] = r[a])[i])",
     "Table.AddColumn(T, \"x\", (r) => List.Count(Table.SelectRows(W, each [k] = r[a])[i]))",
@@ -85,6 +90,15 @@ const LOOKUPS: &[&str] = &[
     "Table.AddColumn(Table.NestedJoin(T, {\"a\"}, O, {\"k\"}, \"j\"), \"x\", each Table.SelectRows([j], (o) => o[l] = [b])[i])",
     "Table.AddColumn(T, \"x\", (r) => List.Max(Table.SelectRows(R, each [name] = r[a] and [from] < r[i])[from]))",
     "Table.AddColumn(T, \"x\", (r) => Table.IsEmpty(Table.SelectRows(R, each r[a] = [name])))",
+    "Table.AddColumn(T, \"x\", (r) => Table.SelectRows(O, each Text.Lower([k]) = r[a])[i])",
+    "Table.AddColumn(T, \"x\", (r) => Table.SelectRows(O, each Text.From([k]) = Text.From(r[a]) and [l] = r[b])[i])",
+    "Table.AddColumn(T, \"x\", (r) => Table.SelectRows(O, each r[a] = (if [k] is text then Text.Upper([k]) else [k])){0}?[v]?)",
+    "Table.AddColumn(T, \"x\", (r) => Table.SelectRows(O, each (if [k] = null then [l] else [k]) = r[a] or [l] = r[b])[i])",
+    "Table.AddColumn(T, \"x\", (r) => Table.RowCount(Table.SelectRows(O, each Number.Mod([i], 7) * 2 = r[i])))",
+    "Table.AddColumn(T, \"x\", (r) => Table.SelectRows(O, each [i] + r[i] = 9)[i])",
+    "Table.AddColumn(T, \"x\", (r) => Table.SelectRows(O, each Text.From([i]) & Text.From([nope]) = r[a])[i])",
+    "Table.AddColumn(T, \"x\", (r) => let Text.Lower = (x) => x in Table.SelectRows(O, each Text.Lower([k]) = r[a])[i])",
+    "Table.AddColumn(T, \"x\", (r) => Table.SelectRows(Table.FirstN(O, r[i]), each Text.From([k]) = Text.From(r[a]))[i])",
 ];
 /// The others count the same steps as the evaluator too.
 const STEPS: &[&str] = &[
@@ -122,6 +136,18 @@ const STEPS: &[&str] = &[
     "Table.AddColumn(T, \"x\", (r) => Record.TransformFields(r, {{\"a\", each if r[i] > 5 then _ & \"!\" else _}}))",
     "Table.ExpandRecordColumn(Table.AddColumn(T, \"x\", each if [i] = 9 then null else if [i] = 20 then [b = 1, z = [b]] else Record.SelectFields(_, {\"i\", \"b\"})), \"x\", {\"i\", \"b\", \"z\"}, {\"p\", \"q\", \"z\"})",
     "Table.AddColumn(T, \"x\", each if [i] < 3 then Record.RemoveFields(_, \"i\") else [i])",
+    "Table.AddColumn(T, \"x\", each Record.TransformFields(_, {{\"i\", each _ * 2}, {\"b\", Text.Upper}}))",
+    "Table.AddColumn(T, \"x\", each Record.TransformFields(_, {\"a\", Text.Length}))",
+    "Table.AddColumn(T, \"x\", (r) => Record.TransformFields(r, {{\"b\", each 5}, {\"b\", (x) => x + r[i]}}))",
+    "Table.AddColumn(T, \"x\", each Record.TransformFields(_, {}))",
+    "Table.AddColumn(T, \"x\", each Record.TransformFields(_, {{\"nope\", each _}}))",
+    "Table.AddColumn(T, \"x\", each Record.TransformFields(_, {{\"i\", each let n = _ + 1 in if n > 9 then n else null}}))",
+    "Table.AddColumn(T, \"x\", each Record.TransformFields(_, {{\"i\", (i as text) => i}}))",
+    "Table.AddColumn(T, \"x\", each let n = [i] in Record.TransformFields([p = [a], q = n, r = p], {{\"p\", each n}, {\"q\", each _ & \"\"}}))",
+    "Table.AddColumn(T, \"x\", each Record.TransformFields([p = [b] * 2, q = [i]], {{\"p\", each 1}, {\"q\", Text.From}}))",
+    "Table.ExpandRecordColumn(Table.AddColumn(T, \"x\", each Record.TransformFields(_, {{\"a\", each _ = null}})), \"x\", {\"a\", \"b\"}, {\"p\", \"q\"})",
+    "Table.FromRecords(Table.TransformRows(T, each Record.TransformFields(_, {{\"b\", Text.From}})))",
+    "Table.TransformColumns(T, {{\"b\", each Record.TransformFields([p = _], {{\"p\", each _ & \"!\"}})}})",
     "Table.AddColumn(T, \"x\", each Record.AddField(Record.SelectFields(_, {\"b\"}), \"v\", if [i] > 5 then L else [i]))",
     "Table.AddColumn(T, \"x\", each if [a] = \"a\" then Record.FromList({[i]}, {\"n\"}) else Later)",
     "let Late = [n = 1] in Table.AddColumn(T, \"x\", each if [i] < 8 then Record.FromList({[i]}, {\"n\"}) else Late)",
@@ -197,6 +223,15 @@ const LOOPS: &[&str] = &[
     "(r) => List.MatchesAny(K, each Text.EndsWith(r[a], _))",
     "(r) => List.MatchesAll(L, each _ <> r[b])",
     "(r) => try List.MatchesAny(L, each _ < r[a]) otherwise 0",
+    "Table.AddColumn(T, \"x\", each Record.Field(_, \"a\"))",
+    "Table.AddColumn(T, \"x\", each Record.Field(_, \"nope\"))",
+    "Table.AddColumn(T, \"x\", each Record.Field(_, if [i] > 5 then \"a\" else \"b\"))",
+    "Table.AddColumn(T, \"x\", each try Record.Field(_, if [i] > 5 then \"a\" else \"nope\") otherwise 0)",
+    "Table.AddColumn(T, \"x\", each try Record.Field(_, [a]) otherwise [i])",
+    "Table.AddColumn(T, \"x\", each Record.FieldOrDefault(_, [a], [b]))",
+    "Table.AddColumn(T, \"x\", each Record.FieldOrDefault(_, \"b\", try [nope] otherwise 1))",
+    "Table.AddColumn(T, \"x\", each Record.FieldOrDefault(_, \"nope\"))",
+    "Table.AddColumn(T, \"x\", each let n = \"i\" in Record.Field(_, n) + 1)",
     "(r) => List.First(List.Select(K, each Text.Contains(r[a], _)))",
     "(r) => List.First(List.Select(K, each Text.Contains(r[a], _)), r[b])",
     "(r) => List.First(List.Select(L, each _), \"none\")",
@@ -338,6 +373,10 @@ fn rows_looked_up_by_a_value_are_not_gone_through() {
         "(r) => Table.SelectRows(O, each [k] = r[a])[v]",
         "(r) => Table.SelectRows(O, each [k] = r[a] and [v] > r[i])[v]",
         "(r) => {Table.SelectRows(O, each [k] = r[a])[v], #shared[Q]?}",
+        "(r) => Table.SelectRows(O, each [k] = r[a] or [v] = r[i] and [k] <> null)[v]",
+        "(r) => Table.SelectRows(O, each Text.Upper([k]) = Text.Upper(r[a]))[v]",
+        "(r) => Table.RowCount(Table.SelectRows(O, each [k] & \"-\" & Text.From([v]) = r[a] & \"-\" & Text.From(r[i])))",
+        "(r) => {Table.SelectRows(O, each r[a] = Text.Lower([k]) and [v] > 3)[v], #shared[Q]?}",
     ] {
         let query = format!("let {o}, {t} in Table.AddColumn(T, \"x\", {each})");
         let opts = culture("en-US");
@@ -349,6 +388,40 @@ fn rows_looked_up_by_a_value_are_not_gone_through() {
             columns.steps,
             rows.steps
         );
+    }
+}
+
+/// A record whose fields are changed by functions written there is made by the workers a field at a time; one that
+/// reads the whole row, or changes a field there is not, is the evaluator's.
+#[test]
+fn a_record_with_changed_fields_is_written_field_by_field() {
+    for (each, is) in [
+        (
+            "(r) => Record.TransformFields(r, {{\"i\", each if r[i] > 5 then _ * 2 else _}, {\"a\", Text.Upper}})",
+            true,
+        ),
+        (
+            "each Record.TransformFields([p = [i], q = [a]], {\"q\", each _ & \"!\"})",
+            true,
+        ),
+        (
+            "(r) => Record.TransformFields(r, {{\"i\", each Record.FieldCount(r)}})",
+            false,
+        ),
+        ("(r) => Record.TransformFields(r, {{\"z\", each _}})", false),
+    ] {
+        let query = format!("{{#table({{\"i\", \"a\"}}, {{{{1, \"x\"}}}}), {each}}}");
+        let opts = culture("en-US");
+        let (main, shared) = parsed(&query, &opts).unwrap();
+        let mut interp = eval::Interp::new(&opts, shared);
+        let made = interp.eval(&main, &None).unwrap();
+        let Value::List(made) = &made else {
+            panic!("{made:?}")
+        };
+        let [Value::Table(t), f] = made.as_slice() else {
+            panic!("{made:?}")
+        };
+        assert_eq!(eval::blocks::gives_fields(&mut interp, f, t), is, "{each}");
     }
 }
 

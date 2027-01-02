@@ -1399,7 +1399,7 @@ fn sums_by_any_number_of_keys_match_a_naive_loop() {
 }
 
 /// Grouped scans through [`scan_groups`], [`scan`] and [`mask`] on the shapes the
-/// column-store techniques target (`docs/dev/engine.md`, "Micro-benches"),
+/// column-store techniques target (`docs/dev/column-store.md`, "Micro-benches"),
 /// median and best of the runs (at least 7 and 1 s per case), all threads
 /// (`BICRAFT_MICRO_ROWS`, default 10 M; `BICRAFT_MICRO_ONLY=radix,merge,preds,skip` for a
 /// subset):

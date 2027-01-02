@@ -73,7 +73,7 @@ and its icon. The Visualizations pane lists them after Power BI's own types, whe
 | A role the visual does not have | refused by `visual.add` and `report.apply` without `force` |
 | A Spec visual without a spec | it starts with the template `bar`, which draws each value as its own series (`default_spec`) |
 | A save of an edited report | `drop_unused` takes away the package of a BIcraft visual that nothing uses any more. A save that fails puts it back |
-| `report.custom_visuals` | lists them in `bicraft`: `embedded`, `embedded_version`, `current`, `used_by` |
+| `report.custom_visuals` | lists them in `bicraft`: `embedded`, `embedded_version`, `current` (the very package of this build), `used_by` |
 | A legacy report (`Report/Layout`) | refused: convert it first |
 
 A package that `visual.import_custom` brought under another guid is never touched.
@@ -158,6 +158,9 @@ An identity of the host counts as itself: a new one counts as a change, and the 
 A drawing is first made of light shapes (`Shape` in `sheet.ts`), wired (`Interactions.wire`), then put in the page. The shapes are compared one by one, in order, with those of the last drawing. Only
 what differs is written, so a filter, a new size or a setting keeps the elements that stand.
 
+- When there are more shapes than before, or fewer, the marks are found by their name for a screen reader (`kept`, `follow`): a filter takes out those that go, puts in those that come, and leaves the others.
+- A new element is a copy of the last one made of its colour, with what differs written on it (`copied`): thousands of points have most attributes alike.
+- The line and the dots under the pointer are a drawing of their own over the visual's (`near.ts`): in it, each move had every line painted again.
 - What something else wrote since (a selection, a hover) is known by a `MutationObserver`; those elements are read before they are written. Without one, every drawing is made anew.
 - What lies over the marks (scroll bars, pictures) is made anew. So is an element that took listeners of its own: say so with `ownElement`.
 - New data plays the entry animation again. It has two names, used in turn (`bicraft-again`), for a browser does not play the same one twice.

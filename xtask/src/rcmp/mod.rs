@@ -71,7 +71,7 @@ fn mean(v: impl Iterator<Item = f64>) -> Option<f64> {
         s += x;
         n += 1;
     }
-    (n > 0).then(|| s / n as f64)
+    (n > 0).then_some(s / n as f64)
 }
 
 pub fn families(rows: &[Row]) -> BTreeMap<String, Family> {

@@ -11,8 +11,9 @@ use crate::direction_tests::{VIEWS, node, plugins};
 /// What a browser's elements have besides those of [`DOM`], an observer of the attributes written, and
 /// the count of the elements made.
 pub(crate) const PAGE: &str = r##"
-var MADE = 0, WATCHED = [];
+var MADE = 0, WRITTEN = 0, WATCHED = [];
 document.createElementNS = function (ns, t) { MADE++; return new El(t); };
+El.prototype.cloneNode = function () { MADE++; var e = new El(this.tagName); e.attrs = Object.assign({}, this.attrs); return e; };
 Object.defineProperty(El.prototype, "childNodes", { get: function () { return this.children; } });
 Object.defineProperty(El.prototype, "lastChild", { get: function () { return this.children[this.children.length - 1] || null; } });
 Object.defineProperty(El.prototype, "nextSibling", { get: function () { var l = this.parentNode ? this.parentNode.children : []; return l[l.indexOf(this) + 1] || null; } });
@@ -22,7 +23,7 @@ El.prototype.getAttributeNames = function () { return Object.keys(this.attrs); }
 ["setAttribute", "removeAttribute"].forEach(function (k) {
   var own = El.prototype[k];
   El.prototype[k] = function (a, b) {
-    own.call(this, a, b);
+    own.call(this, a, b); WRITTEN++;
     for (var i = 0; i < WATCHED.length; i++) { if (WATCHED[i].on && WATCHED[i].on.contains(this)) { WATCHED[i].records.push({ target: this }); } }
   };
 });
@@ -261,6 +262,84 @@ require("fs").writeFileSync(process.argv[2], JSON.stringify([run(10000), run(100
         (n(1, "after"), &got[1]["back"]),
         (10_001, &json!(["Show the heat map"]))
     );
+}
+
+/// A filter takes its marks out of each visual's drawing, or puts them back, and leaves the others as they stand: writing on every
+/// mark what the next one had takes longer than to draw them (G1511).
+#[test]
+fn a_filter_leaves_the_marks_that_stay_as_they_are() {
+    if !has_node() {
+        eprintln!("note: node is not on the PATH; the writes are not counted (development check)");
+        return;
+    }
+    let script = r##"
+function l(n, f) { var out = []; for (var i = 0; i < n; i++) { out.push(f(i)); } return out; }
+var n = 1000, cats = [col("Name", "details", l(n, function (i) { return "p" + i; }))];
+var vals = [col("X", "x", l(n, function (i) { return i * 7919 % 1009; })), col("Y", "y", l(n, function (i) { return i * 104729 % 997; }))];
+var one = made("scatter"), out = [];
+function run(keep) {
+  MADE = WRITTEN = 0;
+  one.v.update({ dataViews: [dataView(part(cats, keep), part(vals, keep), { style: { animation: false } })], viewport: { width: 600, height: 400 }, type: 2 });
+  out.push({ made: MADE, written: WRITTEN, circles: one.root.all("circle").length });
+}
+// (the ends stay, so that the axes do)
+function every() { return true; } function half(_, i) { return i % 2 === 0 || i < 3 || vals[0].values[i] > 990 || vals[1].values[i] > 980 || vals[0].values[i] < 20 || vals[1].values[i] < 20; }
+run(every); run(half); run(every);
+require("fs").writeFileSync(process.argv[2], JSON.stringify(out));
+"##;
+    let got = node(
+        "redraw-filter",
+        &format!("{DOM}{PAGE}{}{script}", plugins()),
+        None,
+    );
+    let n = |i: usize, f: &str| got[i][f].as_u64().unwrap();
+    assert!(
+        n(0, "circles") == 1000 && n(1, "circles") < 600 && n(2, "circles") == 1000,
+        "{got}"
+    );
+    // nothing made where marks go, and those that come back alone; each that stays is told its new place, and little else
+    assert!(n(1, "made") < 20 && n(1, "written") < 2 * 600, "{got}");
+    assert!(n(2, "made") < 1000 - n(1, "circles") + 20, "{got}");
+}
+
+/// The pointer over a line's plot draws beside the visual's drawing, which stands as it is: in it, each move had the lines of
+/// thousands of points painted again. The next drawing takes its marks away (G1511).
+#[test]
+fn a_pointer_over_lines_leaves_their_drawing_alone() {
+    if !has_node() {
+        eprintln!("note: node is not on the PATH; the pointer is not moved (development check)");
+        return;
+    }
+    let script = r##"
+var c = CASES.linearea, one = made("linearea");
+function update(w) { one.v.update({ dataViews: [dataView(c.cats, c.vals, c.objects || {})], viewport: { width: w, height: 300 }, type: 2 }); }
+update(600);
+var pack = one.root.children[one.root.children.length - 1], svg = pack.children[0], before = JSON.stringify(shown(svg)), out = {};
+svg.getBoundingClientRect = function () { return { left: 0, top: 0, width: 600, height: 300 }; };
+fire(svg, "mousemove", { clientX: 300, clientY: 150 });
+out.same = JSON.stringify(shown(svg)) === before; out.beside = pack.children.length - 1;
+out.lines = pack.children.slice(1).reduce(function (n, e) { return n + e.all("line").length; }, 0); out.dots = pack.children.slice(1).reduce(function (n, e) { return n + e.all("circle").length; }, 0);
+fire(svg, "mousemove", { clientX: 200, clientY: 150 }); out.again = pack.children.length - 1;
+MADE = 0; update(580); out.after = pack.children.length; out.made = MADE;
+require("fs").writeFileSync(process.argv[2], JSON.stringify(out));
+"##;
+    let got = node(
+        "redraw-pointer",
+        &format!("{DOM}{PAGE}{}{VIEWS}{script}", plugins()),
+        None,
+    );
+    assert_eq!(
+        (
+            &got["same"],
+            &got["beside"],
+            &got["lines"],
+            &got["again"],
+            &got["after"]
+        ),
+        (&json!(true), &json!(1), &json!(1), &json!(1), &json!(1)),
+        "{got}"
+    );
+    assert!(got["dots"].as_u64() > Some(0), "{got}");
 }
 
 /// The zone that had no room as set is said in Power BI's Format pane, on its card, until it has it (G1273).

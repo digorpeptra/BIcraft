@@ -4261,6 +4261,8 @@ fn a_bare_color_is_a_color() {
 #[test]
 fn format_options_reach_the_layout_and_survive_round_trips() {
     let mut s = session();
+    // (what the visual says itself: without the styles of a base theme, G1490)
+    s.report.as_mut().unwrap().theme_collection = Some(json!({}));
     let added = add_all(&mut s);
     let p = page(&s);
     let org = added[0].0.clone();
@@ -4625,6 +4627,8 @@ fn each_pack_ink_changes_the_drawing() {
 #[test]
 fn pack_format_inks_reach_the_layout_options() {
     let mut s = session();
+    // (what the visual says itself: without the styles of a base theme, G1490)
+    s.report.as_mut().unwrap().theme_collection = Some(json!({}));
     let added = add_all(&mut s);
     let p = page(&s);
     let (scatter, line) = (added[5].0.clone(), added[6].0.clone());

@@ -1,0 +1,1 @@
+model.bim: synthetic model, ours, of DAX calculated tables only (Date, Region, Targets, Sales). ../dax_leftovers asks it questions.

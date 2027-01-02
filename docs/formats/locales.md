@@ -407,7 +407,7 @@ drawing of these formats in cells and tooltips is not checked yet. The HTML view
 ## UI phrases
 
 The text BIcraft generates for a visual in the session's UI language (auto titles, implicit-measure
-names, "(Blank)", "Total", slicer texts; `crates/engine/src/ui_lang.rs`, `docs/dev/interface.md`
+names, "(Blank)", "Total", slicer texts; `crates/engine/src/ui_lang.rs`, `docs/dev/viewer.md`
 "UI language") is drawn by the viewer, the renderer and the PDF export, never written into a Power BI file. The English
 and French phrases were compared with what Desktop shows. The German, Spanish, Italian, Dutch,
 Portuguese, Japanese and Simplified Chinese phrases are BIcraft's own translations, made from the meaning of the

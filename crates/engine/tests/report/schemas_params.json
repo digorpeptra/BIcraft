@@ -138,6 +138,8 @@
   ["image.set", {"visual": "$button", "part": "fill", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "scaling": "fill"}],
   ["image.set", {"visual": "$button", "part": "icon", "state": "hover", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="}],
   ["image.set", {"visual": "$button", "part": "icon", "remove": true}],
+  ["image.set", {"visual": "$phone", "part": "plot_area", "data": "$png", "transparency": 30}],
+  ["image.set", {"visual": "$phone", "part": "plot_area", "data": "$png", "mosaic": {"size": 40}}],
   ["view.interact", {"action": "bookmark", "bookmark": "$bookmark"}],
   ["view.interact", {"action": "bookmark_deselect"}],
   ["view.interact", {"action": "decomp_expand", "visual": "$tree", "level": 0, "value": null, "column": 1}],

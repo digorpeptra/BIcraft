@@ -524,6 +524,48 @@ fn nan_is_in_no_list_of_numbers_however_it_is_held() {
     assert_eq!(lists("{BLANK()}", "([n] * (0 / 0))"), [false, false]);
 }
 
+/// The same of a value beside others: `(a, b) IN` finds no row by a NaN, whatever the table is and however it is asked.
+#[test]
+fn nan_is_in_no_row_of_a_table_however_it_is_asked() {
+    let mut s = session(&wider(&mut Rng(9_660_000)));
+    // (the second of three rows holds NaN)
+    let define = "DEFINE TABLE T = SELECTCOLUMNS({1, 2, 3}, \"k\", [Value], \"x\", IF([Value] = 2, 0 / 0, [Value] * 1.5)) \
+                  MEASURE T[own] = COUNTROWS(FILTER(T, (T[k], T[x]) IN ALL(T)))";
+    let all = [
+        "T",
+        "ALL(T)",
+        "SUMMARIZE(T, T[k], T[x])",
+        "{(1, 1.5), (2, 0 / 0), (3, 4.5)}",
+        "L",
+    ];
+    let each = all.map(|t| format!("SUMX(T, IF((T[k], T[x]) IN {t}, T[k]))"));
+    let held = all.map(|t| format!("SUMX(T, VAR a = T[k] VAR b = T[x] RETURN IF((a, b) IN {t}, a))"));
+    let kept = all.map(|t| format!("SUMX(FILTER(T, (T[k], T[x]) IN {t}), T[k])"));
+    let others = [
+        "SUMX(T, IF(CONTAINSROW(T, T[k], T[x]), T[k]))",
+        "SUMX(T, VAR a = T[k] VAR b = T[x] RETURN IF(CONTAINS(T, T[k], a, T[x], b), a))",
+        "CALCULATE(SUM(T[k]), (T[k], T[x]) IN {(1, 1.5), (2, 0 / 0), (3, 4.5)})",
+        "SUMX(VALUES(T[k]), T[k] * [own])",
+        "SUMX({1, 2, 3}, IF(([Value], IF([Value] = 2, 0 / 0, [Value] * 1.5)) IN T, [Value]))",
+        "IF((1, 1.5) IN T, 1) + IF((2, 0 / 0) IN T, 2) + IF((3, 4.5) IN T, 3)",
+    ];
+    let every = each.iter().chain(&held).chain(&kept).map(String::as_str);
+    let mut wrong = Vec::new();
+    for x in every.chain(others) {
+        let q = format!("{define} EVALUATE VAR L = T RETURN ROW(\"a\", {x})");
+        let (planned, why) = by_blocks(&mut s, &q);
+        assert_eq!(why, None, "{x}");
+        for (way, got) in [("plan", planned), ("evaluator", reference(&mut s, &q))] {
+            let got = got.map(|v| v["results"][0]["rows"][0]["[a]"].clone());
+            // (1 + 3)
+            if got.as_ref().ok().and_then(Value::as_f64) != Some(4.0) {
+                wrong.push(format!("{way}: {x}: {got:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// The row context of `TOTALYTD` became filters, as that of the `CALCULATE` it stands for: a measure in it does not take
 /// them again, once a filter of its own removed them. Every way gives it, the evaluator too.
 #[test]

@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 
 use super::bookmark::Scope;
 use super::{Interactions, find_visual, focusable};
+use crate::report_measures_bind::Own;
 
 /// `spotlight {page, visual | null}`: the visual put in spotlight (null ends it).
 pub(super) fn spotlight(next: &mut Interactions, r: &Report, p: &Value) -> Result<(), String> {
@@ -77,9 +78,13 @@ pub(super) fn visual_named<'r>(
 
 /// The data report's visuals take the reader's sorts.
 pub(super) fn apply_sorts(view: &Interactions, data: &mut Report) {
+    let own = (!view.sorts.is_empty()).then(|| Own::of(None, data)).flatten();
     for ((pg, vn), sorts) in &view.sorts {
         if let Some(v) = visual_named(data, pg, vn) {
             crate::visual_props::put_sort(v, sorts);
+            if let (Some(own), Some(q)) = (&own, v.visual_extra.get_mut("query")) {
+                own.mark(q);
+            }
         }
     }
 }
@@ -168,7 +173,7 @@ impl Interactions {
 pub(super) fn filter(
     next: &mut Interactions,
     r: &Report,
-    model: Option<&SemanticModel>,
+    (model, own): (Option<&SemanticModel>, Option<&Own>),
     p: &Value,
     clear: bool,
 ) -> Result<(), String> {
@@ -190,7 +195,7 @@ pub(super) fn filter(
     }
     crate::params::allow(p, &keys)?;
     let given = |k: &str| p.get(k).is_some_and(|x| !x.is_null());
-    let (scope, level, stored, known) = if given("visual") {
+    let (scope, level, stored, mut known) = if given("visual") {
         let (page, v) = find_visual(r, p)?;
         if v.visual_type.is_none() {
             return Err(format!("`{}` is a visual group; groups have no filters", v.name));
@@ -212,12 +217,19 @@ pub(super) fn filter(
     } else {
         (Scope::Report, Level::Report, &r.filter_config, Vec::new())
     };
+    let model = own.map(Own::model).or(model);
+    if let Some(own) = own {
+        own.lend(known.iter_mut());
+    }
     let mut cfg = match next.filters.get(&scope) {
         Some(c) => c.clone(),
         None => stored.clone(),
     };
     let types = crate::report_settings::allow_change_filter_types(r);
     crate::filter_edit::reader_change(&mut cfg, p, level, model, &known, clear, types)?;
+    if let (Some(own), Some(cfg)) = (own, &mut cfg) {
+        own.mark(cfg);
+    }
     if cfg == *stored {
         next.filters.remove(&scope);
     } else {

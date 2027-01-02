@@ -1,11 +1,12 @@
-//! L4: renders report pages to PNG from a viewer snapshot (`docs/dev/interface.md`, "The snapshot") in pure
+//! L4: renders report pages to PNG from a viewer snapshot (`docs/dev/viewer.md`, "The snapshot") in pure
 //! Rust, so agents can look at a page without Power BI Desktop (`report.render`,
 //! `bicraft-cli render`). The drawing is a port of the live viewer's (`crates/view/src/page.html`):
 //! same layout, theme, evaluated data, slicer selections, images, text boxes, titles, conditional
 //! formatting and backgrounds. Rasterization: tiny-skia; glyphs: skrifa over the system's
 //! fonts (Segoe UI…) with the bundled Selawik (SIL OFL) as fallback. See `docs/dev/render.md`.
 //!
-//! The renderer only reads JSON: it depends on no other bicraft crate.
+//! The renderer only reads JSON: it knows neither the engine nor the formats, and depends only on the crates of words,
+//! icons and outlines below it (`locale`, `visuals`, `lucide`, `parts`, `env`).
 #![deny(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -57,12 +58,14 @@ mod imgs;
 pub mod inks;
 mod item_scroll;
 mod kept_grid;
+mod kept_visuals;
 mod keyinf;
 mod lacks;
 pub mod legends;
 pub mod limits;
 pub mod lines;
 pub mod look;
+mod map_layers;
 mod maps;
 pub mod motif;
 pub mod named;
@@ -79,6 +82,7 @@ pub mod photo;
 pub mod pictures;
 mod pie_labels;
 pub mod places;
+mod plot_ground;
 mod readable;
 pub mod recompose;
 pub mod regions;
@@ -96,6 +100,7 @@ mod state;
 pub mod states;
 mod strips;
 mod tables;
+pub mod text_lines;
 mod timeaxis;
 mod told;
 pub mod towns;
@@ -142,7 +147,7 @@ pub use crate::sampling::{
 };
 pub use crate::state::{DataKind, DataState, data_state, data_state_of};
 /// A matrix's body rows, from which the engine cuts a window of them (`visual.rows`, #35).
-pub use crate::tables::{RowKind, matrix_outline};
+pub use crate::tables::{MAX_MATRIX_COLUMNS, RowKind, matrix_outline};
 
 /// A conditional-formatting icon (`CircleHigh`, `TrafficLow`, `ColoredArrowUp`…) drawn as the
 /// tables draw it, in a `px`×`px` RGBA image (not premultiplied, rows top to bottom): the
@@ -218,6 +223,9 @@ pub struct RenderOptions {
     pub engine_words: Option<fn(&str, &str) -> String>,
     /// Device pixels per report pixel (default 1).
     pub scale: f32,
+    /// Keeps each visual's picture with the fonts, for the next drawing to take those that have not changed: for a
+    /// window, which draws a page again at each click.
+    pub keep: bool,
     /// Index the system's font directories (else only `font_dirs` and the bundled fallback).
     pub system_fonts: bool,
     /// More font directories.
@@ -313,6 +321,7 @@ pub const MAX_GRID_DOTS: usize = 20_000;
 impl Default for RenderOptions {
     fn default() -> Self {
         Self {
+            keep: false,
             scale: 1.0,
             system_fonts: true,
             font_dirs: Vec::new(),
@@ -483,6 +492,9 @@ impl std::fmt::Display for RenderError {
     }
 }
 impl std::error::Error for RenderError {}
+
+/// Most bubbles or areas a map draws.
+pub const MAX_MAP_MARKS: usize = maps::MAX_MARKS;
 
 /// Decodes image bytes as the renderer draws them (PNG, JPEG, GIF, WebP, SVG; sniffed by
 /// content, size-capped, under `catch_unwind`, SVG references outside the bytes ignored) and
@@ -857,6 +869,20 @@ const CHARTS: [&str; 25] = [
     "scatter",
     "waterfall",
 ];
+/// The start of the note of a text box whose text is taller than it.
+pub const TEXT_TOO_LOW: &str = "the text of this box needs ";
+
+/// What a text box has over its lines (pixels) before Power BI Desktop leaves its scroll bar out: of the showcase reports seen
+/// there on 2027-01-01 (2.161.851.0, G1493), those with a scroll bar had less, those without more.
+const TEXT_SPARE: f32 = 2.0;
+
+/// Whether `v` is one of BIcraft's own visuals, drawn by its layout.
+fn is_ours(v: &Value) -> bool {
+    ["spec", "chart_pack", "bicraft_visual"]
+        .iter()
+        .any(|k| get(v, k).is_object())
+}
+
 /// Kinds whose body keeps its left and right in a visual that reads from right to left: a map's
 /// places, a picture, a shape or button with its own direction.
 /// Their container (title, subtitle, padding) is turned all the same, and a text box aligns its
@@ -1249,6 +1275,12 @@ fn draw_page(
         .then(|| sk(spot, "visual"))
         .filter(|name| visuals.iter().any(|v| sk(v, "name") == *name && shown(v)));
     let mut notes = Vec::new();
+    // what every visual is drawn from, when their pictures are kept
+    let keeps = opts.keep && !cv.recording() && !canvas::high_contrast_on();
+    let world = keeps.then(|| {
+        fonts.follow();
+        kept_visuals::world(snap, opts, of.whole)
+    });
     for (_, v) in order.into_iter().skip(skip) {
         if bicraft_env::deadline::passed() {
             return Err(RenderError::OutOfTime);
@@ -1333,6 +1365,7 @@ fn draw_page(
             opts,
             (sk(page, "name"), &of),
             opacity,
+            world,
         );
         if let Some(values) = told.values {
             cv.values(values);
@@ -1397,13 +1430,37 @@ pub(crate) fn other_page(to: &str, from: &str) -> Option<canvas::LinkTo> {
     (!to.is_empty() && to != from).then(|| canvas::LinkTo::Page(to.to_string()))
 }
 
-/// The title or subtitle `text` of a visual, in language `lang` when it is not the document's.
-#[allow(clippy::too_many_arguments)]
-fn draw_header_line(
-    cv: &mut Canvas,
+/// The lines of a title or a subtitle as wide as `w`: one, unless its text goes on under it (`titleWrap`); no more
+/// than `most`, the last of them cut short.
+fn header_lines(
     ctx: &Ctx<'_>,
     t: &data::TitleF,
     text: &str,
+    w: f32,
+    most: usize,
+    weight: u16,
+) -> Vec<String> {
+    let whole = || vec![text.to_string()];
+    let f = font_from(&t.font, ctx, t.size, weight);
+    if !t.wrap || most < 2 || w < t.size || ctx.fonts.measure(&f, text) <= w {
+        return whole();
+    }
+    let mut lines = keyinf::wrap(ctx, &f, text, w);
+    if lines.len() > most {
+        let rest = lines.split_off(most - 1).join(" ");
+        lines.push(ctx.fonts.fit(&f, &rest, w));
+    }
+    if lines.is_empty() { whole() } else { lines }
+}
+
+/// Draws the `lines` of a visual's title or subtitle, each `h` high, from `y`; in language `lang` when it is not the
+/// document's.
+#[allow(clippy::too_many_arguments)]
+fn draw_header_lines(
+    cv: &mut Canvas,
+    ctx: &Ctx<'_>,
+    t: &data::TitleF,
+    lines: &[String],
     y: f32,
     h: f32,
     left: f32,
@@ -1412,7 +1469,6 @@ fn draw_header_line(
     lang: Option<&'static str>,
 ) {
     let f = font_from(&t.font, ctx, t.size, default_weight);
-    let s = ctx.fonts.fit(&f, text, (right - left).max(0.0));
     let (x, a) = match t.align {
         data::Align::Left => (left, Anchor::Start),
         data::Align::Center => ((left + right) / 2.0, Anchor::Middle),
@@ -1423,17 +1479,25 @@ fn draw_header_line(
         title: default_weight >= 600,
         lang,
     });
-    cv.text(
-        ctx.fonts,
-        &Text::new(&s, f, t.color)
-            .anchor(a)
-            .base(Base::Central)
-            .underline(t.font.underline)
-            .cut_from(text),
-        x,
-        y + h / 2.0,
-    );
+    for (i, text) in lines.iter().enumerate() {
+        let s = ctx.fonts.fit(&f, text, (right - left).max(0.0));
+        cv.text(
+            ctx.fonts,
+            &Text::new(&s, f.clone(), t.color)
+                .anchor(a)
+                .base(Base::Central)
+                .underline(t.font.underline)
+                .cut_from(text),
+            x,
+            y + h * (i as f32 + 0.5),
+        );
+    }
     cv.end_part();
+}
+
+/// Most lines of a title, then of a subtitle, `h` high each, in a visual `high` high: they leave it half of its height.
+fn most_lines(high: f32, h: f32) -> usize {
+    ((high / 2.0 / h.max(1.0)) as usize).clamp(1, 4)
 }
 
 fn draw_visual(
@@ -1444,6 +1508,7 @@ fn draw_visual(
     opts: &RenderOptions,
     (page_name, of): (&str, &OfPage),
     opacity: f32,
+    world: Option<u64>,
 ) -> VisualNote {
     let typ = sk(v, "type").to_string();
     let mut note = VisualNote {
@@ -1472,6 +1537,17 @@ fn draw_visual(
         note.note = Some("too large".into());
         return note;
     };
+    // the same as it was drawn last (a button's shadow is drawn on the page itself: it is not kept)
+    let key = world
+        .filter(|_| !matches!(render_kind(&typ), Some("button" | "nav" | "bmnav")))
+        .map(|world| kept_visuals::key(world, page_name, v, opts, cv.under()));
+    let found = key.and_then(|k| ctx.fonts.visuals.borrow_mut().get(k));
+    if let Some(d) = found {
+        page.draw(&d.canvas, x, y, opacity);
+        ctx.ix.put_grids(&d.grids);
+        return d.note.clone();
+    }
+    let grids = ctx.ix.grids_held();
     let rtl = reads_rtl(v);
     cv.set_mirrored(rtl);
     if !rtl {
@@ -1484,11 +1560,7 @@ fn draw_visual(
     let kind = render_kind(&typ);
     let kname = kind.unwrap_or("other");
     let mut f = data::vis_format(v, kname, ctx);
-    if kind.is_none()
-        && !get(v, "spec").is_object()
-        && !get(v, "chart_pack").is_object()
-        && !get(v, "bicraft_visual").is_object()
-    {
+    if kind.is_none() && !is_ours(v) {
         // not drawn: the container (background, border, title) and a labelled box; BIcraft's
         // own visuals are drawn and keep their default title (seen in Desktop 2.159.1231.0 over
         // all nine, 2026-11-24)
@@ -1555,7 +1627,9 @@ fn draw_visual(
     // charts (docs/dev/render.md, "Titles, subtitles and dividers")
     let auto = f.title.text.is_empty() && sk(v, "title").is_empty();
     let own_words = told::written_in(ctx);
-    let parts = (f.title.show && auto && f.sub.show && f.sub.text.is_empty() && CHARTS.contains(&kname))
+    // (BIcraft's own visuals too: Power BI writes the title and subtitle of every visual, custom ones included, G1490)
+    let charted = CHARTS.contains(&kname) || (kind.is_none() && is_ours(v));
+    let parts = (f.title.show && auto && f.sub.show && f.sub.text.is_empty() && charted)
         .then(|| data::auto_title_parts(v, &ctx.loc));
     // an automatic title without a "by" part ("Margin %", "Total and Goal" on a gauge) keeps no
     // subtitle: Power BI Desktop 2.161.732.0 drew none on gauges and a filled map under its
@@ -1580,11 +1654,11 @@ fn draw_visual(
             if let Some(c) = f.title.background {
                 cv.rect(pl, at, (w - pr - buttons - pl).max(0.0), th, c, 1.0);
             }
-            draw_header_line(
+            draw_header_lines(
                 &mut cv,
                 ctx,
                 &f.title,
-                &data::clip(&t, 300),
+                &[data::clip(&t, 300)],
                 at,
                 th,
                 pl,
@@ -1611,14 +1685,23 @@ fn draw_visual(
             } else {
                 (f.title.size * 1.42).round()
             };
-            if let Some(c) = f.title.background {
-                cv.rect(pl, hy, (w - pl - pr).max(0.0), th, c, 1.0);
-            }
-            draw_header_line(
-                &mut cv,
+            let lines = header_lines(
                 ctx,
                 &f.title,
                 &data::clip(&t, 300),
+                w - pr - pl,
+                most_lines(h, th),
+                600,
+            );
+            let high = th * lines.len() as f32;
+            if let Some(c) = f.title.background {
+                cv.rect(pl, hy, (w - pl - pr).max(0.0), high, c, 1.0);
+            }
+            draw_header_lines(
+                &mut cv,
+                ctx,
+                &f.title,
+                &lines,
                 hy,
                 th,
                 pl,
@@ -1626,7 +1709,7 @@ fn draw_visual(
                 600,
                 own_words.filter(|_| auto),
             );
-            hy += th;
+            hy += high;
             top = hy;
         }
     }
@@ -1639,7 +1722,7 @@ fn draw_visual(
             by.clone()
         } else if bare {
             String::new()
-        } else if f.sub.text.is_empty() && CHARTS.contains(&kname) {
+        } else if f.sub.text.is_empty() && charted {
             auto_title(v, &ctx.loc)
         } else if f.sub.text.is_empty() {
             String::new()
@@ -1650,11 +1733,13 @@ fn draw_visual(
         let sh = (f.sub.size * 1.4 + 2.0).round();
         if !text.is_empty() && hy + sh <= h {
             let sub = f.sub.clone();
-            draw_header_line(
+            let most = most_lines(h - hy, sh);
+            let lines = header_lines(ctx, &sub, &data::clip(&text, 300), w - pr - pl, most, 400);
+            draw_header_lines(
                 &mut cv,
                 ctx,
                 &sub,
-                &data::clip(&text, 300),
+                &lines,
                 hy,
                 sh,
                 pl,
@@ -1662,7 +1747,7 @@ fn draw_visual(
                 400,
                 own_words.filter(|_| f.sub.text.is_empty()),
             );
-            hy += sh;
+            hy += sh * lines.len() as f32;
             top = hy;
         }
     }
@@ -1687,9 +1772,7 @@ fn draw_visual(
     // (classic charts: Desktop 2.158 starts the plot area 4 px under a 17 px title)
     // BIcraft's own visuals: Desktop 2.159.1231.0 places their frame 21 px down under a classic
     // title, as a classic chart's plot (2026-11-24)
-    let own = get(v, "spec").is_object()
-        || get(v, "chart_pack").is_object()
-        || get(v, "bicraft_visual").is_object();
+    let own = is_ours(v);
     let gap = if ctx.classic && (CHARTS.contains(&kname) || own) {
         4.0
     } else {
@@ -1745,6 +1828,8 @@ fn draw_visual(
         let (b, past) = past::line(&mut body, ctx, b, v);
         // the order, the totals or the rows it lacks for want of time, rows or memory
         let (b, cut) = lacks::line(&mut body, ctx, b, v);
+        *ctx.plot_image.borrow_mut() =
+            plot_ground::image_of(get(v, "format")).and_then(|r| images.get(&r.id));
         match kind {
             // a visual whose query fails as a whole (a measure or a visual calculation with an error
             // in a cell, a legend with a second value, a calculation group over whole sparklines): its
@@ -1835,7 +1920,15 @@ fn draw_visual(
                 note.status = "placeholder";
                 note.note = Some(format!("`{typ}` is drawn as a labelled box"));
             }
-            Some("text") => bodies::text_body(&mut body, v, b, ctx),
+            Some("text") => {
+                let needs = bodies::text_body(&mut body, v, b, ctx);
+                let short = (needs + TEXT_SPARE - b.h).ceil();
+                if needs > 0.0 && short > 0.0 {
+                    note.note = Some(format!(
+                        "{TEXT_TOO_LOW}{short:.0} px more: Power BI Desktop shows a scroll bar"
+                    ));
+                }
+            }
             Some("button") if get(v, "button").is_object() => {
                 // the state's fill image and custom icon (snapshot `button.fill_image`,
                 // `button.icon_image`)
@@ -2125,7 +2218,18 @@ fn draw_visual(
         }
     }
     note.faint_labels.clone_from(&cv.faint);
-    page.draw_once(cv, x, y, opacity);
+    let Some(key) = key.filter(|_| !bicraft_env::deadline::passed()) else {
+        page.draw_once(cv, x, y, opacity);
+        return note;
+    };
+    page.draw(&cv, x, y, opacity);
+    cv.forget_under();
+    let drawn = std::rc::Rc::new(kept_visuals::Drawn {
+        canvas: cv,
+        note: note.clone(),
+        grids: ctx.ix.grids_since(grids),
+    });
+    ctx.fonts.visuals.borrow_mut().keep(key, &drawn);
     note
 }
 
@@ -2517,6 +2621,11 @@ fn panel_format(f: &Fmt, ci: usize) -> Fmt {
 
 /// Small multiples with their one legend, for all the panels.
 fn small_multiples(cv: &mut Canvas, ds: &data::Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, k: &str) {
+    // (what is drawn of a scatter chart's points is said once, under its panels)
+    let b = match k {
+        "scatter" => heat::line(cv, ds, b, f, ctx, false),
+        _ => b,
+    };
     let split = f.sm.map(|s| s.0).filter(|ci| *ci < ds.cols.len());
     let Some(ci) = split else {
         return multiples_grid(cv, ds, b, f, ctx, k);

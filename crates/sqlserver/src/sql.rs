@@ -178,6 +178,21 @@ impl Dialect for Tsql<'_> {
         literal(v)
     }
 
+    /// A `datetime` holds 300ths of a second, which are read as milliseconds (.003, .007): beside a `datetime2` it is
+    /// converted exactly since compatibility level 130 (*datetime2 (Transact-SQL)*) and is none of them, so that the
+    /// constant is made a `datetime` where it is one of its values.
+    fn compared(&mut self, column: &str, v: &Literal) -> Result<String, String> {
+        let text = literal(v)?;
+        let third =
+            matches!(v, Literal::DateTime { year: 1753.., millis, .. } if matches!(millis % 10, 3 | 7));
+        let counted = |c: &Column| c.name == column && c.ty.counts_300ths();
+        Ok(if third && self.columns.iter().any(counted) {
+            format!("CAST({text} AS datetime)")
+        } else {
+            text
+        })
+    }
+
     /// `operand COLLATE collation`; code-page text compared as Unicode
     /// ([`crate::types::UNICODE_BIN2`]) as `CAST(operand AS nvarchar(max)) COLLATE
     /// Latin1_General_100_BIN2`.
@@ -195,7 +210,8 @@ impl Dialect for Tsql<'_> {
         write: &mut dyn FnMut(&mut dyn Dialect) -> Result<String, String>,
     ) -> Option<Result<String, String>> {
         let _ = columns;
-        Some(write(self))
+        // (the names written next are another table's)
+        Some(write(&mut Tsql::default()))
     }
 
     /// (`operand` is under a `BIN2` collation, whose ranges are of code units)
@@ -1102,5 +1118,42 @@ mod join_tests {
         assert_eq!(sql, "[a] >= 2.5");
         let sql = sql_text::predicate(&mut Tsql::default(), &at("m", moment)).unwrap();
         assert_eq!(sql, "[m] >= DATETIME2FROMPARTS(2024, 2, 29, 12, 34, 56, 7, 3)");
+    }
+
+    /// 7 ms of a `datetime` are 2/300 s: it is equal to another `datetime`, and not to the `datetime2` of 7 ms.
+    #[test]
+    fn a_datetime_is_compared_with_a_datetime() {
+        let column = |name: &str, code: u8, len: u32| {
+            let mut ty = TypeInfo::unicode_text();
+            (ty.code, ty.len, ty.plp) = (code, len, false);
+            Column {
+                name: name.into(),
+                ty,
+            }
+        };
+        let columns = [
+            column("old", 0x6F, 8),
+            column("minute", 0x6F, 4),
+            column("new", 0x2A, 3),
+        ];
+        let sql = |c: &str, millis: u32| {
+            let moment = Literal::DateTime {
+                year: 2024,
+                month: 2,
+                day: 29,
+                millis,
+                offset_minutes: None,
+            };
+            let p = Pred::In {
+                column: c.into(),
+                values: vec![moment],
+            };
+            sql_text::predicate(&mut Tsql { columns: &columns }, &p).unwrap()
+        };
+        assert!(sql("old", 7).contains("AS datetime)"), "{}", sql("old", 7));
+        // (whole hundredths are the same instant in both, and an index serves either)
+        assert!(!sql("old", 10).contains("CAST"));
+        assert!(!sql("minute", 7).contains("CAST"));
+        assert!(!sql("new", 7).contains("CAST"));
     }
 }

@@ -64,7 +64,9 @@ fn signed(x: i64) -> u64 {
 fn number(c: &Cell<'_>) -> Option<u64> {
     match c {
         Cell::Logical(b) => Some(u64::from(*b)),
-        Cell::Date(x) | Cell::DateTime(x) | Cell::Time(x) | Cell::Duration(x) => Some(signed(*x)),
+        Cell::Date(x) | Cell::DateTime(x) | Cell::Time(x) | Cell::Duration(x) | Cell::Utc(x) => {
+            Some(signed(*x))
+        }
         c => c.double().map(ordered),
     }
 }

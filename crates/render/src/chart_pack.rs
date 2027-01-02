@@ -403,7 +403,7 @@ pub fn layout(kind: &str, input: &Value, w: f64, h: f64) -> Out {
     let drawn = out
         .hits
         .iter()
-        .any(|h| h.get("part").and_then(Value::as_str) != Some("col"));
+        .any(|h| !matches!(h.get("part").and_then(Value::as_str), Some("col" | "corner")));
     let unplaced = KINDS.contains(&kind) && out.cuts.unplaced(drawn, items, w, h);
     if out.cuts.empty() || unplaced {
         out.prims.clear();
@@ -565,6 +565,8 @@ fn laid_out(kind: &str, input: &Value, k: &Look, (w, h): (f64, f64), room: f64) 
         Some((read, all)) => out.cuts.rows(read, all),
         None => {}
     }
+    out.cuts
+        .named(crate::pictures::MISSING, crate::pictures::missing(k));
     out
 }
 
@@ -703,7 +705,7 @@ fn named(input: &Value, k: usize) -> bool {
     }
 }
 
-/// Cell `k` of a row as a label: a date written with its column's format string (the input's
+/// Cell `k` of a row as a label: a date or a number written with its column's format string (the input's
 /// `formats[k]`, [`crate::fmt::date_label`]), else as [`cell_text`] writes it.
 pub(crate) fn cell_label(input: &Value, k: usize, v: Option<&Value>) -> String {
     let f: String = input
@@ -726,7 +728,9 @@ pub(crate) fn cell_label(input: &Value, k: usize, v: Option<&Value>) -> String {
         None | Some(Value::Null) if named(input, k) => {
             crate::visual_words::word(lang_of(input), "(Blank)").to_string()
         }
-        Some(Value::Number(_)) => crate::spec::local_num(&cell_text(v), lang_of(input)),
+        Some(Value::Number(_)) => cell_num(v)
+            .and_then(|n| crate::bvis::number_text(n, &f, lang_of(input)))
+            .unwrap_or_else(|| crate::spec::local_num(&cell_text(v), lang_of(input))),
         Some(Value::String(s)) => crate::value_icons::tagged(input, s, cell_text(v)),
         _ => cell_text(v),
     }
@@ -794,6 +798,22 @@ pub(crate) fn rows_of(input: &Value, max: usize) -> Vec<&[Value]> {
         .unwrap_or_default()
 }
 
+/// Where the rows of `input` stand among those of the whole result, and how many it has (`window`: `{offset, all}`, set where
+/// the app reads them as the reader scrolls, `crate::further`): `(0, None)` for all there are.
+pub(crate) fn window_of(input: &Value) -> (usize, Option<usize>) {
+    let at = |k: &str| {
+        input
+            .get("window")?
+            .get(k)?
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+    };
+    match at("all") {
+        Some(all) => (at("offset").unwrap_or(0), Some(all.min(1_000_000_000))),
+        None => (0, None),
+    }
+}
+
 pub(crate) fn options_of(input: &Value) -> &Value {
     match input.get("options") {
         Some(o @ Value::Object(_)) => o,
@@ -817,6 +837,22 @@ pub(crate) fn opt_num(o: &Value, k: &str, lo: f64, hi: f64, def: f64) -> f64 {
         .and_then(Value::as_f64)
         .filter(|x| x.is_finite())
         .map_or(def, |v| v.max(lo).min(hi))
+}
+
+/// The format string of cell `k` of the input's rows ("": none; kit.ts `formatIn`).
+pub(crate) fn format_in(input: &Value, k: usize) -> &str {
+    let f = input.get("formats").and_then(|l| l.get(k));
+    f.and_then(Value::as_str).unwrap_or("")
+}
+
+/// The label of tick `v` of an axis of numbers that are names (a year, a rank), as their format `f` writes it:
+/// empty for a part of a whole number the format does not write (2017.5 in `0`), `None` without a format
+/// (format.ts `tickText`).
+pub(crate) fn tick_as(v: f64, f: &str, lang: &str) -> Option<String> {
+    let s = crate::bvis::number_text(v, f, lang)?;
+    let whole = v.round();
+    let hidden = (v - whole).abs() >= 1e-9 && crate::bvis::number_text(whole, f, lang).as_ref() == Some(&s);
+    Some(if hidden { String::new() } else { s })
 }
 
 /// What format string `f` says of the numbers written short or on an axis; nothing in a visual of an earlier
@@ -1727,10 +1763,21 @@ pub(crate) fn body(
     if kind == "slicer" {
         slicer::add_input(&mut input, v);
     }
+    // the rows past these are read as the reader scrolls: nothing is left out
+    if matches!(kind, "slicer" | "card")
+        && ctx.reads_further()
+        && let Some(all) = ds.total_rows
+        && let Some(o) = input.as_object_mut()
+    {
+        o.remove("unread");
+        let all = all.max(ds.offset.saturating_add(ds.rows.len()));
+        o.insert("window".into(), json!({"offset": ds.offset, "all": all}));
+    }
     join_spellings(&mut input, kind, ctx.identity);
     spell(&mut input, kind, ctx.identity);
     if kind == "matrix" {
         input["firstAcross"] = json!(ctx.scrolled_across());
+        input["sort"] = pivot::sort_input(v);
         let pivot = pivot::Pivot::read(&mut input, ds, ctx);
         let out = layout(kind, &input, f64::from(b.w), f64::from(b.h));
         pivot.draw(cv, &input, &out, v, ds, ctx);

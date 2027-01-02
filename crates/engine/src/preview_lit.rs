@@ -64,7 +64,10 @@ pub(super) fn compute(
         )
     };
     let tree = v.visual_type.as_deref() == Some("decompositionTreeVisual") && filtered();
-    if other || !(tree || leaves_groups_out(s, st, model, v, &click, limits)) {
+    if other
+        || !(tree || leaves_groups_out(s, st, model, v, &click, limits))
+            && !made_one(s, st, model, (v, applied), &click, limits)
+    {
         return None;
     }
     let mut under = applied.unlit();
@@ -144,6 +147,32 @@ fn leaves_groups_out(
     // have a value then)
     let pairs = click.iter().any(|c| c.operands().len() > 1);
     meets && values && !general::adds::blank_outside(&mut ctx, v, &clicked, pairs)
+}
+
+/// Whether the `click`, as a filter of the visual `v`, would be one with another of its filters ([`general::adds::made_one`]).
+fn made_one(
+    s: &Session,
+    st: &mut State,
+    model: &SemanticModel,
+    (v, applied): (&Visual, &Applied),
+    click: &[&Cond],
+    limits: &PreviewLimits,
+) -> bool {
+    let fields = |c: &Cond| {
+        c.operands()
+            .into_iter()
+            .map(super::operand_field)
+            .collect::<Vec<_>>()
+    };
+    let clicked: Vec<FieldRef> = click.iter().flat_map(|c| fields(c)).collect();
+    let pairs = click.iter().any(|c| c.operands().len() > 1);
+    let of = |(i, item): (usize, &Item)| match item {
+        Item::Cond(c) if !applied.lit.contains(&i) => fields(c),
+        _ => Vec::new(),
+    };
+    let others: Vec<FieldRef> = applied.items.iter().enumerate().flat_map(of).collect();
+    let mut ctx = Ctx { s, st, model, limits };
+    general::adds::made_one(&mut ctx, v, (&clicked, pairs), &others)
 }
 
 /// The measure or the aggregation `f`; `None`: a column.

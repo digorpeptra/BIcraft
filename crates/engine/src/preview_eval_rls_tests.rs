@@ -107,6 +107,12 @@ pub(super) fn cross(
                 }
             }
         }
+        // (the blank row of the many side has a blank key, which the other side may not have)
+        let without = map.first().is_none_or(|t| *t == NONE);
+        unmatched |= !blanks.by_value
+            && without
+            && blanks.reach(r.from_t)
+            && eng.has_blank_row(r.from_t).map_err(fail_text)?;
         let n = to.codes.len();
         if r.one_to_one {
             // the to rows without a partner go with the from side's blank row

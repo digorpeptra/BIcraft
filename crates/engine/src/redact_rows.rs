@@ -203,11 +203,9 @@ pub(crate) fn texts(store: &VertipaqStore, model: &SemanticModel, f: &mut Column
     store.part_settled()
 }
 
-/// The texts of a backup's metadata database, by table. Those the model holds are searched with it;
+/// The texts of `db`, a backup's metadata database, by table. Those the model holds are searched with it;
 /// here is every other record too.
-pub(crate) fn metadata_texts(abf: &[u8]) -> Result<Vec<(String, String)>, String> {
-    let abf = bicraft_abf::Abf::parse(abf).map_err(|e| e.to_string())?;
-    let db = abf.metadata_sqlitedb().ok_or("no metadata.sqlitedb")?;
+pub(crate) fn metadata_texts(db: &[u8]) -> Result<Vec<(String, String)>, String> {
     let db = bicraft_sqlite::Database::from_bytes(db).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     for t in db.tables() {

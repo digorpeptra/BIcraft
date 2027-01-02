@@ -148,8 +148,20 @@ fn a_page_takes_a_motif_in_one_picture() {
         light(&picture(&s)) < 200,
         "dark over a pale one, whatever the image's colour"
     );
+    // the ink goes with the page's colour, the image and its size stay
+    run(
+        &mut s,
+        "page.format",
+        json!({"page": at, "background_color": "#14213D"}),
+    );
+    assert!(light(&picture(&s)) > 700, "white over the page made dark");
+    let laid = s.snapshot()["report"]["pages"][0]["background_image"]["laid"].clone();
+    assert_eq!(laid, json!({"motif": {"size": 40}}));
     for (p, why) in [
-        (json!({"background_motif": {"size": 40}}), "one of the two"),
+        (
+            json!({"background_image": null, "background_motif": {"size": 40}}),
+            "one of the two",
+        ),
         (
             json!({"background_motif": {"icon": "sun", "sise": 40}}),
             "`sise` is not",
@@ -252,6 +264,8 @@ fn the_packaged_visuals_draw_the_motifs_as_the_renderer() {
     for (name, guid, scale, fills, ground) in looks {
         for with in [true, false] {
             let mut s = session();
+            // (the test's host gives the packages no styles of a base theme, G1490)
+            s.report.as_mut().unwrap().theme_collection = Some(json!({}));
             let v = add(&mut s, guid, 0);
             let at = page(&s);
             let mut fills = fills.clone();

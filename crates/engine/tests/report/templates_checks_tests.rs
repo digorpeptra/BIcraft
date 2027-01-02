@@ -208,6 +208,14 @@ fn short_of_room(id: &str, lang: &str) -> (Vec<String>, usize) {
                 if said.chars().count() > drawn.chars().count() {
                     bad.push(format!("{id} {lang} {what} {page}: `{said}` is drawn `{drawn}`"));
                 }
+                // (and in the lines of Power BI Desktop, which shows a scroll bar past them)
+                if let Some(n) = d
+                    .note
+                    .as_deref()
+                    .filter(|n| n.starts_with(bicraft_render::TEXT_TOO_LOW))
+                {
+                    bad.push(format!("{id} {lang} {what} {page} {}: `{said}`: {n}", d.name));
+                }
             }
         }
     }
@@ -898,4 +906,49 @@ fn five_thousand_agents_are_listed() {
         (&json!("drawn"), &json!(5000)),
         "{table}"
     );
+}
+
+/// Power BI Desktop gives its filter pane the theme's two first colours, and a field the name it has in the model: a template whose
+/// colours do not read on each other gives the pane its own, and the French ones name their fields in French (G1493).
+#[test]
+fn desktop_reads_the_filter_pane_and_the_names_of_the_fields() {
+    let mut named = 0;
+    for id in bicraft_templates::ids() {
+        for lang in ["en", "fr"] {
+            let own = bicraft_templates::get(&id, Lang::En).unwrap().as_of;
+            let mut s = new(&id, lang, &own);
+            let theme = run(&mut s, "theme.get", json!({}));
+            let theme = &theme["custom"]["theme"];
+            let of = |v: &Value| v.as_str().map(hex);
+            let pane = &theme["visualStyles"]["page"]["*"]["outspacePane"][0];
+            let back = of(&pane["backgroundColor"]["solid"]["color"]).or(of(&theme["background"]));
+            let ink = of(&pane["foregroundColor"]["solid"]["color"]).or(of(&theme["foreground"]));
+            if let (Some(back), Some(ink)) = (back, ink) {
+                assert!(contrast(back, ink) >= 4.5, "{id} {lang}: {ink:?} on {back:?}");
+            }
+            if lang == "en" {
+                continue;
+            }
+            let said = run(&mut s, "translation.list", json!({"culture": "fr-FR"}));
+            let said = said["translations"].as_array().unwrap();
+            for v in s.report.as_ref().unwrap().pages.iter().flat_map(|p| &p.visuals) {
+                for f in &v.fields {
+                    let bicraft_report::FieldRef::Column { table, column } = &f.field else {
+                        continue;
+                    };
+                    let object = json!({"table": table, "column": column});
+                    let french = said
+                        .iter()
+                        .find(|t| t["object"] == object && t["property"] == "caption");
+                    let Some(french) = french.and_then(|t| t["value"].as_str()).filter(|f| f != column)
+                    else {
+                        continue;
+                    };
+                    assert!(f.display_name.is_some(), "{id}: {table}[{column}] is {french}");
+                    named += usize::from(f.display_name.is_some());
+                }
+            }
+        }
+    }
+    assert!(named > 50, "{named}");
 }

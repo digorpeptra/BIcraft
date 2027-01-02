@@ -2,6 +2,8 @@
 //!
 //! Role: render map-visual
 
+use std::fmt::Write as _;
+
 use serde_json::{Value, json};
 
 use bicraft_render::chart_pack::map::WITHIN;
@@ -35,7 +37,7 @@ pub(crate) const DEF: Def = Def {
     guid: "bicraftMap5C8E1A3D7F9B2C4E6A8D0F1B",
     name: "bicraftMap",
     display_name: "BIcraft Map",
-    version: "2.6.1.0",
+    version: "2.7.0.0",
     description: "A map in four styles: bubbles, flows, colored areas or density, drawn from Natural Earth's outlines and GeoNames' places (CC BY 4.0) inside the visual, without any network access (BIcraft, docs/formats/chart-pack.md)",
     roles: &[
         role("location", "Location", "Grouping"),
@@ -218,16 +220,38 @@ fn categorical() -> Value {
     })
 }
 
+/// `text`, its letters that take more than one byte in a page's engine written `~` and their code (map_places.ts `spelled`).
+fn spelled(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if u32::from(c) < 0x100 {
+            out.push(c);
+            continue;
+        }
+        for unit in c.encode_utf16(&mut [0; 2]) {
+            let _ = write!(out, "~{unit:04x}");
+        }
+    }
+    out
+}
+
 /// The map's other sources: its places, what it carries of Natural Earth, and its moves.
 pub(super) fn add_sources(s: &mut std::collections::BTreeMap<String, String>) {
-    let text = serde_json::to_string(bicraft_render::chart_pack::map_data::packed()).unwrap_or_default();
+    let packed = bicraft_render::chart_pack::map_data::packed();
+    // (a page's engine reads a long text in half the time when each of its letters takes one byte: the postal codes and the
+    // smaller towns, looked for apart, are texts of their own, the few wider letters of the towns spelled out)
+    let (packed, towns) = packed.rsplit_once("\n\n").unwrap_or((packed, ""));
+    let (places, postals) = packed.rsplit_once("\n\n").unwrap_or((packed, ""));
+    let quoted = |t: &str| serde_json::to_string(t).unwrap_or_default();
+    let (places, postals, towns) = (quoted(places), quoted(postals), quoted(&spelled(towns)));
     s.insert(
         "src/map_data.ts".into(),
         format!(
             "// Natural Earth's outlines and places (public domain), made lighter, GeoNames' smaller towns and\n\
              // postal codes (https://www.geonames.org/, CC BY 4.0), cut and rounded, written by BIcraft\n\
              // (crates/render/src/chart_pack/map_data.rs), read by ./map_places.\n\
-             \"use strict\";\n\nexport const MAP_DATA = {text};\n"
+             \"use strict\";\n\nexport const MAP_DATA = {places};\nexport const MAP_POSTALS = {postals};\n\
+             export const MAP_TOWNS = {towns};\n"
         ),
     );
     for (name, text) in [
