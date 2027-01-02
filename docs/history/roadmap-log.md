@@ -2,6 +2,7 @@
 
 Moved from `ROADMAP.md` on 2026-11-25 (relative links adjusted to this folder). New entries go at the top, newest first. The live
 roadmap is [ROADMAP.md](../../ROADMAP.md).
+- 2027-01-02: **The question before a refresh in a browser**: an editor's page of a server with `--allow-network` gets `model.refresh_asks`, as the desktop app does; a reader's never (`readers_part`). It names the folder of a report's files too (`file_access::can_name`), and `?report=` opens the file for an editor (`Shell::asked_file`).
 - 2027-01-02: **The refresh of a PBIX asks for its sources, and the answer can be remembered** (`model.refresh_asks` of the snapshot, `prefs::Allowed`): the question was a project's only.
 - 2027-01-02: **A thread no longer waits for itself to write a file** (`bicraft_env::files`, G504). Two paths may share one of the 1,024 lock files, and *Save as* a project holds its folder while it writes `cache.abf` in it: where both had the same one, the save was refused after 30 seconds, each time in that folder. Found by `generated_files_survive_chains_of_conversions`, seed 85, whose two paths share number 835.
 - 2027-01-02: **0.16.3 is made ready**, from the code of 0.16.2 and the lots joined on `day-0163`: five showcase reports, motifs, figures compared with their queries and with Power BI Desktop, live databases asked for groups, the former engine taken out, the outside contributions of #64 and #66. Notes: [0.16.3](../releases/0.16.3.md).

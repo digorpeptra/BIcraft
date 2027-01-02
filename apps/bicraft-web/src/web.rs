@@ -1069,6 +1069,10 @@ fn shell() -> Shell {
     s.workspace = web_sys::window()
         .and_then(|w| w.location().pathname().ok())
         .and_then(|p| protocol::workspace_of(&p));
+    s.asked_file = web_sys::window()
+        .and_then(|w| w.location().search().ok())
+        .and_then(|q| protocol::asked_report(&q))
+        .filter(|_| s.workspace.is_some());
     // exports written in the workspace go to the user through its file route
     if let Some(ws) = s.workspace.clone() {
         let ws2 = ws.clone();

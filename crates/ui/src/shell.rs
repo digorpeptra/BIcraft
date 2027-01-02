@@ -204,6 +204,9 @@ pub struct Shell {
     /// as the desktop's. Off: a workspace file opens in the server tab's own session (the desktop
     /// connected to a server).
     pub ws_tabs: bool,
+    /// The workspace file the page's address names: an editor's window opens it once connected (a reader's view
+    /// goes to it on the server).
+    pub asked_file: Option<String>,
     /// The preferences' store; none: kept in memory only.
     pub prefs: Option<Box<dyn PrefsStore>>,
     /// Sets the title; none: egui's viewport title.
@@ -318,6 +321,7 @@ impl Shell {
             workspace: None,
             max_docs: MAX_DOCS,
             ws_tabs: false,
+            asked_file: None,
             prefs: None,
             set_title: None,
             set_icon: None,

@@ -48,6 +48,13 @@ pub fn can_allow(app: &App) -> bool {
     app.local_session() && app.shell.pick_folder.is_some()
 }
 
+/// Whether this window may allow the folder the report names: also that of a server's session its user may
+/// refresh, which reads no folder outside its workspace.
+pub(crate) fn can_name(app: &App) -> bool {
+    let served = !app.local_session() && !app.shell.no_commands;
+    can_allow(app) || served && crate::ribbon::state(app, REFRESH).is_ok()
+}
+
 /// What allowing a folder means.
 pub(crate) fn trust(l: crate::i18n::Lang) -> &'static str {
     l.t(
@@ -81,9 +88,14 @@ fn ask(app: &mut App, after: After) {
 /// Opens the question when `answer` is a refresh refused for want of a folder; false: the answer
 /// is shown as any other.
 pub fn refused(app: &mut App, id: &str, answer: &Result<Value, String>) -> bool {
-    let asks = id == REFRESH && can_allow(app) && matches!(answer, Err(e) if blocked(e));
+    let asks = id == REFRESH && can_name(app) && matches!(answer, Err(e) if blocked(e));
     if !asks {
         return false;
+    }
+    // no folder is picked on a server: the one the report names, or none
+    if !can_allow(app) {
+        let params = app.cmd.refreshed.clone();
+        return params.get("data_root").is_none() && crate::data_age::ask_named(app, params);
     }
     app.cmd.result = None;
     let mut params = std::mem::take(&mut app.cmd.refreshed);

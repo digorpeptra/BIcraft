@@ -248,7 +248,7 @@ fn open(app: &mut App, params: Value) {
     let d = &mut app.cmd.data_age;
     (d.open, d.params, d.folder) = (true, params, None);
     app.cmd.data_age.remember = false;
-    if asked(app).is_some_and(files) && crate::file_access::can_allow(app) {
+    if asked(app).is_some_and(files) && crate::file_access::can_name(app) {
         app.run(
             Call {
                 id: "sources.list",
@@ -257,6 +257,16 @@ fn open(app: &mut App, params: Value) {
             Then::DataFolder,
         );
     }
+}
+
+/// Opens the question on the refresh `params` of a server's session, refused for its files. False: nothing is known to ask.
+pub(crate) fn ask_named(app: &mut App, params: Value) -> bool {
+    let known = asked(app).is_some();
+    if known {
+        app.cmd.result = None;
+        open(app, params);
+    }
+    known
 }
 
 /// The answer of `sources.list`: the folder to name.
@@ -526,7 +536,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                             });
                         }
                     }
-                    if can_allow {
+                    if can_allow || folder.is_some() {
                         ui.add_space(4.0);
                         ui.label(RichText::new(crate::file_access::trust(l)).color(t.text_dim));
                     }
@@ -540,10 +550,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             let primary = widgets::Primary {
                 label: match sources.is_empty() {
                     _ if pick && folder.is_none() => other,
-                    true if !pick => l.t("Refresh", "Actualiser"),
+                    true if !pick && !(files && folder.is_some()) => l.t("Refresh", "Actualiser"),
                     _ => l.t("Allow and refresh", "Autoriser et actualiser"),
                 },
-                enabled: (!files || can_allow) && runs.is_ok(),
+                enabled: (!files || can_allow || folder.is_some()) && runs.is_ok(),
                 why: match &runs {
                     Err(why) if !files => why,
                     _ => elsewhere,

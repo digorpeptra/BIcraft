@@ -582,10 +582,10 @@ fn compute(s: &Session, model: &SemanticModel, path: &Path, bytes: Option<u64>) 
 /// What a refresh of the open report asks the user to allow, for the window's question: `{connectors,
 /// files, folder_allowed, sources: [{kind, source}], computed}`, where `folder_allowed` says that the files it reads have
 /// their folder already, and `computed` says that `sources` does not name them all (an address
-/// made by a query, or too many). `null`: nothing, or a server whose network is closed, where no answer would help.
+/// made by a query, or too many). `null`: nothing, or a server whose network is closed and a source it does not reach.
 pub(crate) fn refresh_asks(s: &Session) -> Value {
     let reaches = s.server_config().is_none_or(|c| c.network_allowed());
-    let Some(model) = s.model.as_ref().filter(|_| reaches) else {
+    let Some(model) = s.model.as_ref() else {
         return Value::Null;
     };
     let lock = || (s.refresh_asks.0.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -605,7 +605,7 @@ pub(crate) fn refresh_asks(s: &Session) -> Value {
             }
         }
     }
-    let v = match connectors.is_empty() && !files {
+    let v = match connectors.is_empty() && !files || !reaches && !connectors.is_empty() {
         true => Value::Null,
         false => {
             let named = match connectors.is_empty() {
