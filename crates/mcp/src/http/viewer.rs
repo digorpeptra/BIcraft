@@ -1988,6 +1988,10 @@ fn readers_part(snap: &mut Value, embed: bool) {
             items(page, "visuals").for_each(shown_cards);
         }
     }
+    // (a reader refreshes nothing, and is not told where the rows come from)
+    if let Some(model) = snap.get_mut("model").and_then(Value::as_object_mut) {
+        model.remove("refresh_asks");
+    }
     if !embed {
         return;
     }
