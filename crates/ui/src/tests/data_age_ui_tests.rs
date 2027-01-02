@@ -152,3 +152,56 @@ fn rows_older_than_the_model_are_said_until_the_refresh() {
     steps(&mut h, 8);
     assert!(said(&h).starts_with("Data read 20"), "{}", said(&h));
 }
+
+/// A PBIX over a web source asks as a project does, and an answer that is remembered outlives the window: no question is
+/// asked until the report is told to ask again, or names another source.
+#[test]
+fn a_pbix_asks_for_its_sources_and_remembers_the_answer() {
+    let srv = bicraft_webdata::fake::start_shop().unwrap();
+    let dir = TempDir::new("ui-data-age-pbix");
+    drop(opened(&dir, &srv.url("/odata/")));
+    let pbix = dir.join("Shop.pbix");
+    let mut s = Session::new();
+    s.execute("file.open", &json!({"path": dir.join("Shop.pbip")}))
+        .unwrap();
+    s.execute("model.refresh", &json!({"allow_connectors": ["odata"]}))
+        .unwrap();
+    s.execute("file.save_as", &json!({"path": pbix})).unwrap();
+
+    let mut h = opened_at(&pbix);
+    refresh(&mut h);
+    assert!(h.state().cmd.data_age.open && h.state().cmd.result.is_none());
+    assert!(
+        h.query_by_label_contains(&srv.url("")).is_some(),
+        "the source is named"
+    );
+    h.get_by_label("Remember for this report").click();
+    steps(&mut h, 2);
+    h.get_by_label("Allow and refresh").click();
+    steps(&mut h, 8);
+    assert!(rows(&h).is_some());
+    let prefs = h.state().prefs.to_json();
+    drop(h);
+
+    // the program is started again
+    let again = |prefs: &Value| {
+        let mut h = opened_at(&pbix);
+        h.state_mut().prefs = crate::prefs::Prefs::from_json(prefs);
+        refresh(&mut h);
+        h
+    };
+    let mut h = again(&prefs);
+    assert!(!h.state().cmd.data_age.open && rows(&h).is_some());
+    crate::source_settings::open(h.state_mut());
+    steps(&mut h, 4);
+    h.get_by_label("Ask again").click();
+    steps(&mut h, 4);
+    let forgotten = h.state().prefs.to_json();
+    drop(h);
+    assert!(again(&forgotten).state().cmd.data_age.open);
+
+    // allowed for another address: the one of this report was not
+    let mut other = prefs.clone();
+    other["allowed"][0]["sources"][0]["source"] = json!("https://elsewhere.example/odata/");
+    assert!(again(&other).state().cmd.data_age.open);
+}

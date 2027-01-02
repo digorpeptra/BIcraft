@@ -50,7 +50,7 @@ To send the report in one file, or to open it in Power BI Desktop, click **File 
 
 Open the report again: it shows the page and the figures you left. Click **Home › Refresh** to read `orders.csv` again. BIcraft reads no file of
 your computer without your agreement, so it shows the folder it needs: click **Allow and refresh**. It
-asks once each time you open the report.
+asks once each time you open the report, unless you tick **Remember for this report**. **Home › Data source settings** makes it ask again.
 
 The project keeps the rows it read, for you only: they stay out of git. Someone who gets your project without
 them sees empty visuals that say so, and **Data not loaded** at the bottom of the window: a click there reads the rows.

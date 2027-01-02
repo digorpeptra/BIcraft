@@ -34,6 +34,8 @@ pub struct Ask {
     after: After,
     /// The folder that holds every file the report names, when there is one.
     pub folder: Option<String>,
+    /// The answer is to be remembered for this report.
+    remember: bool,
 }
 
 /// Whether `error` is the engine refusing a file no allowed folder holds.
@@ -62,7 +64,11 @@ pub fn ask_for_query(app: &mut App) {
 }
 
 fn ask(app: &mut App, after: After) {
-    app.cmd.file_access = Some(Ask { after, folder: None });
+    app.cmd.file_access = Some(Ask {
+        after,
+        folder: None,
+        remember: false,
+    });
     app.run(
         Call {
             id: "sources.list",
@@ -92,6 +98,9 @@ pub fn refused(app: &mut App, id: &str, answer: &Result<Value, String>) -> bool 
         }
         params["data_root"] = json!(folder);
         crate::ribbon::send(app, c, params);
+        return true;
+    }
+    if params.get("data_root").is_none() && crate::data_age::run_remembered(app, &params) {
         return true;
     }
     // databases to allow as well: one question for both
@@ -157,7 +166,7 @@ fn name(part: &str) -> &str {
 
 /// Draws the question when it is open.
 pub fn show(app: &mut App, ctx: &egui::Context) {
-    let Some(ask) = app.cmd.file_access.take() else {
+    let Some(mut ask) = app.cmd.file_access.take() else {
         return;
     };
     let l = app.lang;
@@ -166,6 +175,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let mut close = false;
     let mut allow = false;
     let mut choose = false;
+    let can_remember = crate::data_age::can_remember(app) && ask.after != After::Query;
     egui::Window::new(l.t("Allow access to files", "Autoriser l'accès aux fichiers"))
         .id(egui::Id::unique("bicraft-file-access"))
         .collapsible(false)
@@ -202,6 +212,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 ui.label(
                     RichText::new(trust(l)).color(t.text_dim),
                 );
+                crate::data_age::remember_box(ui, l, can_remember, &mut ask.remember);
             });
             let other = l.t("Choose a folder…", "Choisir un dossier…");
             let primary = widgets::Primary {
@@ -235,6 +246,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         };
         if !params.is_object() {
             params = json!({});
+        }
+        if ask.remember && can_remember {
+            crate::data_age::remember(app, Some(folder.clone()));
         }
         params["data_root"] = json!(folder);
         if let Some(c) = crate::registry::find(REFRESH) {

@@ -188,7 +188,7 @@ on a later frame, under its own key (`crates/ui/src/dialogs.rs`).
 
 A report opened from disk may read no file of the computer until the person agrees. **Refresh** then opens **Allow access to files** (`file_access.rs`), which proposes the folder that holds the
 files the queries name, never a whole disk, and runs `model.refresh` with `data_root`. When the refresh also reaches a database or the web that nobody allowed, one question holds both, **Data of this
-project** (`data_age.rs`). The permission ends when the report is closed. The Power Query editor and the Data view ask the same way.
+project** (`data_age.rs`). The permission ends when the report is closed, unless the user has it remembered: the desktop's settings keep, for the report's path, its connectors, the addresses of its sources (without query, fragment or user name) and the folder (`prefs::Allowed`). Another address asks again; where a query makes an address (`model.refresh_asks.computed`), nothing can be remembered. The Power Query editor and the Data view ask the same way.
 
 A project whose rows are not loaded says **Data not loaded** in the status bar, and its visuals say that there is no data yet. **No value is ever made up.** After **Load** in Get data, or **Close
 & Apply**, the tables changed are read at once (`data_load.rs`). In a PBIX, the rows of a database's table are held in memory until the next save (`model.refresh` with `hold`); files loaded into a

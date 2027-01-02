@@ -336,6 +336,13 @@ fn build(s: &Session, view: &crate::Interactions, limits: &SnapshotLimits, of: P
             ) {
                 o.insert("data_state".into(), state);
             }
+            // what a refresh asks the user to allow, in a PBIX as in a project
+            if let Some(o) = v.as_object_mut() {
+                let asks = crate::kept_data::refresh_asks(s);
+                if !asks.is_null() {
+                    o.insert("refresh_asks".into(), asks);
+                }
+            }
             // a PBIX says only that some of its rows are older than the model (newest_rows.rs)
             if let Some(o) = v.as_object_mut()
                 && matches!(s.source, Some(Source::Package { .. }))

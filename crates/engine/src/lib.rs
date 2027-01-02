@@ -859,6 +859,8 @@ pub struct Session {
     /// last said of the rows the open project keeps (`kept_data.rs`, G270).
     pub(crate) source_users: kept_data::SourceUsers,
     pub(crate) data_state: kept_data::Cache,
+    /// What a refresh of the open report asks the user to allow (`kept_data.rs`).
+    pub(crate) refresh_asks: kept_data::Cache,
     /// Which rows are the newest of each table of the open project (`newest_rows.rs`, G706).
     pub(crate) newest: newest_rows::Cache,
     /// The DAX query view's tabs of the open file (`dax_queries.rs`).
