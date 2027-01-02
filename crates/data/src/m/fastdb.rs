@@ -294,7 +294,9 @@ fn load<T: Table>(
                 return fail(e);
             }
             let cells = (ready.rows as u64).saturating_mul(cols.len() as u64 + 1);
-            if let Err(e) = interp.tick(cells) {
+            // (as a Parquet file's: blocks given on are as many as the file has, and none is held)
+            let steps = if chunks { 1 + cells / 64 } else { cells };
+            if let Err(e) = interp.tick(steps) {
                 return fail(e);
             }
             match (sink.as_mut(), ready.body) {
@@ -371,7 +373,7 @@ fn infer<T: Table>(
             let (count, block) = block?;
             rows = rows.saturating_add(count);
             interp.check_rows(rows).ok()?;
-            interp.tick(count as u64).ok()?;
+            interp.tick(1 + count as u64 / 64).ok()?;
             for (acc, k) in kinds.iter_mut().zip(block) {
                 *acc = k.map_or(*acc, |k| cv::with_kind(*acc, k));
             }
@@ -660,7 +662,7 @@ impl Table for Computed<'_> {
         let mut interp = Interp::new(self.opts, Vec::new());
         let rel = odbc::computed_rows(&mut interp, self.info, rows).ok()?;
         let mut builds: Vec<Build<'_>> = cols.iter().map(|c| Build::new(c, culture, nulls)).collect();
-        for row in &rel.rows {
+        for row in rel.rows.iter() {
             for b in &mut builds {
                 match row.get(b.col.at)? {
                     Val::Null => b.push(&ValueRef::Null)?,
@@ -704,7 +706,7 @@ impl Table for ComputedGroups<'_> {
         let mut interp = Interp::new(self.opts, Vec::new());
         let rel = duckdb::computed_rows(&mut interp, self.info, rows).ok()?;
         let mut builds: Vec<Build<'_>> = cols.iter().map(|c| Build::new(c, culture, nulls)).collect();
-        for mut row in rel.rows {
+        for mut row in rel.rows.iter() {
             for b in &mut builds {
                 let v = std::mem::replace(row.get_mut(b.col.at)?, Val::Null);
                 let cell = b.general(m_value(v).ok()?)?;

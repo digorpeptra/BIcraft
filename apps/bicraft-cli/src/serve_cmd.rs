@@ -125,7 +125,7 @@ pub(crate) struct ServeOptions {
     pub log_format: Option<LogFormat>,
     /// `--no-viewer`: no live viewer at `/w/<id>/view/`.
     pub no_viewer: bool,
-    /// `--ui html|egui`: the page the viewer's address opens (docs/dev/interface.md, "Serving").
+    /// `--ui html|egui`: the page the viewer's address opens (docs/dev/browser-app.md, "Serving").
     pub ui: Ui,
     /// `--viewer-copies N`: read-only copies of saved files kept for readers (default 1).
     pub viewer_copies: Option<usize>,
@@ -1062,7 +1062,7 @@ pub(crate) fn serve(args: &[String]) -> Result<u8, Failure> {
     if o.viewer_control {
         if !bicraft_view::webui::available() {
             return Err(usage(
-                "--viewer-control: this bicraft was built without the browser app that takes the requests (docs/dev/interface.md)",
+                "--viewer-control: this bicraft was built without the browser app that takes the requests (docs/dev/browser-app.md)",
             ));
         }
         let given = env_var("BICRAFT_VIEWER_CONTROL_TOKEN").filter(|t| !t.trim().is_empty());

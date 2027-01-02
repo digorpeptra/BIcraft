@@ -156,7 +156,9 @@ impl Planner<'_, '_, '_> {
         // (the evaluator goes back to the filters around an iterator only in a question that says `ALLSELECTED`)
         let shown = self.shown;
         self.shown |= !self.eng.shadow;
+        let clauses = std::mem::replace(&mut self.by_clauses, true);
         let made = self.table(&all);
+        self.by_clauses = clauses;
         self.shown = shown;
         made
     }

@@ -185,8 +185,11 @@ pub fn prompt(app: &mut App, ctx: &egui::Context) {
     if app.confirm.is_some() || app.form.is_some() || app.palette.is_some() {
         return;
     }
+    // (nothing is recovered over unsaved edits, but for what is left of these)
+    let dirty = crate::registry::dirty(snap(app));
     let Some(offer) = offers(app)
         .into_iter()
+        .filter(|o| !dirty || refused_edit(o).is_some())
         .find(|o| !app.recovery.seen.contains(&asked(o)))
     else {
         return;

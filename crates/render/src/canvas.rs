@@ -2054,6 +2054,16 @@ impl Canvas {
         self.plots.push(if flip { p.mirrored(dx) } else { p });
     }
 
+    /// The pixels under this layer that its text is drawn over, when it knows them.
+    pub(crate) fn under(&self) -> Option<&[u8]> {
+        self.backdrop.as_ref().map(Pixmap::data)
+    }
+
+    /// Forgets what lies under this layer, which is drawn.
+    pub(crate) fn forget_under(&mut self) {
+        self.backdrop = None;
+    }
+
     /// Composites `other` at logical position (`x`, `y`) with `opacity`.
     pub fn draw(&mut self, other: &Canvas, x: f32, y: f32, opacity: f32) {
         self.compose(other, other.hits.clone(), x, y, opacity);

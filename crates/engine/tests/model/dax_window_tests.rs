@@ -231,7 +231,7 @@ fn balances_on_the_date_table() {
              \"oq2\", CALCULATE(OPENINGBALANCEQUARTER([Total], 'Date'[Date]), 'Date'[Month] = 4), \
              \"cy\", CALCULATE(CLOSINGBALANCEYEAR([Total], 'Date'[Date]), 'Date'[Month] = 1), \
              \"cyf\", CALCULATE(CLOSINGBALANCEYEAR([Total], 'Date'[Date], \"3/31\"), 'Date'[Month] = 1), \
-             \"oy\", CALCULATE(OPENINGBALANCEYEAR([Total], 'Date'[Date], \"2/29\"), 'Date'[Month] = 3))";
+             \"oy\", CALCULATE(OPENINGBALANCEYEAR([Total], 'Date'[Date], \"2024-02-29\"), 'Date'[Month] = 3))";
     let v = eval(&mut s, q);
     let row = &v["results"][0]["rows"][0];
     let n = |k: &str| row[k].as_f64();
@@ -250,7 +250,7 @@ fn balances_on_the_date_table() {
     assert_eq!(n("[cy]"), None, "{row}");
     // a fiscal year ending on March 31
     assert_eq!(n("[cyf]"), Some(45.0), "{row}");
-    // a fiscal year ending on February 29: the one holding March opens on 2024-02-29
+    // a fiscal year ending on February's last day (`2/29` alone is another: `tests/documented/desktop.json`): the one holding March opens on 2024-02-29
     assert_eq!(n("[oy]"), Some(15.0), "{row}");
 }
 

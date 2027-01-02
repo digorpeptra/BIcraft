@@ -43,7 +43,7 @@ pub(in crate::preview::general) fn push_row(t: &Tab, i: usize, rc: &mut Vec<RowB
 }
 
 /// The sum of numbers, each counted for some rows, without an error but its last rounding: the same in any
-/// order (`docs/dev/engine.md`, "Sums of doubles").
+/// order (`docs/dev/column-store.md`, "Sums of doubles").
 pub(in crate::preview::general) fn real_sum(items: impl Iterator<Item = (f64, u64)>) -> f64 {
     let mut sum = bicraft_scan::RealSum::NEW;
     items.for_each(|(x, n)| sum.add_times(x, n));

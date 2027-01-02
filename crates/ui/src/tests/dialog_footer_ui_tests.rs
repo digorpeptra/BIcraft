@@ -398,6 +398,8 @@ pub(super) fn dialogs() -> Vec<Dlg> {
             |a| {
                 patch(a, |s| {
                     s["recovery"] = json!({"offers": [{"id": "j1", "label": "shop.pbip", "edits": 3}]});
+                    // (over unsaved edits the prompt waits for a save)
+                    s["dirty"] = json!({"model": false, "report": false});
                 });
             },
             Some(|l| l.t("Recover", "Récupérer").into()),
@@ -434,6 +436,7 @@ pub(super) fn dialogs() -> Vec<Dlg> {
                     sel,
                     scaling: "normal".into(),
                     button: None,
+                    laid: Default::default(),
                 });
             },
             Some(|l| l.t("Apply scaling", "Appliquer la mise à l'échelle").into()),
@@ -483,6 +486,7 @@ pub(super) fn dialogs() -> Vec<Dlg> {
                     width: 1280.0,
                     height: 720.0,
                     valign: "top".into(),
+                    laid: serde_json::Value::Null,
                     start: Box::new(None),
                 });
             },

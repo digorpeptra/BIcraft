@@ -4369,6 +4369,7 @@ fn cards_ui(
                 ))
                 .color(t.ok),
             );
+            crate::export_dialog::show_warnings(ui, l, v, t.warn);
         }
         Some(Some(Err(err))) => {
             ui.label(RichText::new(format!("✕ {}", clip(err, 400))).color(t.err));
@@ -8197,7 +8198,8 @@ fn preview_ui(
             let below = if e.profile { PROFILE_H + 30.0 } else { 0.0 }
                 + if e.step_diff { DIFF_H + 30.0 } else { 0.0 }
                 + if e.profiling() { 26.0 } else { 0.0 }
-                + if p.truncated { 20.0 } else { 0.0 };
+                + if p.truncated { 20.0 } else { 0.0 }
+                + 36.0 * p.cut.len().min(3) as f32;
             let profiled = match &e.profiled {
                 Some(Ok(pr)) => Some(pr),
                 _ => None,
@@ -8394,6 +8396,7 @@ fn preview_ui(
             {
                 acts.push(Act::Copy(e.columns.clone()));
             }
+            crate::get_data::cut_notes(ui, p, l, t.warn);
             if p.truncated {
                 ui.label(
                     RichText::new(crate::tr!(

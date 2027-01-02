@@ -53,6 +53,8 @@ pub struct Script {
     pub definitions: Vec<Value>,
     /// The search parameters the CapabilityStatement declares.
     pub params: Vec<SearchParam>,
+    /// The issues of an OperationOutcome each search's Bundle holds (an entry of mode `outcome`).
+    pub issues: Vec<Value>,
 }
 
 /// A search parameter of the CapabilityStatement, over a top-level element.
@@ -86,6 +88,7 @@ impl Script {
             hostile: None,
             definitions: Vec::new(),
             params: Vec::new(),
+            issues: Vec::new(),
         }
     }
 }
@@ -289,7 +292,7 @@ fn search(script: &Script, ty: &str, req: &Request, port: u16) -> Value {
                 })
         })
         .collect();
-    let entries: Vec<Value> = matched
+    let mut entries: Vec<Value> = matched
         .iter()
         .skip(offset)
         .take(count)
@@ -298,6 +301,10 @@ fn search(script: &Script, ty: &str, req: &Request, port: u16) -> Value {
             "resource": r, "search": {"mode": "match"}})
         })
         .collect();
+    if !script.issues.is_empty() {
+        let said = json!({"resourceType": "OperationOutcome", "issue": script.issues});
+        entries.push(json!({"resource": said, "search": {"mode": "outcome"}}));
+    }
     let kept: Vec<String> = req
         .query
         .iter()

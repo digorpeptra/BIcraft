@@ -419,10 +419,9 @@ refused, with its row.
   first and then for the others only (`Source::may_hold_binary`). A column that is read all the
   same (a native query's, a grouping's, or Snowflake's and Databricks', which are not sent one
   more billed statement to learn the columns) is dropped.
-- **Types BIcraft does not read.** A table with an Oracle `BLOB` or `BFILE`, an SAP HANA `BLOB` or
-  spatial column, a Db2 `BLOB`, an Athena `varbinary` or an OpenSearch `binary` field loads
-  without it. A large text (`CLOB`, `NCLOB`) is refused by name still, so that no text goes
-  missing unseen; once it is removed (`Table.RemoveColumns`), the table loads.
+- **Types BIcraft does not read.** A table with an Oracle `BFILE`, an SAP HANA
+  spatial column, an Athena `varbinary` or an OpenSearch `binary` field loads
+  without it. A large text (`CLOB`, `NCLOB`, `DBCLOB`) of Db2, Oracle and SAP HANA is read whole since 2027-01-01.
 - **File listings.** `Folder.Files`, `Folder.Contents`, `SharePoint.Files`, `SharePoint.Contents`,
   HDFS, Amazon S3 and Azure listings load without `Content` and `Attributes` (a record on every
   row).
@@ -1060,7 +1059,7 @@ before them (`NORTH PIER`). A column begins where its texts do; one lined up on 
 that a longer number is not cut. The query is `Csv.Document(…, [Delimiter={0, 12, 21}, Columns=3, …])`, then `Text.Trim` on each column. The first line is
 headers when it has a name for each column and some column has a number in every other line. The cut is remarked (`cut`).
 A second line of dashes or `=` alone, in runs parted by spaces (`-----  ---`), says where the columns are when no line has a character just
-before one of them, however few the lines; it is skipped, and the first line is headers (2026-12-26).
+before one of them, however few the lines; it is skipped, and the first line is headers (2026-12-26). A load reads such a file in pieces, of any size (*Tables read in pieces*).
 
 ### Files
 
@@ -1072,7 +1071,8 @@ allow-list `SourceOptions::file_roots`; an empty list disables file access.
   roots. Anything else is `UnsupportedSource`, and `try` cannot catch it.
 - **Missing files.** A missing file or folder inside a root is a catchable `DataSource.Error`.
 - **Size.** Files larger than `max_bytes` are `LimitExceeded`, except CSV files the fast path
-  streams (*Fast CSV loading*), capped by `max_file_bytes` and the memory budget.
+  streams (*Fast CSV loading*), capped by `max_file_bytes` and the memory budget, text and Parquet files read in pieces (*Tables read in pieces*), and
+  SQLite and DuckDB files ([read from the disk](sqlite.md#reading-from-the-disk)).
 - **Access.** There is no network, environment or registry access.
 
 **`Folder.Files(path)`** lists every file under the folder and its subfolders;
@@ -1443,7 +1443,7 @@ values, the error that stops a step and its row, the row order, and the steps co
 
 - **Columns.** A cell is one tag byte and 64 bits: a double, a decimal's mantissa (its scale in
   the tag), a day, a time, or where its text is in the column's one text buffer. A value without
-  such a form (an error, a list, a record, a date with a time zone, a decimal kept as read from
+  such a form (an error, a list, a record, a date with a time zone at another offset than 0, a decimal kept as read from
   text) stays an M value beside the column. Steps share columns: renaming, removing, reordering
   and duplicating columns copy nothing, adding one copies nothing of the others. A function that
   asks for rows gets them, made once from the columns.
@@ -1477,7 +1477,8 @@ values, the error that stops a step and its row, the row order, and the steps co
 - **Row functions.** `each` (or a function of one untyped parameter) is compiled once when it is
   made of field reads (`[A]?` too), literals, names whose value is a scalar already evaluated,
   operators, `if`, `let`, `try` (`otherwise`, `catch`, or the `[HasError]` and `[Value]` of its
-  record), a field of a record written there, `is` and `as` of a primitive type, a function of the
+  record), a field of a record written there, a field of the row by a name that is computed (`Record.Field(_, …)`,
+  `Record.FieldOrDefault`), `is` and `as` of a primitive type, a function of the
   query (its body takes the place of the call),
   `List.Contains` of a list of literals or of a name whose list is already evaluated, and the
   library functions of a list that only read their arguments and the culture (text, number, date
@@ -1509,10 +1510,12 @@ values, the error that stops a step and its row, the row order, and the steps co
 - **Rows found by a value** (`m/lib/lookup.rs`, since 2026-12-28, G1044). Inside a row function, the rows of `T{[K = v]}` and of
   `Table.SelectRows(T, each [K] = v and …)` are looked for by the value: the column is gone through the first two times, then has an
   index of its values (a hash a distinct value, drawn from a secret of the process, and the rows by value), made once and shared by the threads, freed with the column. The
-  equality must come first in the condition, `v` must read nothing of `T`'s row, and the column hold no error nor a value without a cell. The rows
+  equality must come first in the condition, or one on each side of every `or` (the rows of each together, 64 at most), `v` must read nothing of `T`'s row, and the column hold no error nor a value without a cell. The rows
   found are only where to look: the evaluator compares them, so that equality, duplicates (*The key matched more than one
   row*) and the errors of the rest of the condition are its own. This is the one place where fewer evaluation steps are counted than row by
-  row: the rows found, not those of the table. Another condition over 48 rows or more is compiled on the worker, with the fields of the outer row as literals.
+  row: the rows found, not those of the table. In place of `[K]` the equality may have an expression of the row's fields, literals, operators, `if` and
+  the functions run by blocks (`Text.Lower([K]) = r[A]`, `[K] & "-" & [L] = r[A]`): it is made a column the first time, on each thread, and the last eight are kept. Where it raises
+  an error for a row, or gives a value without a cell, every row is gone through as before. Another condition over 48 rows or more is compiled on the worker, with the fields of the outer row as literals.
 - **A list or a table gone through for each row** (`m/eval/blocks/loops.rs`, since 2026-12-29, G1044) runs on the cells, when it is written in one of these ways:
   - keywords: `List.AnyTrue` or `List.AllTrue` of a `List.Transform`, `List.MatchesAny`, `List.MatchesAll`, and `List.First`, `List.Last`, `List.Count` or `List.IsEmpty` of a `List.Select`,
     over a list of the query of at most 1,000 scalars, by a function whose body has a compiled form (it may read the outer row: `each Text.Contains(r[Note], _)`, with or without `Comparer.OrdinalIgnoreCase`);
@@ -1523,7 +1526,7 @@ values, the error that stops a step and its row, the row order, and the steps co
   table of its values, or the item, without the list being made again for each row. `List.Count`, `List.First`, `List.Last`, `List.IsEmpty` and `List.Range` do not
   go through the list looking for tables to read: a running total by `List.Generate` was quadratic for it.
 - **Records and lists held by field** (`m/fields.rs`, since 2026-12-28, G1045). A row function that ends in a record, a list of a given
-  length or a `try` written there, or whose first row gives a record, writes a column for each field; the record of a row is made when
+  length or a `try` written there, in a `Record.TransformFields` of the row or of such a record by functions written there or of the library, or whose first row gives a record, writes a column for each field; the record of a row is made when
   something reads it, and `ExpandRecordColumn` or `ExpandListColumn` takes the columns. A record of other fields (the `Error` of a `try`) has columns of its own.
 - **Replace and split by a function** (since 2026-12-28, G1044). `ReplaceValue` whose value to find or to put is a function of the row, by a library
   replacer; `SplitColumn` by a function, and a library splitter with `ExtraValues.List` or `ExtraValues.Error` when the names or the number of the columns
@@ -1574,9 +1577,12 @@ Since 2026-12-29 (G1074, G725, G248) a query of large files is evaluated holding
 (`crates/data/src/m/eval/pieces.rs`; the tree of steps, `pieces/plan.rs`). The steps are the evaluator's own functions, called on a piece of
 their table; the values, types, order and error are those of the whole evaluation. The fast paths (*Fast CSV loading*) come first when a query has their shape.
 
-- **What is read in pieces.** `Csv.Document(File.Contents(…))` in regions of 16 MiB cut at a record, the next one read while the steps run; `Parquet.Document` by row groups of up to 1,048,576 rows, the columns
+- **What is read in pieces.** `Csv.Document(File.Contents(…))`, by a delimiter or by fixed places, in UTF-8 or a code page of one byte a character, in regions of 16 MiB cut at a record, the next one read while the steps run; `Parquet.Document` by row groups of up to 1,048,576 rows, the columns
   no step reads left out; the files of a folder (`Folder.Files` or a list, then *Combine files*), several at a time on the threads, given in the table's order; the tables of `Table.Combine` in their order, files under 4 MB several at a time. At most 192 MiB of files are
-  read ahead. Files of less than 32 MiB together are left to the evaluator, which holds them and is as fast.
+  read ahead. Files of less than 32 MiB together are left to the evaluator, which holds them and is as fast, but for Parquet files of 4 MiB or more of which the steps read at most half the columns.
+- **A file of a folder larger than `max_bytes`**, when *Combine files* or a function of the query reads it, is read the same way as such a file alone: the steps of the function are followed to the file, and each
+  piece goes through the steps after in its place. The steps between the read and the expand may only remove, rename, reorder or choose columns. The names of its columns (`Table.ColumnNames` of the function called on it) are those of its first rows. What is not of that form is refused with the
+  size of the file, as before.
 - **Steps on a piece**: those that give each row what they give it alone (add, type, transform, rename, remove, choose, reorder, duplicate, replace, filter, split, merge columns, unpivot, expand…), `AddIndexColumn`, `Skip`, `FillDown` and `PromoteHeaders`, which carry a
   number, a row or the names from one piece to the next.
 - **`Table.ColumnNames` of a step**, in the arguments of another, is read from its first rows; any other use of a step's name there has it evaluated whole.
@@ -1590,11 +1596,15 @@ their table; the values, types, order and error are those of the whole evaluatio
 - **A connector's table** (G855): the source takes the steps it can, as for the whole evaluation, and its rows go through the others as it sends them, 262,144 at a time. The source is asked the same questions as before. Two readers of one of its tables, and a
   function of a row that reads another, stay the evaluator's.
 - **What is said of a value** (`meta`, a parameter's `IsParameterQuery`) no longer sends a query back to the evaluator, unless it names a function that reads it (`Value.…`).
-- **Left to the evaluator.** A function that draws at random, a query whose files the privacy firewall does not hold for one place or that have a level of their own, a folder's file larger than `max_bytes`, a step whose result holds tables, lists or records and
+- **Left to the evaluator.** A function that draws at random, a query whose files the privacy firewall might refuse together (next line), a step whose result holds tables, lists or records and
   that has to be set aside.
+- **Files of several places, with the privacy firewall on.** What each step reads is noted for it, as the evaluator does, though the steps are read in another order. Files without a level, on two drives, are read in pieces when no step that
+  opens one itself is given the rows of the other (each is a query's step of its own, then merged or appended); files with a level, when all their levels let the data go both ways. Otherwise nothing is given on, and the evaluator reads the query and says what it refuses.
+- **Connectors' tables, with the privacy firewall on** (2027-01-02; the evaluator had them before). What the query of a table carries was settled by the step that made it. Before any table is asked for its rows, each is noted as read by its step; when the data of one could
+  be refused to another, in whatever order they are asked, nothing is asked and the evaluator has the query, its refusal with it.
 - **Errors.** The evaluator makes a whole step before the next, so its error is the innermost step's, whatever the row. The steps are numbered in that order; after an error the rows still go through the steps before
-  it, whose error comes first. An error met while reading one of several files says which: `… (file: sales-07.csv)`.
-- **Caps.** `max_rows` counts the rows given, not those read; `max_bytes` each file of a folder, and no longer a single CSV or Parquet file read in regions.
+  it, whose error comes first. An error met while reading one of several files says which: `… (file: sales-07.csv)`, in the evaluator's own reading too (the expand of a column beside `Source.Name`, or beside a folder's `Name` and `Content`); `try` in M sees the message without it.
+- **Caps.** `max_rows` counts the rows given, not those read; `max_bytes` a file held whole, not one read in regions.
 - **Stopped** (a cancellation, a time limit, since 2026-12-30): looked at before each step on a piece, each region, each MiB read and each piece handed over. The thread that reads the next region has ended, and its file is closed,
   before the query answers, also when the first rows are enough; so have those that read the files of a folder.
 - **Checked by** `crates/data/src/m/tests_columns/pieces.rs`: drawn files (CSV in UTF-8 with its mark or without, Windows-1252 and UTF-16, of several quoting and line ends, some cut within a record, Parquet, folders, some with values that do not convert), drawn steps over them, the
@@ -2292,11 +2302,13 @@ are not the source's: it is no key of a merge or a grouping, and no condition of
 |---|---|---|
 | `Table.NestedJoin` of keys that may hold nulls | a plain `=` when the catalog (`Source::table_keys`: `NOT NULL` columns of a table) or a filter says one side holds none; else an equality two nulls satisfy: MySQL `a <=> b`, PostgreSQL `COALESCE(a, x) = COALESCE(b, x) AND (a IS NULL) = (b IS NULL)`, by which it hashes or merges the rows where `IS NOT DISTINCT FROM` compares every pair; SQL Server `(a = b OR (a IS NULL AND b IS NULL))`, whose plan is a hash join of the two (seen on 2022) | keys the source groups and compares as M does; a zero date of MySQL is a null key |
 | `JoinKind.Inner`, `JoinKind.RightOuter`, `JoinKind.FullOuter`, then the expansion | `INNER`, `RIGHT`, `FULL JOIN` | MySQL has no `FULL JOIN`: read there. What was filtered or joined before a right or full join is a query inside it, since its conditions must not drop the rows of the other table |
+| `JoinKind.RightAnti`, then the expansion | `RIGHT JOIN` of the rows that none matches: no key pair is equal beside one; where both keys may be null, and two nulls match, a column of 1 added to the left rows is null there (2027-01-02) | as above |
 | `JoinKind.LeftAnti`, `JoinKind.LeftSemi`, `JoinKind.Inner` or `LeftOuter`, then `Table.RemoveColumns` of the nested column | `WHERE NOT EXISTS (…)`, `WHERE EXISTS (…)`, or no join at all (left outer) | as above |
 | `Table.NestedJoin` with a table that is grouped (with totals or not), merged, cut, sorted or changed | the join of `(SELECT … ) AS bicraft_rows` (`RemoteQuery::join_rows`) | its columns are of types the source tells |
-| `Table.NestedJoin`, left outer or inner, then `Table.AggregateTableColumn` | the join of the other table grouped by its keys; a row without a match counts 1 row (`List.Count`) and 0 values (`List.NonNullCount`), as M's functions of `{null}` do | the functions of `Table.Group` above, and `List.Count`; keys compared as they are |
+| `Table.NestedJoin` of any kind but left semi, then `Table.AggregateTableColumn` (left outer and inner alone before 2027-01-02) | the join of the other table grouped by its keys; a row without a match counts 1 row (`List.Count`) and 0 values (`List.NonNullCount`), as M's functions of `{null}` do; the rows of the other table that none matches are one row for each of their keys | the functions of `Table.Group` above, and `List.Count`; keys compared as they are |
 | `Table.Join(t, keys, r, keys, JoinKind.Inner)` with a table of these keys alone, each once (the *Keep duplicates* button's) | `WHERE EXISTS (…)` | `r` is a grouping by these keys, its conditions and removed totals included |
 | `Table.FillDown`, `Table.FillUp` | `FIRST_VALUE(c) OVER (PARTITION BY run ORDER BY keys)`, `run` the number of values up to the row | after a sort without ties (as the cuts below), by keys that are not filled; numbers, dates, moments, logicals and the texts compared as M does; MySQL from 8.0, MariaDB from 10.2 (`Source::folds_fill`) |
+| `Table.AddIndexColumn(t, name, start, step, type)` | `start + step * (ROW_NUMBER() OVER (ORDER BY keys) - 1)` (2027-01-02) | after a sort without ties, where the source fills; whole numbers up to a million in size, the step not 0, the type a number's |
 | `Table.Distinct(t)`, or by every column | `GROUP BY` every column | every column is one the source groups as M does (as a key of `Table.Group`) |
 | `Table.Group` whose aggregates are each `Table.RowCount(Table.Distinct(_))` | `COUNT(*)` over the distinct rows | as `Table.Distinct` |
 | `Table.Group` with `List.Median([c])` | `percentile_cont(0.5)` | PostgreSQL, `c` of whole numbers of at most 32 bits: the mean of two of them is exact in a double |
@@ -2428,8 +2440,8 @@ which the values BIcraft reads do not have.
 The steps Power Query's windows and buttons write, as BIcraft's editor writes them too, compared over the same rows
 imported (`Table.Buffer`) on PostgreSQL 16.16, MariaDB 11.8.10, MySQL 8.4.13, SQL Server 2022, a SQLite file and a DuckDB file
 (`DIALOGS` in `testsupport/folding.rs`; G613, 2026-12-24): the same rows, types and order whether they fold or not.
-Compared again with the steps of G660 on PostgreSQL 16.16, MariaDB 10.11.14 and MySQL 8.0.46 (2026-12-24), and on SQL Server 2022 (2026-12-31). Merges with an aggregation or with the rows of a query, *Keep duplicates* and the fills were
-compared on PostgreSQL 16 and MariaDB 10.11 only (2027-01-01).
+Compared again with the steps of G660 on PostgreSQL 16.16, MariaDB 10.11.14 and MySQL 8.0.46 (2026-12-24), and on SQL Server 2022 (2026-12-31). All of them, with merges with an aggregation or with the rows of a query, *Keep duplicates*, the fills and the index column, were
+compared on PostgreSQL 16.16, MySQL 8.4, MariaDB 10.11 and SQL Server 2022 on 2027-01-02, with 2,500 random chains on each.
 "Folds" is the whole step answered by the four servers; "read" is the source's answer up to the step before, the step
 run here. A step after one that is read is read too. BIcraft reads the rows of SQLite and DuckDB files itself: nothing
 folds there. Not compared with what Desktop folds.
@@ -2446,8 +2458,8 @@ folds there. Not compared with what Desktop folds.
 | Merge (left outer), then expand | yes, two nulls matching as in M |
 | Merge, inner or right outer, then expand; left anti, its column removed | yes |
 | Merge, full outer | PostgreSQL and SQL Server |
-| Merge, right anti | folded (`RIGHT JOIN`, of the rows that none matches), but where both keys may be null |
-| Merge, aggregate instead of expand | yes, left outer and inner: sums, averages, counts, and the least and greatest of numbers and dates |
+| Merge, right anti | yes |
+| Merge, aggregate instead of expand | yes, whatever the kind (a full one as above): sums, averages, counts, and the least and greatest of numbers and dates |
 | Merge with a table that is grouped, merged, cut, sorted or changed; a merge after Group By | yes |
 | After Group By, an aggregate or a key removed | yes: an aggregate is not asked for |
 | Append | yes, for tables of the same columns, types and order |
@@ -2458,9 +2470,9 @@ folds there. Not compared with what Desktop folds.
 | Replace a value | yes |
 | Replace a text | PostgreSQL; MySQL on `utf8mb4_0900_bin` columns |
 | Keep duplicates | yes, by columns compared as M does |
-| Fill down and up | yes, after a sort by a unique key; else read |
+| Fill down and up, index column | yes, after a sort by a unique key; else read |
 | Remove duplicates of some columns, remove blank or alternate rows | read |
-| Pivot, split by a delimiter or by positions, index column | read |
+| Pivot, split by a delimiter or by positions | read |
 
 ### Folding indicators
 
@@ -2566,7 +2578,8 @@ external links are allowed: [databricks-results.md](databricks-results.md)), `wa
 `manifest.truncated: true` is refused (`LimitExceeded`): rows are never silently missing. HTTP
 401/403 are credentials errors; 429, 500, 502, 503 and 504 and transport failures are retried 4
 times (honouring `Retry-After`, at most 60 s), then fail; any other status fails with its
-`error_code` and `message`. Responses are capped at 512 MiB, rows at the evaluator's `max_rows`.
+`error_code` and `message`. A native query that may write (its first word does not read, or it holds an `INSERT`, `UPDATE`,
+`DELETE` or `MERGE`) is sent once, and its rows read one way: the API has no key by which it would know the same request. Responses are capped at 512 MiB, rows at the evaluator's `max_rows`.
 
 **Why this API (not ODBC or Thrift).**
 
@@ -2691,7 +2704,7 @@ PROGRAMMATIC_ACCESS_TOKEN`:
 | HTTP 200 | metadata and partition 0; `GET …/{handle}?partition=n` for the others (gzip-compressed bodies are decoded) |
 | HTTP 422 | `DataSource.Error` "Snowflake: `code`: `message`" |
 | 401, 403 | credentials error naming the variables, never the token |
-| 429, 500, 502, 503, 504, transport | retried 4 times (honouring `Retry-After`, at most 60 s), then an error |
+| 429, 500, 502, 503, 504, transport | retried 4 times (honouring `Retry-After`, at most 60 s), then an error. A statement is sent again under its own `requestId` with `retry=true`, by which Snowflake does not run it twice |
 
 Hostile answers: responses are capped at 512 MiB (after decompression), the row count the
 metadata announces and the rows read at the evaluator's `max_rows`, partitions at 100 000; a
@@ -3072,7 +3085,7 @@ PostgreSQL protocol), with the credentials of kind `postgresql`, privacy kind `p
   `COLLATE "C"` clause), so a case-insensitive database still compares as M does; a backslash in
   text is written `CHR(92)` between quoted parts, because whether Redshift takes `\` as an escape
   in a literal is not documented (and `E'…'` neither). Sorts, row limits, groupings with sums,
-  counts, minimums, maximums and row expressions (`CASE`, `COALESCE`, `NULLIF`, `FLOOR`, `ABS`,
+  counts, minimums, maximums (text keys of groups and joins under the same `COLLATE`) and row expressions (`CASE`, `COALESCE`, `NULLIF`, `FLOOR`, `ABS`,
   `SIGN`, casts to `bigint` and `double precision`) and left joins fold as for PostgreSQL, so
   DirectQuery tables get the grouped query: none of those constructs is on AWS's list of
   unsupported PostgreSQL features or functions, though no page documents each one.
@@ -3640,7 +3653,10 @@ files saved. For an import table, the first of:
 **A PBIX** has one model and no snapshot, so it keeps a print of what each table's rows were read by: the model
 annotation `BIcraft_RowsReadBy`, written by a save that finds rows older than the model, and only for those tables;
 a refresh takes it away. The warning said before a save is then said by the next session too, by `older_rows`
-and by the status bar (G978, 2026-12-31). A calculated table made over a table of a database (`table.import {dax}`)
+and by the status bar (G978, 2026-12-31). A table whose own query reads another place since (`sources.rebase`, `env.apply`) has
+the annotation `BIcraft_RowsKept`, `ORIGIN>NOW@TIME`: a print of the queries that read its rows, one of those it has now, and when the rows were
+read (`crates/model/src/rows_kept.rs`). Its rows are kept as long as the queries are those of `NOW`; any other edit of them loads the table
+as before. Given back its first source, the table has no annotation and is no longer older. A calculated table made over a table of a database (`table.import {dax}`)
 reads the rows kept, as the measures do.
 
 Calculated tables and columns keep the values of the file they are in while nothing they come from changed or is

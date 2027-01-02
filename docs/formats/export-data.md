@@ -315,7 +315,7 @@ Desktop was not observed:
 | A section for zero (`+0.0;-0.0;none`) | drawn too |
 | A text that reads as a date (`FORMAT(…, "yyyy-mm-dd")`) | text everywhere, when all the measure's values are texts |
 | A number without a format string | drawn with two decimals at most, exported exactly |
-| Cuts | the CSV file's rows, the workbook's rows, a matrix's 150,000 values and 16,384 columns, 1,000 columns: each with a warning. A copy of more than 20,000 cells says how many it leaves out |
+| Cuts | the CSV file's rows, the workbook's rows, a matrix's 150,000 values and 16,384 columns, 1,000 columns: each with a warning. A copy of more than 20,000 cells says how many it leaves out. The window that asked for the file shows every warning (2027-01-02; before, a fixed sentence about the format's limit) |
 
 ## XLSX read by other programs (2026-12-24)
 

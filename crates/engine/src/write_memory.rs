@@ -123,7 +123,7 @@ fn work_beside() -> usize {
 /// questions can be asked of it.
 pub(crate) fn by_ranges() -> bicraft_pbix::DataModelLimits {
     bicraft_pbix::DataModelLimits {
-        max_bytes: crate::preview::MAX_BACKUP_BYTES,
+        max_bytes: crate::preview::RANGED_BACKUP_BYTES,
         ..bicraft_pbix::DataModelLimits::default()
     }
 }
@@ -177,6 +177,9 @@ impl WriteMemory {
                 };
                 return Ok((memory, editor));
             }
+        }
+        if !crate::preview::may_hold(part) {
+            return Err(bicraft_pbix::Error::DataModelTooLargeToWrite(part.len()).to_string());
         }
         let mut memory = Self::new(pool, part.len())?;
         let editor = {
@@ -500,8 +503,22 @@ impl WriteMemory {
         let of_kept = of_kept.map(|c| encoded_bytes(&c.values, c.values.len()));
         let beside = sum(beside).saturating_add(sum(of_kept));
         let rows = sum(columns().map(CodedColumn::heap_bytes));
+        // (the large files go to the disk as each is made)
+        let staying = self.staying(encoded, HELD_FILES);
+        let set_aside = staying < encoded;
+        let (encoded, beside) = (staying, beside.min(staying));
         // one column at a time at least, with the copies of its distinct values
-        let one = columns().map(work_bytes).max().unwrap_or(0);
+        let one = match set_aside {
+            true => {
+                let of_tables = left().map(|(t, c)| (t.name.as_str(), c.name.as_str(), &c.values));
+                let alone = data.columns.iter().chain(&data.replaced_columns);
+                let alone = alone.map(|c| (c.table.as_str(), c.column.as_str(), &c.values));
+                let turn = |(t, c, values)| turn_bytes(values, is_related(model, t, c));
+                of_tables.chain(alone).map(turn).max()
+            }
+            false => columns().map(work_bytes).max(),
+        };
+        let one = one.unwrap_or(0);
         let together = if editor.holds_backup() {
             // the backup is put together beside the stored one and the new files, the rows freed
             self.backup

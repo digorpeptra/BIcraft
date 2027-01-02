@@ -53,7 +53,7 @@ fn limits() -> crate::SnapshotLimits {
 }
 
 /// The data of each visual of the page `Main`, by name.
-fn shown(s: &Session) -> BTreeMap<String, Value> {
+pub(super) fn shown(s: &Session) -> BTreeMap<String, Value> {
     let snap = s.snapshot_with(&limits());
     let visuals = snap["report"]["pages"][0]["visuals"].as_array().unwrap();
     let of = |v: &Value| (v["name"].as_str().unwrap().to_string(), v["data"].clone());
@@ -570,4 +570,72 @@ fn pairs_included_and_excluded_hold_for_the_days_of_a_month() {
         }
     }
     end(wrong, compared);
+}
+
+/// Under the same pairs and a filter on the zone, a visual by month or by day alone has those kept with a land of that zone, and no
+/// other (G1489), its first rows too. The judge lists no group.
+pub(super) fn dates_of_pairs(s: &mut Session) {
+    let (mut wrong, mut compared) = (BTreeMap::new(), 0);
+    let pairs = add(
+        s,
+        "Main",
+        "tableEx",
+        fields(&[
+            ("Values", "Cal[Month]"),
+            ("Values", "Land[Land]"),
+            ("Values", "[Total]"),
+        ]),
+    );
+    let click = CLICKS.iter().find(|c| c.name == "three pairs").unwrap();
+    let held =
+        "(Cal[Month], Land[Land]) IN {(\"2024-01\", \"DE\"), (\"2024-02\", \"FR\"), (\"2024-03\", \"DE\")}";
+    for (name, zone) in [("none", ""), ("column", " && Land[Zone] = \"South\"")] {
+        let filter = given().into_iter().find(|g| g.name == name).unwrap();
+        for (kind, roles) in [
+            ("tableEx", ["Values", "Values"]),
+            ("pivotTable", ["Rows", "Values"]),
+        ] {
+            for by in ["Cal[Month]", "Cal[Day]"] {
+                let of = Shown {
+                    kind: kind.into(),
+                    by: vec![(roles[0].into(), by.into())],
+                    values: vec![(roles[1].into(), "[One]".into())],
+                };
+                let v = of.add(s, &filter);
+                for (i, mark) in click.marks.iter().enumerate() {
+                    let point = mark.iter().enumerate();
+                    let point: Vec<Value> = point.map(|(c, v)| json!({"c": c, "v": v})).collect();
+                    let click = json!({"action": "select", "page": "Main", "visual": pairs, "point": point, "ctrl": i > 0});
+                    run(s, "view.interact", click);
+                }
+                let q = format!(
+                    "DISTINCT(SELECTCOLUMNS(FILTER(CROSSJOIN(Cal, Land), {held}{zone}), \"a\", {by}))"
+                );
+                let want = told(answer(s, &q).iter().map(|r| r.iter().collect()));
+                for first in [None, Some(true)] {
+                    super::super::set_first_rows(first);
+                    let d = shown(s).remove(&v).unwrap();
+                    super::super::set_first_rows(None);
+                    let rows = d["rows"].as_array().unwrap();
+                    let got = told(
+                        rows.iter()
+                            .map(|r| r.as_array().unwrap().iter().take(1).collect()),
+                    );
+                    compared += 1;
+                    if got != want {
+                        let case = format!("{of:?}, filter {name}, first rows {first:?}");
+                        wrong.insert(case, vec![format!("{got:?} are not {want:?}")]);
+                    }
+                }
+                run(s, "view.interact", json!({"action": "reset"}));
+                run(s, "visual.remove", json!({"page": "Main", "visual": v}));
+            }
+        }
+    }
+    end(wrong, compared);
+}
+
+#[test]
+fn a_visual_by_month_under_pairs_and_a_filter_on_the_land_has_its_own_months() {
+    dates_of_pairs(&mut sold());
 }

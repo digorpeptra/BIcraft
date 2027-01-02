@@ -56,7 +56,7 @@ fn marks(img: &PageImage) -> Vec<(String, bool)> {
 fn the_others_are_a_part_that_selects_nothing() {
     let rest = json!({"rows": 4_998, "axis": null, "adds": [false, true], "data": [[null, 50]]});
     let d = data(one_value(), json!([["Ann", 30], ["Bob", 20]]), rest);
-    for kind in ["pieChart", "donutChart", "funnel", "treemap"] {
+    for kind in ["pieChart", "donutChart", "funnel", "treemap", "waterfallChart"] {
         let img = drawn(kind, &d);
         let t = texts(&img);
         assert!(t.iter().any(|t| t.contains("Other (4,998)")), "{kind}: {t:?}");
@@ -72,6 +72,13 @@ fn the_others_are_a_part_that_selects_nothing() {
         let other = of("Who=Other (4,998)");
         assert!(!other.1 && other.0.contains("Total=50"), "{kind}: {other:?}");
     }
+    // a waterfall's total is that of them all
+    let rest = json!({"rows": 4_998, "axis": null, "adds": [false, true], "data": [[null, 53]]});
+    let t = texts(&drawn(
+        "waterfallChart",
+        &data(one_value(), d["rows"].clone(), rest),
+    ));
+    assert!(t.iter().any(|t| t == "103"), "{t:?}");
     // the shares are of the whole
     let t = texts(&drawn("pieChart", &d));
     assert!(

@@ -75,8 +75,9 @@ in
   set no `_count` (BIcraft's page size; the server may give fewer). Each Bundle's `next` link is
   followed until there is none, or until a query with a row limit has its rows (below). A link must be on the server's base: the same scheme, host and
   port and a path at or under the base's; it is refused otherwise, and so is a link already
-  followed. Entries of mode `include` or `outcome` are skipped; every other entry must hold a
-  resource.
+  followed. Entries of mode `include` are skipped, and of an `outcome` the issues of severity `warning`,
+  `error` or `fatal` are told at a load and in a preview (ten at most; 2027-01-02, G1521); every other
+  entry must hold a resource.
 - Each resource is one row, then `<referenceId>` (`<resourceType>/<id>`, null when either is
   missing). The columns come from the type's StructureDefinition when the server serves it
   (*Typed columns*, below); otherwise they are the resources' top-level elements, in the order

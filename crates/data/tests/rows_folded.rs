@@ -294,14 +294,17 @@ fn merges_of_every_kind_fold_as_their_window_writes_them() {
             );
         }
     }
-    // the rows of the right table that none matches: never where both keys may be null, which match
-    for (l, r, folds) in [("id", "rk", true), ("k", "rid", true), ("k", "rk", false)] {
+    // the rows of the right table that none matches, two nulls matching
+    for (l, r) in [("id", "rk"), ("k", "rid"), ("k", "rk")] {
         let join = format!("Table.NestedJoin(@, {{\"{l}\"}}, R, {{\"{r}\"}}, \"j\", JoinKind.RightAnti)");
-        check(&[&join, EXPAND], false, folds, &o);
+        check(&[&join, EXPAND], false, true, &o);
+        // (no row of the left table holds a null: one of the right table's stays)
+        let some = "Table.SelectRows(@, each [k] <> null)";
+        check(&[some, &join, EXPAND], false, true, &o);
         let kept = [&join, EXPAND, "Table.SelectRows(@, each [j.x] <> null)"];
-        check(&kept, false, folds, &o);
+        check(&kept, false, true, &o);
         let group = "Table.Group(@, {\"t\"}, {{\"n\", each Table.RowCount(_), Int64.Type}})";
-        check(&[&join, EXPAND, group], false, folds, &o);
+        check(&[&join, EXPAND, group], false, true, &o);
     }
     // a column added under the name of one removed before
     check(
@@ -490,7 +493,14 @@ fn a_merged_table_is_aggregated_by_the_source() {
     let join = |kind: &str| format!("Table.NestedJoin(@, {{\"k\"}}, R, {{\"rk\"}}, \"j\", JoinKind.{kind})");
     let total = "Table.AggregateTableColumn(@, \"j\", {{\"x\", List.Sum, \"Sum of x\"}, {\"x\", List.NonNullCount, \"Values\"}, \
                  {\"rid\", List.Count, \"Rows\"}, {\"rid\", List.Max, \"rk\"}})";
-    for kind in ["LeftOuter", "Inner"] {
+    for kind in [
+        "LeftOuter",
+        "Inner",
+        "RightOuter",
+        "FullOuter",
+        "LeftAnti",
+        "RightAnti",
+    ] {
         check(&[&join(kind), total], false, true, &o);
         check(
             &[
@@ -504,7 +514,50 @@ fn a_merged_table_is_aggregated_by_the_source() {
             &o,
         );
     }
-    check(&[&join("RightOuter"), total], false, false, &o);
+    // the rows that match, with one row each: what M gives of them is not looked for
+    check(&[&join("LeftSemi"), total], false, false, &o);
+}
+
+/// An index column is numbered by the source in the order of a sort without ties, whatever follows it.
+#[test]
+fn an_index_is_numbered_where_the_sort_leaves_no_tie() {
+    let o = options();
+    for (way, more) in [
+        ("Ascending", ""),
+        ("Descending", ", 1, 1, Int64.Type"),
+        ("Ascending", ", 10, -3"),
+    ] {
+        let sort = format!("Table.Sort(@, {{{{\"id\", Order.{way}}}}})");
+        let index = format!("Table.AddIndexColumn(@, \"n\"{more})");
+        for next in [
+            "Table.SelectRows(@, each [n] > 2)",
+            "Table.Sort(@, {{\"n\", Order.Descending}})",
+            "Table.Skip(@, 2)",
+            "Table.FillDown(@, {\"k\"})",
+            "Table.AddIndexColumn(@, \"again\")",
+        ] {
+            check(&[&sort, &index, next], true, true, &o);
+        }
+        check(&[&sort, &index], true, true, &o);
+        // the first rows, numbered
+        check(&[&sort, "Table.FirstN(@, 4)", &index], true, true, &o);
+    }
+    let sort = "Table.Sort(@, {{\"id\", Order.Ascending}})";
+    for steps in [
+        // rows in no order of the source's, or in one that two of them share
+        &["Table.AddIndexColumn(@, \"n\")"][..],
+        &[
+            "Table.Sort(@, {{\"k\", Order.Ascending}})",
+            "Table.AddIndexColumn(@, \"n\")",
+        ],
+        // a fraction, a type a load rounds to or reads otherwise, one number for all
+        &[sort, "Table.AddIndexColumn(@, \"n\", 0.5)"],
+        &[sort, "Table.AddIndexColumn(@, \"n\", 0, 1, type text)"],
+        &[sort, "Table.AddIndexColumn(@, \"n\", 7, 0)"],
+    ] {
+        let sent = probe(&query(steps, ""), &o).unwrap();
+        assert_ne!(sent.folding, Folding::Folded, "{steps:?}");
+    }
 }
 
 /// The *Keep duplicates* window's steps.

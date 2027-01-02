@@ -28,7 +28,8 @@
 //! `recovery.apply` replays it through [`Session::execute`], stopping at the first failure.
 //! A live session holds an exclusive lock on its journal, so another session never offers it;
 //! a holder file next to it (`<journal>.owner.json`) names that instance (process id and start),
-//! so a listing says where the edits are (`recovery.list`'s `held`).
+//! so a listing says where the edits are (`recovery.list`'s `held`). Once that session is gone its edits are
+//! offered here too, without opening the file again ([`Session::recovery_look_again`]).
 //!
 //! **Data sources.** The header and `data` lines keep where the session reads its tables' data
 //! from (`data_root`, a PBIP project's explicit `cache_abf`); a recovered session gets them back.
@@ -541,6 +542,8 @@ pub(crate) struct Recovery {
     tx_base: bool,
     /// Journals of the open file left by other sessions, found at open.
     offers: Vec<Value>,
+    /// The journals of the open file that no session held when the offers were read ([`free`]).
+    free: Vec<String>,
     /// The journal whose replay stopped here, and how far it came.
     stopped: Option<Stopped>,
     /// The last journal write error (the snapshot shows it).
@@ -1518,11 +1521,45 @@ fn read_bounded(f: &mut File, cap: u64) -> Result<String, String> {
 
 /// Reads journal `path` unless a live session holds it.
 fn read_journal(path: &Path) -> Option<Result<Parsed, String>> {
+    if being_made(path) {
+        return None;
+    }
     let mut f = File::open(path).ok()?;
     if f.try_lock_shared().is_err() {
         return None;
     }
     Some(read_bounded(&mut f, MAX_READ_BYTES).and_then(|t| parse(&t)))
+}
+
+/// Whether the journal at `path` has no header yet: its session is about to lock it, and a listing that held it
+/// for an instant would refuse it that.
+fn being_made(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.len() == 0)
+}
+
+/// The journals of the open file that no session holds, by name: those [`refresh_offers`] reads.
+fn free(s: &Session) -> Vec<String> {
+    let (Some(cfg), Some(base)) = (&s.recovery.cfg, &s.recovery.base) else {
+        return Vec::new();
+    };
+    let Ok(dir) = std::fs::read_dir(&cfg.dir) else {
+        return Vec::new();
+    };
+    let own = s.recovery.name();
+    let mut out: Vec<String> = dir
+        .flatten()
+        .take(MAX_LISTED.saturating_mul(4))
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let id = name.strip_suffix(JOURNAL_EXT)?;
+            let other = valid_id(id) && id.starts_with(&base.key) && own.as_deref() != Some(id);
+            let path = e.path();
+            (other && !being_made(&path) && File::open(&path).ok()?.try_lock_shared().is_ok())
+                .then(|| id.to_string())
+        })
+        .collect();
+    out.sort_unstable();
+    out
 }
 
 /// What a listing says about a journal.
@@ -1835,25 +1872,26 @@ fn in_root(root: Option<&Path>, f: &Found) -> bool {
 /// The offers for the open file, read again (none for a new model: those are listed with
 /// `recovery.list {all}` and recovered by id).
 fn refresh_offers(s: &mut Session) {
+    // (before they are read: one let go meanwhile is found by the next look)
+    s.recovery.free = free(s);
+    s.recovery.offers = offers_now(s);
+}
+
+fn offers_now(s: &Session) -> Vec<Value> {
     let (Some(cfg), Some(base)) = (&s.recovery.cfg, &s.recovery.base) else {
-        s.recovery.offers.clear();
-        return;
+        return Vec::new();
     };
     // (of a model never saved, only what is left of the journal it comes from)
     let key = match &s.recovery.stopped {
         Some(st) if base.untitled() => &st.id,
-        None if base.untitled() => {
-            s.recovery.offers.clear();
-            return;
-        }
+        None if base.untitled() => return Vec::new(),
         _ => &base.key,
     };
     let own = s.recovery.name();
-    let offers = scan(cfg, Some(key), own.as_deref())
+    scan(cfg, Some(key), own.as_deref())
         .iter()
         .map(|f| offer_here(s, f, Some(&base.identity)))
-        .collect();
-    s.recovery.offers = offers;
+        .collect()
 }
 
 /// Every recoverable journal of `cfg`'s folder and owner (the desktop's start screen): the
@@ -1908,6 +1946,9 @@ pub(crate) fn recovery_list(s: &Session, p: &Value) -> Result<Value, String> {
     };
     if let Some(o) = out.as_object_mut() {
         o.insert("held".into(), Value::Array(held));
+        if !all && s.recovery_changed() {
+            o.insert("offers".into(), Value::Array(offers_now(s)));
+        }
     }
     if all {
         let rows: Vec<Value> = scan(cfg, None, own.as_deref())
@@ -2463,6 +2504,23 @@ impl Session {
         self.recovery.cfg.as_ref()
     }
 
+    /// Whether another session let go of a journal of the open file, or took one away, since its offers were read:
+    /// [`Session::recovery_look_again`] has something to read.
+    pub fn recovery_changed(&self) -> bool {
+        free(self) != self.recovery.free
+    }
+
+    /// Reads the offers for the open file again when [`Session::recovery_changed`], as the edits of a session that is
+    /// gone since the file was opened are now free; whether the offers are others.
+    pub fn recovery_look_again(&mut self) -> bool {
+        if !self.recovery_changed() {
+            return false;
+        }
+        let before = std::mem::take(&mut self.recovery.offers);
+        refresh_offers(self);
+        self.recovery.offers != before
+    }
+
     /// This session's journal file, once it has one.
     pub fn recovery_journal(&self) -> Option<PathBuf> {
         self.recovery.writer.as_ref().map(|w| w.path.clone())
@@ -2670,6 +2728,54 @@ mod tests {
             .map(|m| m.name.as_str())
             .collect();
         assert_eq!(names, ["One", "Two", "Three", "Four"]);
+    }
+
+    /// The edits that another session of the file held as it was opened are offered once that session is gone, without
+    /// opening the file again; those it saved, or dropped, are not.
+    #[test]
+    fn edits_held_at_the_opening_are_offered_once_free() {
+        let dir = TempDir::new("recovery-held");
+        let mut s = Session::new();
+        run(&mut s, "project.new", json!({"dir": dir.path(), "name": "Shop"}));
+        run(&mut s, "table.import", json!({"name": "T", "csv": "A\n1\n"}));
+        run(&mut s, "file.save", json!({}));
+        drop(s);
+        let cfg = RecoveryConfig::new(dir.join("recovery"));
+        let open = || {
+            let mut s = Session::new();
+            s.set_recovery(Some(cfg.clone()));
+            run(&mut s, "file.open", json!({"path": dir.join("Shop.pbip")}));
+            s
+        };
+        let offers = |s: &mut Session| {
+            let list = run(s, "recovery.list", json!({}));
+            list["offers"].as_array().unwrap().len()
+        };
+        // one that holds edits as the file opens, one that makes its edits after
+        for late in [false, true] {
+            let mut other = open();
+            let mut s = if late {
+                let s = open();
+                measure(&mut other, "Late");
+                s
+            } else {
+                measure(&mut other, "Early");
+                open()
+            };
+            assert_eq!((offers(&mut s), s.recovery_look_again()), (0, false));
+            drop(other);
+            assert_eq!(offers(&mut s), 1, "the list");
+            assert!(s.recovery_look_again());
+            assert_eq!(snapshot_json(&s)["offers"].as_array().unwrap().len(), 1);
+            assert!(!s.recovery_look_again(), "once");
+            run(&mut s, "recovery.apply", json!({}));
+            s.recovery_close();
+        }
+        let mut other = open();
+        measure(&mut other, "Dropped");
+        let mut s = open();
+        other.recovery_close();
+        assert_eq!((offers(&mut s), s.recovery_look_again()), (0, false));
     }
 
     /// A process stopped while it wrote a copy, at every point of it: the journal still names a

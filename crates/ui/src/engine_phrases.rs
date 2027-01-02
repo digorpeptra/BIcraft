@@ -16,6 +16,129 @@ pub(crate) const SAID: &[(&str, &str)] = &[
         "together they would not hold: {name}",
         "ensemble, elles ne tiendraient pas : {name}",
     ),
+    // What a service left out of its answer.
+    ("table '{table}': {why}", "table “{table}” : {why}"),
+    (
+        "Salesforce gave only the first {n} rows of the report `{name}`: filter the report in Salesforce, or read its object with Salesforce Objects, to have them all",
+        "Salesforce n'a donné que les {n} premières lignes du rapport “{name}” : filtrez le rapport dans Salesforce, ou lisez son objet avec Salesforce Objects, pour les avoir toutes",
+    ),
+    (
+        "Delta Sharing: the table `{table}` is read up to the call's row limit, {n} rows, and may hold more: raise rowLimitHint in the options of {function} to have them all",
+        "Delta Sharing : la table “{table}” est lue jusqu'à la limite de lignes de l'appel, {n} lignes, et peut en avoir d'autres : augmentez rowLimitHint dans les options de {function} pour les avoir toutes",
+    ),
+    (
+        "{product} gave {n} of {n2} records, as the query asks with resultTruncated: set it to false to have them all",
+        "{product} a donné {n} enregistrements sur {n2}, comme la requête le demande par resultTruncated : mettez-le à false pour les avoir tous",
+    ),
+    (
+        "{product} gave the first {n} records, as the query asks with resultTruncated: set it to false to have them all",
+        "{product} a donné les {n} premiers enregistrements, comme la requête le demande par resultTruncated : mettez-le à false pour les avoir tous",
+    ),
+    (
+        "Google Analytics gathers rows of the report of property {name} under `(other)`: choose fewer dimensions or fewer days to have them apart",
+        "Google Analytics regroupe des lignes du rapport de la propriété {name} sous “(other)” : choisissez moins de dimensions ou moins de jours pour les avoir séparées",
+    ),
+    (
+        "Google Analytics made the report of property {name} from a sample, {n} of {n2} events: ask for fewer days to have them all",
+        "Google Analytics a fait le rapport de la propriété {name} d'après un échantillon, {n} événements sur {n2} : demandez moins de jours pour les avoir tous",
+    ),
+    (
+        "Google Analytics made the report of property {name} from a sample of its events: ask for fewer days to have them all",
+        "Google Analytics a fait le rapport de la propriété {name} d'après un échantillon de ses événements : demandez moins de jours pour les avoir tous",
+    ),
+    (
+        "Google Analytics may leave out of the report of property {name} the rows of too few users: choose fewer dimensions or more days to have them counted",
+        "Google Analytics peut laisser de côté, dans le rapport de la propriété {name}, les lignes de trop peu d'utilisateurs : choisissez moins de dimensions ou plus de jours pour qu'elles comptent",
+    ),
+    (
+        "Google Analytics does not give every day of the report of property {name}: {detail}",
+        "Google Analytics ne donne pas tous les jours du rapport de la propriété {name} : {detail}",
+    ),
+    (
+        "Google Analytics restricts the metric `{field}` of property {name} for this account: its values may be missing from the report",
+        "Google Analytics restreint la métrique “{field}” de la propriété {name} pour ce compte : ses valeurs peuvent manquer dans le rapport",
+    ),
+    (
+        "{product}: the server warns about the search of {name}: {detail}",
+        "{product} : le serveur avertit, pour la recherche de {name} : {detail}",
+    ),
+    // What an exported file lacks, or has otherwise than shown.
+    (
+        "the visual's values took more than {n} s to compute; the {type} file holds its first {n2} rows",
+        "le calcul des valeurs du visuel a pris plus de {n} s ; le fichier {type} contient ses {n2} premières lignes",
+    ),
+    (
+        "the visual has {n} rows; the {type} file holds the first {n2} (Power BI's limit)",
+        "le visuel a {n} lignes ; le fichier {type} contient les {n2} premières (la limite de Power BI)",
+    ),
+    (
+        "the visual has more than {n} rows; the {type} file holds the first {n2} (Power BI's limit)",
+        "le visuel a plus de {n} lignes ; le fichier {type} contient les {n2} premières (la limite de Power BI)",
+    ),
+    (
+        "rows equal in every column are written once: of the {n} rows behind the visual, {n2} are left",
+        "les lignes égales dans toutes les colonnes ne sont écrites qu'une fois : des {n} lignes derrière le visuel, il en reste {n2}",
+    ),
+    (
+        "rows equal in every column are written once",
+        "les lignes égales dans toutes les colonnes ne sont écrites qu'une fois",
+    ),
+    (
+        "the matrix has {n} rows; the file holds the first {n2} of them, {max} values at most (Power BI's limit)",
+        "la matrice a {n} lignes ; le fichier contient les {n2} premières, {max} valeurs au plus (la limite de Power BI)",
+    ),
+    (
+        "the rows are in the order of their own values, not of the visual's axis: {detail}",
+        "les lignes sont dans l'ordre de leurs propres valeurs, et non de l'axe du visuel : {detail}",
+    ),
+    (
+        "the rows or the columns are not in the order of the matrix: {detail}",
+        "les lignes ou les colonnes ne sont pas dans l'ordre de la matrice : {detail}",
+    ),
+    (
+        "the file holds the first {n} columns at most",
+        "le fichier contient les {n} premières colonnes au plus",
+    ),
+    (
+        "{n} column groups of the matrix were left out: a worksheet has at most {max} columns",
+        "{n} groupes de colonnes de la matrice ont été laissés de côté : une feuille de calcul a au plus {max} colonnes",
+    ),
+    (
+        "{n} text(s) were cut: a cell holds at most {max} characters (a CSV file holds them whole)",
+        "{n} texte(s) coupé(s) : une cellule contient au plus {max} caractères (un fichier CSV les contient entiers)",
+    ),
+    (
+        "some filters were not applied: {detail}",
+        "certains filtres n'ont pas été appliqués : {detail}",
+    ),
+    (
+        "{n} error(s) of the column `{column}` are written as empty cells",
+        "{n} erreur(s) de la colonne “{column}” écrite(s) en cellules vides",
+    ),
+    (
+        "the rows are not in the order asked: {detail}",
+        "les lignes ne sont pas dans l'ordre demandé : {detail}",
+    ),
+    (
+        "the values are given, not their share of the total: {detail}",
+        "les valeurs sont données, et non leur part du total : {detail}",
+    ),
+    (
+        "the items with no data are not all listed: {detail}",
+        "les éléments sans données ne sont pas tous listés : {detail}",
+    ),
+    (
+        "the sparklines are not whole: {detail}",
+        "les graphiques sparkline ne sont pas entiers : {detail}",
+    ),
+    (
+        "the visual calculations did not read everything: {detail}",
+        "les calculs visuels n'ont pas tout lu : {detail}",
+    ),
+    (
+        "the text is not whole: {detail}",
+        "le texte n'est pas entier : {detail}",
+    ),
     // Undo beside another editor, and what changed since it was read.
     (
         "cannot undo `{name}`: {why}",
@@ -28,6 +151,10 @@ pub(crate) const SAID: &[(&str, &str)] = &[
     (
         "Back without their rows, which a save or a refresh replaced and nothing kept: {names}. A refresh loads them from their source; {path} is the file of before the last save",
         "De retour sans leurs lignes, qu'un enregistrement ou une actualisation a remplacées et que rien n'a gardées : {names}. Une actualisation les charge depuis leur source ; {path} est le fichier d'avant le dernier enregistrement",
+    ),
+    (
+        "Back without their rows, which are in the file this one was saved from: {names}. A refresh loads them from their source; {path} is that file",
+        "De retour sans leurs lignes, qui sont dans le fichier dont celui-ci est l'enregistrement : {names}. Une actualisation les charge depuis leur source ; {path} est ce fichier",
     ),
     (
         "cannot redo `{name}`: {why}",
@@ -247,6 +374,15 @@ pub(crate) const SAID: &[(&str, &str)] = &[
     ),
     // The system's errors, as `bicraft_env::files` words them.
     ("no such file or folder", "ce fichier ou ce dossier n'existe pas"),
+    // A tab of the browser whose view the server closed (apps/bicraft-web/src/protocol.rs).
+    (
+        "the file is not open again on the server yet: nothing was done, try again",
+        "le fichier n'est pas encore rouvert sur le serveur : rien n'a été fait, réessayez",
+    ),
+    (
+        "the server closed this file, which is open again as it was last saved: nothing was done; recover the edits that were not saved, then do this again",
+        "le serveur avait fermé ce fichier, rouvert tel qu'il a été enregistré : rien n'a été fait ; récupérez les modifications non enregistrées, puis recommencez",
+    ),
     // The reports of a server (crates/mcp/src/http/reports.rs).
     (
         "no such report in this workspace",

@@ -675,3 +675,40 @@ fn a_served_reader_downloads_the_backstage_exports_of_its_view() {
     steps(&mut h, 3);
     h.get_by_label_contains("✕ Model roles apply to you");
 }
+
+/// Everything an export says that its file lacks is under its answer, in the window's language: an export stopped by
+/// its time is not said to be one past the format's limit.
+#[test]
+fn an_export_tells_everything_its_file_lacks() {
+    let answer = json!({"path": "data.xlsx", "rows": 12, "truncated": true, "past_currency": ["Total"], "warnings": [
+        "the visual's values took more than 120 s to compute; the XLSX file holds its first 12 rows",
+        "3 column groups of the matrix were left out: a worksheet has at most 16384 columns",
+        "some filters were not applied: a filter of another product",
+        "Total: Past the largest amount Power BI can hold (922 trillion): Power BI Desktop shows another value here",
+    ]});
+    let told = |l| crate::export_dialog::warnings(l, &answer);
+    let (en, fr) = (told(crate::i18n::Lang::En), told(crate::i18n::Lang::Fr));
+    assert_eq!((en.len(), fr.len()), (3, 3), "{en:?}");
+    for (at, a, b) in [
+        (0, "more than 120 s", "plus de 120 s"),
+        (1, "left out", "laissés de côté"),
+        (2, "not applied", "pas été appliqués"),
+    ] {
+        assert!(en[at].contains(a) && fr[at].contains(b), "{en:?} {fr:?}");
+    }
+    let mut h = app_with(engine_shell(Caps::DESKTOP, session));
+    let snap = (*h.state().loaded.as_ref().unwrap().snap).clone();
+    let of = |at: &str| snap.pointer(at).and_then(Value::as_str).unwrap().to_string();
+    let (page, visual) = (of("/report/pages/0/name"), of("/report/pages/0/visuals/0/name"));
+    h.state_mut().cmd.visual = Some(VisualSel { page, visual });
+    crate::export_dialog::open(h.state_mut());
+    steps(&mut h, 2);
+    if let Some(st) = h.state_mut().cmd.export_data.as_mut() {
+        st.ran = true;
+    }
+    h.state_mut().output = Some((crate::export_dialog::OUTPUT, Some(Ok(answer))));
+    steps(&mut h, 2);
+    for said in &en {
+        h.get_by_label(said);
+    }
+}

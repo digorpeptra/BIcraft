@@ -810,3 +810,123 @@ fn onelake_files_is_onelakes_storage_source() {
     assert_eq!((kind.as_str(), name.as_str()), ("azurestorage", sources::ONELAKE));
     assert_eq!(normalize(&kind, &name), "onelake");
 }
+
+/// `Sql.Database` of two servers, `Srv` and `Other`, each with the log of its own ([`FakeSql`]).
+struct TwoServers(Log, Log);
+
+impl Connector for TwoServers {
+    fn name(&self) -> &'static str {
+        "sqlserver"
+    }
+    fn handles(&self, function: &str) -> bool {
+        function == "Sql.Database"
+    }
+    fn open(&self, _: &str, args: &[Arg]) -> Result<Box<dyn Source>, ConnectError> {
+        let other = matches!(args.first(), Some(Arg::Text(t)) if t == "Other");
+        Ok(Box::new(SqlSource(Arc::clone(if other {
+            &self.1
+        } else {
+            &self.0
+        }))))
+    }
+}
+
+/// The queries of connectors go piece after piece with the firewall on, where nothing that they read may be refused; else the
+/// evaluator has them. The table, the refusal and what each source was sent are the evaluator's, whatever the levels (G1074).
+#[test]
+fn queries_of_connectors_are_read_in_pieces_under_the_firewall() {
+    use crate::m::{Chunked, load_m_chunks};
+    let table = |server: &str| format!("Sql.Database(\"{server}\", \"d\"){{[Name = \"t\"]}}[Data]");
+    let long = |of: &str| format!("Table.AddColumn({of}, \"n\", each Text.Length([name]))");
+    let (a, b) = (table("Srv"), table("Other"));
+    let queries = [
+        format!("let A = {a}, L = {} in L", long("A")),
+        // two sources beside each other, in steps of their own and in one
+        format!(
+            "let A = {a}, B = {b}, L = {}, M = {} in Table.Combine({{L, M}})",
+            long("A"),
+            long("B")
+        ),
+        format!("let R = Table.Combine({{{}, {}}}) in R", long(&a), long(&b)),
+        format!(
+            "let A = {a}, B = {b}, J = Table.NestedJoin(A, {{\"name\"}}, B, {{\"name\"}}, \"j\", JoinKind.LeftOuter) in \
+             Table.ExpandTableColumn(J, \"j\", {{\"name\"}}, {{\"other\"}})"
+        ),
+        // the data of one goes to the other: in its query, and beside it
+        format!(
+            "let A = {a}, B = {b}, F = Table.SelectRows(A, each [name] = B{{0}}[name]), L = {} in L",
+            long("F")
+        ),
+        format!(
+            "let A = {a}, B = {b}, F = Table.SelectRows(A, each Text.Upper([name]) = Text.Upper(B{{0}}[name])), L = {} in L",
+            long("F")
+        ),
+    ];
+    let (mut streamed, mut refused) = (0, 0);
+    for query in &queries {
+        for first in LEVELS {
+            for second in LEVELS {
+                let run = |by_rows: bool| {
+                    let logs: (Log, Log) = Default::default();
+                    let mut s = setup(None, None, first);
+                    s.opts.connectors = Connectors::new();
+                    s.opts
+                        .connectors
+                        .push(Arc::new(TwoServers(Arc::clone(&logs.0), Arc::clone(&logs.1))));
+                    s.opts.privacy.levels.extend(second.map(|level| SourceLevel {
+                        kind: "sqlserver".into(),
+                        source: normalize("sqlserver", "Other"),
+                        level,
+                    }));
+                    s.opts.by_rows = by_rows;
+                    let mut parts = Vec::new();
+                    let got = load_m_chunks(query, &s.opts, &mut |c| {
+                        parts.push(c.into_table()?);
+                        Ok(())
+                    });
+                    let whole = match got {
+                        Ok(Chunked::Whole(c)) => {
+                            parts = vec![c.into_table().unwrap()];
+                            Ok(true)
+                        }
+                        Ok(Chunked::Streamed { .. }) => Ok(false),
+                        Err(e) => Err(e.to_string()),
+                    };
+                    let rows = |t: &TableData| {
+                        let row = |i| format!("{:?}", t.row(i).unwrap());
+                        (0..t.row_count()).map(row).collect::<Vec<_>>()
+                    };
+                    let rows: Vec<String> = parts.iter().flat_map(rows).collect();
+                    let asked = |l: &Log| {
+                        let l = l.lock().unwrap();
+                        l.iter()
+                            .filter(|q| q.starts_with("query"))
+                            .cloned()
+                            .collect::<Vec<_>>()
+                    };
+                    (whole, rows, [asked(&logs.0), asked(&logs.1)])
+                };
+                let what = format!("{first:?} {second:?}: {query}");
+                let ((got, rows, asked), (want, all, of_evaluator)) = (run(false), run(true));
+                match (&got, &want) {
+                    (Err(got), Err(want)) => {
+                        refused += 1;
+                        assert!(got.contains("Formula.Firewall"), "{what}: {got}");
+                        assert_eq!(got, want, "{what}");
+                    }
+                    (Ok(whole), Ok(_)) => {
+                        streamed += usize::from(!whole);
+                        assert_eq!(rows, all, "{what}");
+                    }
+                    _ => panic!("{what}: {got:?} for {want:?}"),
+                }
+                assert_eq!(asked, of_evaluator, "{what}");
+            }
+        }
+    }
+    // (one source alone, and every merge that the evaluator does not refuse)
+    assert!(
+        streamed >= 25 + 18 && refused > 30,
+        "{streamed} in pieces, {refused} refused"
+    );
+}

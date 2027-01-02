@@ -2834,16 +2834,7 @@ fn output(app: &App, ui: &mut Ui, task: Task) {
                         redacted_places(ui, v, l);
                     }
                 }
-                for w in v
-                    .get("warnings")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .take(50)
-                {
-                    let s = w.as_str().map_or_else(|| w.to_string(), str::to_string);
-                    ui.label(RichText::new(format!("⚠ {}", clip(&s, 300))).color(t.warn));
-                }
+                crate::export_dialog::show_warnings(ui, l, v, t.warn);
             }
         }
     });

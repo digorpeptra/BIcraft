@@ -1,4 +1,4 @@
-//! L0: the kernels of bicraft's storage engine (`docs/dev/engine.md`, "The column store").
+//! L0: the kernels of bicraft's storage engine (`docs/dev/column-store.md`).
 //!
 //! The DAX evaluator (`bicraft-engine`, the formula engine) turns the "scan, filter, group,
 //! aggregate" parts of a query into storage requests, and these kernels run them over the
@@ -3152,20 +3152,64 @@ impl SparseDistinct {
         (all.len() as u64, all.first() == Some(&0))
     }
 
-    /// The groups merged by `map` (fine group → coarse group) into `coarse` groups.
+    /// The groups merged by `map` (fine group → coarse group, [`NO_GROUP`]: left out) into `coarse` groups.
     pub fn coarsen(&self, map: &[usize], coarse: usize) -> Option<SparseDistinct> {
-        let mut pairs = Vec::with_capacity(self.codes.len());
+        // (the groups of each coarse one)
+        let mut of: Vec<Vec<usize>> = vec![Vec::new(); coarse];
         for f in 0..self.groups() {
             let g = *map.get(f)?;
-            if g >= coarse {
-                return None;
+            if g != NO_GROUP {
+                of.get_mut(g)?.push(f);
             }
-            let g = u32::try_from(g).ok()?;
-            pairs.extend(self.group(f).iter().map(|c| (g, *c)));
         }
-        let mut out = distinct::lists_from(pairs, coarse, self.card);
-        out.ids = self.ids;
+        let mut out = SparseDistinct {
+            card: self.card,
+            offsets: Vec::with_capacity(coarse.saturating_add(1)),
+            codes: Vec::new(),
+            ids: self.ids,
+        };
+        out.offsets.push(0);
+        let mut bits = Vec::new();
+        for of in of {
+            let first = out.codes.len();
+            let codes: usize = of.iter().map(|f| self.group(*f).len()).sum();
+            let many = of.len() > 1 && codes.saturating_mul(BITMAP_UNION.get()) >= self.card;
+            // (marked, then read in their order; few are sorted)
+            if !many || !self.marked_into(&of, &mut bits, &mut out.codes) {
+                let mut own: Vec<u32> = of.iter().flat_map(|f| self.group(*f)).copied().collect();
+                if of.len() > 1 {
+                    own.sort_unstable();
+                    own.dedup();
+                }
+                out.codes.truncate(first);
+                out.codes.append(&mut own);
+            }
+            out.offsets.push(out.codes.len());
+        }
         Some(out)
+    }
+
+    /// Adds the codes of the groups `of` to `out`, each once and in their order, marked in `bits`, which is left empty of them;
+    /// `false`: a code past `card`.
+    fn marked_into(&self, of: &[usize], bits: &mut Vec<u64>, out: &mut Vec<u32>) -> bool {
+        bits.resize(self.card.div_ceil(64), 0);
+        for c in of.iter().flat_map(|f| self.group(*f)) {
+            match bits.get_mut((*c / 64) as usize) {
+                Some(w) => *w |= 1u64 << (*c % 64),
+                None => {
+                    bits.clear();
+                    return false;
+                }
+            }
+        }
+        for (at, w) in (0u32..).zip(bits.iter_mut()) {
+            let mut left = std::mem::take(w);
+            while left != 0 {
+                out.push(at.saturating_mul(64).saturating_add(left.trailing_zeros()));
+                left &= left.wrapping_sub(1);
+            }
+        }
+        true
     }
 
     pub fn bytes(&self) -> usize {
@@ -3175,6 +3219,9 @@ impl SparseDistinct {
             .saturating_add(self.offsets.len().saturating_mul(8))
     }
 }
+
+/// The group of those that [`Distinct::coarsen`] and [`SparseDistinct::coarsen`] leave out.
+pub const NO_GROUP: usize = usize::MAX;
 
 /// The distinct codes of each group, as a bitmap of `card` bits per group.
 #[derive(Debug, Clone)]

@@ -265,6 +265,24 @@ fn autosave_saves_a_project_after_the_idle_delay_only() {
     assert_eq!(h.state().recovery.saves, 1);
 }
 
+/// Nothing is recovered over unsaved edits: edits offered meanwhile, by a process that stopped, wait for a save.
+#[test]
+fn the_prompt_waits_while_the_document_has_unsaved_edits() {
+    for (dirty, shown) in [(true, false), (false, true)] {
+        let mut snap = (*shop_snapshot().snap).clone();
+        snap["recovery"] = json!({"offers": [{"id": "j1", "label": "shop.pbip", "edits": 3}]});
+        snap["dirty"] = json!({"model": dirty, "report": false});
+        let l = Loaded {
+            snap: Arc::new(snap),
+            ..shop_snapshot()
+        };
+        let mut h = shell_app(Caps::DESKTOP, &l, "en-US");
+        steps(&mut h, 3);
+        let prompt = h.query_by_label("Recover unsaved changes").is_some();
+        assert_eq!(prompt, shown, "unsaved edits: {dirty}");
+    }
+}
+
 #[test]
 fn the_prompt_draws_the_same_frames_in_both_shells() {
     let mut snap = (*shop_snapshot().snap).clone();
@@ -272,6 +290,8 @@ fn the_prompt_draws_the_same_frames_in_both_shells() {
         "error": null, "offers": [{"id": "0123456789abcdef-0123456789abcdef", "path": "shop.pbip",
         "label": "shop.pbip", "edits": 4, "copy": false, "at_ms": 1_793_000_000_000u64,
         "created_ms": 1_793_000_000_000u64, "base": "same", "recoverable": true, "why": null}]});
+    // (over unsaved edits nothing is recovered: the prompt waits for a save)
+    snap["dirty"] = json!({"model": false, "report": false});
     let l = Loaded {
         snap: Arc::new(snap),
         ..shop_snapshot()

@@ -30,6 +30,8 @@ pub const MAX_DEPTH: usize = 64;
 pub const MAX_COLUMNS: usize = 4096;
 /// Most links of a Bundle.
 pub const MAX_LINKS: usize = 64;
+/// Most warnings of a server kept for a search.
+pub const MAX_WARNED: usize = 10;
 /// The column of each resource's reference (Learn, *FHIR relationships*).
 pub const REFERENCE_ID: &str = "<referenceId>";
 
@@ -40,6 +42,9 @@ pub struct Page {
     pub resources: Vec<Map<String, Value>>,
     /// The URL of the `next` link, when the Bundle has one.
     pub next: Option<String>,
+    /// What the server warns of about the search (an entry of mode `outcome`, its issues of severity `warning` or
+    /// worse): a parameter it did not follow, resources left out.
+    pub warned: Vec<String>,
 }
 
 fn object(data: &[u8]) -> Result<Map<String, Value>, String> {
@@ -60,7 +65,21 @@ fn resource_type(o: &Map<String, Value>) -> &str {
 
 /// The first issue's text of an OperationOutcome resource.
 fn outcome_text(o: &Map<String, Value>) -> Option<String> {
-    let issue = o.get("issue")?.as_array()?.first()?;
+    issue_text(o.get("issue")?.as_array()?.first()?)
+}
+
+/// The texts of the issues of an OperationOutcome that are more than information.
+fn warnings(o: &Value) -> impl Iterator<Item = String> {
+    let issues = o.get("issue").and_then(Value::as_array);
+    let heard = |i: &&Value| {
+        let severity = i.get("severity").and_then(Value::as_str);
+        matches!(severity, Some("warning" | "error" | "fatal"))
+    };
+    issues.into_iter().flatten().filter(heard).filter_map(issue_text)
+}
+
+/// The text of an issue: its diagnostics, else its details' text, else its code.
+fn issue_text(issue: &Value) -> Option<String> {
     let text = issue
         .get("diagnostics")
         .and_then(Value::as_str)
@@ -119,12 +138,18 @@ pub fn read_bundle(data: &[u8], max: usize) -> Result<Page, String> {
         Some(_) => return Err("the Bundle's `entry` is not an array".into()),
     };
     let mut resources = Vec::new();
+    let mut warned = Vec::new();
     for e in entries {
         let mode = e
             .get("search")
             .and_then(|s| s.get("mode"))
             .and_then(Value::as_str);
-        if matches!(mode, Some("include" | "outcome")) {
+        if mode == Some("outcome") {
+            let said = e.get("resource").into_iter().flat_map(warnings);
+            warned.extend(said.take(MAX_WARNED.saturating_sub(warned.len())));
+            continue;
+        }
+        if mode == Some("include") {
             continue;
         }
         let Some(Value::Object(r)) = e.get("resource") else {
@@ -135,7 +160,11 @@ pub fn read_bundle(data: &[u8], max: usize) -> Result<Page, String> {
         }
         resources.push(r.clone());
     }
-    Ok(Page { resources, next })
+    Ok(Page {
+        resources,
+        next,
+        warned,
+    })
 }
 
 /// The resource types a CapabilityStatement says the server searches (`rest` of mode `server`,

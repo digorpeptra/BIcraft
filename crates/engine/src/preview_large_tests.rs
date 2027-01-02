@@ -651,7 +651,10 @@ fn whatever_a_visual_shows_is_what_the_judge_gives() {
     };
     let mut other = Vec::new();
     for (k, c) in all.iter().enumerate() {
-        let (before, now) = (super::asked_of(false, || read(c)), read(c));
+        // (the judge goes cell by cell: a slow machine gives it the time it takes)
+        let before =
+            crate::preview::general::query::without_time_budget(|| super::asked_of(false, || read(c)));
+        let now = read(c);
         if before != now {
             let at = before.iter().zip(&now).find(|(a, b)| a != b);
             other.push(format!("{k} {}: {at:?}", c.kind));

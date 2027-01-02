@@ -1,4 +1,4 @@
-//! A page without a mobile layout, laid out again for a phone (docs/dev/interface.md, "On a phone"): one
+//! A page without a mobile layout, laid out again for a phone (docs/dev/browser-app.md, "On a phone"): one
 //! column as wide as the phone canvas, in the order one reads the page, small figures side by side, each
 //! visual as high as its content needs, the decoration left out. A derived snapshot, as focus mode's page:
 //! nothing is written in the report.

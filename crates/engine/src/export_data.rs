@@ -524,16 +524,17 @@ pub(crate) fn export_data_on(
     let mut more = Vec::new();
     // a model has no row key: its rows equal in every column exported are one row of the file (G53)
     if underlying {
-        let once = "rows equal in every column are written once";
         match crate::preview::records::rows_exported(s, data_report, page, v).map(|n| (n, total)) {
             Ok((all, Some(left))) if all <= left => {}
             Ok((all, Some(left))) => {
                 r["rows_behind"] = json!(all);
                 more.push(format!(
-                    "{once}: of the {all} rows behind the visual, {left} are left"
+                    "rows equal in every column are written once: of the {all} rows behind the visual, {left} are left"
                 ));
             }
-            Ok((_, None)) | Err(true) => more.push(once.to_string()),
+            Ok((_, None)) | Err(true) => {
+                more.push("rows equal in every column are written once".to_string());
+            }
             Err(false) => {}
         }
     }
@@ -1741,7 +1742,7 @@ pub fn is_view_export(action: &Value) -> bool {
     )
 }
 
-/// The command and parameters of a viewer page's export (docs/dev/interface.md, "Exports from the viewer"):
+/// The command and parameters of a viewer page's export (docs/dev/viewer.md, "Exports from the viewer"):
 /// `{action: "export_data", page?, visual, kind?, format?: "csv"|"xlsx", format_culture?}` is
 /// `visual.export_data`, `{action: "export_pdf", page?, pages?, hidden?, pdf_a?, high_contrast?, scroll?}`
 /// is `report.export_pdf` of the page given (or the active one) for `pages` `"current"` or none,

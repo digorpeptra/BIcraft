@@ -145,3 +145,68 @@ fn the_start_screen_names_the_instance_holding_a_journal() {
     assert!(h.query_by_label("Recover").is_none());
     drop(other);
 }
+
+/// The unsaved edits of a window that goes are offered to the one that has the file open too, without opening it
+/// again; over unsaved edits of its own, once they are saved.
+#[test]
+fn the_edits_of_another_window_are_offered_once_it_is_gone() {
+    let dir = Temp::new("recovery-freed");
+    let (path, _) = shop(dir.path());
+    let rec = dir.path().join("recovery");
+    let cfg = bicraft_engine::RecoveryConfig::new(&rec);
+    let add = |name: &str| json!({"table": "Sales", "name": name, "expression": "1"});
+    let other = || {
+        let mut other = bicraft_engine::Session::new();
+        other.set_recovery(Some(cfg.clone()));
+        other.execute("file.open", &json!({"path": path})).unwrap();
+        other.execute("measure.add", &add("Theirs")).unwrap();
+        other
+    };
+    let offers = |a: &bicraft_ui::App| {
+        a.loaded.as_ref().map_or(0, |l| {
+            let offers = l.snap.pointer("/recovery/offers").and_then(Value::as_array);
+            offers.map_or(0, Vec::len)
+        })
+    };
+    let first = other();
+    let mut app = crate::app_with("en-US", None, Some(rec.clone()));
+    app.open_path(&path);
+    let mut h = harness(app, (1280.0, 800.0));
+    wait(&mut h, "the file", |a| a.loaded.is_some());
+    assert_eq!(offers(h.state()), 0);
+    drop(first);
+    wait(&mut h, "the offer", |a| offers(a) == 1);
+    h.step();
+    h.get_by_label("Discard").click();
+    wait(&mut h, "no offer", |a| offers(a) == 0);
+
+    let second = other();
+    let run = |h: &mut egui_kittest::Harness<'_, bicraft_ui::App>, id, params| {
+        let call = bicraft_ui::actions::Call { id, params };
+        h.state_mut().run(call, bicraft_ui::app::Then::Nothing);
+    };
+    run(&mut h, "measure.add", add("Mine"));
+    wait(&mut h, "its own edit", |a| {
+        a.loaded
+            .as_ref()
+            .is_some_and(|l| l.snap.to_string().contains("\"Mine\""))
+    });
+    drop(second);
+    wait(&mut h, "the second offer", |a| offers(a) == 1);
+    h.step();
+    assert!(h.query_by_label("Recover").is_none(), "asked over unsaved edits");
+    run(&mut h, "file.save", json!({}));
+    wait(&mut h, "the save", |a| {
+        a.loaded
+            .as_ref()
+            .is_some_and(|l| l.snap["dirty"]["model"] == json!(false))
+    });
+    h.step();
+    h.get_by_label("Recover").click();
+    wait(&mut h, "both edits", |a| {
+        a.loaded.as_ref().is_some_and(|l| {
+            let text = l.snap.to_string();
+            text.contains("\"Mine\"") && text.contains("\"Theirs\"")
+        })
+    });
+}

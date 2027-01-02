@@ -303,6 +303,30 @@ fn reports_list_by_name_and_run_their_detail_rows() {
     assert_eq!(e.kind, ConnectErrorKind::DataSource);
 }
 
+/// Salesforce runs a report up to 2,000 rows: what it left out is told, unless the query asked for no more.
+#[test]
+fn a_report_that_salesforce_cuts_says_so() {
+    let mut sc = script(0);
+    sc.reports[0].all_data = false;
+    let server = fake::start(sc).unwrap();
+    let mut s = open(&server, REPORTS, TOKEN, Settings::default());
+    assert!(s.cut().is_empty());
+    s.fetch(&query("Pipeline by stage"), 100).unwrap();
+    let said = s.cut().concat();
+    assert!(
+        said.contains("first 2 rows of the report `Pipeline by stage`"),
+        "{said}"
+    );
+    let mut first = query("Pipeline by stage");
+    first.limit = Some(1);
+    s.fetch(&first, 100).unwrap();
+    assert!(s.cut().is_empty());
+    let whole = fake::start(script(0)).unwrap();
+    let mut s = open(&whole, REPORTS, TOKEN, Settings::default());
+    s.fetch(&query("Pipeline by stage"), 100).unwrap();
+    assert!(s.cut().is_empty());
+}
+
 #[test]
 fn source_errors_are_catchable_and_unsupported_folds_are_refused() {
     let server = fake::start(script(1)).unwrap();

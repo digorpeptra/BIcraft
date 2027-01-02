@@ -43,11 +43,15 @@ mod files;
 mod folder;
 mod keptviews;
 mod lastopen;
+mod leaving;
+#[cfg(test)]
+mod leaving_tests;
 mod logins;
 mod metrics;
 #[cfg(test)]
 mod older_versions_tests;
 mod ops;
+mod outside;
 mod overdue;
 mod paths;
 mod ratelimit;
@@ -467,6 +471,8 @@ struct Workspace {
     /// The file to reopen before the next tool call (after an idle close, or after an upload
     /// replaced the open file). Locked after `session`, never before.
     reopen: Mutex<Option<ops::Reopen>>,
+    /// Why that file could not be reopened: told with the errors of the session, empty since.
+    not_reopened: Mutex<Option<String>>,
     /// The idle reaper already said this workspace stays open because of unsaved changes.
     warned: AtomicBool,
     /// The file the session has open and the file revision it read ([`readview::Views::file_rev`]):
@@ -487,6 +493,11 @@ struct Workspace {
     beside: AtomicBool,
     /// The uploads and deletions that wait for the session, or have it.
     replacing: AtomicUsize,
+    /// Whether another program changed the open file ([`outside`]).
+    outside: Mutex<outside::Outside>,
+    /// Goes after the session, whose end leaves its journal to whoever opens the file ([`leaving`]). Last field:
+    /// they are dropped in this order.
+    here: Arc<leaving::Here>,
 }
 
 /// [`Workspace::replaces_file`].
@@ -521,6 +532,21 @@ impl Workspace {
         Replacing(&self.replacing)
     }
 
+    /// Whether a file is left to open before anything is asked of the session. An upload may leave one to who waits
+    /// for the session: looked at again once it is held.
+    fn to_reopen(&self) -> bool {
+        self.reopen.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
+    /// What to add to an error of `session`: why the file it had is not open.
+    fn why_empty(&self, session: &Session) -> Option<String> {
+        let mut why = self.not_reopened.lock().unwrap_or_else(|e| e.into_inner());
+        if session.source.is_some() || session.model.is_some() || session.report.is_some() {
+            *why = None;
+        }
+        why.clone()
+    }
+
     /// A session with its own queue (a workspace's, or a document view's).
     fn new(session: Session, config: &HttpConfig, now_ms: u64) -> Self {
         Self {
@@ -529,14 +555,17 @@ impl Workspace {
             calls: AtomicUsize::new(0),
             last_used: AtomicU64::new(now_ms),
             reopen: Mutex::new(None),
+            not_reopened: Mutex::new(None),
             warned: AtomicBool::new(false),
             file_seen: Mutex::new(None),
+            outside: Mutex::default(),
             refreshing: Mutex::new(None),
             live: AtomicBool::new(false),
             told: Mutex::new(None),
             live_held: Mutex::new(None),
             beside: AtomicBool::new(false),
             replacing: AtomicUsize::new(0),
+            here: Arc::default(),
         }
     }
 }
@@ -637,6 +666,8 @@ pub struct HttpServer {
     rest_watch: Option<JoinHandle<()>>,
     /// The thread that looks for readers who left.
     departures_watch: Option<JoinHandle<()>>,
+    /// Looks at the files that other programs may change ([`outside`]).
+    outside_watch: Option<JoinHandle<()>>,
     /// The thread that serves the event streams of the open pages.
     streams_serve: Option<JoinHandle<()>>,
     /// The thread that reads the TLS certificate files again when they change
@@ -842,6 +873,18 @@ impl HttpServer {
         } else {
             None
         };
+        let outside_watch = if state.config.viewer && !state.config.read_only {
+            let watch_state = Arc::clone(&state);
+            Some(
+                thread::Builder::new()
+                    .name("bicraft-outside".into())
+                    .spawn(move || {
+                        every_until_stop(&watch_state, outside::EVERY, || outside::look(&watch_state));
+                    })?,
+            )
+        } else {
+            None
+        };
         let departures_watch = if state.config.viewer {
             let watch_state = Arc::clone(&state);
             Some(
@@ -938,6 +981,7 @@ impl HttpServer {
             lists_watch,
             rest_watch: Some(rest_watch),
             departures_watch,
+            outside_watch,
             streams_serve,
             tls_watch,
         })
@@ -1031,6 +1075,7 @@ impl Drop for HttpServer {
             &self.lists_watch,
             &self.rest_watch,
             &self.departures_watch,
+            &self.outside_watch,
             &self.tls_watch,
         ];
         for t in watches.into_iter().flatten() {
@@ -1059,6 +1104,9 @@ impl Drop for HttpServer {
             let _ = t.join();
         }
         if let Some(t) = self.streams_serve.take() {
+            let _ = t.join();
+        }
+        if let Some(t) = self.outside_watch.take() {
             let _ = t.join();
         }
         if let Some(t) = self.departures_watch.take() {
@@ -2333,7 +2381,8 @@ fn call(
                     stdio::progress_token(params),
                 );
             }
-            Ok(viewer::DocView::Edit(_)) if reader => {
+            Ok(viewer::DocView::Edit(w)) if reader => {
+                drop(Queued(&w.pending));
                 return Err(Reject::new(
                     Status::Forbidden,
                     Some(rid),
@@ -2343,7 +2392,6 @@ fn call(
             }
             Ok(viewer::DocView::Edit(w)) => {
                 bound = Some(vid);
-                w.pending.fetch_add(1, Ordering::SeqCst);
                 w
             }
         }
@@ -2372,6 +2420,13 @@ fn call(
     if place >= state.config.queue_per_workspace {
         return Err(busy("the workspace's queue is full; try again"));
     }
+    // (what a view of theirs that goes leaves is there when they look for it)
+    if bound.is_some() && matches!(label, "file.open" | "recovery.list" | "recovery.apply" | "batch") {
+        state
+            .views(id)
+            .leaving
+            .wait(if who.is_empty() { "local" } else { who });
+    }
     // a question of theirs that went on beside the session is stopped with those that run on it
     let halted = tools::cancels_queries(name, &args).then(|| ops::stop_queries(state, id, who));
     let queued_at = Instant::now();
@@ -2394,12 +2449,7 @@ fn call(
     let doing = stdio::Doing::default();
     // read-only calls share the session (`rwgate.rs`); a call that may change it, or a pending
     // reopen to apply first, runs alone
-    let reopen_pending = workspace
-        .reopen
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .is_some();
-    let shared = !reopen_pending && tools::runs_shared(name, &args);
+    let shared = !workspace.to_reopen() && tools::runs_shared(name, &args);
     // (while the session is refreshed, its editors read what it was before)
     let before = shared.then(|| state.meanwhile(&workspace, dir)).flatten();
     let before_refresh = std::cell::OnceCell::new();
@@ -2445,9 +2495,17 @@ fn call(
             let way = tools::runs_query(name, &args).then(|| Arc::clone(&gives_way));
             // (a refresh that takes the session while this waits for it)
             let refreshed = || state.refresh_has_begun(&workspace);
-            let own = workspace
-                .session
-                .read_until(waiting, &|| left() || refreshed(), way.clone());
+            let own = loop {
+                let own = workspace
+                    .session
+                    .read_until(waiting, &|| left() || refreshed(), way.clone());
+                // (an upload that had it meanwhile left the new file to open)
+                if own.is_none() || !workspace.to_reopen() {
+                    break own;
+                }
+                drop(own);
+                let _ = state.reopen_first(id, &workspace);
+            };
             match own {
                 None if !left() => {
                     let before = state.meanwhile(&workspace, dir);
@@ -2491,11 +2549,9 @@ fn call(
                 }
                 SessionGuard::Write(session) => {
                     // a file an idle close (or an upload over the open file) left to reopen
-                    let reopen = workspace.reopen.lock().unwrap_or_else(|e| e.into_inner()).take();
-                    if let Some(r) = reopen {
-                        let t = Instant::now();
+                    let t = Instant::now();
+                    if let Some(ok) = state.apply_reopen(id, &workspace, session) {
                         changed = true;
-                        let ok = r.apply(session);
                         // a lazy reopen is a file.open too
                         let outcome = if ok {
                             metrics::Outcome::Ok
@@ -2504,24 +2560,6 @@ fn call(
                         };
                         let open = state.metrics.command_index("file.open");
                         state.metrics.command(open, t.elapsed(), outcome);
-                        let counter = if ok {
-                            &state.metrics.reopens
-                        } else {
-                            state.log(
-                                "warn",
-                                "reopen",
-                                &format!(
-                                    "workspace {id}: its file could not be reopened after an idle close"
-                                ),
-                            );
-                            &state.metrics.reopen_failures
-                        };
-                        counter.fetch_add(1, Ordering::Relaxed);
-                        if ok {
-                            state.check_roles(id, session);
-                        }
-                        // the reopened file is read as it is on disk now
-                        files.note(&workspace.file_seen, session, true);
                     }
                     // a save over a file another session saved since this one read it: refused,
                     // nothing written (docs/dev/mcp.md, "Document views")
@@ -2570,6 +2608,13 @@ fn call(
             };
             if tools::is_conflict(&r) {
                 state.metrics.conflicts.fetch_add(1, Ordering::Relaxed);
+            }
+            let mut r = r;
+            if r.is_error
+                && let Some(why) = workspace.why_empty(session.session())
+                && let Some(Value::String(error)) = r.structured.get_mut("error")
+            {
+                *error = format!("{error}; {why}");
             }
             changed |= session.session().revision != before;
             revision = session.session().revision;

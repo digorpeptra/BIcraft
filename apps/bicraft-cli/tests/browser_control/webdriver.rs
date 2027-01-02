@@ -42,12 +42,17 @@ impl Session {
                     .arg(port.to_string())
                     .arg("--profile-root")
                     .arg(profile);
+                // (without a graphics card Firefox has no WebGL 2 headless: in a window, under `xvfb-run`, it has)
+                let windowed = std::env::var_os("BICRAFT_FIREFOX_WINDOW").is_some();
+                let args: &[&str] = if windowed { &[] } else { &["-headless"] };
                 json!({"moz:firefoxOptions": {
                     "binary": exe,
-                    "args": ["-headless"],
+                    "args": args,
                     "prefs": {
                         "browser.download.folderList": 2,
                         "browser.download.dir": downloads,
+                        // (a test opens windows side by side)
+                        "dom.disable_open_during_load": false,
                     },
                 }})
             }

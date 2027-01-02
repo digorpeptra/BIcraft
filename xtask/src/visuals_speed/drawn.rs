@@ -279,6 +279,58 @@ impl Drawing<'_> {
         Ok((img, ms(t)))
     }
 
+    /// The median time of a page on which one visual after the other takes another setting, each drawn by the window,
+    /// which keeps the pictures of the others.
+    fn one_changed(&self, snap: &Value) -> Result<f64, String> {
+        let none = HashMap::<String, Vec<u8>>::new();
+        let o = RenderOptions {
+            keep: true,
+            ..options()
+        };
+        let draw = |s: &Value| render_page(s, 0, &none, self.fonts, &o).map_err(|e| e.to_string());
+        let mut s = snap.clone();
+        draw(&s)?;
+        let all = snap["report"]["pages"][0]["visuals"]
+            .as_array()
+            .map_or(1, Vec::len);
+        let mut l = Vec::new();
+        for i in 0..self.runs.max(all) {
+            let v = &mut s["report"]["pages"][0]["visuals"][i % all];
+            v["title"] = json!(format!("Title {i}"));
+            let t = Instant::now();
+            draw(&s)?;
+            l.push(ms(t));
+        }
+        Ok(median(l))
+    }
+
+    /// The median time of a page whose filter changes the rows of two of its visuals, drawn by the window.
+    fn two_filtered(&self, snap: &Value) -> Result<f64, String> {
+        let none = HashMap::<String, Vec<u8>>::new();
+        let o = RenderOptions {
+            keep: true,
+            ..options()
+        };
+        let draw = |s: &Value| render_page(s, 0, &none, self.fonts, &o).map_err(|e| e.to_string());
+        let mut s = snap.clone();
+        draw(&s)?;
+        let mut l = Vec::new();
+        for i in 0..self.runs {
+            let page = &mut s["report"]["pages"][0];
+            page["filters"] =
+                json!([{"field": "T[Key]", "type": "categorical", "summary": format!("is {i}")}]);
+            for v in page["visuals"].as_array_mut().into_iter().flatten().take(2) {
+                if let Some(rows) = v["data"]["rows"].as_array_mut() {
+                    rows.pop();
+                }
+            }
+            let t = Instant::now();
+            draw(&s)?;
+            l.push(ms(t));
+        }
+        Ok(median(l))
+    }
+
     /// The median of the runs' times.
     fn time(&self, snap: &Value) -> Result<f64, String> {
         let mut l = Vec::new();
@@ -506,10 +558,10 @@ fn ten(s: &mut Session, n: usize, opts: &Opts, fonts: &FontBook) -> Result<Row, 
         ms: vec![
             Some(first),
             Some(d.time(&snap)?),
-            None,
+            Some(d.two_filtered(&snap)?),
             clicked.as_ref().map(|c| d.time(c)).transpose()?,
             None,
-            None,
+            Some(d.one_changed(&snap)?),
             Some(hover(&img)),
         ],
         made: format!("{} hits", img.hits.len()),
@@ -596,7 +648,7 @@ pub fn run(opts: &Opts) -> Result<(), String> {
                 cases.push(host_page::Case::of(&s, name, n, &snap)?);
             }
         }
-        if opts.only.is_empty() && !opts.no_renderer {
+        if wanted(opts, PAGE_OF_TEN) && !opts.no_renderer {
             rows.push(ten(&mut s, n, opts, &fonts)?);
         }
     }

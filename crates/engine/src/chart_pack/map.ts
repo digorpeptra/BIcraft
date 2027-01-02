@@ -5,7 +5,7 @@
 // TypeScript twin of crates/render/src/chart_pack/map.rs.
 "use strict";
 
-import { Hit, Out, PAD, Prim, cellLabel, cellNum, cellText, circle, compact, dressed, est, fit, highlighted, hlNum, langOf, legend, legendAside, legendFoot, legendPlace, legendRow, legendTitle, line, lookOfInput, named, optBool, optColor, optEnum, optNum, optionsOf, otherInk, placesOf, poly, r2, rect, rowsOf, shownOr, textIn, unitText } from "./kit";
+import { Hit, Out, PAD, Prim, cellLabel, cellNum, cellText, circle, dressed, est, fit, formatIn, highlighted, hlNum, langOf, legend, legendAside, legendFoot, legendPlace, legendRow, legendTitle, line, lookOfInput, named, optBool, optColor, optEnum, optNum, optionsOf, otherInk, placesOf, poly, r2, rect, rowsOf, shownOr, textIn } from "./kit";
 import { ALONE, Area, Beside, CONTINENT, COUNTRY, MapData, Meaning, OWN, Place, Pt, REGION, allCountries, at, besideOf, data, fold, meaningOf, placeAll, pointOf, ringOf, turnOf, world } from "./map_places";
 import { Own, ownOf } from "./map_own";
 import { Field, Grid, LOOKS, MOST_STEPS, RAMPS, SQRT3, Scale, TILE, beside, cellSize, corners, dot, leastSize, reachOf } from "./map_density";
@@ -17,7 +17,7 @@ import { Row, wider } from "./runtime/identity";
 import { markOf, marked, owned } from "./runtime/marks";
 import { word } from "./runtime/strings";
 import { Look, color as colorOf, contrast, ledBy, mix, onColor, pushCard, textW, widthUnits } from "./runtime/style";
-import { TextOpts } from "./spec";
+import { FormatUnit, TextOpts } from "./spec";
 
 export const MAX_BUBBLES = 2000;
 export const MAX_FLOWS = 500;
@@ -1172,7 +1172,10 @@ export function layoutMap(input: any, w: number, h: number, d: MapData = data())
     const color = optColor(o, "markColor", colorOf(k, 0));
     const tl = textIn(input, "labels", optNum(o, "fontSize", 8, 24, k.value), over.label);
     const tg = textIn(input, "legend", k.name, k.label);
-    const write = (v: number, most: number) => unitText(tl, v, most, lang, compact(v, null, lang));
+    // (a number of places is no amount)
+    const places = !sized || (style === "density" && optEnum(o, "densityBy", ["sum", "count"], "sum") === "count");
+    const unit = new FormatUnit(places ? "" : formatIn(input, VALUE), lang);
+    const write = (v: number, most: number) => unit.label(tl, v, most, unit.short(v));
     const place = legendPlace(input, "Top", w, h);
     const dense = style === "density";
     // the density, over the map as it is with its legend in a row

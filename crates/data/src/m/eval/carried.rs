@@ -552,6 +552,7 @@ impl Plain {
                 parameters: e.parameters.value(),
                 code: e.code.value(),
                 view: e.view,
+                file: None,
                 described: e.described,
             })),
             Plain::Type(t) => Value::ty(t.make()),

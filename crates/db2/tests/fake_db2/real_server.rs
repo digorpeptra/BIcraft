@@ -90,3 +90,53 @@ fn folded_queries_are_those_of_the_rows_imported() {
         run: &|statement| srv.run(statement),
     });
 }
+
+/// Large texts and bytes come whole: null, empty, and longer than a `VARCHAR`, than a query block and than a structure's segment.
+#[test]
+fn large_objects_are_read_whole() {
+    let Some(srv) = real() else { return };
+    srv.run("DROP TABLE IF EXISTS BICRAFT.LARGE");
+    srv.run("CREATE TABLE BICRAFT.LARGE (ID INT NOT NULL PRIMARY KEY, C CLOB(2M), B BLOB(2M), G DBCLOB(1M), N CLOB(1M) NOT NULL)");
+    let text = |n: usize| format!("REPEAT(CLOB('Zoë 5€ '), {n})");
+    let lengths = [1usize, 9, 5_000, 40_000, 2, 3, 100_000];
+    for (i, n) in lengths.iter().enumerate() {
+        srv.run(&format!(
+            "INSERT INTO BICRAFT.LARGE VALUES ({i}, {0}, BLOB({0}), DBCLOB({0}), {0})",
+            text(*n)
+        ));
+    }
+    srv.run("INSERT INTO BICRAFT.LARGE VALUES (7, NULL, NULL, NULL, ''), (8, '', BLOB(''), '', 'x')");
+    srv.run("INSERT INTO BICRAFT.LARGE SELECT ROW_NUMBER() OVER () + 100, 'small', NULL, 'né', 'n' FROM SYSCAT.COLUMNS FETCH FIRST 3000 ROWS ONLY");
+    let m = format!(
+        "let S = DB2.Database(\"{}\", \"{}\"){{[Schema=\"BICRAFT\", Item=\"LARGE\"]}}[Data], \
+         T = Table.AddColumn(S, \"Bytes\", each if [B] = null then null else Text.FromBinary([B])) in \
+         Table.Sort(Table.RemoveColumns(T, {{\"B\"}}), {{\"ID\"}})",
+        srv.server, srv.database
+    );
+    let t = load_m_with(&m, &srv.options()).unwrap();
+    let ids = col(&t, "ID");
+    assert_eq!(ids.len(), lengths.len() + 2 + 3000);
+    for name in ["C", "G", "N", "Bytes"] {
+        for (i, n) in lengths.iter().enumerate() {
+            let CellValue::Text(got) = &col(&t, name)[i] else {
+                panic!("row {i}, column {name}")
+            };
+            assert!(
+                *got == "Zoë 5€ ".repeat(*n),
+                "row {i}, column {name}: {} bytes",
+                got.len()
+            );
+        }
+    }
+    let at = |name: &str, r: usize| col(&t, name)[r].clone();
+    let text = |t: &str| CellValue::Text(t.into());
+    assert_eq!(
+        [at("C", 7), at("G", 7), at("Bytes", 7), at("N", 7)],
+        [CellValue::Null, CellValue::Null, CellValue::Null, text("")]
+    );
+    assert_eq!(
+        [at("C", 8), at("G", 8), at("N", 8)],
+        [text(""), text(""), text("x")]
+    );
+    assert_eq!([at("C", 2000), at("G", 2000)], [text("small"), text("né")]);
+}

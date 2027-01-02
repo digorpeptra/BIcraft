@@ -45,7 +45,7 @@ fn points(img: &PageImage) -> Vec<(f32, Value)> {
             let a = h.action_for(false)?;
             let v = a["point"][0]["v"].clone();
             let (x, _, w, _) = h.shape.bounds();
-            (!v.is_null()).then(|| (x + w / 2.0, v))
+            (!v.is_null()).then_some((x + w / 2.0, v))
         })
         .collect()
 }

@@ -82,8 +82,7 @@ export class Interactions {
     /** The focusable element of each row, in row order. */
     private focusable: Element[] = [];
     private focusRows: number[] = [];
-    /** Each row's marks, and how each mark is shown now (`shown`, by its place in the wiring). */
-    private marks = new Map<number, Element[]>();
+    /** How each mark is shown now, by its place in the wiring. */
     private shown: string[] = [];
     /** Each mark's own edge (high contrast outlines what it does not fill): selection draws over it. */
     private edges: (string | null)[][] = [];
@@ -156,10 +155,13 @@ export class Interactions {
      */
     public wire(w: Wiring, show?: () => void): void {
         this.wiring = w;
+        if (this.near) {
+            // (nothing of the last drawing stays beside the next one)
+            this.near.clear();
+        }
         this.hot = -1;
         this.focusable = [];
         this.focusRows = [];
-        this.marks = new Map();
         this.shown = [];
         this.edges = w.contrast ? w.targets.map((tg) => [tg.el.getAttribute("stroke"), tg.el.getAttribute("stroke-width"), tg.el.getAttribute("stroke-dasharray")]) : [];
         const seen = new Set<number>();
@@ -202,14 +204,6 @@ export class Interactions {
             this.focusable = this.focusable.map((x: any) => x.el);
         }
         this.near = w.near && w.near.plots.length > 0 ? new NearReader(w.near, w.container) : null;
-        for (const tg of w.targets) {
-            const own = this.marks.get(tg.row);
-            if (own) {
-                own.push(tg.el);
-            } else {
-                this.marks.set(tg.row, [tg.el]);
-            }
-        }
         this.selection.setIds(w.ids);
         this.refocus();
     }
@@ -323,11 +317,10 @@ export class Interactions {
             el.setAttribute("class", list.join(" "));
         };
         cls(w.container, "bicraft-hovering", r >= 0);
-        for (const el of this.marks.get(before) || []) {
-            cls(el, "bicraft-hot", false);
-        }
-        for (const el of this.marks.get(r) || []) {
-            cls(el, "bicraft-hot", true);
+        for (const tg of w.targets) {
+            if (tg.row === before || tg.row === r) {
+                cls(tg.el, "bicraft-hot", tg.row === r);
+            }
         }
     }
 

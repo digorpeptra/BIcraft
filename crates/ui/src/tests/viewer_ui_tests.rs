@@ -1,4 +1,4 @@
-//! What a window that follows a session shows of it (docs/dev/interface.md, "The page of the view command"):
+//! What a window that follows a session shows of it (docs/dev/browser-app.md, "The page of the view command"):
 //! the wait before a lost server is asked again, a server newer than the window, the last
 //! command with its time and error, and what another caller just changed.
 

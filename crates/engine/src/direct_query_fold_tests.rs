@@ -1285,9 +1285,12 @@ fn eval(e: &E, env: &Env, group: &[Env], d: &Dialect) -> Result<V, String> {
                     &text_at(y).ok_or("no such text")?,
                     c,
                 )),
-                // PostgreSQL's `x <> 'NaN'` of a number, which no value of the fakes is
+                // PostgreSQL's `x <> 'NaN'` of a number, where it is equal to itself and over every other
                 (x, V::T(y)) if x.f().is_some() && text_at(y).is_some_and(|t| *t == *"NaN") => {
-                    Some(std::cmp::Ordering::Less)
+                    Some(match x.f().is_some_and(f64::is_nan) {
+                        true => std::cmp::Ordering::Equal,
+                        false => std::cmp::Ordering::Less,
+                    })
                 }
                 (x, y) => compare(keyed(x, c), keyed(y, c)),
             };
@@ -2165,8 +2168,7 @@ fn sent_divs(queries: &[String], units: &str) {
 /// alternates of a Currency (a column, a Currency by a double rounded, a Currency quotient)
 /// beside a double, a whole number or a constant, nested, under a `FILTER`, within a part of the value, negated and in
 /// a minimum; a Currency and a double added. An `IF` or a `SWITCH` has one type, told by its branches: a Currency
-/// with whole numbers, a double beside one. A `DIVIDE` with an alternate of another type keeps each row's
-/// (`AltCur`: a Currency in group 1, a double elsewhere).
+/// with whole numbers, a double beside one. A `DIVIDE` with an alternate is of the type of its quotient (`AltCur`: a double).
 const MIXES: &[(&str, &str)] = &[
     (
         "Either",
@@ -2465,7 +2467,7 @@ const KEPT: &[(&str, &str)] = &[
     ("Nested", "SUMX(Sales, Sales[AMOUNT] / 2 * Sales[PRICE])"),
     (
         "AltPart",
-        "SUMX(Sales, DIVIDE(Sales[PRICE], Sales[GRP] - 1, Sales[AMOUNT]) + 1)",
+        "SUMX(Sales, DIVIDE(Sales[AMOUNT], Sales[GRP] - 1, Sales[PRICE]))",
     ),
     ("Typed", "SUMX(Sales, IF(Sales[QTY] > 0, Sales[AMOUNT], 1.0))"),
     (
@@ -5568,6 +5570,189 @@ pub(crate) mod postgres {
                 .iter()
                 .any(|q| q.contains(" LEFT JOIN ") && q.contains(" GROUP BY "));
             assert_eq!(joined, !stamped);
+        }
+    }
+
+    /// A list of a live table's rows asks the source for the first ones and for how many there are: under filters on its columns
+    /// and on those of a table it leads to, in no order or in that of a number. What the source cannot tell alone is read as
+    /// before. The rows, their order and their number are those of the table read whole (G1114).
+    #[test]
+    fn first_rows_of_a_list_are_asked_of_the_source() {
+        let (_srv, _dir, mut s, _) = start("shop", &PG, &[]);
+        let (_srv2, _dir2, mut whole, _) = start("shop", &PG, &[]);
+        s.direct_query.counted = true;
+        whole.direct_query.rows_only = true;
+        for (q, first) in [
+            ("Sales", true),
+            ("Sales ORDER BY Sales[ID] DESC", true),
+            // (blanks before the numbers below zero)
+            ("Sales ORDER BY Sales[AMOUNT]", true),
+            ("Sales ORDER BY Sales[PRICE] DESC", true),
+            (
+                "CALCULATETABLE(Sales, Sales[QTY] > 1) ORDER BY Sales[QTY] DESC",
+                true,
+            ),
+            (
+                "CALCULATETABLE(Sales, FILTER(ALL(Sales[GRP]), Sales[GRP] >= 1 && Sales[GRP] < 3)) ORDER BY Sales[ID]",
+                true,
+            ),
+            (
+                "CALCULATETABLE(Sales, TREATAS({\"East\", \"e\"}, Sales[REGION]))",
+                true,
+            ),
+            (
+                "CALCULATETABLE(Sales, Product[CAT] = 1, Sales[ID] IN {1, 2, 3, 5, 7, 8})",
+                true,
+            ),
+            ("CALCULATETABLE(Sales, Segment[SEG] = 7) ORDER BY Sales[ID]", true),
+            (
+                "CALCULATETABLE(Sales, Product[CAT] < 2, Product[CAT] > 0) ORDER BY Sales[ID]",
+                true,
+            ),
+            (
+                "CALCULATETABLE(Sales, FILTER(ALL(Sales[ID]), Sales[ID] < 7), Sales[ID] > 2)",
+                true,
+            ),
+            // (rows that lead to no product, a text compared by `=`, an order of texts, a value of a measure)
+            (
+                "CALCULATETABLE(Sales, ISBLANK(Product[CAT])) ORDER BY Sales[ID]",
+                false,
+            ),
+            (
+                "CALCULATETABLE(Sales, Product[CAT] < 2) ORDER BY Sales[ID]",
+                false,
+            ),
+            (
+                "CALCULATETABLE(Sales, Sales[REGION] = \"East\") ORDER BY Sales[ID]",
+                false,
+            ),
+            ("CALCULATETABLE(Sales, Sales[QTY] < 3) ORDER BY Sales[ID]", false),
+            ("Sales ORDER BY Sales[REGION], Sales[ID]", false),
+            (
+                "CALCULATETABLE(Sales, FILTER(Sales, Sales[QTY] > 1)) ORDER BY Sales[ID]",
+                false,
+            ),
+        ] {
+            // (each from its source again: a table read whole answers what follows)
+            for s in [&mut s, &mut whole] {
+                run(
+                    s,
+                    "view.set_direct_query",
+                    json!({"allow_connectors": ["postgresql"]}),
+                );
+            }
+            s.direct_query.counted = true;
+            whole.direct_query.rows_only = true;
+            let p = json!({"query": format!("EVALUATE {q}"), "max_rows": 2});
+            let got = run(&mut s, "dax.evaluate", p.clone());
+            let want = run(&mut whole, "dax.evaluate", p);
+            // (a text that the source holds under several spellings is the first of those read)
+            let told = |d: &Value| d["results"].to_string().to_lowercase();
+            assert_eq!(told(&got), told(&want), "{q}");
+            let read = |d: &Value| {
+                let tables = d["direct_query"]["tables"].as_array().unwrap();
+                let sales = tables.iter().find(|t| t["table"] == "Sales").unwrap();
+                sales["rows"].as_u64().unwrap()
+            };
+            assert_eq!(read(&want), 9, "{q}: {want}");
+            assert_eq!(read(&got), if first { 2 } else { 9 }, "{q}: {got}");
+        }
+    }
+
+    /// The first rows of a live visual exported come from the first groups, which its source orders and cuts: those before the last
+    /// value sent, whose other groups may not have come. They are the rows of an export whose source sends every group. Values that
+    /// read other rows, and an order that few values tell, have every group sent (G1114).
+    #[test]
+    fn an_export_asks_its_source_for_the_first_groups() {
+        let measures = [
+            ("Sum", "SUM(Sales[QTY])"),
+            ("Mean", "DIVIDE(SUM(Sales[QTY]), COUNTROWS(Sales))"),
+            (
+                "Share",
+                "DIVIDE(SUM(Sales[QTY]), CALCULATE(SUM(Sales[QTY]), ALL(Sales)))",
+            ),
+            ("Ids", "SUM(Sales[ID])"),
+            ("Weight", "SUMX(Sales, Sales[ID] * Sales[QTY])"),
+        ];
+        let (srv, _dir, mut s, _) = start("shop", &PG_MANY, &measures);
+        let (_srv2, _dir2, mut whole, _) = start("shop", &PG_MANY, &measures);
+        whole.direct_query.rows_only = true;
+        let under = json!({"field": "Sales[ID]", "op": ">", "value": 4});
+        for (fields, sort, filter, cut) in [
+            (
+                &["Sales[ID]", "Sales[GRP]", "[Sum]"][..],
+                ("Sales[ID]", "asc"),
+                None,
+                true,
+            ),
+            (
+                &["Sales[GRP]", "Sales[ID]", "[Mean]"],
+                ("Sales[ID]", "desc"),
+                None,
+                true,
+            ),
+            (
+                &["Product[CAT]", "Sales[ID]", "[Sum]"],
+                ("Sales[ID]", "asc"),
+                Some(&under),
+                true,
+            ),
+            (&["Sales[ID]", "[Share]"], ("Sales[ID]", "asc"), None, false),
+            (
+                &["Sales[ID]", "Sales[GRP]", "[Sum]"],
+                ("Sales[GRP]", "asc"),
+                None,
+                false,
+            ),
+            // (few values, the smallest first, a value of two aggregates)
+            (&["Sales[ID]", "[Sum]"], ("[Sum]", "desc"), None, false),
+            (&["Sales[ID]", "[Ids]"], ("[Ids]", "asc"), None, false),
+            (&["Sales[ID]", "[Mean]"], ("[Mean]", "desc"), None, false),
+            // (the largest first)
+            (&["Sales[ID]", "[Ids]", "[Sum]"], ("[Ids]", "desc"), None, true),
+            (
+                &["Product[CAT]", "Sales[ID]", "[Weight]"],
+                ("[Weight]", "desc"),
+                Some(&under),
+                true,
+            ),
+        ] {
+            let mut told = Vec::new();
+            let from = srv.seen().prepared.len();
+            for s in [&mut s, &mut whole] {
+                run(
+                    s,
+                    "view.set_direct_query",
+                    json!({"allow_connectors": ["postgresql"]}),
+                );
+                let v = table_visual(s, fields);
+                let p = json!({"page": "Main", "visual": v, "field": sort.0, "direction": sort.1});
+                run(s, "visual.set_sort", p);
+                if let Some(f) = filter {
+                    let mut f = f.clone();
+                    f["page"] = json!("Main");
+                    f["visual"] = json!(v);
+                    run(s, "visual.filter", f);
+                }
+                let report = s.report.as_ref().unwrap();
+                let holds = |p: &&bicraft_report::Page| p.visuals.iter().any(|x| x.name == v);
+                let page = report.pages.iter().find(holds).unwrap();
+                let visual = page.visuals.iter().find(|x| x.name == v).unwrap();
+                let d = crate::preview::export_rows(s, report, page, visual, false, 7);
+                assert_eq!(d["status"], "ok", "{fields:?}: {d}");
+                told.push(d["rows"].clone());
+                assert_eq!(
+                    (&d["truncated"], d["rows"].as_array().unwrap().len()),
+                    (&json!(true), 7)
+                );
+                run(s, "visual.remove", json!({"page": "Main", "visual": v}));
+            }
+            assert_eq!(told[0], told[1], "{fields:?} by {sort:?}");
+            let sent = srv.seen().prepared.split_off(from);
+            let of_groups = sent
+                .iter()
+                .filter(|q| q.contains("bicraft_groups") && q.contains(" LIMIT "));
+            assert_eq!(of_groups.count() > 0, cut, "{fields:?} by {sort:?}: {sent:#?}");
         }
     }
 

@@ -9,7 +9,7 @@
 //! [`PAGE_CAP`] rows a page whatever `limit` asks (so a report needs `offset`), over the facts of
 //! its first `dateRanges` entry (`YYYY-MM-DD` or `today`). Property [`QUOTA_PROPERTY`] answers
 //! every report with Google's `429 RESOURCE_EXHAUSTED`; [`throttling`] answers the first reports
-//! so, with or without a `RetryInfo` wait.
+//! so, with or without a `RetryInfo` wait. [`lacking`] adds fields to every report's `metadata`.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -359,6 +359,22 @@ pub fn throttling(token: &str, times: usize, retry_delay: Option<&'static str>) 
             );
         }
         inner(r, base)
+    })
+}
+
+/// [`handler`], whose reports hold the fields of `said` in their `metadata`.
+pub fn lacking(token: &str, said: Value) -> Handler {
+    let inner = handler(token);
+    Arc::new(move |r: &Request, base: &str| {
+        let reply = inner(r, base);
+        let report = serde_json::from_slice::<Value>(&reply.body).ok();
+        let (Some(mut report), true) = (report, r.path().ends_with(":runReport")) else {
+            return reply;
+        };
+        if let (Some(m), Some(more)) = (report["metadata"].as_object_mut(), said.as_object()) {
+            m.extend(more.clone());
+        }
+        Reply::json(report.to_string())
     })
 }
 

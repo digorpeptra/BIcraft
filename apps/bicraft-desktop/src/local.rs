@@ -28,6 +28,9 @@ const SLICE_MS: u64 = 100;
 /// How long nobody asks for anything before what the report shows is kept for its next opening.
 const IDLE: Duration = Duration::from_secs(2);
 
+/// How often the unsaved edits that other windows held are looked at.
+const LOOK: Duration = Duration::from_secs(1);
+
 /// The sessions open in this process.
 static OPEN: AtomicUsize = AtomicUsize::new(0);
 
@@ -448,6 +451,7 @@ fn serve(mut path: PathBuf, start: Start, lang: &str, journal: Option<RecoveryCo
         _ => watcher = Watcher::new(&path, &session),
     }
     let mut pause = Duration::ZERO;
+    let mut looked = Instant::now();
     let mut retry = Retry::default();
     // the revision the last read of the file left
     let mut read = session.revision;
@@ -561,6 +565,12 @@ fn serve(mut path: PathBuf, start: Start, lang: &str, journal: Option<RecoveryCo
                     // (the file is another one: so are the values to keep)
                     keep = Instant::now().checked_add(IDLE);
                     watcher.reloaded(&path, &session);
+                } else if looked.elapsed() >= LOOK && {
+                    looked = Instant::now();
+                    session.recovery_look_again()
+                } {
+                    // the window that had the file open too is gone: its unsaved edits are offered
+                    left = publish(&session, Part::Shown, &mut seq, link);
                 } else if left.is_none_or(|_| !pause.is_zero())
                     && session.renew_live(bicraft_engine::LiveFor::Window)
                 {

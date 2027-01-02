@@ -133,14 +133,15 @@ impl Store {
 
     /// The pages of a search, its parameters then `extra` (folded filters, already encoded) and
     /// `_count` (`count`, or the connector's page size, unless the search sets one), each page's
-    /// resources handed to `page` until it says to stop (true) or there is no `next` link.
+    /// resources handed to `page` until it says to stop (true) or there is no `next` link. Gives what the server warns
+    /// of about the search.
     fn pages(
         &self,
         search: &Search,
         extra: &[(String, String)],
         count: Option<u64>,
         page: &mut dyn FnMut(Vec<Map<String, Value>>) -> Result<bool, ConnectError>,
-    ) -> Result<(), ConnectError> {
+    ) -> Result<Vec<String>, ConnectError> {
         let shown = format!("the search of {}", search.resource_type);
         let credential = self.credential()?;
         let mut url = format!("{}/{}", self.server.base(), search.resource_type);
@@ -164,6 +165,7 @@ impl Store {
         let max = self.settings.max_resources;
         let mut read = 0usize;
         let mut seen: HashSet<String> = HashSet::new();
+        let mut warned: Vec<String> = Vec::new();
         for _ in 0..self.settings.max_pages {
             let body = self
                 .client
@@ -172,11 +174,22 @@ impl Store {
                 bundle::read_bundle(&body, max.saturating_sub(read)).map_err(|m| answer_error(m, &shown))?;
             read = read.saturating_add(got.resources.len());
             seen.insert(url);
+            for w in got.warned {
+                let w = match credential {
+                    Credential::Bearer(t) => t.scrub(&w),
+                    Credential::Anonymous => w,
+                };
+                let of = &search.resource_type;
+                let w = format!("{PRODUCT}: the server warns about the search of {of}: {w}");
+                if warned.len() < bundle::MAX_WARNED && !warned.contains(&w) {
+                    warned.push(w);
+                }
+            }
             if page(got.resources)? {
-                return Ok(());
+                return Ok(warned);
             }
             match got.next {
-                None => return Ok(()),
+                None => return Ok(warned),
                 Some(next) if !on_base(&self.server, &next) => {
                     return Err(client::net(format!(
                         "{PRODUCT}: {shown} gave a next link to `{}`, which is not on the server's URL `{}`; \
@@ -282,8 +295,10 @@ fn kept(table: &RemoteRows, filter: &[Pred], want: u64) -> Result<u64, ConnectEr
 pub(crate) struct Navigator {
     store: Arc<Store>,
     search: Option<Search>,
-    /// The rows of each resource type read whole, by type.
-    tables: HashMap<String, RemoteRows>,
+    /// The rows of each resource type read whole, and what the server warned of, by type.
+    tables: HashMap<String, (RemoteRows, Vec<String>)>,
+    /// What the server warned of about the last rows given ([`Source::cut`]).
+    cut: Vec<String>,
     /// Each resource type's elements from its StructureDefinition (`None`: not served), by type.
     schemas: HashMap<String, Option<Arc<Vec<Element>>>>,
     /// The CapabilityStatement, once read (`None` inside: it could not be read).
@@ -296,6 +311,7 @@ impl Navigator {
             store: Arc::new(store),
             search,
             tables: HashMap::new(),
+            cut: Vec::new(),
             schemas: HashMap::new(),
             capability: None,
         }
@@ -350,7 +366,7 @@ impl Navigator {
     }
 
     /// Reads `search`: its parameters then `extra`, `_count` `count`, the pages until `enough`
-    /// says the rows read so far are enough (never, for a whole read).
+    /// says the rows read so far are enough (never, for a whole read); with what the server warns of.
     fn read(
         &self,
         search: &Search,
@@ -358,7 +374,7 @@ impl Navigator {
         extra: &[(String, String)],
         count: Option<u64>,
         enough: &dyn Fn(&RemoteRows) -> Result<bool, ConnectError>,
-    ) -> Result<RemoteRows, ConnectError> {
+    ) -> Result<(RemoteRows, Vec<String>), ConnectError> {
         let shown = format!("the search of {}", search.resource_type);
         match schema {
             Some(elements) => {
@@ -366,7 +382,7 @@ impl Navigator {
                     columns: schema::columns(elements),
                     rows: Vec::new(),
                 };
-                self.store.pages(search, extra, count, &mut |resources| {
+                let warned = self.store.pages(search, extra, count, &mut |resources| {
                     for r in resources {
                         table
                             .rows
@@ -374,21 +390,22 @@ impl Navigator {
                     }
                     enough(&table)
                 })?;
-                Ok(table)
+                Ok((table, warned))
             }
             None => {
                 let mut resources = Vec::new();
-                self.store.pages(search, extra, count, &mut |page| {
+                let warned = self.store.pages(search, extra, count, &mut |page| {
                     resources.extend(page);
                     enough(&bundle::rows(resources.clone()).map_err(|m| answer_error(m, &shown))?)
                 })?;
-                bundle::rows(resources).map_err(|m| answer_error(m, &shown))
+                let table = bundle::rows(resources).map_err(|m| answer_error(m, &shown))?;
+                Ok((table, warned))
             }
         }
     }
 
     /// The rows of the resource type at `path`, read whole once.
-    fn table(&mut self, path: &[String]) -> Result<&RemoteRows, ConnectError> {
+    fn table(&mut self, path: &[String]) -> Result<&(RemoteRows, Vec<String>), ConnectError> {
         let search = self.search_of(path)?;
         let ty = search.resource_type.clone();
         if !self.tables.contains_key(&ty) {
@@ -441,13 +458,13 @@ impl Source for Navigator {
     /// every resource of the search.
     fn columns(&mut self, path: &[String]) -> Result<Vec<RemoteColumn>, ConnectError> {
         let search = self.search_of(path)?;
-        if let Some(t) = self.tables.get(&search.resource_type) {
+        if let Some((t, _)) = self.tables.get(&search.resource_type) {
             return Ok(t.columns.clone());
         }
         if let Some(s) = self.schema(&search.resource_type) {
             return Ok(schema::columns(&s));
         }
-        Ok(self.table(path)?.columns.clone())
+        Ok(self.table(path)?.0.columns.clone())
     }
 
     fn fetch(&mut self, q: &RemoteQuery, max_rows: usize) -> Result<RemoteRows, ConnectError> {
@@ -457,6 +474,7 @@ impl Source for Navigator {
                 crate::FUNCTION
             )));
         }
+        self.cut.clear();
         let search = self.search_of(&q.table)?;
         let ty = search.resource_type.clone();
         if !self.tables.contains_key(&ty) {
@@ -473,11 +491,14 @@ impl Source for Navigator {
             // columns are known without reading)
             let limit = q.limit.filter(|&l| l > 0 || elements.is_some());
             if limit.is_some() || !extra.is_empty() {
-                let rows = match limit {
-                    Some(0) => RemoteRows {
-                        columns: elements.map(schema::columns).unwrap_or_default(),
-                        rows: Vec::new(),
-                    },
+                let (rows, warned) = match limit {
+                    Some(0) => (
+                        RemoteRows {
+                            columns: elements.map(schema::columns).unwrap_or_default(),
+                            rows: Vec::new(),
+                        },
+                        Vec::new(),
+                    ),
                     _ => {
                         // the page size the limit asks for, when nothing is filtered here
                         let count = limit.filter(|_| q.filter.is_empty()).map(|l| {
@@ -493,11 +514,19 @@ impl Source for Navigator {
                         self.read(&search, elements, &extra, count, &enough)?
                     }
                 };
+                self.cut = warned;
                 return select(&rows, q, max_rows);
             }
         }
-        let table = self.table(&q.table)?;
-        select(table, q, max_rows)
+        let (table, warned) = self.table(&q.table)?;
+        let warned = warned.clone();
+        let rows = select(table, q, max_rows)?;
+        self.cut = warned;
+        Ok(rows)
+    }
+
+    fn cut(&mut self) -> Vec<String> {
+        self.cut.clone()
     }
 }
 

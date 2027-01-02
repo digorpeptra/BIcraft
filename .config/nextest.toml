@@ -35,6 +35,12 @@ filter = '''
 '''
 slow-timeout = { period = "120s", terminate-after = 20 }
 
+# Every surface of the window in every language and theme, at three sizes: each takes the four cores by itself, and they run together.
+# Over twenty minutes on GitHub's machines since the surfaces passed 400 (2027-01-02).
+[[profile.heavy.overrides]]
+filter = 'package(bicraft-ui) & test(/^tests::every_surface_ui_tests::every_surface_in_every_language_/)'
+slow-timeout = { period = "120s", terminate-after = 25 }
+
 # The engine's differential tests on 3,000- and 30,000-row models (the storage engine and the
 # grouping-by-ranges paths against the reference evaluator): 6 to 9 s each at the gate's sizes
 # since 2026-12-23, about 90 s at full size (the variables in xtask/src/heavy.rs). They keep

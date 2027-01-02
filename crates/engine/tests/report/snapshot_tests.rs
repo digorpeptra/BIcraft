@@ -1348,7 +1348,7 @@ fn pages_carry_their_type() {
     assert_eq!(pages[1]["page_type"], "tooltip");
 }
 
-/// The names the parameters forms pick from (docs/dev/interface.md, "Names and lists for the forms and the panes").
+/// The names the parameters forms pick from (docs/dev/viewer.md, "Names and lists for the forms and the panes").
 #[test]
 fn the_snapshot_names_the_objects_the_forms_pick() {
     let mut s = model_session();

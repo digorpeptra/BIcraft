@@ -106,7 +106,7 @@ fn numbers_by_row_are_made_for_the_question_that_comes_back_and_let_go_of_first(
 /// Those of an imported table that no file holds are counted with what the session keeps, and given back when they go
 /// (G1054).
 #[test]
-fn numbers_by_row_of_an_imported_table_are_counted() {
+fn numbers_by_row_of_an_imported_table_are_told_with_the_memory() {
     let pool: &'static bicraft_mem::Pool = Box::leak(Box::default());
     pool.set_limit(Some(1 << 30));
     let mut s = Session::new();

@@ -200,8 +200,8 @@ fn an_expired_view_keeps_its_edits_and_the_file_offers_them_back() {
     );
 }
 
-/// Whoever opens a file while the session that kept its edits is not gone yet is offered nothing. The edits are
-/// offered whole at the next opening, and a save made in between does not erase them.
+/// Whoever opens a file while the session that kept its edits is not gone yet is offered nothing until it is, then
+/// its edits, and again at the next opening when they were not taken: a save made in between does not erase them.
 #[test]
 fn edits_not_offered_at_once_are_offered_at_the_next_opening() {
     for save in [false, true] {
@@ -241,9 +241,11 @@ fn edits_not_offered_at_once_are_offered_at_the_next_opening() {
             .unwrap();
         held.lock().unwrap();
         let missed = view(a, "", "two.bim");
-        drop(held);
         let list = ok(on_view(a, "", &missed, "recovery.list", json!({})));
         assert_eq!(list["offers"], json!([]), "{list}");
+        drop(held);
+        let list = ok(on_view(a, "", &missed, "recovery.list", json!({})));
+        assert_eq!(list["offers"][0]["edits"], 2, "{list}");
         if save {
             add_measure(a, "", &missed, "Saved since");
             ok(on_view(a, "", &missed, "file.save", json!({})));

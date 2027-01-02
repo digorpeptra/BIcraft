@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 
 use crate::tempdir::TempDir;
 use bicraft_engine::Session;
-use bicraft_webdata::fake::FakeHttp;
-use bicraft_webdata::fake::google_analytics::{ADMIN_PATH, DATA_PATH, start_google_analytics};
+use bicraft_webdata::fake::google_analytics::{ADMIN_PATH, DATA_PATH, lacking, start_google_analytics};
+use bicraft_webdata::fake::{FakeHttp, start};
 
 /// The fake API's token: a synthetic text, never a real one.
 const TOKEN: &str = "engine-analytics-synthetic-token";
@@ -194,4 +194,45 @@ fn hostile_navigator_params_are_refused() {
         )
         .is_err()
     );
+}
+
+/// A report whose rows Google gathers under `(other)`, or makes from a sample, says so in the preview and at the load.
+#[test]
+fn a_report_that_google_gathers_or_samples_is_told() {
+    let said = json!({"dataLossFromOtherRow": true, "samplingMetadatas": [{"samplesReadCount": "5", "samplingSpaceSize": "9"}]});
+    let m = "let Source = GoogleAnalytics.Accounts(), P = Source{[Id=\"1001\"]}[Data]{[Id=\"2001\"]}[Data] in \
+             Cube.Transform(P, {{Cube.AddAndExpandDimensionColumn, \"country\", {\"country\"}, {\"Country\"}}})";
+    for (said, notes) in [(json!({}), 0), (said, 2)] {
+        let srv = start(lacking(TOKEN, said)).unwrap();
+        let mut s = session(&srv);
+        run(
+            &mut s,
+            "source.credentials",
+            json!({"kind": "googleanalytics", "token": TOKEN}),
+        );
+        let preview = run(
+            &mut s,
+            "query.preview",
+            json!({"expression": m, "allow_connectors": ["googleanalytics"]}),
+        );
+        let told = |v: &Value| {
+            v.as_array()
+                .into_iter()
+                .flatten()
+                .filter(|t| t.to_string().contains("property 2001"))
+                .count()
+        };
+        assert_eq!(told(&preview["cut"]), notes, "{preview}");
+        run(
+            &mut s,
+            "source.load",
+            json!({"tables": [{"name": "Users", "m": m}], "allow_connectors": ["googleanalytics"]}),
+        );
+        let loaded = run(
+            &mut s,
+            "model.refresh",
+            json!({"tables": ["Users"], "allow_connectors": ["googleanalytics"]}),
+        );
+        assert_eq!(told(&loaded["warnings"]), notes, "{loaded}");
+    }
 }

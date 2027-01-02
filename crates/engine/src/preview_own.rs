@@ -25,6 +25,20 @@ pub(crate) fn measure_of(raw: &Value) -> Option<(&str, &str)> {
     Some((source.get("Entity")?.as_str()?, m.get("Property")?.as_str()?))
 }
 
+/// The field that `v`, an expression in the formatting of a visual, names: a measure of the report as one of the model.
+pub(crate) fn named(v: Option<&Value>) -> FieldRef {
+    match bicraft_report::query::field_ref(v) {
+        FieldRef::Other { raw } => match measure_of(&raw) {
+            Some((table, measure)) => FieldRef::Measure {
+                table: table.to_string(),
+                measure: measure.to_string(),
+            },
+            None => FieldRef::Other { raw },
+        },
+        f => f,
+    }
+}
+
 /// Whether `v` names a source of the report's own.
 fn names_own(v: &Value, depth: usize) -> bool {
     if depth > MAX_DEPTH {
@@ -83,6 +97,16 @@ pub(crate) fn bound(v: &Visual) -> Option<Visual> {
     Some(out)
 }
 
+/// Whether `v` shows a measure that only `own` has, bound as one of the model (a title's, a goal line's: `bound_values.rs`).
+fn shows(model: &SemanticModel, own: &SemanticModel, v: &Visual) -> bool {
+    v.fields.iter().any(|b| match &b.field {
+        FieldRef::Measure { measure, .. } => {
+            model.measure(measure).is_none() && own.measure(measure).is_some()
+        }
+        _ => false,
+    })
+}
+
 /// Whether one of the filters `applied` is on a measure that only `own` has.
 fn filters_by(model: &SemanticModel, own: &SemanticModel, applied: &Applied) -> bool {
     let only = |o: &Operand| matches!(o, Operand::Measure { name, .. } if model.measure(name).is_none() && own.measure(name).is_some());
@@ -106,7 +130,8 @@ pub(super) fn over(
     }
     let own = st.own_model(s)?;
     let bound = bound(v);
-    if bound.is_none() && !filters_by(s.model.as_ref()?, &own, applied) {
+    let model = s.model.as_ref()?;
+    if bound.is_none() && !filters_by(model, &own, applied) && !shows(model, &own, v) {
         return None;
     }
     // (a model made for the caller's roles has them, `preview_rls_groups.rs`)

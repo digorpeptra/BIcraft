@@ -289,9 +289,9 @@ fn model_files(
 // ---------------------------------------------------------------------------------------------
 
 /// The operations, in the order they run.
-const OPS: [&str; 13] = [
-    "load", "open", "query", "export", "pdf", "save", "column", "refresh", "project", "undo", "diff", "vpax",
-    "redact",
+const OPS: [&str; 14] = [
+    "load", "open", "query", "export", "pdf", "save", "column", "table", "refresh", "project", "undo",
+    "diff", "vpax", "redact",
 ];
 
 /// The desktop app, with `--app`.
@@ -461,6 +461,15 @@ fn command(op: &str, dir: &Path, work: &Path) -> Result<Vec<String>, String> {
             Some(copy()?),
             json!([
                 {"command": "column.add", "params": {"table": of("table"), "name": "Calcul", "expression": of("column")}},
+                {"command": "file.save", "params": {"data_root": s(dir)}},
+            ]),
+        ),
+        // a calculated table of every row, and of that column
+        "table" => steps(
+            Some(copy()?),
+            json!([
+                {"command": "table.add", "params": {"name": "Copie", "partition": {"source_type": "calculated",
+                    "expression": format!("ADDCOLUMNS({}, \"Calcul\", {})", of("table"), of("column"))}}},
                 {"command": "file.save", "params": {"data_root": s(dir)}},
             ]),
         ),

@@ -200,7 +200,16 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
         }
         stream(
             "docker",
-            &["build", "-f", "deploy/docker/Dockerfile", "-t", &o.image, "."],
+            &[
+                "build",
+                "-f",
+                "deploy/docker/Dockerfile",
+                "--build-arg",
+                "PROFILE=release",
+                "-t",
+                &o.image,
+                ".",
+            ],
             &root,
         )?;
     }

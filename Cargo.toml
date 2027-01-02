@@ -244,13 +244,13 @@ strip = true
 inherits = "release"
 lto = "fat"
 
-# The browser app (`cargo xtask webui`, docs/dev/interface.md, "Building and embedding"): release with fat LTO for a
+# The browser app (`cargo xtask webui`, docs/dev/browser-app.md, "Building and embedding"): release with fat LTO for a
 # smaller module.
 # Speed is kept (opt-level 3): pages are rendered on the browser's main thread.
 [profile.webui]
 inherits = "release"
 lto = "fat"
-# The interface, a third of the module's code: for size (docs/dev/interface.md, "Size").
+# The interface, a third of the module's code: for size (docs/dev/browser-app.md, "Size").
 [profile.webui.package.bicraft-ui]
 opt-level = "s"
 # What speaks to the graphics card and translates its shaders, once at the start: a few calls a frame.

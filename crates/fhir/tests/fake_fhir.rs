@@ -142,6 +142,36 @@ fn a_search_reads_every_bundle_page() {
     assert!(reqs[0].query.iter().any(|(k, v)| k == "_count" && v == "1000"));
 }
 
+/// What the server warns of about a search is told with its rows, once for all the pages, and again for the rows kept;
+/// mere information is not.
+#[test]
+fn what_the_server_warns_of_is_told() {
+    let issue =
+        |severity: &str, text: &str| json!({"severity": severity, "code": "processing", "diagnostics": text});
+    let mut s = script(None);
+    s.issues = vec![
+        issue("information", "took 3 ms"),
+        issue("warning", "the parameter `genre` is ignored"),
+        json!({"severity": "error", "code": "too-costly", "details": {"text": "only recent records were searched"}}),
+    ];
+    let srv = fake::start(s).unwrap();
+    let mut src = open(&connector(None, small_pages()), &srv, None);
+    for _ in 0..2 {
+        assert_eq!(fetch(src.as_mut(), "Patient").unwrap().rows.len(), 5);
+        let said = src.cut();
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(
+            said[0].contains("the search of Patient") && said[0].contains("`genre` is ignored"),
+            "{said:?}"
+        );
+        assert!(said[1].contains("only recent records"), "{said:?}");
+    }
+    let srv = fake::start(script(None)).unwrap();
+    let mut src = open(&connector(None, small_pages()), &srv, None);
+    fetch(src.as_mut(), "Patient").unwrap();
+    assert!(src.cut().is_empty());
+}
+
 #[test]
 fn a_search_query_is_sent_as_written() {
     let srv = fake::start(script(None)).unwrap();

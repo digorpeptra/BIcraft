@@ -818,6 +818,8 @@ pub fn frame_exported(app: &mut App, result: Result<Value, String>) {
         Ok(v) => {
             app.error = None;
             let said = crate::backstage::view_exported(app.lang, &v);
+            let lacks = crate::export_dialog::warnings(app.lang, &v);
+            let said = said.map(|s| std::iter::once(s).chain(lacks).collect::<Vec<_>>().join(" "));
             if app.chrome == Chrome::Viewer {
                 app.status = said.unwrap_or_default();
                 return;

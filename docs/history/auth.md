@@ -782,7 +782,7 @@ question is refused at all may still depend on rows the reader does not see: the
 
 **A reader's report as they left it** (G41, 2026-12-23). A signed-in reader who comes back to a
 report finds the page, the slicers and the filters they had set
-([interface.md](../dev/interface.md#what-a-readers-view-keeps-between-visits), "Kept between visits"). The toolbar then says **Shown as you
+([interface.md](../dev/viewer.md#what-a-readers-view-keeps-between-visits), "Kept between visits"). The toolbar then says **Shown as you
 left it**, and **Reset view** goes back to the report as its author saved it, for this visit and the
 next ones.
 

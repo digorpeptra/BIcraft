@@ -85,6 +85,19 @@ root>properties/<id>/metadata`. Columns come in the view's order and names, type
 | metric `TYPE_CURRENCY` | decimal number |
 | other metrics (`TYPE_FLOAT`, durations, …) | number |
 
+## What a report lacks
+
+Google's reference (*ResponseMetaData* of the Data API v1beta) has an answer say, in `metadata`, what its rows are not. A load and a preview
+tell each, in BIcraft's own words, once for all the pages (2027-01-02, G1521):
+
+| Field | Told |
+|---|---|
+| `dataLossFromOtherRow` true | rows are gathered under `(other)`; the flag is that of the table the report is made from, whatever the filters |
+| `samplingMetadatas` with an entry | the report is made from a sample: `samplesReadCount` of `samplingSpaceSize` events |
+| `subjectToThresholding` true | the rows of too few users may be left out |
+| `dataTruncationReasons` | days not wholly served, with Google's message |
+| `schemaRestrictionResponse.activeMetricRestrictions` | each metric restricted for the account |
+
 ## Requests and bounds
 
 - Accounts: `GET <admin root>accountSummaries?pageSize=200` then `&pageToken=…` while

@@ -1182,9 +1182,11 @@ fn the_servers_model_roles_show_in_a_live_banner() {
 fn a_readers_ended_access_takes_the_report_away() {
     let js = script();
     let end = function(js, "endAccess");
+    for want in ["es.close()", "clearTimeout(retryTimer)", "++turn"] {
+        assert!(function(js, "letGo").contains(want), "{want} not in letGo");
+    }
     for want in [
-        "es.close()",
-        "clearTimeout(retryTimer)",
+        "letGo()",
         "S.snap = null",
         "document.body.replaceChildren(box)",
         "role: 'status', 'aria-live': 'polite'",

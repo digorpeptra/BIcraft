@@ -1450,7 +1450,18 @@ fn window_step(r: &mut Rng, q: &mut Query, usable: &[Col]) -> bool {
         .iter()
         .filter(|c| matches!(c.kind, Kind::Whole | Kind::Id))
         .collect();
-    match r.below(8) {
+    match r.below(9) {
+        8 => {
+            if !q.total() {
+                return false;
+            }
+            let name = q.new_name();
+            let (start, step) = (r.below(40) as i64 - 20, r.pick(&[1, 1, 3, -2]));
+            q.steps.push(format!(
+                "Table.AddIndexColumn(@, \"{name}\", {start}, {step}, Int64.Type)"
+            ));
+            q.cols.push(Col::new(&name, Kind::Whole, None));
+        }
         7 => {
             let keys = q.sorted.iter().flat_map(|(k, _)| k).cloned().collect::<Vec<_>>();
             let rest = usable.iter().filter(|c| !keys.contains(&c.name));
@@ -1665,6 +1676,11 @@ fn join(r: &mut Rng, q: &mut Query, usable: &[Col]) -> bool {
         _ => "JoinKind.LeftOuter",
     };
     let (l, k): (Vec<String>, Vec<String>) = keys.into_iter().unzip();
+    let of_groups = r.chance(25);
+    let kind = match kind {
+        "JoinKind.LeftOuter" if of_groups && r.chance(15) => "JoinKind.LeftAnti",
+        kind => kind,
+    };
     q.steps.push(format!(
         "Table.NestedJoin(@, {}, {right}, {}, \"j\", {kind})",
         names(&l),
@@ -1675,7 +1691,7 @@ fn join(r: &mut Rng, q: &mut Query, usable: &[Col]) -> bool {
         q.sorted = None;
         return true;
     }
-    if (kind.ends_with("LeftOuter") || kind.ends_with("Inner")) && r.chance(25) {
+    if of_groups {
         q.steps.push(
                 "Table.AggregateTableColumn(@, \"j\", {{\"rv\", List.Sum, \"Sum of rv\"}, {\"rv\", List.NonNullCount, \"values\"}, \
                  {\"rid\", List.Count, \"rows\"}, {\"rday\", List.Max, \"last\"}, {\"rm\", List.Min, \"least\"}})"
@@ -2165,7 +2181,7 @@ const DIALOGS: &[Dialog] = &[
         "merge, right anti",
         Some(true),
         &[
-            "Table.NestedJoin(@, {\"n\"}, Table.SelectRows($B, each [rn] <> null), {\"rn\"}, \"j\", JoinKind.RightAnti)",
+            "Table.NestedJoin(@, {\"n\"}, $B, {\"rn\"}, \"j\", JoinKind.RightAnti)",
             "Table.ExpandTableColumn(@, \"j\", {\"rid\", \"rn\"}, {\"j.rid\", \"j.rn\"})",
         ],
     ),
@@ -2200,6 +2216,14 @@ const DIALOGS: &[Dialog] = &[
         Some(true),
         &[
             "Table.NestedJoin(@, {\"n\"}, $B, {\"rn\"}, \"j\", JoinKind.LeftOuter)",
+            "Table.AggregateTableColumn(@, \"j\", {{\"rv\", List.Sum, \"Sum of rv\"}, {\"rid\", List.NonNullCount, \"Count of rid\"}})",
+        ],
+    ),
+    dialog(
+        "merge, right outer, aggregated",
+        Some(true),
+        &[
+            "Table.NestedJoin(@, {\"n\"}, $B, {\"rn\"}, \"j\", JoinKind.RightOuter)",
             "Table.AggregateTableColumn(@, \"j\", {{\"rv\", List.Sum, \"Sum of rv\"}, {\"rid\", List.NonNullCount, \"Count of rid\"}})",
         ],
     ),
@@ -2396,7 +2420,7 @@ const DIALOGS: &[Dialog] = &[
     )),
     ordered(dialog(
         "add an index",
-        Some(false),
+        Some(true),
         &[
             "Table.Sort(@, {{\"id\", Order.Ascending}})",
             "Table.AddIndexColumn(@, \"Index\", 1, 1, Int64.Type)",

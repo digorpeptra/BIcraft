@@ -7,7 +7,7 @@
 import powerbi from "powerbi-visuals-api";
 import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructorOptions;
 import IVisual = powerbi.extensibility.visual.IVisual;
-import { Point, PackVisual, RoleColumn, categoriesOf, formatsOf, idOf, namesOfColumns, roleColumn, rowsOf, tipLine, tooltipColumns, tooltipLines } from "./base";
+import { Point, PackVisual, RoleColumn, categoriesOf, formatsOf, idsOf, namesOfColumns, roleColumn, rowsOf, tipLine, tooltipColumns, tooltipLines } from "./base";
 import { Hit, Out, optNum } from "./kit";
 import { MAX_WITHIN, STYLES, landColor, layoutMap } from "./map";
 import { LOOKS, MOST_STEPS, RAMPS, cellSize, reachOf, stopsOf } from "./map_density";
@@ -224,8 +224,7 @@ export class Visual extends PackVisual implements IVisual {
             tip = tip.concat(tooltipLines(this.tips, row, this.locale));
         }
         const cols = this.cols.slice(0, 5).concat(this.within);
-        const ids = hit.rows.map((r: number) => idOf(this.host, cols, r)).filter((id: any) => id !== undefined);
-        return { id: ids.length === 0 ? undefined : ids.length === 1 ? ids[0] : ids, tip };
+        return { id: idsOf(this.host, cols, hit.rows), tip };
     }
 
     protected wired(svg: Element, out: Out, drawn: (Element | null)[]): void {

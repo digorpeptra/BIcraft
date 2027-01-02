@@ -560,6 +560,40 @@ fn page_background_and_size() {
     let (id, p) = last_sent(&h);
     assert_eq!((id, p["page"].as_str()), ("page.format", Some(page.as_str())));
     assert_eq!(p["background_image"], bicraft_env::encode::base64(PNG));
+    // laid as a mosaic in the window, then as a small motif: the page's picture is made again
+    let laid = |a: &App| {
+        let l = a.loaded.as_ref().unwrap();
+        l.snap["report"]["pages"][0]["background_image"]["laid"].clone()
+    };
+    until(&mut h, "the image", |a| {
+        a.loaded
+            .as_ref()
+            .is_some_and(|l| l.snap["report"]["pages"][0]["background_image"].is_object())
+    });
+    for (way, set) in [
+        ("Repeated as a mosaic", json!({"mosaic": {"size": 40}})),
+        ("A small motif", json!({"motif": {"ink": "dark"}})),
+    ] {
+        h.get_by_label("Page format").click();
+        steps(&mut h, 3);
+        h.get_by_label("Pattern").click();
+        steps(&mut h, 3);
+        h.get_by_label(way).click();
+        steps(&mut h, 3);
+        let f = h.state_mut().cmd.rich.page_format.as_mut().unwrap();
+        let (kind, _) = f.laid.as_object().unwrap().iter().next().unwrap();
+        assert!(set.get(kind).is_some(), "{}", f.laid);
+        f.laid = set.clone();
+        steps(&mut h, 3);
+        h.get_by_label("Apply page format").click();
+        steps(&mut h, 3);
+        until(&mut h, way, |a| laid(a) == set);
+    }
+    assert_eq!(
+        last_sent(&h).1["background_mosaic"],
+        Value::Null,
+        "the motif takes its place"
+    );
 }
 
 /// The editor's toolbar and the windows draw the same frames in the desktop and the browser.

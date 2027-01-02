@@ -17,7 +17,7 @@ impl Connector for Counting {
         true
     }
     fn open(&self, _: &str, _: &[Arg]) -> Result<Box<dyn Source>, ConnectError> {
-        Ok(Box::new(Table(Arc::clone(&self.0))))
+        Ok(Box::new(Table(Arc::clone(&self.0), Vec::new())))
     }
     fn contents(&self, f: &str, _: &[Arg], _: usize) -> Result<Vec<u8>, ConnectError> {
         let n = self.0.fetch_add(1, Ordering::Relaxed);
@@ -28,7 +28,8 @@ impl Connector for Counting {
     }
 }
 
-struct Table(Arc<AtomicUsize>);
+/// What it is asked is counted; then what its last view lacks.
+struct Table(Arc<AtomicUsize>, Vec<String>);
 
 impl Source for Table {
     fn lookup(&mut self, _: &[String], _: &str, _: Option<&str>) -> Result<Option<NavEntry>, ConnectError> {
@@ -56,6 +57,16 @@ impl Source for Table {
         self.0.fetch_add(1, Ordering::Relaxed);
         chunk(rows(1))?;
         chunk(rows(2))
+    }
+    fn folds_cube(&self) -> bool {
+        true
+    }
+    fn fetch_cube(&mut self, q: &CubeQuery, _: usize) -> Result<RemoteRows, ConnectError> {
+        self.1 = q.table.clone();
+        Ok(rows(0))
+    }
+    fn cut(&mut self) -> Vec<String> {
+        self.1.clone()
     }
 }
 
@@ -93,6 +104,25 @@ fn a_later_pass_gets_the_answers_of_the_first_in_their_order() {
         assert_ne!(c.contents(f, &[], 9), first[1]);
         assert_ne!(c.contents(f, &[Arg::Null], 9), first[0]);
         assert_eq!(asked.load(Ordering::Relaxed), 4, "{f}");
+    }
+}
+
+/// What a view lacks is told of that view, whatever the order a later pass reads them in.
+#[test]
+fn what_a_view_lacks_stays_with_it() {
+    let (replay, _, all) = kept();
+    let c = all.find("x").unwrap();
+    for order in [["a", "b"], ["b", "a"]] {
+        replay.again();
+        let mut source = c.open("x", &[]).unwrap();
+        for name in order {
+            let view = CubeQuery {
+                table: vec![name.to_string()],
+                ..CubeQuery::default()
+            };
+            source.fetch_cube(&view, 9).unwrap();
+            assert_eq!(source.cut(), [name]);
+        }
     }
 }
 

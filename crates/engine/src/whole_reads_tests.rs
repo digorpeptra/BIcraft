@@ -111,18 +111,18 @@ fn a_redacted_copy_that_does_not_fit_is_refused_by_name() {
 }
 
 #[test]
-fn the_statistics_of_a_project_are_the_same_read_as_they_come() {
+fn the_statistics_of_a_project_are_the_same_with_little_memory() {
     let dir = TempDir::new("whole-statistics");
     let (mut s, _, _) = stock(&dir, 400_000);
     let to = dir.join("copy").join("Copy.pbip");
     run(&mut s, "file.save_as", &json!({"path": to, "cache": true}));
     let mut s = Session::new();
     run(&mut s, "file.open", &json!({"path": to}));
-    let mut whole = run(&mut s, "model.storage_stats", &json!({}));
+    let whole = run(&mut s, "model.storage_stats", &json!({}));
     assert_eq!(whole["streamed"], false);
     s.preview.set_memory_pool(pool(1 << 20));
+    // (the blocks that hold them are read, which takes little: nothing is streamed any more)
     let little = run(&mut s, "model.storage_stats", &json!({}));
-    whole["streamed"] = json!(true);
     assert_eq!(little, whole);
 }
 
@@ -166,4 +166,55 @@ fn a_table_read_back_is_refused_before_it_is_read() {
         e.contains("'Notes'[Note]") && e.contains("over the memory limit"),
         "{e}"
     );
+}
+
+/// A calculated column of many different values is written in what one turn of its encoding takes, its files going to the disk
+/// as each is made: some ninety bytes a value were asked for (G506).
+#[test]
+fn a_computed_column_is_counted_as_it_is_written() {
+    use bicraft_pbix::structural::{NewColumnValues, StructuralData};
+    use bicraft_vertipaq::{CellValue, CodedColumn};
+    const ROWS: i64 = 1 << 20;
+    let dir = TempDir::new("whole-computed-column");
+    let path = dir.join("notes.pbix");
+    let m = "let N = List.Numbers(1, 60000), T = List.Transform(N, each Text.Repeat(Text.From(_ * 7919) & \" \", 20)) \
+             in Table.FromColumns({T}, type table [Note = text])";
+    let mut s = Session::new();
+    for (id, p) in [
+        ("model.new", json!({"name": "Notes"})),
+        ("table.import", json!({"name": "Notes", "m": m})),
+        ("report.new", json!({})),
+        ("file.save_as", json!({"path": path})),
+    ] {
+        run(&mut s, id, &p);
+    }
+    let pkg = bicraft_opc::Package::open(&path).unwrap();
+    let part = pkg.get(bicraft_pbix::DATA_MODEL).unwrap();
+    let values = CodedColumn::from_values((0..ROWS).map(|i| CellValue::Real(i as f64 / 7.0)).collect());
+    let data = StructuralData {
+        columns: vec![NewColumnValues {
+            table: "Notes".into(),
+            column: "Part".into(),
+            values: values.unwrap(),
+        }],
+        ..StructuralData::default()
+    };
+    let model = s.model.clone().unwrap();
+    // the least room beside what opening the part takes that holds the writing
+    let fits = |room: usize| {
+        let pool = pool(1 << 40);
+        let at = crate::preview::store::StoredPart::of(part);
+        let (memory, editor) = crate::write_memory::WriteMemory::open(pool, part, &at).unwrap();
+        pool.set_limit(Some(memory.counted() + room));
+        memory.encoding(&data, &[], &model, &editor, &[]).is_ok()
+    };
+    let (mut less, mut enough) = (0usize, 1 << 30);
+    assert!(fits(enough));
+    while enough - less > 1 << 16 {
+        let half = (less + enough) / 2;
+        if fits(half) { enough = half } else { less = half }
+    }
+    // (sixteen bytes a row are the segments being written)
+    let each = enough as f64 / ROWS as f64;
+    assert!((30.0..64.0).contains(&each), "{each} bytes a value");
 }

@@ -1,9 +1,52 @@
-// Starts the browser build of the BIcraft app (apps/bicraft-web, docs/dev/interface.md, "Serving"): the module that
+// Starts the browser build of the BIcraft app (apps/bicraft-web, docs/dev/browser-app.md, "Serving"): the module that
 // wasm-bindgen generated, then its WebAssembly. Its `main` takes over the canvas. A browser that
 // cannot run it is told so, with the link to the HTML page. On a phone, the page the report opens on
-// is shown meanwhile as the server drew it for this reader (docs/dev/interface.md, "The first page on a phone").
+// is shown meanwhile as the server drew it for this reader (docs/dev/browser-app.md, "The first page on a phone").
 
 const place = document.getElementById("bicraft_loading");
+
+// The app's runner asks for the browser's next frame at each frame, drawn or not: sixty times a second for a page that
+// nobody touches, each of which wakes the page, and the program that shows it. So once nothing was drawn for a
+// second, a frame that is asked for waits: for a hand on the page, for the app, which calls `bicraftAwake` when it
+// draws and when it hears something, or for a tenth of a second, in which the app sees that its next drawing is due.
+const AWAKE_MS = 1000;
+const ASLEEP_MS = 100;
+{
+  const ask = window.requestAnimationFrame.bind(window);
+  const forget = window.cancelAnimationFrame.bind(window);
+  const waiting = new Map();
+  let until = performance.now() + 20000;
+  let timer = 0;
+  let made = 0;
+  const give = () => {
+    clearTimeout(timer);
+    timer = 0;
+    const all = [...waiting.values()];
+    waiting.clear();
+    for (const one of all) ask(one);
+  };
+  window.bicraftAwake = () => {
+    until = performance.now() + AWAKE_MS;
+    if (waiting.size) give();
+  };
+  window.requestAnimationFrame = (then) => {
+    if (performance.now() < until) return ask(then);
+    // (below zero: no number of the browser's own)
+    made -= 1;
+    waiting.set(made, then);
+    timer ||= setTimeout(give, ASLEEP_MS);
+    return made;
+  };
+  window.cancelAnimationFrame = (id) => {
+    if (!waiting.delete(id)) forget(id);
+  };
+  const hand = ["pointerdown", "pointermove", "pointerup", "pointercancel", "pointerover", "pointerout", "mousedown", "mousemove", "mouseup",
+    "wheel", "touchstart", "touchmove", "touchend", "touchcancel", "keydown", "keyup", "beforeinput", "input", "compositionstart",
+    "compositionupdate", "compositionend", "paste", "copy", "cut", "click", "contextmenu", "dragenter", "dragover", "dragleave", "drop",
+    "focus", "blur", "resize", "scroll", "popstate", "hashchange", "pageshow", "message"];
+  for (const e of hand) window.addEventListener(e, window.bicraftAwake, { capture: true, passive: true });
+  document.addEventListener("visibilitychange", window.bicraftAwake);
+}
 // The sentences of this page, in the languages of the app.
 const words = {
   en: ["This browser cannot show the BIcraft app: it needs WebAssembly, and WebGL 2 or WebGPU.", "Open the report in the simple page",

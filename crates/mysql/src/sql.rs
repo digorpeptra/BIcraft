@@ -122,6 +122,10 @@ fn is_date(c: &str) -> String {
 }
 
 impl Dialect for MySql {
+    /// (unsigned there: less than nothing is an error)
+    fn row_number(&self, order: &str) -> String {
+        format!("CAST(ROW_NUMBER() OVER ({order}) AS SIGNED)")
+    }
     fn scope(&mut self, columns: &[RemoteColumn]) {
         let day = |c: &&RemoteColumn| matches!(c.ty, RemoteType::Date | RemoteType::DateTime);
         self.days = columns.iter().filter(day).map(|c| c.name.clone()).collect();
@@ -399,6 +403,16 @@ pub fn collations(schema: &str, item: &str) -> String {
     format!(
         "SELECT COLUMN_NAME, CHARACTER_SET_NAME, COLLATION_NAME FROM information_schema.COLUMNS \
          WHERE TABLE_SCHEMA = {} AND TABLE_NAME = {} AND COLLATION_NAME IS NOT NULL",
+        text_literal(schema),
+        text_literal(item)
+    )
+}
+
+/// The decimal columns of four decimals at most of the table `schema`.`item`, from `information_schema.COLUMNS`.
+pub fn cents(schema: &str, item: &str) -> String {
+    format!(
+        "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = {} AND TABLE_NAME = {} \
+         AND DATA_TYPE = 'decimal' AND NUMERIC_SCALE <= 4",
         text_literal(schema),
         text_literal(item)
     )

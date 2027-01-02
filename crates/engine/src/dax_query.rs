@@ -710,7 +710,7 @@ fn evaluate(
         let mut run = |st: &mut State, model: &SemanticModel| {
             let qm = query_model(model, text, &q.defines).ok()?;
             let asked = (q.as_ref(), text);
-            let told = match from_source(s, st, (model, &qm), asked, &how) {
+            let told = match from_source(s, st, (model, &qm), asked, &how, false) {
                 Some(told) => told,
                 None => over_tables(s, st, (model, &qm), asked, (None, &[]), &how),
             };
@@ -800,7 +800,7 @@ fn evaluate(
     if aggregated.is_none()
         && !blocked
         && !detail
-        && let Some(told) = from_source(s, st, (model, &qm), (&q, text), &how)
+        && let Some(told) = from_source(s, st, (model, &qm), (&q, text), &how, true)
     {
         return told;
     }
@@ -808,20 +808,22 @@ fn evaluate(
 }
 
 /// The answer to `q`, written `text`, where the tables it reads are live: over the groups a visual of the same fields would ask
-/// (`preview_dq_query.rs`), else over the columns it names of each large table, on a state of its own. `None`: over every column,
-/// one left out being needed or no such table being read.
+/// (`preview_dq_query.rs`), else, where `firsts` (not over the tables that roles leave), over the first rows of a table whose rows
+/// are listed (`preview_dq_firsts.rs`), else over the columns it names of each large table, on a state of its own. `None`: over every
+/// column, one left out being needed or no such table being read.
 fn from_source(
     s: &Session,
     st: &mut State,
     (model, qm): (&SemanticModel, &SemanticModel),
     (q, text): (&Query, &str),
     how: &Evaluated<'_>,
+    firsts: bool,
 ) -> Option<Result<Answer, String>> {
     let limits = how.limits;
     let mut rows = Vec::new();
     let mut ask = |st: &mut State, asked: &super::super::dq::Rewritten<'_>| {
         let over = st.dq_model.clone()?;
-        let types = types_of(s, st, asked, limits);
+        let types = types_of(s, st, asked, limits)?;
         let how = Evaluated {
             types: &types,
             ..*how
@@ -841,11 +843,48 @@ fn from_source(
     if let Some(value) = super::super::dq::query_from_groups(s, st, qm, (q, text), limits, &mut ask) {
         return Some(Ok(Answer { value, rows }));
     }
+    if firsts && let Some(told) = first_rows(s, st, qm, (q, text), how) {
+        return Some(Ok(told));
+    }
     let columns = super::super::dq::query_columns(s, st, qm, text)?;
     let mut apart = super::super::dq::isolated(st);
     apart.dq_columns = columns;
     let told = over_tables(s, &mut apart, (model, qm), (q, text), (None, &[]), how);
     (!apart.dq_short).then_some(told)
+}
+
+/// The answer to `q`, written `text`, where it lists the rows of a live table: the first ones, and how many there are.
+fn first_rows(
+    s: &Session,
+    st: &mut State,
+    qm: &SemanticModel,
+    of: (&Query, &str),
+    how: &Evaluated<'_>,
+) -> Option<Answer> {
+    let over = |st: &mut State, m: &SemanticModel, of: (&Query, &str), (max_rows, as_text): (usize, bool)| {
+        let how = Evaluated {
+            max_rows,
+            as_text,
+            ..*how
+        };
+        over_tables(s, st, (m, m), of, (None, &[]), &how).ok()
+    };
+    let mut keys = |st: &mut State, m: &SemanticModel, text: &str| {
+        let (q, _) = bicraft_dax::parse_query(text);
+        let mut apart = super::super::dq::isolated(st);
+        apart.dq_model = Some(Arc::new(m.clone()));
+        let told = over(&mut apart, m, (&q?, text), (super::super::dq::MOST_KEYS, false))?;
+        let rows = told.value.pointer("/results/0/rows")?.as_array()?.iter();
+        rows.map(|r| r.as_object()?.values().next().cloned()).collect()
+    };
+    let mut rows = Vec::new();
+    let mut ask = |st: &mut State| {
+        let told = over(st, qm, of, (how.max_rows, how.as_text))?;
+        rows = told.rows;
+        Some(told.value)
+    };
+    let value = super::super::dq::first_rows(s, st, qm, of, how.max_rows, &mut keys, &mut ask)?;
+    Some(Answer { value, rows })
 }
 
 /// How a query is evaluated, and what its caller wants told.
@@ -863,13 +902,13 @@ struct Evaluated<'a> {
     types: &'a [(String, DataType)],
 }
 
-/// The types of the values of `asked`, by the names of their columns.
+/// The types of the values of `asked`, by the names of their columns; `None`: a union gives a column values of two types.
 fn types_of(
     s: &Session,
     st: &mut State,
     asked: &super::super::dq::Rewritten<'_>,
     limits: &PreviewLimits,
-) -> Vec<(String, DataType)> {
+) -> Option<Vec<(String, DataType)>> {
     let mut ctx = super::super::Ctx {
         s,
         st,
@@ -877,12 +916,22 @@ fn types_of(
         limits,
     };
     let mut eng = Engine::new(&mut ctx);
-    let mut out = Vec::new();
+    let mut out: Vec<(String, DataType)> = Vec::new();
+    let mut untold: Vec<String> = Vec::new();
     for (name, measure) in &asked.values {
+        let name = format!("[{name}]");
         let ty = eng.measure_def(None, measure).and_then(|m| eng.measure_type(&m));
-        out.extend(ty.map(|ty| (format!("[{name}]"), ty)));
+        let known = out.iter().find(|(known, _)| *known == name);
+        match (ty, known) {
+            (Some(ty), Some((_, known))) if *known != ty => return None,
+            (Some(ty), None) => out.push((name, ty)),
+            (Some(_), Some(_)) => {}
+            (None, _) => untold.push(name),
+        }
     }
-    out
+    // (the values of one table alone do not tell the type of a union's column)
+    out.retain(|(name, _)| !untold.contains(name));
+    Some(out)
 }
 
 /// The answer to `q`, written `text`, over the rows `st` has of the tables of `qm`, the model `model` with what the query

@@ -156,6 +156,47 @@ fn state_returns_the_latest_snapshot() {
     );
 }
 
+/// Pages that were closed leave their places to others at once.
+#[test]
+fn a_closed_page_gives_its_stream_back_at_once() {
+    let view = start();
+    let addr = view.addr();
+    let full: Vec<_> = (0..64)
+        .map_while(|_| {
+            let mut s = connect(addr);
+            let asked = format!(
+                "GET /api/events HTTP/1.1\r\nHost: localhost:{}\r\n\r\n",
+                addr.port()
+            );
+            s.write_all(asked.as_bytes()).unwrap();
+            let mut head = [0u8; 12];
+            s.read_exact(&mut head).unwrap();
+            (&head == b"HTTP/1.1 200").then_some(s)
+        })
+        .collect();
+    assert!(full.len() < 64, "no limit was met");
+    let gone = Instant::now();
+    drop(full);
+    loop {
+        let asked = format!(
+            "GET /api/events HTTP/1.1\r\nHost: localhost:{}\r\n\r\n",
+            addr.port()
+        );
+        let mut s = connect(addr);
+        s.write_all(asked.as_bytes()).unwrap();
+        let mut head = [0u8; 12];
+        s.read_exact(&mut head).unwrap();
+        if &head == b"HTTP/1.1 200" {
+            break;
+        }
+        assert!(
+            gone.elapsed() < Duration::from_secs(8),
+            "the places are still taken"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 #[test]
 fn sse_delivers_published_snapshots() {
     let view = start();
@@ -919,7 +960,7 @@ fn interactions_need_the_token_this_origin_and_a_json_body() {
     assert_eq!(json_body(&bad), json!({"ok": false, "error": "no such action"}));
 }
 
-/// `/app/`: the browser build of the egui app (docs/dev/interface.md, "Serving") with the page's tokens, its files,
+/// `/app/`: the browser build of the egui app (docs/dev/browser-app.md, "Serving") with the page's tokens, its files,
 /// or 404 in a build without it.
 #[test]
 fn serves_the_browser_app() {

@@ -1,5 +1,5 @@
 //! What the aggregations that need every value of a group (a median, a percentile, a deviation, a
-//! sum of doubles) read from the rows of each value (`docs/dev/engine.md`, "Rows per value, medians and percentiles";
+//! sum of doubles) read from the rows of each value (`docs/dev/column-store.md`, "Rows per value, medians and percentiles";
 //! G490): a histogram, or lists where most of its places would be empty.
 //! Role: aggregate column value (fast-path)
 //!
@@ -57,6 +57,7 @@ pub(super) const NUMBERS: Agg = Agg::Percentile(Nth {
     k: u64::MAX,
     exclusive: false,
     iterated: false,
+    zeros: false,
 });
 
 /// The largest whole number whose sum with another such one a double holds.

@@ -119,6 +119,10 @@ pub trait Dialect {
         let _ = descending;
         format!("{} {word}", self.ident(column))
     }
+    /// The place of a row in `order` (an `ORDER BY`), from 1, as a whole number that may be taken from a smaller one.
+    fn row_number(&self, order: &str) -> String {
+        format!("ROW_NUMBER() OVER ({order})")
+    }
     /// The decimal join key `key`, for a source that does not compare decimals of unlike scales:
     /// both sides are written so.
     fn decimal_key(&self, key: String) -> String {
@@ -186,7 +190,14 @@ pub fn predicate<D: Dialect + ?Sized>(d: &mut D, p: &Pred) -> Result<String, Str
         Pred::Columns { left, op, right } => {
             let (a, b) = (d.ident(left), d.ident(right));
             let held = format!("{} AND {}", d.is_null(left, false), d.is_null(right, false));
-            format!("({held} AND {a} {} {b})", op.sql())
+            let mut both = format!("{a} {} {b}", op.sql());
+            if *op != CmpOp::Ne {
+                // (what is no number is over none and equal to none, on either side)
+                for c in [left, right] {
+                    both = d.ordered(c, CmpOp::Gt, both);
+                }
+            }
+            format!("({held} AND {both})")
         }
         Pred::Among {
             column,
@@ -585,6 +596,32 @@ pub fn rows<D: Dialect + ?Sized>(
             );
             Ok((sql, columns.to_vec()))
         }
+        Some(Change::Index {
+            name,
+            start,
+            step,
+            sort,
+        }) => {
+            items.extend(columns.iter().map(|c| d.ident(&c.name)));
+            let order = order_by(d, sort, words.0, words.1);
+            let at = d.row_number(order.trim_start());
+            // (no order is left to the rows read: the query around them has it)
+            items.push(format!("{start} + {step} * ({at} - 1) AS {}", d.ident(name)));
+            let sql = format!(
+                "(SELECT {} FROM {table}) AS {}",
+                items.join(", "),
+                d.ident("bicraft_indexed")
+            );
+            let mut out = columns.to_vec();
+            out.push(RemoteColumn {
+                name: name.clone(),
+                ty: RemoteType::Int64,
+                comparable: true,
+                padded_text: false,
+                binary_collation: None,
+            });
+            Ok((sql, out))
+        }
         Some(Change::ReplaceText {
             columns: of,
             from,
@@ -866,11 +903,18 @@ pub fn select_limit<D: Dialect + ?Sized>(
             JoinKind::Right => "RIGHT",
             JoinKind::Full => "FULL",
             JoinKind::RightAnti => {
-                if !rule.nulls.is_empty() {
-                    return Err("an anti join whose keys may be null on both sides is not written".into());
+                if rule.nulls.is_empty() {
+                    // (beside a row that none matches, the columns before are null: they equal nothing)
+                    matched.push(format!("CASE WHEN {on} THEN 0 ELSE 1 END = 1"));
+                } else {
+                    // (two nulls match, so a column tells which of them a row gave)
+                    let held: Vec<String> = columns.iter().chain(&added).map(|c| d.ident(&c.name)).collect();
+                    let own = held.len().saturating_sub(j.columns.len());
+                    let held = held.get(..own).unwrap_or_default().join(", ");
+                    let (row, before) = (d.ident("bicraft_row"), d.ident("bicraft_before"));
+                    from = format!("(SELECT {held}, 1 AS {row} FROM {from}) AS {before}");
+                    matched.push(format!("{row} IS NULL"));
                 }
-                // (beside a row that none matches, the columns before are null: they equal nothing)
-                matched.push(format!("CASE WHEN {on} THEN 0 ELSE 1 END = 1"));
                 "RIGHT"
             }
             JoinKind::Anti | JoinKind::Semi => {

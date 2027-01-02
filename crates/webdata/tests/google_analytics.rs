@@ -11,11 +11,12 @@ use bicraft_data::connect::Connectors;
 use bicraft_data::{CellValue, Error, SourceOptions, TableData};
 use bicraft_webdata::auth::Secret;
 use bicraft_webdata::fake::google_analytics::{
-    ADMIN_PATH, DATA_PATH, QUOTA_PROPERTY, start_google_analytics, throttling,
+    ADMIN_PATH, DATA_PATH, QUOTA_PROPERTY, lacking, start_google_analytics, throttling,
 };
 use bicraft_webdata::fake::{FakeHttp, Request, start};
 use bicraft_webdata::google_sheets::TokenProvider;
 use bicraft_webdata::{GoogleAnalyticsConnector, Settings};
+use serde_json::json;
 
 /// The fake API's token: a synthetic text, never a real one.
 const TOKEN: &str = "synthetic-analytics-token";
@@ -415,4 +416,64 @@ fn relative_date_tests_fold_into_the_report_dates() {
         run("Date.IsInPreviousDay([Date]) or Date.IsInNextDay([Date])"),
         (2, whole)
     );
+}
+
+/// What a report gathers under `(other)`, samples, leaves out, shortens or restricts is told with its rows, once for
+/// all its pages; a whole report tells nothing.
+#[test]
+fn what_a_report_lacks_is_told() {
+    use bicraft_data::connect::{Connector, CubeColumn, CubeQuery};
+    let by_day = CubeColumn::Dimension {
+        name: "Date".into(),
+        dimension: "date".into(),
+        attribute: "date".into(),
+    };
+    let q = CubeQuery {
+        table: vec!["Blog".into(), "Blog".into()],
+        columns: vec![by_day],
+        ..CubeQuery::default()
+    };
+    let told = |said: serde_json::Value| {
+        let srv = start(lacking(TOKEN, said)).unwrap();
+        let provider: TokenProvider = Arc::new(|| Ok(Secret::new(TOKEN)));
+        let c = GoogleAnalyticsConnector::new(
+            Settings::default(),
+            &srv.url(ADMIN_PATH),
+            &srv.url(DATA_PATH),
+            provider,
+        );
+        let mut source = c.unwrap().open("GoogleAnalytics.Accounts", &[]).unwrap();
+        // six days, four rows a page
+        assert_eq!(source.fetch_cube(&q, 100).unwrap().rows.len(), 6);
+        source.cut()
+    };
+    assert!(
+        told(json!({"dataLossFromOtherRow": false, "samplingMetadatas": [], "subjectToThresholding": false}))
+            .is_empty()
+    );
+    for (said, want) in [
+        (json!({"dataLossFromOtherRow": true}), "under `(other)`"),
+        (
+            json!({"samplingMetadatas": [{"samplesReadCount": "250", "samplingSpaceSize": "1000"}]}),
+            "a sample, 250 of 1000 events",
+        ),
+        (json!({"samplingMetadatas": [{}]}), "a sample of its events"),
+        (
+            json!({"subjectToThresholding": true}),
+            "the rows of too few users",
+        ),
+        (
+            json!({"dataTruncationReasons": [{"dataTruncationType": "T", "dataTruncationMessage": "nothing before May"}]}),
+            "every day of the report of property 2004: nothing before May",
+        ),
+        (
+            json!({"schemaRestrictionResponse": {"activeMetricRestrictions": [{"metricName": "purchaseRevenue"}]}}),
+            "the metric `purchaseRevenue`",
+        ),
+    ] {
+        let got = told(said);
+        assert!(matches!(&got[..], [one] if one.contains(want)), "{want}: {got:?}");
+    }
+    let both = told(json!({"dataLossFromOtherRow": true, "subjectToThresholding": true}));
+    assert_eq!(both.len(), 2, "{both:?}");
 }

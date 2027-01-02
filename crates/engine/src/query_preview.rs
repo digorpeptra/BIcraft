@@ -12,11 +12,13 @@
 //! cannot open connections) and runs exclusively.
 
 use bicraft_model::NameCase;
+use std::cell::RefCell;
 use std::sync::Arc;
 use std::time::Instant;
 
 use bicraft_data::m::{Cancel, StepReport, StepReuse, StepStore};
 use bicraft_data::replay::Replay;
+use bicraft_data::stamp::Trace;
 use bicraft_data::{Limits, Moment, SourceOptions, TableData};
 use serde_json::{Value, json};
 
@@ -134,6 +136,8 @@ pub(crate) struct Evaluated {
     pub report: StepReport,
     /// What its sources answered ([`explain_errors`]).
     pub replay: Replay,
+    /// What its sources left out of their answers ([`bicraft_data::connect::Source::cut`]).
+    pub cuts: Vec<String>,
 }
 
 /// The value at `row` of column `column` as the query gives it: a time of the day without a
@@ -222,6 +226,9 @@ pub(crate) fn query_preview(s: &Session, p: &Value) -> Result<Value, String> {
         "evaluated_steps": ev.report.evaluated,
         "elapsed_ms": u64::try_from(ev.started.elapsed().as_millis()).unwrap_or(u64::MAX),
     });
+    if !ev.cuts.is_empty() {
+        answer["cut"] = json!(ev.cuts);
+    }
     if explain {
         // the error values the rows hold (shown as null): each column's count, and where the
         // first one starts for the first columns
@@ -358,6 +365,8 @@ struct Prepared<'a> {
     reuse: StepReuse,
     /// What the sources answered, for the evaluations after the first.
     replay: Replay,
+    /// What the last evaluation read, when connectors may be.
+    trace: RefCell<Trace>,
     /// The flags that stop this call (a newer preview, the client gone).
     cancel: Cancel,
     /// Query diagnostics over the session, when they run (`query_diagnostics.rs`).
@@ -384,6 +393,11 @@ impl Prepared<'_> {
         o.reuse = Some(self.reuse.clone());
         o.cancel = Some(self.cancel.clone());
         o.moments = true;
+        if !o.connectors.is_empty() {
+            let trace = Trace::new();
+            o.trace = Some(trace.clone());
+            self.trace.replace(trace);
+        }
         o.requests = self.recording.as_ref().map(|r| r.log.clone());
         if !self.drafts.is_empty()
             && let Some(m) = self.s.model.as_ref()
@@ -467,6 +481,7 @@ fn prepare_with<'a>(s: &'a Session, p: &Value, replay: Replay) -> Result<Prepare
         started,
         reuse: StepReuse::new(Arc::clone(&s.kept_steps.0)),
         cancel: Cancel::new(s.cancel_flags()),
+        trace: RefCell::default(),
         recording: None,
     })
 }
@@ -812,6 +827,7 @@ fn evaluate_prepared(
         scalar,
         report: pr.reuse.report(),
         replay: pr.replay.clone(),
+        cuts: pr.trace.borrow().cuts(),
     })
 }
 

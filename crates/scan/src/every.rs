@@ -1,5 +1,5 @@
 //! Every group of several columns together with what its rows add up to, made or folded while the groups are told apart
-//! (`docs/dev/engine.md`, "Groups told apart by their hash").
+//! (`docs/dev/column-store.md`, "Groups told apart by their hash").
 //!
 //! The rows are dealt once to parts whose groups a core's own cache holds, as for the first groups (`firsts.rs`). A part is
 //! added up as its groups are met; what is asked of a group is then said at once, so a fold over the groups (the largest sum, how

@@ -189,6 +189,7 @@ impl Run<'_, '_, '_> {
             led: false,
             parts: None,
             rows: None,
+            of_cell: false,
         }))
     }
 
@@ -314,6 +315,7 @@ impl Run<'_, '_, '_> {
             led: false,
             parts: None,
             rows: None,
+            of_cell: false,
         }))
     }
 

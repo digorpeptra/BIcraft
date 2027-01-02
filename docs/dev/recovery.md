@@ -172,6 +172,10 @@ locked) as **offers**: the snapshot's `recovery.offers` and `recovery.list`. Eac
   alive: false}`, the instance that left it. The desktop's start screen lists held journals after
   the offers ("Open in another running BIcraft (process N, started DATE)", or "Open in another
   tab of this window"), with no Open or Recover.
+- **Held as the file opened, free later.** A file opened while another session holds unsaved edits to it (a tab whose command
+  runs on, a server that stops while the next one starts, another window) has them offered once that session is gone, without being
+  opened again: the desktop window and the server look every second (`Session::recovery_look_again`; on the server for the sessions an
+  open page shows, `crates/mcp/src/http/outside.rs`), and `recovery.list` always reads them as they are.
 - The open file must have no unsaved edits. Only `Exact` commands replay: a tampered journal
   cannot run a file, network or recovery command. The applied journal is deleted once every edit
   applied. The recovered edits are journaled again in the new session's own journal.
@@ -200,7 +204,7 @@ opened the new file).
   "view" | "workspace", applied, total, complete, failed: {index, command, error}, not_applied:
   [{command}], kept, revision}`. When the replay stopped, the old session's journal is kept with
   a recovery copy of its edited model and report (`kept`, its id): the merged session offers it
-  (`base: "changed"`, recoverable from the copy), so the tab's recovery prompt shows it and the
+  (`base: "changed"`, recoverable from the copy), so the tab's recovery prompt shows it once the tab's edits are saved, and the
   edited model as it was can be recovered over the upload, or discarded. When every edit
   applied, the old journal is deleted.
 - **When it cannot merge**, the upload is refused with 409 as before, nothing written, and the
@@ -261,7 +265,7 @@ Tests: `crates/env/src/changes.rs` stops and fails a save at each of its steps;
 
 ## In the app
 
-- **Prompt.** It opens when the snapshot has an offer. An offer that cannot be recovered says why and has Discard and Later only. A reader cannot recover or discard. An offer whose data folder or cache
+- **Prompt.** It opens when the snapshot has an offer and the document no unsaved edits, over which nothing is recovered: with some, once they are saved. An offer that cannot be recovered says why and has Discard and Later only. A reader cannot recover or discard. An offer whose data folder or cache
   file is gone says so before, and a recovery that could not set them back shows the error with the count of edits recovered.
 - **File view.** The desktop reads its recovery folder at start, the browser asks its server. A model never saved opens on the desktop in a tab of its own (a new, empty session runs
   `recovery.apply {id}`); in the browser it runs in the open tab, which must have no unsaved edits. Files another running session holds unsaved edits to follow, naming that instance, without a button.

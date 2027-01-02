@@ -2,7 +2,6 @@
 //! column alone, and how many rows it has without a value being made.
 //! Role: count row visual (fast-path)
 
-use super::super::super::some_ranks::Ranks;
 use super::super::storage::cells::CellItem;
 use super::super::{Narrowed, visible};
 use super::*;
@@ -56,11 +55,6 @@ const OF_FILTERS: &[&str] = &[
     "DATESQTD",
     "DATESYTD",
 ];
-
-/// The rows of a code, `n` of the table's own, with its blank row where it is the blank's.
-fn with_blank(code: u32, n: u64) -> u64 {
-    n.saturating_add(u64::from(code == 0))
-}
 
 impl Engine<'_, '_> {
     /// Whether each of `items` is, in a cell, what the rows of the cell alone make, and an error in none: one more filter that
@@ -482,192 +476,47 @@ impl Engine<'_, '_> {
         Ok(crossed)
     }
 
-    /// Whether the first `wanted` combinations of a crossing that has as many surely take more than `work`, where the columns of a
-    /// table come apart in its `order` (grouping column, descending): its rows are read for each combination of the columns before
-    /// the last of them ([`Walk`]). Only the first values of its first column are met within that work, each with every
-    /// combination of the tables in between, and a reading finds no more than the rows that one of them has.
+    /// Whether the first combinations of a crossing that has many surely take more than `work`, where the columns of a table come
+    /// apart in its `order` (grouping column, descending): its rows are read once for each time that the order comes back to it, at
+    /// least ([`Walk`]).
     pub(in crate::preview::general) fn walk_is_too_long(
         &mut self,
         (base, narrowed): (&FCtx, Narrowed),
         groups: &[ColId],
         order: &[(usize, bool)],
-        (wanted, work): (usize, u64),
+        work: u64,
     ) -> Result<bool, Fail> {
-        let mut columns = Vec::with_capacity(order.len());
-        for (g, desc) in order {
+        // the tables in the order, each as many times as its columns come apart
+        let mut runs: Vec<TabId> = Vec::with_capacity(order.len());
+        for (g, _) in order {
             let Some(c) = groups.get(*g).copied() else {
                 return Ok(false);
             };
-            columns.push((self.col_table(c)?, c, *desc));
+            let t = self.col_table(c)?;
+            if runs.last() != Some(&t) {
+                runs.push(t);
+            }
         }
-        // the columns whose table has others, not next to them, before them
-        let apart = |i: &usize| {
-            let t = columns.get(*i).map(|(t, ..)| *t);
-            let before = columns.get(..*i).unwrap_or(&[]);
-            before.last().map(|(x, ..)| *x) != t && before.iter().any(|(x, ..)| Some(*x) == t)
-        };
-        let apart: Vec<usize> = (0..columns.len()).filter(apart).collect();
-        if apart.is_empty() || !told_first() {
+        if !told_first() {
             return Ok(false);
         }
-        let mut masks: Vec<(TabId, Option<Arc<Vec<bool>>>)> = Vec::new();
-        for (x, ..) in &columns {
-            if masks.iter().any(|(y, _)| y == x) {
-                continue;
-            }
-            let own = self.narrowed_to(base, *x, narrowed);
-            let mask = self.mask(own.as_ref().unwrap_or(base), *x)?;
-            // (with a table that shows no row there is no combination, which takes no time to find)
-            if !(0..self.rows(*x)?).any(|row| visible(mask.as_ref(), row)) {
+        let mut long = false;
+        for t in &runs {
+            let times = runs.iter().filter(|x| *x == t).count();
+            let rows = self.rows(*t)?.saturating_mul(times);
+            long = long || times > 1 && u64::try_from(rows).unwrap_or(u64::MAX) > work;
+        }
+        if !long {
+            return Ok(false);
+        }
+        // (with a table that shows no row there is no combination, which takes no time to find)
+        for t in &runs {
+            let own = self.narrowed_to(base, *t, narrowed);
+            let mask = self.mask(own.as_ref().unwrap_or(base), *t)?;
+            if !(0..self.rows(*t)?).any(|row| visible(mask.as_ref(), row)) {
                 return Ok(false);
             }
-            masks.push((*x, mask));
         }
-        for at in apart {
-            if self.reads_too_much(&columns, at, &masks, (wanted, work))? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    /// [`Engine::walk_is_too_long`], for the readings of the rows of the table whose columns come apart at the place `at` of `columns`
-    /// (the table, the column, descending); `masks`: the rows each table shows.
-    fn reads_too_much(
-        &mut self,
-        columns: &[(TabId, ColId, bool)],
-        at: usize,
-        masks: &[(TabId, Option<Arc<Vec<bool>>>)],
-        (wanted, work): (usize, u64),
-    ) -> Result<bool, Fail> {
-        let Some((t, ..)) = columns.get(at).copied() else {
-            return Ok(false);
-        };
-        let Some((from, (_, c, desc))) = (0..).zip(columns.iter().copied()).find(|(_, (x, ..))| *x == t)
-        else {
-            return Ok(false);
-        };
-        // the readings there is work for
-        let rows = self.rows(t)?;
-        let most = work / u64::try_from(rows.max(1)).unwrap_or(u64::MAX);
-        let most = usize::try_from(most).unwrap_or(usize::MAX);
-        // the combinations of the tables between the two columns, at least, and of those after them, at most, for each reading
-        let (mut between, mut after) = (1usize, 1usize);
-        let mut own = None;
-        for (x, mask) in masks {
-            if *x == t {
-                own = mask.as_ref();
-                continue;
-            }
-            let places = || (0usize..).zip(columns).filter(|(_, (y, ..))| y == x);
-            let Some(first) = places().map(|(i, _)| i).next() else {
-                continue;
-            };
-            if from < first && first < at {
-                let mut members = 1usize;
-                for (_, (_, c, _)) in places().filter(|(i, _)| *i < at) {
-                    members = members.max(self.values_shown(*c, mask.as_ref())?);
-                }
-                between = between.saturating_mul(members);
-            }
-            if places().any(|(i, _)| i > at) {
-                // (of a table met before: within the rows that a value of its first column has)
-                let each = match columns.get(first).filter(|_| first < at) {
-                    Some((_, c, _)) => {
-                        let d = self.col(*c)?;
-                        let counts = self.full_counts(&d)?;
-                        counts.and_then(|counts| {
-                            (0..)
-                                .zip(counts.iter())
-                                .map(|(code, n)| with_blank(code, *n))
-                                .max()
-                        })
-                    }
-                    None => None,
-                };
-                let all = self.rows(*x)?.saturating_add(1);
-                after = after.saturating_mul(each.map_or(all, |n| usize::try_from(n).unwrap_or(usize::MAX)));
-            }
-        }
-        // (and the one of the blank row, which may be among them)
-        let met = most.div_ceil(between).max(1).saturating_add(1);
-        let Some(found) = self.rows_of_first(c, desc, own, met)? else {
-            return Ok(false);
-        };
-        let found = usize::try_from(found).unwrap_or(usize::MAX);
-        Ok(most.saturating_mul(found).saturating_mul(after) < wanted)
-    }
-
-    /// How many values of `c` the rows that `mask` shows have, the blank aside.
-    fn values_shown(&mut self, c: ColId, mask: Option<&Arc<Vec<bool>>>) -> Result<usize, Fail> {
-        let d = self.col(c)?;
-        if mask.is_none() {
-            return Ok(d.values.present());
-        }
-        let n = d.codes.len();
-        self.tick_scan(n)?;
-        let mut met = vec![false; d.values.len()];
-        for code in (0..n)
-            .filter(|row| visible(mask, *row))
-            .filter_map(|row| d.codes.get(row))
-        {
-            if let Some(met) = met.get_mut(code as usize) {
-                *met = true;
-            }
-        }
-        Ok(met.iter().skip(1).filter(|met| **met).count())
-    }
-
-    /// The most rows that `mask` shows of one of the `met` first values of `c`, in its order, that have some, the blank row among
-    /// those without a value. `None`: not known.
-    fn rows_of_first(
-        &mut self,
-        c: ColId,
-        desc: bool,
-        mask: Option<&Arc<Vec<bool>>>,
-        met: usize,
-    ) -> Result<Option<u64>, Fail> {
-        let d = self.col(c)?;
-        let counts = match mask {
-            None => self.full_counts(&d)?,
-            Some(_) => {
-                let (n, card) = (d.codes.len(), d.values.len());
-                let _held =
-                    self.charge_bytes(&|| "a column's rows per value".into(), card.saturating_mul(8))?;
-                self.tick_scan(n)?;
-                let mut counts = vec![0u64; card];
-                for code in (0..n)
-                    .filter(|row| visible(mask, *row))
-                    .filter_map(|row| d.codes.get(row))
-                {
-                    if let Some(count) = counts.get_mut(code as usize) {
-                        *count = count.saturating_add(1);
-                    }
-                }
-                Some(Arc::new(counts))
-            }
-        };
-        let Some(counts) = counts else {
-            return Ok(None);
-        };
-        let table = self.col_table(c)?;
-        let table = self.tabs.get(table).map(|x| x.name.clone()).unwrap_or_default();
-        let name = self.cols.get(c).map(|i| i.name.clone()).unwrap_or_default();
-        let Some(ranks) = Ranks::all(self.ctx, &(table, name, d, desc)) else {
-            return Ok(None);
-        };
-        let mut first: std::collections::BinaryHeap<(u32, u64)> = std::collections::BinaryHeap::new();
-        for (code, rank) in ranks.each() {
-            let own = counts.get(code as usize).copied().unwrap_or(0);
-            let own = with_blank(code, own);
-            if own == 0 || first.len() >= met && first.peek().is_some_and(|(last, _)| *last <= rank) {
-                continue;
-            }
-            first.push((rank, own));
-            if first.len() > met {
-                first.pop();
-            }
-        }
-        Ok(first.iter().map(|(_, rows)| *rows).max())
+        Ok(true)
     }
 }

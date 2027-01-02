@@ -1,4 +1,4 @@
-# The processor's instructions for each question of counts_by_blocks.txt, by cargo xtask work-counts
+# The processor's instructions for each question of counts.txt, by cargo xtask work-counts
 # --instructions --accept (docs/dev/checks.md, "The engine's work, counted").
 by rustc 1.99.1 (58cf8f9c3 2026-10-13) x86_64
 

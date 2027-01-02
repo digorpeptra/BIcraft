@@ -412,28 +412,35 @@ fn body(app: &mut App, ui: &mut Ui, st: &mut ExportData, l: Lang) {
                     .color(t.ok),
                 );
                 crate::past_currency::show(ui, crate::past_currency::said(v, l).as_deref(), t.text);
-                let count = |key: &str| v.get(key).and_then(Value::as_u64);
-                if let (Some(all), Some(left)) = (count("rows_behind"), count("total_rows")) {
-                    let text = crate::tr!(
-                        l,
-                        "⚠ Rows equal in every column are written once: of the {all} rows behind the visual, {left} are left.",
-                        "⚠ Les lignes égales dans toutes les colonnes ne sont écrites qu'une fois : des {all} lignes derrière le visuel, il en reste {left}.",
-                        all,
-                        left
-                    );
-                    ui.label(RichText::new(text).color(t.warn));
-                }
-                if v.get("truncated").and_then(Value::as_bool) == Some(true) {
-                    ui.label(
-                        RichText::new(l.t(
-                            "⚠ The visual has more rows than the format's limit: the first ones were written.",
-                            "⚠ Le visuel a plus de lignes que la limite du format : les premières ont été écrites.",
-                        ))
-                        .color(t.warn),
-                    );
-                }
+                show_warnings(ui, l, v, t.warn);
             }
         }
+    }
+}
+
+/// What the answer `v` of an export says that its file lacks, or has otherwise than shown, in the window's language.
+/// The amounts past the largest one have a line of their own ([`crate::past_currency`]).
+pub(crate) fn warnings(l: Lang, v: &Value) -> Vec<String> {
+    let past = v.get("past_currency").and_then(Value::as_array);
+    let of_past = |said: &str| {
+        let names = past.into_iter().flatten().filter_map(Value::as_str);
+        names
+            .filter_map(|n| said.strip_prefix(n))
+            .any(|rest| rest.starts_with(": Past the largest amount"))
+    };
+    let said = v.get("warnings").and_then(Value::as_array).into_iter().flatten();
+    said.filter_map(Value::as_str)
+        .filter(|w| !of_past(w))
+        .take(50)
+        .map(|w| format!("⚠ {}", clip(&crate::engine_words::said(l, w), 600)))
+        .collect()
+}
+
+/// [`warnings`], each on a line.
+pub(crate) fn show_warnings(ui: &mut Ui, l: Lang, v: &Value, color: egui::Color32) {
+    for text in warnings(l, v) {
+        let r = ui.label(RichText::new(&text).color(color));
+        crate::keyboard::live_region(ui.ctx(), r.id, &text);
     }
 }
 

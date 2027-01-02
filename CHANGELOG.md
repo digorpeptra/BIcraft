@@ -10,6 +10,117 @@ files.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A measure added up over rows that `CALCULATETABLE` chose** is under the filters of the visual again, as in Power BI and in BIcraft before 0.16.3: `SUMX(CALCULATETABLE(FILTER(ALL('Date'[Date]), 'Date'[Date] <= d), ALL(Product)), [Sales])` gave the sales of every product where the page shows one. It took a limit (`<=`, `TOPN`, `WINDOW`) inside `CALCULATETABLE`, and some 65,000 pairs of a row and a cell: 300 days beside 300 days (G1515).
+- **`ISFILTERED` and `ISCROSSFILTERED` written in the condition of a `FILTER`** see the filters of the cell again, as in Power BI and in BIcraft before 0.16: in a visual by category, `COUNTROWS(FILTER(Sales, ISFILTERED(Product[Category])))` counted nothing, and with `NOT` every row. Written outside the condition (`IF(ISFILTERED(…), …)`), as it usually is, it was right (G1523).
+- **The ideas report and our pictures give each thing the colour one expects**: the sun is yellow, water blue, wind green and gas red, tea green and coffee brown.
+- **A slicer clicked again answers sooner** where the page counts distinct values or shows several sums side by side: the rows are read for the first choices, not for each. Three pages of six visuals over three million rows, 1.2 to 1.4 ms a click where they took 2 to 4.6 (G960). A distinct count by month or by category takes about half as long on two or four threads (G810).
+- **Two slicers on columns of one table, and a measure that takes one of them away**: with the year 2024 and two colours chosen, `ALL` of the year counted a colour that was not sold in 2024 too; Power BI leaves it out, unless the model's value filters are *independent* (as in the models BIcraft makes, whose figures do not change). So in a visual filtered by pairs or by a measure, where a total of every year by year counts the countries kept with that year alone. In every visual, export and query, over tables imported or read live (G1501, G1489).
+- **`ALLSELECTED` of the calendar in a query filtered by rows of sales** (`FILTER(Sales, …)`), by country, counts the days of that country's own sales (4 for France where it counted the 6 of every country), and a country and a year without such a sale have no row, as in Power BI (G1489), unless the model's value filters are *independent*, as in those BIcraft makes.
+- **A long table sorted from the smallest value**, or from the largest average, ratio or amount made row by row, shows its first rows without making the others: on ten million sales by day, customer and product, 0.6 s from the least average or the least amount where it took 4 and 50, 1.9 s from the largest amount where it took 6 (G1176).
+- **A long table of a measure that has a value everywhere** (`AVERAGE(…) + 1`), with two columns of one table on either side of another's, shows its first rows; it was refused (G1190).
+- **See records over a live source** asks it for the first rows alone, and for how many there are: a thousand of a million sales in under 0.1 s, where the table took 1.5. A table of more rows than BIcraft reads from a source is no longer refused there. An export of a live visual in the order of a number or a day asks for the groups it writes, and no other: 30,000 rows of a million sales in under 2 s, where it took 13 (G1114).
+- **A model with a calculation group** lists the rows of its long tables as quickly as one without, where no item of the group is on the visual (G1114).
+- **Last year's value beside a condition on a column of the table**, or under a filter that reaches the calendar from a table of its own, no longer has every combination listed (G1176). The same for a measure that begins with `VAR` and then adds up a column.
+- **A file whose parts lead back to one another**, as those saved by Power BI Desktop, answers its first questions sooner: what several columns lead back to is decompressed once. On ten million rows written so by BIcraft, 0.6 s for the first table of a page instead of 0.85, and a third less for five questions in turn (G852).
+- **Saving an imported table after looking at it** no longer reads its file again (G835).
+- **Some thirty figures of DAX that differed from Power BI's**, as Power BI Desktop answered them: a number of characters that is not whole in `LEFT`, `RIGHT` and `MID` is rounded, `MEDIANX` counts a blank as 0, `COALESCE`, `DIVIDE` and `LOOKUPVALUE` give results of one type, `ALLSELECTED` of several columns lists them all, `AMORDEGRC` and eight other calls are computed where they were refused, and a role shows the blank member that its sales lead to (G584, G442, G1056, G545, G571, G1053).
+- **BIcraft shows its own visuals as Power BI Desktop will**: without an identity, a visual of ours has its legend at the bottom, no axis title, and the title and subtitle Power BI writes, which its base theme gives it there. What you chose, an identity, a setting or what a BIcraft Spec says, wins over that theme
+  in both; for a report made before, `report.update_visuals` sees to it (G1490).
+- **A page given a dark colour is that colour in Power BI Desktop**, where it was lighter; the same for its wallpaper and its filter pane (G1500).
+- **The ready-made reports in Power BI Desktop**: no scroll bar in a text box, a filter pane one can read in Marathon, the names of the fields in French, and no more "(%) (%)" in the format pane. `report.render` notes a text box too low for its text (G1493).
+- **The line that says a visual's total is a sum of its rows** stays readable under a small ring (G1493).
+- **BIcraft's own visuals write every number in its column's format**: a share is `24%` and not `0.24` in BIcraft Spec, and a year used as a name is `2017` and not `2,017` in all nineteen; the days and the scale of the Calendar, the Org Chart, the Map and
+  the numeric axis of Line / Area+ follow the format too. It comes with version 2.7.0.0 of these visuals, as the lines below: `report.update_visuals` brings a report's to it (G1406).
+- **A figure stays inside its card in a wide font**, and so in a ranking and a gauge: it is written smaller, even where a size is set (G1449). The word under a ring's total and the labels of a card are written smaller before they are cut (G1370), and a name beside a ring is
+  whole where there is room (G1449).
+- **A visual's title comes back when the identity that had taken it goes**, also on a copy of the visual (G1265).
+- **Nothing is left out without a word in our visuals**: the marks past what a visual draws in Power BI (G546), the points of a heat map past the end set on an axis, in both scatter charts (G1403), an image the report does not hold (G1355), a legend's zone where no legend is drawn (G1273).
+- **Small drawings of our visuals**: the letters of a title are as much closer when it is written smaller (G1273), a legend's scroll bar is under its names and no longer over them (G1265), and the empty days of a minimal calendar have the shade of an identity's ground in the app too (G1355).
+- **BIcraft's List slicer and its cards of a category go on past 30,000 rows** as you scroll, in the app and in an export; the slicer's search is typed in its own box (G274).
+- **Active Directory: a listing of more than 500 people, groups or computers** is read from a directory that gives one cookie for a whole search, as Samba's does; it was refused with "the same paged results cookie twice" (G21).
+- **The number of points a theme sets for scatter charts is followed**; only the one set on the chart was (G1403).
+- **`report.custom_visuals` no longer calls current a BIcraft visual that another build wrote under the same version** (G1409).
+- **What a service leaves out is said**, when a table is loaded and in the previews: the rows of a Salesforce report past 2,000, a Delta Sharing table past the call's row limit (one million by default), the records of Azure Resource Graph past the first 1,000. An error that Delta Sharing or Azure Cost Management puts inside its answer is an error; the
+  table came short or empty. Snowflake lists every database and schema, past 10,000 too (G1482).
+- **A visual over SQL Server filtered on a moment** of a `datetime` column with a fraction of a second has its rows; it could be empty, and `<`, `>` and `<>` were wrong by a few rows (G1482).
+- **A native query of Databricks that writes is not sent twice** when the connection is lost, and Snowflake does not run one twice (G1482).
+- **Redshift in a database that ignores case** groups and joins `a` and `A` apart; **sums of whole numbers past 64 bits** are numbers on Azure Data Explorer, Db2, BigQuery and SAP HANA; a `real` of PostgreSQL is the same number through a pooler (G1482, G1307).
+- **Under a role such as `Size >= 1`, a table read live** leaves out the rows that are no number (`NaN`), as the same rows imported do (G1096).
+- **Visuals over a live database, under a role whose filter calculates with measures** (`ROUND([Total] / 3, 0) >= 2`, a sum of a measure over the years, a `CALCULATE`, a measure against a column of the row), ask for groups and not for every row: 20,000 rows of a million sales for half of the visuals, where each brought 1.4 million. **Queries written with `UNION` or `GENERATE`** do too; they were refused where the table was too large (G1096).
+- **After a change of the model's language**, a text looked for is found even when a question was running at that moment (G1482).
+- **The Total of a waterfall of more than 1,000 categories** is that of them all: it was that of the first thousand, with "First rows only" under the chart. The others are one step, *Other* (G1404).
+- **A measure kept in the report is taken wherever one of the model is**: it is in the Data pane, and a visual can be filtered, sorted, ranked and coloured by it, in the app, by a command or by an agent ("no measure named" before). A title, a button, a text box or a goal line that such a measure gives shows its value (G1453).
+- **A calculated table of millions of rows** takes about the memory of a loaded one, and less time than before: for 5 million rows of five columns, 1.0 s and 484 MB where it took 5.0 s and 1,420 MB (G438).
+- **A calculated column of 30 million values** is saved with 3 GB of memory. Numbers needed more than 4 GB, and texts could end the program; what does not fit is refused, and says so (G506).
+- **A redacted copy of a large `.pbix`** no longer holds its data decompressed whole: 30 million rows need 600 MB, where they needed 800 (G506).
+- **A long table sorted from the largest sum of a small number**, as a quantity of 1 to 20, shows its first rows without making the others: 1.45 s on ten million sales where it took 2.7, and 2.45 s on twenty million, where it was refused. Last year's value beside several columns of the sales, one of them under a condition, is shown so too (G1176).
+- **Six windows of BIcraft side by side in a browser** go on working: with one more than five on one server, every window waited for ever. They share the browser's connections, and a window without one of its own learns of a change within two seconds or so (G649).
+- **A browser window that nobody touches** uses half the processor it did, and a page closed in the browser is let go of at once by `bicraft-cli view` too (G649).
+- **A filter, or a theme that styles one type of visual, draws again only the visuals it changes**; it drew the whole page (G1361).
+- **The Performance analyzer in a browser** gives the drawing time of each visual after a refresh that changed no figure; it said 0 ms (G1361).
+- **What a service leaves out is said, in more places**: the rows that Google Analytics gathers under `(other)`, samples, or leaves out for having few users, and what a FHIR server warns of (G1521).
+- **An export says everything that its file lacks**: one stopped by its time was said to be past the format's limit, and column groups left out, texts cut or filters not applied were not said in the window. *Export query results* tells the rows that a
+  service left out and the cells in error (G1114).
+- **Unsaved edits of a tab or a window that closes are offered to the other one that has the file open**, and by a server that starts while another stops, without opening the file again (G1519).
+- **Two sources appended in one step**, one without a privacy level, could be refused where the levels allow them (G1074).
+
+### Added
+
+- **BIcraft Matrix sorts by a click on a header**, a value's or the rows', and colours the cells of one value or puts an icon in them **by rule**: along the values, or by one or two limits of yours (G274).
+- **Four settings of our visuals** (G1407): the order of the groups of a Box plot by the value in their middle, a ranking without its gap to the first, two limits of yours marked on a Calendar's scale, and a Histogram of durations whose axis reads 3:30 and not 3.5.
+- **Large texts of Db2, Oracle and SAP HANA** (`CLOB`, `NCLOB`, `DBCLOB`) are read whole; a table that had one was refused until the column was removed. Seen on a real Db2; Oracle and SAP HANA by our test servers only (G21).
+- **Views of SQLite and DuckDB files with the functions people use most**: parts of dates and days between two dates (`EXTRACT`, `date_part`, `date_diff`), `left`, `right`, `split_part` and `median` of DuckDB, `julianday`, `printf` and `total` of SQLite, `LIKE … ESCAPE` and `WITH RECURSIVE` in both. Such a view was listed and did not load (G161).
+- **A database file larger than the memory**: a table of a SQLite or DuckDB file is read from the disk without the rest of the file, its write-ahead log included; past 32 MB the whole file was held (G261).
+- **Large files in a folder, and large files of fixed width**: both are read in pieces, as a large CSV file is; they were refused past 256 MB (G1074, G530).
+- **An agent closes any window of the app**: `ui.close` takes `dialog`, for a window that has no word of its own such as *Import notes*, and `ui.inspect` says whether one is open. `bicraft-cli ui methods` names every key of `ui.set` (G1371, G1340).
+- **An image behind the plot of a chart**: those a report has under the bars, lines or points of Power BI's charts are drawn, and *Format › Plot area › Image* sets one, or repeats it as a mosaic. They were left out (G1356).
+- **Heat maps and clusters**: a map's heat map, an Azure map's, and its bubbles gathered under their number, are drawn as the Format pane sets them; they showed plain bubbles (G92).
+- **A pattern over a page from its format window**: an image repeated as a mosaic, or a small motif, with its size, its spacing and its colours. It keeps its shape when the page is made larger; it was stretched (G1355).
+- **Your own images beside the values, and rules by the figure**, in the window of the values' icons: a logo beside each customer, an arrow beside what is under 50. Icons read from a column follow it at each refresh (G1357).
+- **A motif for one value alone**, in the Format pane (G1355).
+- **"Text wrap" of a title**: a title wider than its visual goes on under its first line where the report asks; it was cut (G1220).
+- **An image behind the plot** of a column, bar, line, area, combo, ribbon, waterfall or scatter chart of Power BI is drawn, and put there by the Format pane (Plot area) or `visual.format` with `plot_image` (G1356).
+
+### Changed
+
+- **SQL over a SQLite or DuckDB file with a join, a window function, `DISTINCT` or a sort of every row** takes about half the time and a small part of the memory: 500,000 rows joined with 5,000 and grouped take 39 MB where they took 609. `IN (SELECT …)` no longer compares every row with every value (G261).
+- **Power Query: looking a table up by a function of its column** (`Table.SelectRows(Rates, each Text.Lower([Code]) = r[Code])`) no longer goes through the whole table for each row, ten times faster over 200 rows and a hundred over 10,000; `Record.TransformFields` in a step of many rows takes about half the time (G1044).
+- **Queries of databases and services are read a piece at a time with the privacy firewall on** too, which is how the app refreshes: their tables were held whole, and the source was asked twice (G1074).
+- **More steps of the query editor are done by the database** (PostgreSQL, MySQL, MariaDB, SQL Server): an index column after a sort by a key, totals of a right, full or anti merge, a right anti merge whose keys may be empty (G660).
+- **An export of a live visual sorted by its largest values** asks the database for the first groups alone (G1114).
+- **Groups, limits and joins written in SQL over a SQLite or DuckDB file** read the table as they go and look the joined rows up by their key, where every row was held and every pair of rows compared (G261).
+- **Files of two drives, or with privacy levels that let them be used together**, are read in pieces with the privacy firewall on; they were held whole (G1074).
+- **An error in one of several files says which file** however small the files are (G1074).
+- **A dry run on a server no longer makes another editor's change refused**: what would be done was counted as done (G1409).
+- **A calculated table follows the type of its source**: after a text column became a whole number, a column made from it stayed a text and its sum failed (G479).
+- **`sources rebase` and `env apply` give their warnings once applied**, as their dry run does: a query that could not be read, a parameter that was not added (G50).
+- **A query or script tab whose text starts with a byte order mark keeps it** in a project (G588).
+- **A `.pbix` that holds its data can be given another database** with `sources rebase` or an environment profile, from test to production. Its tables keep their rows, and BIcraft says that they are older until you refresh; it was refused, and a project had to be made first (G50).
+- **A `.pbix` whose data part is over 4 GiB**, some 125 million rows with texts, shows its figures, and its model can be edited, refreshed and saved (G830).
+- **In the browser, what another program changes in the server's file comes in beside your unsaved changes** within seconds, as in the desktop app. You heard of it at the save, which was refused (G684).
+- **A project that Git or a cloud folder is still writing is read once it is whole**, not file by file (G684).
+- **A merge follows pages and visuals whose folder was renamed by hand**: they were taken as deleted and added (G486).
+- **The refresh times and storage statistics of a project are read from a small part of its data file**, not from the whole of it (G838).
+- **`bicraft-cli view` prepares less at each change of a report**: the pictures made for the older HTML page are made once somebody opens that page, no longer for the browser app, which draws for itself (G1340).
+- **What 0.16.3 made slower is quick again**: a click on a slicer over ten million rows (0.02 s from the third choice on, where 0.16.2 took 0.05), and BIcraft's own visuals in Power BI, whose numbers were written twice over: a Scatter+ of 10,000 points is filtered, resized or given another setting in 17 to 66 ms where it took 67 to 107, and the map first draws in 120 ms for 200. `report.update_visuals` brings the visuals of a report to 2.6.2.0 (G1510, G1511).
+- **A measure that counts groups of a table without a key, each judged under these same groups** (`FILTER(SUMMARIZE(Team, …), ISBLANK(CALCULATE(…, SUMMARIZE(Team, …))))`), is calculated; it was refused (G1483).
+- **A table filtered by a measure and answered from aggregation tables** no longer says that a total is missing where its rows add up to it, past a million groups (G1486).
+- **On a server, an edit, an undo or a save made just after the network came back no longer goes to another file.** The tab's file was being opened again, and what was done meanwhile went to the file the workspace shares, or was answered "no model is open". It now waits for its own file, or says that it was not done (G1441).
+- **On a server, a report opened again at the moment its idle tab closes offers the unsaved edits at once**; the next opening did (G1514).
+- **A question asked of a server while its file is replaced** reads the new file, where it could say that no model is open; a file that is gone is named (G1441).
+- **Undo after a `.pbix` was saved as a project** says which tables come back without their rows, and which file has them (G1459).
+- **Visuals over a live database, under a role whose filter compares a measure, two texts or two amounts**, ask for groups and not for every row: they answer where the rows were too many (G1096).
+- **Spark, Hive and Impala** send the groups that a filter on a measure keeps, and the first ones of a first N, where they sent them all (G1307).
+- **Maps by the names of places show places from everywhere**: all of them up to 3,500, then a sample spread over the map, where the first 1,000 by name were drawn. Those not found are counted from every row (G1404).
+- **Scatter charts with a play axis, "Show value as" or a visual calculation are drawn from every row**; they kept the first 3,500 (G1403).
+- **The axis of several levels of a bar chart has a column of names for each level**, where all the names were joined on one line and cut (G1180).
+- **A click or a setting draws again only the visuals it changes** (G1361).
+- **Key influencers analyse an amount or a price that is different on each row**, up to a million values; they left out a number of more than 20,000 (G33).
+- **The image of a ground is sharp**: up to 1,600 pixels are kept, for 512 (G1355).
+- **A Gantt parts the years with a line**, and heads a summed column by its name (G99).
+
 ## [0.16.3] - 2027-01-02
 
 ### Fixed

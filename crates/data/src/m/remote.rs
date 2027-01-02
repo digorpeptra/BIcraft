@@ -58,6 +58,7 @@
 //!   `Table.RowCount(Table.Distinct(_))` ([`fold_distinct_rows`]);
 //! - `Table.Skip`, `Table.Range`, `Table.LastN` and `Table.RemoveLastN` after a sort that leaves no
 //!   tie, which the catalog's unique keys tell ([`total_order`]): a source has no first row otherwise;
+//! - after such a sort, `Table.FillDown`, `Table.FillUp` ([`fold_fill`]) and `Table.AddIndexColumn` ([`fold_index`]);
 //! - `Table.Unpivot` and `Table.UnpivotOtherColumns` ([`fold_unpivot`]), `Table.ReplaceValue`
 //!   ([`fold_replace`]).
 //!
@@ -356,6 +357,7 @@ pub(crate) fn flow(e: ConnectError) -> Flow {
             parameters: Value::Null,
             code: Value::Null,
             view: false,
+            file: None,
             described: false,
         })),
         ConnectErrorKind::Limit => Flow::Fatal(Error::LimitExceeded(e.message)),
@@ -1656,6 +1658,9 @@ fn fetch_chunks(
     };
     if stopped.is_none() {
         read.map_err(flow)?;
+        for said in r.source.borrow_mut().cut() {
+            interp.mark_cut(said);
+        }
     }
     if interp.logs_requests() {
         let mut req = SourceRequest::new(r.connector, "query", String::new(), total, started);
@@ -1747,8 +1752,16 @@ pub(crate) fn in_pieces(v: &Value) -> Option<Rc<Remote>> {
     }
 }
 
+/// Notes that the current step reads the rows of the table `v`, which are not asked for yet.
+pub(crate) fn foresee(interp: &mut Interp, v: &Value) -> Res<()> {
+    match v {
+        Value::Remote(r) => interp.fw_foresee(r.target.as_ref(), r.carried),
+        _ => Ok(()),
+    }
+}
+
 /// The rows of an [`in_pieces`] table as [`force`] reads them, handed to `out` in tables of `rows` rows or a little
-/// more, one at least; the request is checked and logged as it does.
+/// more, one at least; the request is checked and logged as it does, and was noted before ([`foresee`]).
 pub(crate) fn pieces(
     interp: &mut Interp,
     r: &Remote,
@@ -1758,7 +1771,7 @@ pub(crate) fn pieces(
     let Node::Table(plan) = &r.node else {
         return fatal(Error::Connector("a navigation table has no rows to read".into()));
     };
-    r.request(interp, 0)?;
+    interp.fw_check(r.target.as_ref(), r.carried)?;
     // asked before the read: the source is busy while it hands the rows over
     let kinds = kinds_of(r, plan)?;
     let read = Plan {
@@ -2052,6 +2065,7 @@ fn fold_step(interp: &mut Interp, r: &Remote, plan: &Plan, name: &str, args: &[V
         "Table.Join" => fold_kept(r, plan, args, interp.stored_text)?,
         "Table.FillDown" | "Table.FillUp" => fold_fill(r, plan, name == "Table.FillUp", args)?,
         "Table.AddColumn" => fold_add_column(interp, r, plan, args)?,
+        "Table.AddIndexColumn" => fold_index(r, plan, args)?,
         "Table.Distinct" => fold_distinct(r, plan, args.get(1), false)?,
         "Table.Skip" | "Table.RemoveFirstN" | "Table.Range" | "Table.LastN" | "Table.RemoveLastN" => {
             fold_cut(r, plan, name, args)?
@@ -2193,6 +2207,15 @@ fn over_columns(r: &Remote, o: &Over) -> Res<Vec<RemoteColumn>> {
             ..c
         }));
     }
+    if let Some(Change::Index { name, .. }) = &o.change {
+        columns.push(RemoteColumn {
+            name: name.clone(),
+            ty: RemoteType::Int64,
+            comparable: true,
+            padded_text: false,
+            binary_collation: None,
+        });
+    }
     Ok(columns)
 }
 
@@ -2244,6 +2267,7 @@ fn never_null(r: &Remote, plan: &Plan, column: &str) -> Res<bool> {
     };
     match &o.change {
         Some(Change::Unpivot { attribute, value, .. }) if column == attribute || column == value => Ok(true),
+        Some(Change::Index { name, .. }) if column == name => Ok(true),
         Some(Change::Replace { columns, to }) => match columns.iter().find(|(c, _)| c == column) {
             Some(_) if to.is_none() => Ok(false),
             Some((_, Pred::IsNull(_))) => Ok(true),
@@ -2275,6 +2299,7 @@ fn unique_sets(r: &Remote, plan: &Plan) -> Res<Vec<Vec<String>>> {
     match &o.change {
         None => {}
         Some(Change::Unpivot { .. }) => sets.clear(),
+        Some(Change::Index { name, .. }) => sets.push(vec![name.clone()]),
         Some(Change::Replace { columns, .. }) => {
             sets.retain(|set| !columns.iter().any(|(c, _)| set.contains(c)));
         }
@@ -2958,9 +2983,6 @@ fn fold_nested_join(r: &Remote, plan: &Plan, args: &[Value], stored_text: bool) 
         left_keys.push(l);
         right_keys.push(k);
     }
-    if kind == JoinKind::RightAnti && !nulls.is_empty() {
-        return Ok(None);
-    }
     let mut next = plan.clone();
     // the rows keep the table's columns by name from here on
     if next.columns.is_none() && next.joins.is_empty() {
@@ -3056,8 +3078,12 @@ fn fold_aggregated(
         return Ok(None);
     };
     let plain = p.collations.iter().all(Option::is_none) && p.uppers.iter().all(Option::is_none);
-    let kept = matches!(p.rule.kind, JoinKind::Left | JoinKind::Inner);
-    if **name != *p.name || specs.is_empty() || !plain || !kept || same_in_any_case(&p.right_keys) {
+    if **name != *p.name
+        || specs.is_empty()
+        || !plain
+        || p.rule.kind == JoinKind::Semi
+        || same_in_any_case(&p.right_keys)
+    {
         return Ok(None);
     }
     let right = visible(&p.right, &p.right_plan)?;
@@ -3137,8 +3163,14 @@ fn fold_aggregated(
         left_carried: p.left_carried,
     };
     let columns = totals.into_iter().zip(names).collect();
-    let mut next = with_join(before, &left, &joined, p.rule.clone(), columns);
-    if p.rule.kind == JoinKind::Left {
+    let (mut before, mut rule) = (before, p.rule.clone());
+    if rule.kind == JoinKind::Anti {
+        // the rows that no group matches, beside which there is none then
+        before = with_join(before, &[], &joined, rule.clone(), Vec::new());
+        rule.kind = JoinKind::Left;
+    }
+    let mut next = with_join(before, &left, &joined, rule, columns);
+    if matches!(p.rule.kind, JoinKind::Left | JoinKind::Full | JoinKind::Anti) {
         for (columns, n) in counts.into_iter().zip([0, 1]).filter(|(c, _)| !c.is_empty()) {
             let change = Change::Replace {
                 columns,
@@ -3223,6 +3255,52 @@ fn fold_fill(r: &Remote, plan: &Plan, up: bool, args: &[Value]) -> Res<Option<Pl
         sort: plan.sort.clone(),
     };
     over_rows(r, plan, Some(change))
+}
+
+/// Largest start and step, in size, of an index column numbered by the source: no row goes past 64 bits.
+const MOST_INDEX: f64 = 1e6;
+
+/// `Table.AddIndexColumn(t, name, start, step, type)` of rows whose sort leaves no tie, from a whole number by another.
+fn fold_index(r: &Remote, plan: &Plan, args: &[Value]) -> Res<Option<Plan>> {
+    let Some(Value::Text(name)) = args.get(1) else {
+        return Ok(None);
+    };
+    let number = |at: usize, none: i64| match args.get(at) {
+        None | Some(Value::Null) => Some(none),
+        Some(Value::Number(n)) if n.f().fract() == 0.0 && n.f().abs() <= MOST_INDEX => Some(n.f() as i64),
+        _ => None,
+    };
+    let given = match args.get(4) {
+        None | Some(Value::Null) => MType::facet(Kind::Number, Facet::Int64),
+        Some(Value::Type(t)) if t.kind == Kind::Number => (**t).clone(),
+        _ => return Ok(None),
+    };
+    let (Some(start), Some(step)) = (number(2, 0), number(3, 1)) else {
+        return Ok(None);
+    };
+    if step == 0 || r.source.borrow().folds_rows().is_none() || !total_order(r, plan)? {
+        return Ok(None);
+    }
+    // (a source that knows no case takes two such names for one)
+    let held = |c: &RemoteColumn| c.name.to_lowercase() == name.to_lowercase();
+    if visible(r, plan)?.iter().any(held) || !r.source.borrow_mut().folds_fill().map_err(flow)? {
+        return Ok(None);
+    }
+    let change = Change::Index {
+        name: name.to_string(),
+        start,
+        step,
+        sort: plan.sort.clone(),
+    };
+    let mut next = over_rows(r, plan, Some(change))?;
+    if let Some(next) = &mut next {
+        next.told.push(Told {
+            column: name.to_string(),
+            sum: false,
+            given: Some(given),
+        });
+    }
+    Ok(next)
 }
 
 /// `Table.RemoveColumns` of the column of a folded nested join, never expanded: the rows of the left
@@ -4268,7 +4346,11 @@ fn fold_rows(interp: &mut Interp, r: &Remote, plan: &Plan, args: &[Value]) -> Re
     if plan.is_cut() {
         return Ok(None);
     }
-    let Some(pred) = rows_pred(interp, r, args, false, || visible(r, plan))? else {
+    let own = plan.rows.is_none() && plan.union.is_empty() && plan.joins.is_empty();
+    let saved = std::mem::replace(&mut interp.own_columns, own);
+    let pred = rows_pred(interp, r, args, false, || visible(r, plan));
+    interp.own_columns = saved;
+    let Some(pred) = pred? else {
         return Ok(None);
     };
     if !r.source.borrow().folds_filter(&pred) {
@@ -4393,6 +4475,20 @@ fn predicate(
         }
         Expr::Binary(op, a, b) => {
             let op = cmp_op(*op)?;
+            if let (Some((x, rounds)), Some((y, too))) =
+                (amount_of(interp, a, param, env), amount_of(interp, b, param, env))
+                && (rounds || too)
+            {
+                let mut source = r.source.borrow_mut();
+                if !(interp.stored_text && interp.own_columns && source.folds_columns()) {
+                    return None;
+                }
+                let cents = source.cents(&r.path).ok()?;
+                let held = |c: &str, rounds: bool| !rounds || cents.iter().any(|x| x == c);
+                return (held(x, rounds) && held(y, too))
+                    .then(|| two_columns(columns, x, op, y, true))
+                    .flatten();
+            }
             let (column, other, op) = match (field_of(a, param), field_of(b, param)) {
                 (Some(c), None) => (c, b, op),
                 (None, Some(c)) => (c, a, flip(op)),
@@ -4701,6 +4797,17 @@ fn field_of<'e>(e: &'e Expr, param: &str) -> Option<&'e str> {
         },
         _ => None,
     }
+}
+
+/// The field of the row that `e` reads, itself or rounded to four decimals (`Currency.From`, and `true`).
+fn amount_of<'e>(interp: &mut Interp, e: &'e Expr, param: &str, env: &Env) -> Option<(&'e str, bool)> {
+    if let Some(c) = field_of(e, param) {
+        return Some((c, false));
+    }
+    let Expr::Call(callee, args) = e else { return None };
+    let [arg] = args.as_slice() else { return None };
+    let c = field_of(arg, param)?;
+    (builtin(interp, callee, param, env) == Some("Currency.From")).then_some((c, true))
 }
 
 /// One comparison, when the source evaluates it as M does (with `stored_text`, also an equality

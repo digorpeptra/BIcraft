@@ -67,6 +67,38 @@ struct Mark {
     any: bool,
 }
 
+/// What the firewall was before it followed steps read in pieces.
+pub(crate) struct Before {
+    trying: bool,
+    apart: usize,
+    asked: usize,
+    stack: usize,
+    read: (u64, u64, bool),
+    groups: HashMap<Rc<str>, u64>,
+}
+
+impl Mark {
+    /// The same step, nothing read.
+    fn unread(&self) -> Mark {
+        Mark {
+            query: Rc::clone(&self.query),
+            step: Rc::clone(&self.step),
+            own: 0,
+            inherited: 0,
+            any: false,
+        }
+    }
+}
+
+/// A step of a query read in pieces. The files its expression names are opened when the steps are put together and its
+/// tables made when their rows are wanted: what it reads is noted each time, as of one step.
+#[derive(Debug)]
+struct Apart {
+    mark: Mark,
+    /// The step that references it, when that one is read in pieces too.
+    parent: Option<usize>,
+}
+
 #[derive(Debug)]
 pub(crate) struct Firewall {
     privacy: Privacy,
@@ -76,6 +108,14 @@ pub(crate) struct Firewall {
     stack: Vec<Mark>,
     /// By query, the bits of the sources its own steps read, but those that reference another query.
     groups: HashMap<Rc<str>, u64>,
+    /// The steps read in pieces.
+    apart: Vec<Apart>,
+    /// The connectors' tables that they will ask for, each with what its query carries.
+    asked: Vec<(Rc<Target>, u64)>,
+    /// Whether steps are being read so: a refusal then sends the query to the evaluator, and is not the evaluation's.
+    trying: bool,
+    /// Whether a public source was read.
+    open: bool,
     /// The first source refused beside those of its partition. The evaluation ends with it, though what tried to fold a
     /// step went on without the value that was not read.
     refused: RefCell<Option<Error>>,
@@ -103,17 +143,113 @@ impl Firewall {
                 any: false,
             }],
             groups: HashMap::new(),
+            apart: Vec::new(),
+            asked: Vec::new(),
+            trying: false,
+            open: false,
             refused: RefCell::new(None),
         }))
     }
 
-    /// Whether the sources read are one, as the files of one place are when no level is set for a file: no step
-    /// may then send the data of one to another.
-    pub fn one_place(&self) -> bool {
-        let file = |kind: &str| matches!(kind, "file" | "folder");
-        self.tracked.len() <= 1
-            && self.tracked.iter().all(|t| file(&t.kind))
-            && !self.privacy.levels.iter().any(|l| file(&l.kind))
+    /// Whether nothing that the steps read in pieces read could be refused, in whatever order their requests were made:
+    /// the sources with a level may all exchange data, and no step that reads one itself is given the data of another
+    /// that may not go there. The order of the evaluator's requests would be another, so it decides when one might. The
+    /// query of a connector's table carries what the step that made it held then, and no more, whichever step asks for its rows.
+    pub fn agreed(&self) -> bool {
+        let level = |t: &Target| t.level.filter(|l| *l != Level::None);
+        // (organizational ones together, or a private one alone: no other two may send both ways)
+        let mut levels = self.tracked.iter().filter_map(|t| level(t));
+        let first = levels.next();
+        let exchange = first.is_none_or(|a| {
+            !self.open && levels.all(|b| may_send(Some(a), Some(b)) && may_send(Some(b), Some(a)))
+        });
+        let of = |bits: u64| {
+            let tracked = self.tracked.iter().enumerate();
+            tracked.filter(move |(i, _)| bits & (1u64 << i) != 0)
+        };
+        let given = |m: &Mark| {
+            let carried = m.own | m.inherited;
+            let others = |to: Option<usize>, level: Option<Level>| {
+                of(carried).all(|(i, from)| Some(i) == to || may_send(from.level, level))
+            };
+            of(m.own).all(|(i, to)| others(Some(i), to.level))
+                && (m.own & OPEN == 0 || others(None, Some(Level::Public)))
+        };
+        let sent = |(to, carried): &(Rc<Target>, u64)| {
+            let protected = matches!(to.level, Some(Level::Organizational | Level::Private));
+            let same = |from: &Target| from.kind == to.kind && from.key == to.key;
+            of(*carried).all(|(_, from)| same(from) || may_send(from.level, to.level))
+                && (carried & OPEN == 0 || !protected)
+        };
+        exchange
+            && self.asked.iter().all(sent)
+            && self.apart.iter().all(|a| given(&a.mark))
+            && self.stack.last().is_none_or(given)
+    }
+
+    /// Starts reading the steps of the current one in pieces: what [`Firewall::tried`] goes back to.
+    pub fn try_apart(&mut self) -> Before {
+        let read = self.stack.last().map(|m| (m.own, m.inherited, m.any));
+        Before {
+            trying: std::mem::replace(&mut self.trying, true),
+            apart: self.apart.len(),
+            asked: self.asked.len(),
+            stack: self.stack.len(),
+            read: read.unwrap_or_default(),
+            groups: self.groups.clone(),
+        }
+    }
+
+    /// Ends what [`Firewall::try_apart`] started; not `done`: the current step is as it was, for the evaluator.
+    pub fn tried(&mut self, before: Before, done: bool) {
+        self.trying = before.trying;
+        self.apart.truncate(before.apart);
+        self.asked.truncate(before.asked);
+        self.stack.truncate(before.stack);
+        if let (Some(m), false) = (self.stack.last_mut(), done) {
+            (m.own, m.inherited, m.any) = before.read;
+            // (a refusal names the step that comes second)
+            self.groups = before.groups;
+        }
+    }
+
+    /// Starts the step `step` of a query read in pieces ([`Firewall::enter`]), which the step `parent` references: its
+    /// number.
+    pub fn enter_apart(&mut self, query: Option<&Rc<str>>, step: &Rc<str>, parent: Option<usize>) -> usize {
+        self.enter(query, step);
+        let mark = self.stack.last().map(Mark::unread);
+        let n = self.apart.len();
+        self.apart.extend(mark.map(|mark| Apart { mark, parent }));
+        n
+    }
+
+    /// Goes on with the step `n` of [`Firewall::enter_apart`], until [`Firewall::pause`]; false: there is no such step.
+    pub fn resume(&mut self, n: usize) -> bool {
+        let Some(a) = self.apart.get(n) else { return false };
+        let mut mark = a.mark.unread();
+        (mark.own, mark.inherited, mark.any) = (a.mark.own, a.mark.inherited, a.mark.any);
+        self.stack.push(mark);
+        true
+    }
+
+    /// Ends the step `n` for now: the steps that reference it are given what it read, and so is the one the query is
+    /// read from, whose functions are called with any of its rows.
+    pub fn pause(&mut self, n: usize) {
+        let Some(done) = self.stack.last() else { return };
+        let read = (done.own, done.inherited, done.any);
+        let query = Rc::clone(&done.query);
+        if let Some(a) = self.apart.get_mut(n) {
+            (a.mark.own, a.mark.inherited, a.mark.any) = read;
+        }
+        let t = self.leave();
+        let (mut at, mut from) = (self.apart.get(n).and_then(|a| a.parent), query);
+        // (a step is numbered after the one that references it)
+        while let Some(a) = at.and_then(|i| self.apart.get_mut(i)) {
+            let other = if a.mark.query != from && read.2 { OTHER } else { 0 };
+            a.mark.inherited |= t | other;
+            a.mark.any |= read.2;
+            (at, from) = (a.parent, Rc::clone(&a.mark.query));
+        }
     }
 
     /// The source `name` of kind `kind`.
@@ -241,7 +377,9 @@ impl Firewall {
         });
         if apart || (group & OPEN != 0 && protected) {
             let e = together(m);
-            *self.refused.borrow_mut() = Some(e.clone());
+            if !self.trying {
+                *self.refused.borrow_mut() = Some(e.clone());
+            }
             return Err(e);
         }
         Ok(())
@@ -257,6 +395,7 @@ impl Firewall {
         let bit = if followed(from.level) {
             self.track(from)?
         } else if from.level == Some(Level::Public) {
+            self.open = true;
             OPEN
         } else {
             0
@@ -268,6 +407,20 @@ impl Firewall {
                 *self.groups.entry(Rc::clone(&m.query)).or_insert(0) |= bit;
             }
         }
+        Ok(())
+    }
+
+    /// The current step will read the rows of a connector's table of `from`, whose query carries `carried`: as if it had
+    /// them from a step that reads them alone.
+    pub fn foresee(&mut self, from: &Rc<Target>, carried: u64) -> Result<(), Error> {
+        let (own, inherited) = self.stack.last().map_or((0, 0), |m| (m.own, m.inherited));
+        self.read(from)?;
+        if let Some(m) = self.stack.last_mut() {
+            let open = if (m.own & !own) & OPEN != 0 { PUBLIC } else { 0 };
+            m.inherited = inherited | (m.own & !own & !OPEN) | open;
+            m.own = own;
+        }
+        self.asked.push((Rc::clone(from), carried));
         Ok(())
     }
 
@@ -377,6 +530,14 @@ impl Interp {
             return fatal(e);
         }
         f.read(to).or_else(fatal)
+    }
+
+    /// The current step will ask `to` for rows, by a query carrying `carried` ([`Firewall::foresee`]).
+    pub(crate) fn fw_foresee(&mut self, to: Option<&Rc<Target>>, carried: u64) -> Res<()> {
+        match (self.firewall.as_mut(), to) {
+            (Some(f), Some(to)) => f.foresee(to, carried).or_else(fatal),
+            _ => Ok(()),
+        }
     }
 
     /// A request from the current step to the source `kind`/`name` (a file, a web URL).

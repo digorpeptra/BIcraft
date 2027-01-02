@@ -943,6 +943,8 @@ impl Run<'_, '_, '_> {
                     }
                 })
             }
+            // (amounts beside decimal numbers: nothing is spelled)
+            Data::Vals(v) if !v.iter().any(|v| matches!(v, V::Text(_))) => Ok(c),
             Data::Vals(_) => {
                 self.step(n.saturating_mul(4), n.saturating_mul(4))?;
                 let _keys = self.keyed(n, &c, &c)?;

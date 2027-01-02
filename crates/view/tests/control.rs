@@ -132,6 +132,22 @@ fn page_reply(view: &ViewHandle, headers: &[(&str, &str)], body: &Value) -> (u16
 }
 
 #[test]
+fn a_page_that_went_gives_its_place_back_at_once() {
+    let view = start(true);
+    let page = Page::connect(&view);
+    drop(page);
+    let gone = Instant::now();
+    while view.control_pages() > 0 {
+        // (a write to it would tell after 15 seconds at the earliest)
+        assert!(
+            gone.elapsed() < Duration::from_secs(8),
+            "the page is still counted"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
 fn a_request_reaches_the_page_and_its_reply_comes_back() {
     let view = start(true);
     let token = view.control_token().unwrap().to_string();

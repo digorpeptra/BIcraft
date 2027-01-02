@@ -4,7 +4,7 @@
 use bicraft_vertipaq::CellValue;
 use serde_json::{Value, json};
 
-use super::super::same_tests::{EXACT, Few, agree, apart, session, var};
+use super::super::same_tests::{EXACT, Few, agree, apart, reference, session, var};
 use super::super::storage::iterx::set_iterx_off;
 use super::super::storage_fuzz::Rng;
 use super::run::expressions::expression_hits;
@@ -62,14 +62,6 @@ fn merged(a: Of, b: Of) -> (Of, Of) {
     match (a, b) {
         (Whole, Amount) | (Amount, Whole) => (Amount, Amount),
         (Real, Whole | Amount) | (Whole | Amount, Real) => (Real, Real),
-        both => both,
-    }
-}
-
-/// `COALESCE` and `DIVIDE`: a whole number in place of an amount is one; the others are not told (G1056) and keep theirs.
-fn of_the_first(a: Of, b: Of) -> (Of, Of) {
-    match (a, b) {
-        (Amount, Whole) => (Amount, Amount),
         both => both,
     }
 }
@@ -169,7 +161,7 @@ fn a_value_has_the_type_of_its_expression_whichever_is_taken() {
             "COALESCE",
             "COALESCE({A}, {B})",
             "COALESCE(IF(Sales[Qty] = 9, {A}), {B})",
-            of_the_first,
+            merged,
         ),
         (
             "MAXX",
@@ -270,9 +262,20 @@ fn a_figure_is_rounded_by_the_type_of_its_expression() {
             "VAR a = 1.5 VAR b = (VAR a = [a amount] RETURN IF([a whole] = 2, 2, a)) RETURN b / 7",
             amount(2.0 / 7.0),
         ),
-        // not told (G1056): each value keeps its type
-        ("COALESCE(Sales[Qty], [a amount]) / 7", decimal(2.0 / 7.0)),
-        ("DIVIDE(Sales[Amount], 0, 2.5) / 7", decimal(2.5 / 7.0)),
+        // (Power BI Desktop 2.161.851.0, 2027-01-01: `COALESCE` as `IF`, a `DIVIDE` of the type of its quotient)
+        ("COALESCE(Sales[Qty], [a amount]) / 7", amount(2.0 / 7.0)),
+        ("COALESCE([a amount], Sales[Weight]) / 7", decimal(3.0 / 7.0)),
+        ("DIVIDE(Sales[Amount], 0, 2.5) / 7", amount(2.5 / 7.0)),
+        ("DIVIDE(Sales[Amount], 0, 1 / 3)", amount(1.0 / 3.0)),
+        ("DIVIDE(Sales[Qty], 0, [a amount]) / 7", decimal(3.0 / 7.0)),
+        (
+            "SUMX(Sales, COALESCE(IF(Sales[Qty] = 9, 1), Sales[Amount], 1.5) / 7)",
+            decimal(3.0 / 7.0 + 2.5 / 7.0),
+        ),
+        (
+            "SUMX(FILTER(Sales, Sales[Qty] = 2), DIVIDE(Sales[Amount], 0, Sales[Weight] / 7))",
+            amount(2.5 / 7.0),
+        ),
     ];
     let asked: Vec<String> = xs.iter().map(|(x, _)| (*x).to_string()).collect();
     let got = values(&mut s, MEASURES, &asked);
@@ -299,6 +302,31 @@ fn imported() -> Session {
     let m = "#table(type table [Qty = Int64.Type, Amount = Currency.Type], {{2, 3}, {5, 2.5}, {6, null}})";
     run(&mut s, "table.import", json!({"name": "U", "m": m}));
     s
+}
+
+/// A column of the question that is an amount in some rows and a whole number in others is an amount in all of them, by the plan
+/// and by the judge that the tests compare it with (G1389).
+#[test]
+fn a_column_of_amounts_and_whole_numbers_is_of_amounts_by_every_way() {
+    let mut s = imported();
+    for made in ["SELECTCOLUMNS", "ADDCOLUMNS"] {
+        let q = format!(
+            "DEFINE VAR p = {made}(U, \"k\", 1, \"v\", IF(U[Qty] > 2, U[Qty], U[Amount])) EVALUATE GROUPBY(p, [k], \
+             \"a\", AVERAGEX(CURRENTGROUP(), [v] * [k]), \"b\", MAXX(CURRENTGROUP(), [v] / 7))"
+        );
+        // (3, 5 and 6)
+        for (way, got) in [
+            ("the plan", by_blocks(&mut s, &q).0),
+            ("the judge", reference(&mut s, &q)),
+        ] {
+            let row = got.unwrap()["results"][0]["rows"][0].clone();
+            assert_eq!(
+                (&row["[a]"], &row["[b]"]),
+                (&json!(4.6667), &json!(0.8571)),
+                "{way}: {made}"
+            );
+        }
+    }
 }
 
 /// A measure under a calculation item that changes the type of those it reads, or puts a number in the place of a blank.

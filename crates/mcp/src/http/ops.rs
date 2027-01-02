@@ -350,9 +350,13 @@ impl Reopen {
 
     /// Opens the file in `session` again (`file.open`) and restores the display settings. A
     /// failure (the file was deleted) leaves the session empty, as a new one: the tool call
-    /// that triggered the reopen runs anyway and reports what it finds.
-    pub(super) fn apply(self, session: &mut Session) -> bool {
-        self.apply_result(session).is_ok()
+    /// that triggered the reopen runs anyway and reports what it finds, with what is given back here.
+    pub(super) fn apply(self, session: &mut Session) -> Result<(), String> {
+        let path = self.path.clone();
+        match self.apply_result(session) {
+            Ok(_) => Ok(()),
+            Err(why) => Err(format!("{path} was open and could not be opened again: {why}")),
+        }
     }
 
     /// Whether reopening would read `target` (or a file below it).

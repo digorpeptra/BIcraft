@@ -362,9 +362,240 @@ fn a_page_takes_one_picture_of_the_mosaic() {
         assert!(e.contains(why), "{e}");
     }
     let e = s
-        .execute("page.format", &json!({"page": at, "background_mosaic": {}}))
+        .execute(
+            "page.format",
+            &json!({"page": at, "background_image": null, "background_mosaic": {}}),
+        )
         .unwrap_err();
     assert!(e.contains("give it in"), "{e}");
+}
+
+/// The background of the first page: its picture, its size there and how the page's window says it is laid.
+fn ground(s: &mut Session) -> (Vec<u8>, (f32, f32), Value) {
+    let snap = s.snapshot();
+    let laid = snap["report"]["pages"][0]["background_image"]["laid"].clone();
+    let r = s.report.as_ref().unwrap();
+    let i = &r.pages[0].extra["objects"]["background"][0]["properties"]["image"]["image"];
+    let name = i["url"]["expr"]["ResourcePackageItem"]["ItemName"]
+        .as_str()
+        .unwrap();
+    let all: Vec<_> = r
+        .resources
+        .iter()
+        .filter(|f| f.path.contains("RegisteredResources"))
+        .collect();
+    let images = all
+        .iter()
+        .filter(|f| f.path.ends_with(".png") || f.path.ends_with(".svg"));
+    assert_eq!(images.count(), 1, "the picture before is not left in the file");
+    let png = all.iter().find(|f| f.path.ends_with(name)).unwrap().bytes.clone();
+    let size = bicraft_render::image_size(&png).unwrap();
+    (png, size, laid)
+}
+
+/// A page made larger, by its format or by a plan, lays its mosaic again over its new size; the settings are
+/// those the window shows, can be changed without the image, and taken away.
+#[test]
+fn a_mosaic_follows_the_size_of_its_page() {
+    let dir = TempDir::new("patterns-relaid");
+    let file = leaf(&dir, "leaf", "#117568");
+    let mut s = session();
+    let at = page(&s);
+    let m = json!({"repeat": "bricks", "size": 80});
+    run(
+        &mut s,
+        "page.format",
+        json!({"page": at, "background_image_path": file, "background_mosaic": m}),
+    );
+    assert_eq!(ground(&mut s).2, json!({"mosaic": m}));
+    let shape = |size: (f32, f32)| size.0 / size.1;
+    run(
+        &mut s,
+        "page.format",
+        json!({"page": at, "size": "custom", "width": 1000, "height": 2000}),
+    );
+    let (tall, size, laid) = ground(&mut s);
+    assert!((shape(size) - 0.5).abs() < 0.01, "{size:?}");
+    assert_eq!(laid, json!({"mosaic": m}));
+    run(
+        &mut s,
+        "report.apply",
+        json!({"spec": {"pages": [{"name": at, "width": 2000, "height": 1000}]}}),
+    );
+    let (wide, size, _) = ground(&mut s);
+    assert!((shape(size) - 2.0).abs() < 0.01, "{size:?}");
+    assert_ne!(tall, wide);
+    // a saved file keeps what it was laid from
+    let pbix = dir.join("laid.pbix");
+    run(&mut s, "file.save_as", json!({"path": pbix, "overwrite": true}));
+    let mut s = Session::new();
+    run(&mut s, "file.open", json!({"path": pbix}));
+    let more = json!({"repeat": "side", "size": 300});
+    run(
+        &mut s,
+        "page.format",
+        json!({"page": at, "background_mosaic": more}),
+    );
+    let (other, _, laid) = ground(&mut s);
+    assert_eq!(laid, json!({"mosaic": more}));
+    assert_ne!(other, wide);
+    run(
+        &mut s,
+        "page.format",
+        json!({"page": at, "background_mosaic": null}),
+    );
+    let (leaf, _, laid) = ground(&mut s);
+    assert_eq!(leaf, std::fs::read(&file).unwrap(), "the image it was made from");
+    assert_eq!(laid, Value::Null);
+}
+
+/// An image given as a ground is kept large enough to be drawn once over a whole visual; one of a fill as a tile; and
+/// all of them together stay within what a visual is trusted to keep.
+#[test]
+fn a_ground_keeps_a_larger_picture() {
+    let dir = TempDir::new("patterns-ground");
+    let mut s = session();
+    let v = add(&mut s, RING, 0);
+    let at = page(&s);
+    let put = |s: &mut Session, object: &str, property: &str, name: &str| {
+        let file = leaf(&dir, name, "#117568");
+        let p = json!({"page": at, "visual": v, "images": [file],
+            "objects": [{"object": object, "property": property, "value": name}]});
+        run(s, "visual.format", p)["images"][0].clone()
+    };
+    let ground = put(&mut s, "idGround", "image", "wall");
+    let tile = put(&mut s, "idFills", "image1", "leaf");
+    assert!(ground["width"].as_u64() > Some(1_200), "{ground}");
+    assert_eq!(tile["width"], 512, "{tile}");
+    // (a picture as heavy as its pixels)
+    let mut state = 7u64;
+    for i in 0..4 {
+        let mut pm = tiny_skia::Pixmap::new(900, 600).unwrap();
+        for p in pm.pixels_mut() {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let b = (state >> 33).to_le_bytes();
+            *p = tiny_skia::ColorU8::from_rgba(b[0], b[1], b[2], 255).premultiply();
+        }
+        let file = dir.join(format!("noise{i}.png"));
+        std::fs::write(&file, pm.encode_png().unwrap()).unwrap();
+        let p = json!({"page": at, "visual": v, "images": [file],
+            "objects": [{"object": "idGround", "property": "image", "value": format!("noise{i}")},
+                        {"object": "idFills", "property": format!("image{}", i + 1), "value": format!("noise{i}")}]});
+        run(&mut s, "visual.format", p);
+    }
+    let all = run(&mut s, "identity.list", json!({}))["images"].clone();
+    let weight: u64 = all
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["bytes"].as_u64().unwrap())
+        .sum();
+    assert!(weight <= 720_000, "{all}");
+    assert!(all[2]["bytes"].as_u64() > Some(90_000), "{all}");
+}
+
+/// A chart of Power BI's over an image: under its gridlines and its bars, over the whole plot and no more; laid as a
+/// mosaic, and taken away.
+#[test]
+fn a_chart_is_drawn_over_the_image_of_its_plot_area() {
+    let dir = TempDir::new("patterns-plot");
+    let file = dir.join("red.svg");
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='30'><rect width='40' height='30' fill='#FF0000'/></svg>";
+    std::fs::write(&file, svg).unwrap();
+    let mut s = session();
+    let at = page(&s);
+    let fields = json!([{"role": "Category", "field": "Sales[Region]"}, {"role": "Y", "field": "[Total]"}]);
+    let red = |s: &mut Session| {
+        let png = dir.join("page.png");
+        run(s, "report.render", json!({"page": at, "out": png}));
+        let pm = tiny_skia::Pixmap::decode_png(&std::fs::read(&png).unwrap()).unwrap();
+        let is = |p: &tiny_skia::PremultipliedColorU8| p.red() > 240 && p.green() < 20 && p.blue() < 20;
+        pm.pixels().iter().filter(|p| is(p)).count() as f64 / pm.pixels().len() as f64
+    };
+    for kind in [
+        "clusteredColumnChart",
+        "clusteredBarChart",
+        "lineChart",
+        "areaChart",
+        "ribbonChart",
+        "waterfallChart",
+    ] {
+        let p = json!({"page": at, "visual_type": kind, "x": 0, "y": 0, "width": 1280, "height": 720, "fields": fields});
+        let v = run(&mut s, "visual.add", p)["visual"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(red(&mut s) < 0.01, "{kind}");
+        let p = |more: Value| {
+            let mut p = more;
+            (p["page"], p["visual"], p["part"]) = (json!(at), json!(v), json!("plot_area"));
+            p
+        };
+        run(&mut s, "image.set", p(json!({"path": file})));
+        let whole = red(&mut s);
+        assert!(whole > 0.25 && whole < 0.95, "{kind}: {whole}");
+        // (see-through, it is no longer red)
+        run(&mut s, "image.set", p(json!({"transparency": 70})));
+        assert!(red(&mut s) < 0.01, "{kind}");
+        run(
+            &mut s,
+            "image.set",
+            p(json!({"transparency": 0, "mosaic": {"size": 200, "gap": 40}})),
+        );
+        let laid = red(&mut s);
+        assert!(laid > 0.05 && laid < whole * 0.9, "{kind}: {laid} of {whole}");
+        let snap = s.snapshot();
+        let f = &snap["report"]["pages"][0]["visuals"][0]["format"]["plot_area"];
+        assert_eq!(f["laid"], json!({"mosaic": {"size": 200, "gap": 40}}), "{kind}");
+        run(&mut s, "image.set", p(json!({"remove": true})));
+        assert!(red(&mut s) < 0.01, "{kind}");
+        let left = &s.report.as_ref().unwrap().resources;
+        assert!(
+            !left
+                .iter()
+                .any(|f| f.path.contains("RegisteredResources") && f.path.ends_with("g")),
+            "{kind}"
+        );
+        run(&mut s, "visual.remove", json!({"page": at, "visual": v}));
+    }
+    let p = json!({"page": at, "visual_type": "pieChart", "x": 0, "y": 0, "width": 400, "height": 300, "fields": fields});
+    let v = run(&mut s, "visual.add", p)["visual"].clone();
+    let p = json!({"page": at, "visual": v, "part": "plot_area", "path": file});
+    let e = s.execute("image.set", &p).unwrap_err();
+    assert!(e.contains("pieChart"), "{e}");
+}
+
+/// A photo taken with the phone upright: 16 by 8 pixels, its left half black, to be turned a quarter to the
+/// right (EXIF orientation 6).
+const UPRIGHT: &str = "/9j/4QAiRXhpZgAATU0AKgAAAAgAAQESAAMAAAABAAYAAAAAAAD/4AAQSkZJRgABAQAAAAAAAAD/2wBDAA0JCgsKCA0LCgsODg0P \
+     EyAVExISEyccHhcgLikxMC4pLSwzOko+MzZGNywtQFdBRkxOUlNSMj5aYVpQYEpRUk//wAALCAAIABABAREA/8QAFQABAQAAAAAA \
+     AAAAAAAAAAAABwj/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/9oACAEBAAA/ADBTr//Z";
+
+#[test]
+fn a_photo_held_upright_is_kept_upright() {
+    let mut s = session();
+    let v = add(&mut s, RING, 0);
+    let p = json!({"page": page(&s), "visual": v, "image_data": [{"name": "photo.jpg", "data": UPRIGHT}],
+        "objects": [{"object": "idFills", "property": "kind", "value": "image"},
+            {"object": "idFills", "property": "image1", "value": "photo"}]});
+    let out = run(&mut s, "visual.format", p);
+    let i = &out["images"][0];
+    assert_eq!(
+        (i["width"].as_u64(), i["height"].as_u64()),
+        (Some(8), Some(16)),
+        "{out}"
+    );
+    let at = page(&s);
+    run(
+        &mut s,
+        "page.format",
+        json!({"page": at, "background_image": UPRIGHT, "background_mosaic": {"repeat": "cover"}}),
+    );
+    let png = tiny_skia::Pixmap::decode_png(&ground(&mut s).0).unwrap();
+    let light = |y: u32| png.pixel(png.width() / 2, y).unwrap().red();
+    assert!(light(png.height() / 8) < 60 && light(png.height() * 7 / 8) > 200);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -535,6 +766,8 @@ fn the_packaged_visuals_draw_as_the_renderer() {
             ("mekko", "bicraftMarimekko5D7F9B1E3A6C8E0B2D4F6A"),
         ] {
             let mut s = session();
+            // (the test's host gives the packages no styles of a base theme, G1490)
+            s.report.as_mut().unwrap().theme_collection = Some(json!({}));
             let v = add(&mut s, guid, 0);
             let mut fills =
                 json!({"kind": "image", "image1": name, "imageRepeat": repeat, "imageTurn": n * 20});

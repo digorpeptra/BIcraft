@@ -103,7 +103,7 @@ here on a seed nobody looked at before. [The models and the questions](../histor
 ## Large files on a small machine
 
 `cargo xtask small-machine gen`, then `run --bin EXE --dir DIR --memory 1G,2G,none --cores 2`, on Linux as root: each
-command in a memory cgroup of its own, its time, its peak, and whether it ended well, was refused or killed.
+command in a memory cgroup of its own, its time, its peak, and whether it ended well, was refused or killed. `--only column,table`: a calculated column, a calculated table of every row.
 [Figures](../history/benchmarks-log.md#large-files-on-a-small-machine-2026-12-24).
 
 ## One subject at a time

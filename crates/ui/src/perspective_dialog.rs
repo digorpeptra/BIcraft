@@ -3,7 +3,7 @@
 //! the perspective chosen, each table with its columns, measures and hierarchies to tick; Save
 //! runs `perspective.set` with the ticked members (and the new name when it was changed), one
 //! undo step. The dialog reads the snapshot's `model.perspective_members`
-//! (docs/dev/interface.md, "Names and lists for the forms and the panes"). The Model view's Perspective list filters
+//! (docs/dev/viewer.md, "Names and lists for the forms and the panes"). The Model view's Perspective list filters
 //! the diagram to one.
 
 use std::collections::{BTreeMap, BTreeSet};

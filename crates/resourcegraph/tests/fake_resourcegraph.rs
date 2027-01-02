@@ -256,6 +256,10 @@ fn a_result_that_cannot_be_paged_is_not_cut_silently() {
     assert!(e.message.contains("1 of 3"), "{e}");
     // the default (truncated) result is the documented first page
     assert_eq!(fetch(&c, vec![t("Resources")]).unwrap().rows.len(), 1);
+    // and it says that it is the first page only
+    let mut first = c.open("AzureResourceGraph.Query", &[t("Resources")]).unwrap();
+    first.fetch(&RemoteQuery::default(), 100).unwrap();
+    assert!(first.cut().concat().contains("1 of 3"), "{:?}", first.cut());
 }
 
 #[test]

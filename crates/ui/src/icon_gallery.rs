@@ -344,14 +344,25 @@ pub(crate) fn thumbnail(
 
 /// One icon's tile: its thumbnail, ringed when picked; its name is its accessible name.
 pub(crate) fn tile(ui: &mut Ui, icon: &bicraft_lucide::Icon, hex: &str, on: bool) -> egui::Response {
+    let px = (THUMB * ui.ctx().pixels_per_point()).round().clamp(8.0, 128.0) as u32;
+    let tex = thumbnail(ui.ctx(), icon, hex, px);
+    picture_tile(ui, tex.as_ref(), &icon.name, on)
+}
+
+/// A button that shows a small picture, `name` its words.
+pub(crate) fn picture_tile(
+    ui: &mut Ui,
+    picture: Option<&egui::TextureHandle>,
+    name: &str,
+    on: bool,
+) -> egui::Response {
     let t = Tokens::get(ui.ctx());
     let (rect, resp) = ui.allocate_exact_size(vec2(TILE, TILE), Sense::click());
     let p = ui.painter_at(rect.expand(2.0));
     if resp.hovered() || resp.has_focus() {
         p.rect_filled(rect, CornerRadius::same(4), t.hover);
     }
-    let px = (THUMB * ui.ctx().pixels_per_point()).round().clamp(8.0, 128.0) as u32;
-    if let Some(tex) = thumbnail(ui.ctx(), icon, hex, px) {
+    if let Some(tex) = picture {
         let r = Rect::from_center_size(rect.center(), vec2(THUMB, THUMB));
         p.image(
             tex.id(),
@@ -368,9 +379,8 @@ pub(crate) fn tile(ui: &mut Ui, icon: &bicraft_lucide::Icon, hex: &str, on: bool
             egui::StrokeKind::Inside,
         );
     }
-    let name = icon.name.clone();
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, &name));
-    resp.on_hover_text(icon.name.as_str())
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, name));
+    resp.on_hover_text(name)
 }
 
 /// A theme swatch's button, labelled with its name and colour.

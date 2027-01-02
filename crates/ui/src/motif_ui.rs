@@ -94,6 +94,91 @@ fn set(mut l: Map<String, Value>, i: usize, m: Option<Value>) -> Value {
     }
 }
 
+/// The choice `l` with motif `m` for the value `name`, or without one of its own.
+fn for_value(mut l: Map<String, Value>, name: &str, m: Option<Value>) -> Value {
+    let mut of = l
+        .get("of")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    of.retain(|k, _| !same(k, name));
+    if let Some(m) = m {
+        of.insert(name.to_string(), m);
+    }
+    if of.is_empty() {
+        l.shift_remove("of");
+    } else {
+        l.insert("of".into(), Value::Object(of));
+    }
+    if l.is_empty() {
+        Value::Null
+    } else {
+        Value::Object(l)
+    }
+}
+
+/// Whether `a` and `b` name one value, as the drawers tell it.
+fn same(a: &str, b: &str) -> bool {
+    bicraft_render::value_icons::key_of(a) == bicraft_render::value_icons::key_of(b)
+}
+
+/// The button whose list gives one value a motif of its own.
+fn one_value(
+    ui: &mut Ui,
+    l: Lang,
+    now: &Map<String, Value>,
+    held: &[Held],
+    values: &[String],
+) -> Option<Picked> {
+    let mut out = None;
+    let b = ui
+        .small_button(l.t("For one value…", "Pour une valeur…"))
+        .on_hover_text(l.t(
+            "Chooses the motif of one value; the others keep theirs",
+            "Choisit le motif d'une valeur ; les autres gardent le leur",
+        ));
+    let id = ui.make_persistent_id("bicraft-motif-value");
+    egui::Popup::menu(&b)
+        .id(id)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            let of = |v: &str| {
+                let all = now.get("of").and_then(Value::as_object)?;
+                all.iter().find(|(k, _)| same(k, v)).map(|(_, m)| m)
+            };
+            let at = id.with("at");
+            let mut i: usize = ui.data(|d| d.get_temp(at)).unwrap_or(0);
+            i = i.min(values.len().saturating_sub(1));
+            let Some(value) = values.get(i) else { return };
+            let said = |v: &str| match of(v) {
+                Some(m) => format!("{v}: {}", name_of(m)),
+                None => v.to_string(),
+            };
+            // (a list in the list: a combo box would close it)
+            ui.label(l.t("Value", "Valeur"));
+            egui::ScrollArea::vertical()
+                .id_salt("bicraft-motif-values")
+                .max_height(110.0)
+                .show(ui, |ui| {
+                    for (j, v) in values.iter().enumerate() {
+                        if ui
+                            .selectable_label(j == i, crate::app::clip(&said(v), 40))
+                            .clicked()
+                        {
+                            ui.data_mut(|d| d.insert_temp(at, j));
+                        }
+                    }
+                });
+            ui.separator();
+            match choices(ui, l, id, of(value), held, false) {
+                Some(Choice::Motif(m)) => out = Some(Picked::Chosen(for_value(now.clone(), value, Some(m)))),
+                Some(Choice::None) => out = Some(Picked::Chosen(for_value(now.clone(), value, None))),
+                _ => {}
+            }
+        });
+    out
+}
+
 /// What the row gave this frame.
 pub enum Picked {
     Chosen(Value),
@@ -159,7 +244,7 @@ pub fn row(
                 .id(id)
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .show(|ui| {
-                    if let Some(p) = choices(ui, l, id, m, held) {
+                    if let Some(p) = choices(ui, l, id, m, held, true) {
                         out = Some(match p {
                             Choice::Motif(m) => Picked::Chosen(set(now.clone(), i, Some(m))),
                             Choice::None => Picked::Chosen(set(now.clone(), i, None)),
@@ -171,6 +256,11 @@ pub fn row(
         }
         if object != "idFills" {
             return;
+        }
+        if !values.is_empty()
+            && let Some(p) = one_value(ui, l, &now, held, values)
+        {
+            out = Some(p);
         }
         if now.contains_key("of") {
             let r = ui.small_button(l.t("Not by value", "Pas par valeur"));
@@ -198,14 +288,21 @@ pub fn row(
 }
 
 /// What the list of one motif gave.
-enum Choice {
+pub(crate) enum Choice {
     Motif(Value),
     None,
     File,
 }
 
-/// The list of one motif: a search, the icons, the report's images, a file, none.
-fn choices(ui: &mut Ui, l: Lang, id: egui::Id, cur: Option<&Value>, held: &[Held]) -> Option<Choice> {
+/// The list of one motif: a search, the icons, the report's images, a file where `files`, none.
+pub(crate) fn choices(
+    ui: &mut Ui,
+    l: Lang,
+    id: egui::Id,
+    cur: Option<&Value>,
+    held: &[Held],
+    files: bool,
+) -> Option<Choice> {
     ui.set_width(300.0);
     if !crate::parts::ready(ui, l, bicraft_parts::ICONS) {
         return None;
@@ -246,7 +343,7 @@ fn choices(ui: &mut Ui, l: Lang, id: egui::Id, cur: Option<&Value>, held: &[Held
                 out = Some(Choice::Motif(json!({"image": h.name})));
             }
         }
-        if ui.button(l.t("Choose a file…", "Choisir un fichier…")).clicked() {
+        if files && ui.button(l.t("Choose a file…", "Choisir un fichier…")).clicked() {
             out = Some(Choice::File);
         }
         if cur.is_some() && ui.button(l.t("No motif", "Aucun motif")).clicked() {

@@ -19,6 +19,8 @@ use crate::params::{allow, str_param};
 
 /// Largest file written, in bytes.
 const MAX_BYTES: usize = 1 << 30;
+/// Most columns with errors named in the answer.
+const MAX_NAMED: usize = 20;
 
 /// `query.export {name? | expression?, partition?, step?, queries?, data_root?,
 /// allow_connectors?, timeout_ms?, out}`.
@@ -41,7 +43,7 @@ pub(crate) fn query_export(s: &Session, p: &Value) -> Result<Value, String> {
     if out.is_empty() || !out.to_ascii_lowercase().ends_with(".csv") {
         return Err("`out` must be the .csv file to write".into());
     }
-    let ev = crate::query_preview::evaluate(s, p, None, false)?;
+    let ev = crate::query_preview::evaluate(s, p, None, true)?;
     let cols = ev.data.columns();
     let heads: Vec<Col> = cols
         .iter()
@@ -76,7 +78,16 @@ pub(crate) fn query_export(s: &Session, p: &Value) -> Result<Value, String> {
     }
     let path = PathBuf::from(out);
     write_file(&path, text.as_bytes())?;
-    Ok(json!({
+    // what the file lacks: rows a service left out, and the cells in error, which have no value to write
+    let failed = ev.errors.iter().zip(cols).filter(|(n, _)| **n > 0);
+    let mut warnings = ev.cuts.clone();
+    warnings.extend(failed.take(MAX_NAMED).map(|(n, c)| {
+        format!(
+            "{n} error(s) of the column `{}` are written as empty cells",
+            c.name
+        )
+    }));
+    let mut said = json!({
         "name": ev.name,
         "step": ev.step,
         "source": ev.kind,
@@ -85,7 +96,11 @@ pub(crate) fn query_export(s: &Session, p: &Value) -> Result<Value, String> {
         "columns": cols.iter().map(|c| c.name.clone()).collect::<Vec<_>>(),
         "rows": rows,
         "elapsed_ms": u64::try_from(ev.started.elapsed().as_millis()).unwrap_or(u64::MAX),
-    }))
+    });
+    if !warnings.is_empty() {
+        said["warnings"] = json!(warnings);
+    }
+    Ok(said)
 }
 
 #[cfg(test)]
@@ -126,6 +141,20 @@ mod tests {
         s.execute("query.export", &params).unwrap();
         let text = std::fs::read_to_string(&out).unwrap();
         assert_eq!(text, "\u{feff}'=A\r\n\"\"\r\n\r\n");
+        // a cell in error is not taken for one without a value
+        assert_eq!(v.get("warnings"), None);
+        let m = "#table(type table [A = number], {{1}, {error \"no\"}, {null}})";
+        let params = json!({"expression": m, "out": out.display().to_string()});
+        let v = s.execute("query.export", &params).unwrap();
+        let said = v["warnings"].as_array().unwrap();
+        assert!(
+            said.len() == 1
+                && said[0]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("1 error(s) of the column `A`"),
+            "{v}"
+        );
         for bad in [
             json!({"name": "Sales"}),
             json!({"name": "Sales", "out": "a.txt"}),

@@ -79,6 +79,8 @@ const MAX_VIEW_FIELDS: usize = 64;
 const MAX_REPORT_TIME: Duration = Duration::from_secs(30 * 60);
 /// Longest account or property id taken.
 const MAX_ID: usize = 64;
+/// Most reasons of one kind told for a report.
+const MAX_LACKS: usize = 10;
 /// Longest name, field name or category taken.
 const MAX_NAME: usize = 1024;
 
@@ -126,6 +128,98 @@ pub struct ReportPage {
     pub rows: Vec<Vec<RemoteValue>>,
     /// The rows of the whole report (`rowCount`).
     pub row_count: u64,
+    /// What the report gathers, samples or leaves out, as its `metadata` says (`ResponseMetaData`).
+    pub lacks: Vec<Lack>,
+}
+
+/// What a report says that it does not give as it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Lack {
+    /// Rows gathered under `(other)` (`dataLossFromOtherRow`).
+    Other,
+    /// Made from some of the events (`samplingMetadatas`): those read, and all.
+    Sample(Option<(u64, u64)>),
+    /// Small groups may be left out (`subjectToThresholding`).
+    Small,
+    /// Days that are not wholly served (`dataTruncationReasons`), in Google's words.
+    Days(String),
+    /// A metric that this account may not read (`schemaRestrictionResponse`).
+    Metric(String),
+}
+
+impl Lack {
+    /// In words for the reader, of the report of `property`.
+    fn said(&self, property: &str) -> String {
+        match self {
+            Self::Other => format!(
+                "Google Analytics gathers rows of the report of property {property} under `(other)`: choose fewer \
+                 dimensions or fewer days to have them apart"
+            ),
+            Self::Sample(Some((read, all))) => format!(
+                "Google Analytics made the report of property {property} from a sample, {read} of {all} events: ask \
+                 for fewer days to have them all"
+            ),
+            Self::Sample(None) => format!(
+                "Google Analytics made the report of property {property} from a sample of its events: ask for fewer \
+                 days to have them all"
+            ),
+            Self::Small => format!(
+                "Google Analytics may leave out of the report of property {property} the rows of too few users: \
+                 choose fewer dimensions or more days to have them counted"
+            ),
+            Self::Days(why) => format!(
+                "Google Analytics does not give every day of the report of property {property}: {}",
+                clip(why)
+            ),
+            Self::Metric(name) => format!(
+                "Google Analytics restricts the metric `{}` of property {property} for this account: its values may \
+                 be missing from the report",
+                clip(name)
+            ),
+        }
+    }
+}
+
+/// A whole number the API writes as a number or as a text (its int64 fields).
+fn whole(v: Option<&Value>) -> Option<u64> {
+    match v? {
+        Value::Number(n) => n.as_u64(),
+        Value::String(s) => s.parse().ok(),
+        _ => None,
+    }
+}
+
+/// What the report `v` says that it lacks (the Data API's *ResponseMetaData*).
+fn lacks(v: &Value) -> Vec<Lack> {
+    let Some(m) = v.get("metadata") else {
+        return Vec::new();
+    };
+    let yes = |key: &str| m.get(key).and_then(Value::as_bool) == Some(true);
+    let each = |from: Option<&Value>| from.and_then(Value::as_array).cloned().unwrap_or_default();
+    let mut out = Vec::new();
+    if yes("dataLossFromOtherRow") {
+        out.push(Lack::Other);
+    }
+    // (one for each range of dates: a report here asks for one)
+    if let Some(s) = each(m.get("samplingMetadatas")).first() {
+        let counts = whole(s.get("samplesReadCount")).zip(whole(s.get("samplingSpaceSize")));
+        out.push(Lack::Sample(counts));
+    }
+    if yes("subjectToThresholding") {
+        out.push(Lack::Small);
+    }
+    for t in each(m.get("dataTruncationReasons")).iter().take(MAX_LACKS) {
+        let why = ["dataTruncationMessage", "dataTruncationType"];
+        let why = why.iter().find_map(|k| text(t, k).filter(|w| !w.is_empty()));
+        out.push(Lack::Days(why.unwrap_or("no reason given").to_string()));
+    }
+    let restricted = m
+        .get("schemaRestrictionResponse")
+        .and_then(|r| r.get("activeMetricRestrictions"));
+    for r in each(restricted).iter().take(MAX_LACKS) {
+        out.extend(text(r, "metricName").map(|n| Lack::Metric(n.to_string())));
+    }
+    out
 }
 
 /// A JSON answer, or why it is not one.
@@ -402,6 +496,7 @@ pub fn parse_report(body: &[u8], dimensions: &[&str], metrics: &[&str]) -> Resul
         columns,
         rows,
         row_count,
+        lacks: lacks(&v),
     })
 }
 
@@ -724,6 +819,11 @@ impl Api {
                     "{FUNCTION}: the pages of {what} have different columns"
                 )));
             }
+            for l in got.lacks {
+                if !out.lacks.contains(&l) {
+                    out.lacks.push(l);
+                }
+            }
             let n = got.rows.len();
             if out.rows.len().saturating_add(n) > max_rows {
                 return Err(ConnectError::new(
@@ -819,6 +919,7 @@ impl Connector for GoogleAnalyticsConnector {
             api: Arc::clone(&self.api),
             accounts: None,
             metadata: HashMap::new(),
+            cut: Vec::new(),
         }))
     }
 }
@@ -845,6 +946,8 @@ struct AnalyticsSource {
     api: Arc<Api>,
     accounts: Option<Vec<Account>>,
     metadata: HashMap<String, Metadata>,
+    /// What the last report lacks ([`Source::cut`]).
+    cut: Vec<String>,
 }
 
 impl AnalyticsSource {
@@ -969,11 +1072,16 @@ impl Source for AnalyticsSource {
         )))
     }
 
+    fn cut(&mut self) -> Vec<String> {
+        self.cut.clone()
+    }
+
     fn folds_cube(&self) -> bool {
         true
     }
 
     fn fetch_cube(&mut self, q: &CubeQuery, max_rows: usize) -> Result<RemoteRows, ConnectError> {
+        self.cut.clear();
         let property = self.property(&q.table)?;
         if q.columns.is_empty() {
             return Ok(RemoteRows::default());
@@ -1054,6 +1162,7 @@ impl Source for AnalyticsSource {
             }
             None => ReportPage::default(),
         };
+        self.cut = page.lacks.iter().map(|l| l.said(&property)).collect();
         // the view's columns, in its order, from the report's dimensions then metrics
         let at: Vec<usize> = q
             .columns

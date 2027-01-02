@@ -120,8 +120,8 @@ impl Column {
         }
     }
 
-    /// Row `i` as a label: a date written with the column's format string (`date_label`), a
-    /// number with the culture's marks, else as [`Column::text`] writes it.
+    /// Row `i` as a label: a date or a number written with the column's format string (a year in `0` is
+    /// 2017, not 2,017), a number without one with the culture's marks, else as [`Column::text`] writes it.
     pub fn label(&self, i: usize) -> String {
         match self.cells.get(i) {
             Some(Cell::Text(s)) => {
@@ -134,7 +134,10 @@ impl Column {
                     return t.on(s, s.clone());
                 }
             }
-            Some(Cell::Num(_)) => return local_num(&self.text(i), &self.lang),
+            Some(Cell::Num(n)) => {
+                return number_text(*n, &self.format, &self.lang)
+                    .unwrap_or_else(|| local_num(&self.text(i), &self.lang));
+            }
             Some(Cell::Null) => return crate::visual_words::word(&self.lang, "(Blank)").to_string(),
             None => {}
         }
@@ -322,10 +325,10 @@ impl Data {
 }
 
 /// A number written with a measure's format string in language `lang` (the VB `FORMAT` rules,
-/// as `formatNumber` in the visuals' runtime); `None` for a date format or one that writes
-/// nothing.
+/// as `numberText` in the visuals' runtime); `None` without a format, for a date's or for one that
+/// writes nothing.
 pub(crate) fn number_text(v: f64, f: &str, lang: &str) -> Option<String> {
-    if bicraft_locale::vb::is_date_format(f) {
+    if f.trim().is_empty() || bicraft_locale::vb::is_date_format(f) {
         return None;
     }
     Some(crate::fmt::number_label(v, f, lang)).filter(|s| !s.is_empty())
@@ -886,6 +889,24 @@ pub(crate) fn x_axis(
     lang: &str,
     unit: &FormatUnit,
 ) {
+    let said = |v: f64| tick_text(t, d, v, lang, unit);
+    x_axis_said(out, k, ink, d, left, right, bottom, w, t, &said);
+}
+
+/// [`x_axis`] with the labels `said` writes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn x_axis_said(
+    out: &mut Vec<Prim>,
+    k: &Look,
+    ink: &str,
+    d: &Domain,
+    left: f64,
+    right: f64,
+    bottom: f64,
+    w: f64,
+    t: &TextOpts,
+    said: &dyn Fn(f64) -> String,
+) {
     out.push(crate::spec::line(left, bottom, right, bottom, ink, 1.0));
     if !t.shown(true) {
         return;
@@ -893,7 +914,7 @@ pub(crate) fn x_axis(
     let size = t.set.size;
     let mut end = f64::NEG_INFINITY;
     for v in &d.ticks {
-        let s = tick_text(t, d, *v, lang, unit);
+        let s = said(*v);
         let half = est(&s, size) / 2.0;
         let x = tick_inside(scale(d, left, right, *v), &s, size, w);
         if x - half < end + 4.0 {
@@ -965,7 +986,8 @@ pub(crate) fn legend(
         right: w - PAD,
         top,
         height,
-        bar: top + height - 4.0,
+        // (under the names, whose lower edge it would cross)
+        bar: top + height - k.since(1.0, 4.0),
         gap: 12.0,
         size,
         key: Key::Disc.reach(k),
@@ -1116,6 +1138,9 @@ pub fn layout_units(
         if let (true, Some(c)) = (each > 0.0, data.col("value", 0)) {
             out.1.cuts.unit(each, &c.name, lang_in(data));
         }
+        out.1
+            .cuts
+            .named(crate::pictures::MISSING, crate::pictures::missing(&k));
         Ok(out)
     };
     let laid = |data: &Data| -> Result<(Vec<Prim>, Units, bool), String> {
@@ -1367,7 +1392,7 @@ pub(crate) fn body(
                 None => u.rows.clone(),
             },
             part: units.parts.get(k).cloned().flatten(),
-            tip: tooltip(kind, ds, u, ctx),
+            tip: tooltip(kind, ds, u, &opts, ctx),
             faded: units.faded.contains(&k),
             ..own_hits::Target::default()
         })
@@ -1388,7 +1413,7 @@ pub(crate) fn body(
 }
 
 /// A unit's tooltip, as each visual's TypeScript writes it.
-fn tooltip(kind: &str, ds: &Dataset, u: &Unit, ctx: &Ctx<'_>) -> Vec<(String, String)> {
+fn tooltip(kind: &str, ds: &Dataset, u: &Unit, opts: &Value, ctx: &Ctx<'_>) -> Vec<(String, String)> {
     let w = |en| own_hits::word(ctx, en);
     let stat = |k: usize| u.stats.get(k).copied().unwrap_or(f64::NAN);
     match kind {
@@ -1404,15 +1429,18 @@ fn tooltip(kind: &str, ds: &Dataset, u: &Unit, ctx: &Ctx<'_>) -> Vec<(String, St
             if stat(3) == 1.0 {
                 count = crate::visual_words::fill(&ctx.ui_lang, "{0} (cumulative)", &[&count]);
             }
+            let time = histogram::seconds_of(Opts(opts).choice("bins", "time", &histogram::TIMES));
+            let end = |k: usize| match time {
+                Some(unit) => {
+                    let fine = [stat(0), stat(1)]
+                        .iter()
+                        .any(|v| histogram::not_whole(v * unit / 60.0));
+                    histogram::duration_text(stat(k) * unit, fine)
+                }
+                None => own_hits::num_text(ds, vc, stat(k), ctx),
+            };
             let mut out = vec![
-                (
-                    name(vc, w("Bin")),
-                    format!(
-                        "{} – {}",
-                        own_hits::num_text(ds, vc, stat(0), ctx),
-                        own_hits::num_text(ds, vc, stat(1), ctx)
-                    ),
-                ),
+                (name(vc, w("Bin")), format!("{} – {}", end(0), end(1))),
                 (count, own_hits::num_text(ds, fc, stat(2), ctx)),
             ];
             if u.stats.len() > 4 {

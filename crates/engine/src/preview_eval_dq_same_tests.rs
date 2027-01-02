@@ -1649,12 +1649,88 @@ fn shaped(r: &mut Draw) -> Asked {
     if r.chance(40) {
         return Asked::Text(format!("EVALUATE {}", listed(r)));
     }
+    if r.chance(40) {
+        return Asked::Text(format!("EVALUATE {}", several(r)));
+    }
     let by = if r.chance(50) && !grouped.is_empty() {
         format!(" ORDER BY {grouped}")
     } else {
         String::new()
     };
     Asked::Text(format!("EVALUATE {q}{by}"))
+}
+
+/// Tables of columns and values one after the other, or one for each row of another.
+fn several(r: &mut Draw) -> String {
+    const VALUES: &[&str] = &[
+        "[Units]",
+        "[Amt]",
+        "[Buyers]",
+        "[Before]",
+        "([Units] + 1) * 2",
+        "CALCULATE(DISTINCTCOUNT(Sales[Tag]))",
+        "CALCULATE(SUM(Sales[Qty]), ALL(Prod))",
+        "SUM(Sales[Qty])",
+    ];
+    const LISTS: &[&str] = &[
+        "TREATAS({2020, 2021}, Cal[Year])",
+        "TREATAS({\"AB\", \"é\"}, Prod[Name])",
+    ];
+    let group = |r: &mut Draw, not: &[String]| loop {
+        // (`SUMMARIZE` takes no column of a table related one to one)
+        let g = r.pick::<&str>(GROUPS).to_string();
+        if !g.starts_with("Info") && !not.contains(&g) {
+            return g;
+        }
+    };
+    let n = 1 + r.below(2);
+    let values = |r: &mut Draw, name: &str| {
+        let all = (0..n).map(|i| format!("\"{name}{i}\", {}", r.pick::<&str>(VALUES)));
+        all.collect::<Vec<_>>().join(", ")
+    };
+    let table = |r: &mut Draw, g: &str, name: &str| {
+        let v = values(r, name);
+        let list = match r.chance(40) {
+            true => format!("{}, ", r.pick::<&str>(LISTS)),
+            false => String::new(),
+        };
+        let t = match r.below(4) {
+            0 => format!("SUMMARIZE(Sales, {g}, {v})"),
+            1 => format!("ADDCOLUMNS(VALUES({g}), {v})"),
+            2 => format!("ADDCOLUMNS(SUMMARIZE(Sales, {g}), {v})"),
+            _ => format!("SUMMARIZECOLUMNS({g}, {list}{v})"),
+        };
+        match r.below(5) {
+            0 => format!("TOPN(2, {t}, [{name}0], DESC)"),
+            1 => format!("CALCULATETABLE({t}, Cal[Month] > 3)"),
+            _ => t,
+        }
+    };
+    if r.chance(50) {
+        let n = 2 + r.below(2);
+        let all: Vec<String> = (0..n)
+            .map(|i| {
+                let g = group(r, &[]);
+                table(r, &g, if i == 0 { "v" } else { "w" })
+            })
+            .collect();
+        return format!("UNION({})", all.join(", "));
+    }
+    let g = group(r, &[]);
+    let first = match r.below(3) {
+        0 => format!("VALUES({g})"),
+        1 => format!("SUMMARIZE(Sales, {g})"),
+        _ => table(r, &g, "v"),
+    };
+    let second = match r.chance(25) {
+        true => format!("ROW({})", values(r, "w")),
+        false => {
+            let other = group(r, &[g]);
+            table(r, &other, "w")
+        }
+    };
+    let f = r.pick::<&str>(&["GENERATE", "GENERATE", "GENERATEALL"]);
+    format!("{f}({first}, {second})")
 }
 
 /// The combinations of columns, or the values of some, with values beside them, as queries written by hand have them.
@@ -2282,6 +2358,23 @@ fn queries_a_visual_could_ask_have_their_groups() {
         ),
         (
             "EVALUATE ADDCOLUMNS(VALUES(Prod[Name]), \"all\", SUM(Sales[Qty])) ORDER BY Prod[Name]",
+            false,
+        ),
+        // several tables, each a grouping of the groups of all
+        (
+            "EVALUATE UNION(SUMMARIZECOLUMNS(Prod[Name], $, \"u\", [Units]), SUMMARIZECOLUMNS(Sales[Tag], $, \"v\", ([Units] + 1) * 2)) ORDER BY [u], [Name]",
+            true,
+        ),
+        (
+            "EVALUATE GENERATE(VALUES(Prod[Name]), TOPN(1, ADDCOLUMNS(VALUES(Sales[Tag]), \"u\", [Units]), [u], DESC, Sales[Tag])) ORDER BY Prod[Name], [u]",
+            true,
+        ),
+        (
+            "EVALUATE GENERATE(SUMMARIZE(Sales, Cal[Year]), ROW(\"u\", [Units], \"n\", CALCULATE(DISTINCTCOUNT(Sales[Tag])))) ORDER BY Cal[Year]",
+            true,
+        ),
+        (
+            "EVALUATE GENERATE(VALUES(Cal[Year]), ROW(\"u\", SUM(Sales[Qty]))) ORDER BY Cal[Year]",
             false,
         ),
         (
@@ -3431,6 +3524,121 @@ fn a_top_n_of_a_source_keeps_no_value_beside_those_it_tells() {
             rows[0][0].as_str().unwrap().starts_with(want),
             "{field}: {rows:?}"
         );
+    }
+}
+
+/// Whole numbers and amounts past 2^53 that share a double are not tied: a top N keeps the days that the rows imported do, in
+/// every visual and query that sends it to a source (seed 93565062, number 10, as it was drawn on 2026-12-29, G1040).
+#[test]
+fn a_top_n_of_a_source_ranks_what_one_double_holds() {
+    let mut d = few_sales();
+    d.0.tables.iter_mut().filter(|t| t.name == "Sales").for_each(|t| {
+        t.columns.iter_mut().for_each(|c| c.values.clear());
+    });
+    let (most, more, less) = (
+        4_611_686_018_427_387_905,
+        1_234_567_890_123_456_782,
+        1_234_567_890_123_456_781,
+    );
+    for (ship, qty) in [
+        (-43.0, more),
+        (-9.0, more),
+        (-12.0, most),
+        (-37.0, most),
+        (-6.0, less),
+    ] {
+        let amount = (1 << 54)
+            + if qty == most {
+                1 << 54
+            } else {
+                i64::from(qty == more)
+            };
+        d.row(
+            "Sales",
+            &[
+                ("Date", CellValue::DateTime(44_180.0)),
+                ("Ship", CellValue::DateTime(ship)),
+                ("Prod", CellValue::Int(1)),
+                ("Tag", text(format!("t{ship}"))),
+                ("Qty", CellValue::Int(qty)),
+                // (the same order, of ten-thousandths)
+                ("Amount", CellValue::Decimal(amount)),
+                ("Paid", CellValue::Bool(ship < -10.0)),
+            ],
+        );
+    }
+    let fake = Server::fake();
+    for v in std::iter::once(&fake).chain(&servers()) {
+        let typed = Typed {
+            schema: format!("first_{}", std::process::id()),
+            days: true,
+            narrow: false,
+            collation: 0,
+            other: false,
+            odd: false,
+            apart: true,
+            most: 10_000,
+            modes: Vec::new(),
+        };
+        let mut p = Pair::new(v, typed.clone(), &d.0);
+        for (by, n, direction, rows) in [
+            ("[Units]", 4, "top", 4),
+            ("[Units]", 3, "top", 4),
+            ("[Units]", 1, "bottom", 1),
+            ("[Amt]", 4, "top", 4),
+            ("[Amt]", 1, "bottom", 1),
+            ("Sum(Sales[Qty])", 4, "top", 4),
+            ("Max(Sales[Qty])", 4, "top", 4),
+        ] {
+            for column in ["Sales[Ship]", "Sales[Tag]"] {
+                let top = json!({"field": column, "top": n, "by": by, "direction": direction});
+                for (kind, fields) in [
+                    ("listSlicer", &[column][..]),
+                    ("tableEx", &[column, "[Units]"]),
+                    ("tableEx", &["Sales[Paid]", "[Lines]"]),
+                ] {
+                    let list: Vec<Value> = fields
+                        .iter()
+                        .map(|f| json!({"role": "Values", "field": f}))
+                        .collect();
+                    let q = Asked::Visual(Shown {
+                        add: json!({"page": "Main", "visual_type": kind, "x": 0, "y": 0, "width": 300, "height": 200, "fields": list}),
+                        then: vec![("visual.filter", top.clone())],
+                        what: format!("{kind} {fields:?} {top}"),
+                    });
+                    for path in [
+                        (false, true, false, false),
+                        (true, true, false, true),
+                        (true, false, false, false),
+                    ] {
+                        let why = q.differs(&mut p, path, 1.0, &mut Seen::default());
+                        assert_eq!(why, None, "{} {} {path:?}", v.connector, q.what());
+                    }
+                    let got = q.answer(&mut p.dq).unwrap();
+                    let lines = got["rows"].as_array().unwrap();
+                    let count = match fields[0] {
+                        "Sales[Paid]" => lines.iter().map(|r| r[1].as_u64().unwrap()).sum(),
+                        _ => lines.len() as u64,
+                    };
+                    assert_eq!(count, rows, "{} {}: {got}", v.connector, q.what());
+                }
+            }
+        }
+        for q in [
+            "EVALUATE TOPN(4, SUMMARIZECOLUMNS(Sales[Ship], \"u\", [Units]), [u]) ORDER BY Sales[Ship]",
+            "EVALUATE TOPN(4, ADDCOLUMNS(VALUES(Sales[Ship]), \"u\", [Units]), [u]) ORDER BY Sales[Ship]",
+            "EVALUATE TOPN(4, SUMMARIZECOLUMNS(Sales[Ship], \"a\", [Amt]), [a]) ORDER BY Sales[Ship]",
+            "EVALUATE TOPN(4, VALUES(Sales[Ship]), [Units]) ORDER BY Sales[Ship]",
+            "EVALUATE ROW(\"n\", CALCULATE([Lines], TOPN(4, VALUES(Sales[Ship]), [Units])))",
+            "EVALUATE TOPN(4, Sales, Sales[Qty]) ORDER BY Sales[Ship]",
+        ] {
+            let q = Asked::Text(q.into());
+            for path in [(true, true, false, true), (true, false, false, false)] {
+                let why = q.differs(&mut p, path, 1.0, &mut Seen::default());
+                assert_eq!(why, None, "{} {} {path:?}", v.connector, q.what());
+            }
+        }
+        typed.drop(v, &d.0);
     }
 }
 
