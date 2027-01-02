@@ -10,6 +10,10 @@ files.
 
 ## [Unreleased]
 
+### Added
+
+- **The refresh of a PBIX asks before it reads a source**, as that of a project did: it was refused with a message about `allow_connectors`. **Remember for this report** keeps the answer on this computer until the report names another source, or until *Data source settings* is told to ask again.
+
 ## [0.16.3] - 2027-01-02
 
 ### Fixed

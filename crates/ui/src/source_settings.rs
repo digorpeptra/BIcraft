@@ -491,6 +491,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let mut open = true;
     let mut close = false;
     let mut acts = Vec::new();
+    let (remembered, mut forget) = (crate::data_age::remembered(app), false);
     // Enter in a box of the form is its OK
     let enter = d.edit.is_some()
         && ctx.text_edit_focused()
@@ -504,10 +505,23 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .show(ctx, |ui| {
             widgets::dialog_width(ui, 640.0);
             widgets::dialog_body(ui, "bicraft-source-settings-body", |ui| {
-                body(ui, &mut d, l, &t, &mut acts)
+                body(ui, &mut d, l, &t, &mut acts);
+                if remembered {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(l.t(
+                            "This report refreshes without asking: you allowed its sources.",
+                            "Ce rapport s'actualise sans demander : vous avez autorisé ses sources.",
+                        ));
+                        forget = ui.button(l.t("Ask again", "Redemander")).clicked();
+                    });
+                }
             });
             footer(ui, &d, l, &mut acts, &mut close);
         });
+    if forget {
+        crate::data_age::forget(app);
+    }
     if crate::keyboard::escape(ctx) {
         close = true;
     }
