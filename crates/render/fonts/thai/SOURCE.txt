@@ -1,0 +1,15 @@
+Noto Sans Thai, the renderer's face for Thai text when the computer has none: whole files, unmodified but
+for their names, as the marks over and under the letters are placed by their layout tables.
+
+Upstream:  https://github.com/notofonts/thai (Noto Sans Thai, Version 2.002), as static files in the npm
+           package @expo-google-fonts/noto-sans-thai 0.4.2, made from https://github.com/google/fonts
+           (ofl/notosansthai)
+Archive:   https://registry.npmjs.org/@expo-google-fonts/noto-sans-thai/-/noto-sans-thai-0.4.2.tgz
+           SHA-256 44282ae7c24587e7e50f083e5db3aafa8011ac2eac1159ef62be4fc516a66165
+Licence:   SIL Open Font License 1.1, no Reserved Font Name; copyright 2022 The Noto Project Authors:
+           OFL-NotoSansThai.txt, the package's LICENSE_FONT file, unmodified
+
+NotoSansThai-Regular.ttf: package/400Regular/NotoSansThai_400Regular.ttf (47484 bytes)
+           SHA-256 9acb585d8662ca4ed1b1cf5889dfa1393f8555103b3986e1ea1e3af4faef70bd
+NotoSansThai-Bold.ttf: package/700Bold/NotoSansThai_700Bold.ttf (47480 bytes)
+           SHA-256 0be544f347b3ab6382bdc2b555a783727a4858a3dc140670406924670967d916

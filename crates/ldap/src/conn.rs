@@ -5,8 +5,8 @@
 //!
 //! Every message read is bounded ([`Limits`]), every exchange has a deadline (the socket's
 //! timeouts bound each wait, [`Timed`] their sum), and a search stops at its page and entry
-//! caps. A Notice of Disconnection, an answer to another message or a cookie sent back twice is
-//! an error. Errors never carry the password or the user name.
+//! caps. A Notice of Disconnection, an answer to another message or a cookie sent back
+//! with an empty page is an error. Errors never carry the password or the user name.
 //!
 //! Role: connect connector
 
@@ -63,6 +63,11 @@ impl Write for Io {
 
 pub(crate) fn protocol(message: impl Into<String>) -> ConnectError {
     wire::protocol(PRODUCT, message)
+}
+
+/// A limit met on this side, or what the connector does not do: `message` says it whole.
+pub(crate) fn stopped(message: impl Into<String>) -> ConnectError {
+    wire::stopped(PRODUCT, message)
 }
 
 fn malformed(e: crate::ber::Malformed) -> ConnectError {
@@ -218,7 +223,7 @@ impl Conn {
                 }
                 next_id += 1;
                 let Io::Plain(tcp) = plain else {
-                    return Err(protocol("StartTLS on a connection already secured"));
+                    return Err(stopped("StartTLS on a connection already secured"));
                 };
                 Io::Tls(Box::new(tls.handshake(tcp, Arc::clone(&t.tls), t.host)?))
             }
@@ -297,6 +302,7 @@ impl Conn {
         let mut cookie: Vec<u8> = Vec::new();
         let mut seen = 0usize;
         for _ in 0..max_pages {
+            let before = seen;
             let id = self.id();
             let paging = Paging {
                 size: page_size,
@@ -326,8 +332,11 @@ impl Conn {
             if next.is_empty() {
                 return Ok(seen);
             }
-            if next == cookie {
-                return Err(protocol("the server sent the same paged results cookie twice"));
+            // the cookie is the server's own (RFC 2696): some name the search by it and send the same one with every page
+            if next == cookie && seen == before {
+                return Err(protocol(
+                    "the server sent an empty page and the same paged results cookie twice",
+                ));
             }
             cookie = next;
         }

@@ -51,6 +51,11 @@ impl KeyIndex {
         Self { by, values, rows }
     }
 
+    /// The bytes it takes.
+    pub fn bytes(&self) -> usize {
+        self.values.bytes().saturating_add(self.rows.bytes())
+    }
+
     /// The rows of `v`, the column it was made of, whose value is `key`.
     pub fn rows(&self, v: View<'_>, key: &Cell<'_>) -> &[u32] {
         let same = |row: usize| v.cell(row).is_some_and(|c| c.equals(key));
@@ -87,7 +92,8 @@ impl Interp {
     }
 
     /// The rows of `t` that `Table.SelectRows(t, f)` may keep, when `f` first asks that a column be equal
-    /// to a value that is the same for every row, and whether it asks nothing else; `None`: any row.
+    /// to a value that is the same for every row, or one of several such (`or`), and whether it asks nothing else; `None`:
+    /// any row.
     pub(super) fn rows_to_try(&mut self, t: &Table, f: &Value) -> Res<Option<(Vec<usize>, bool)>> {
         if !self.looks_up() || t.rows.is_empty() {
             return Ok(None);
@@ -97,25 +103,35 @@ impl Interp {
             return Ok(None);
         };
         let [p] = params.as_slice() else { return Ok(None) };
-        let Some((name, of)) = equality(body, &p.name).filter(|_| p.ty.is_none()) else {
+        let mut asked = Vec::new();
+        let Some(whole) = equalities(body, &p.name, &mut asked).filter(|_| p.ty.is_none()) else {
             return Ok(None);
         };
-        let Some(c) = t.index(name).filter(|_| self.reads_only_names(of, &p.name, env)) else {
-            return Ok(None);
-        };
-        // a column of tables, or with an error, is the evaluator's
-        if column(&t.rows, t.columns.len(), c).is_none_or(|c| !c.odd().is_empty()) {
-            return Ok(None);
+        let mut rows: Vec<usize> = Vec::new();
+        for (name, of) in &asked {
+            let Some(c) = t.index(name).filter(|_| self.reads_only_names(of, &p.name, env)) else {
+                return Ok(None);
+            };
+            // a column of tables, or with an error, is the evaluator's
+            if column(&t.rows, t.columns.len(), c).is_none_or(|c| !c.odd().is_empty()) {
+                return Ok(None);
+            }
+            let key = match self.eval(of, env) {
+                Ok(v) => v,
+                // raised again by the first row that comes to it
+                Err(Flow::Err(_)) => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            let Some(hits) = self.rows_equal(t, c, &key)? else {
+                return Ok(None);
+            };
+            rows.extend(hits.iter().map(|&row| row as usize));
         }
-        let key = match self.eval(of, env) {
-            Ok(v) => v,
-            // raised again by the first row
-            Err(Flow::Err(_)) => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        let hits = self.rows_equal(t, c, &key)?;
-        let whole = matches!(&**body, Expr::Binary(BinOp::Eq, ..));
-        Ok(hits.map(|h| (h.iter().map(|&row| row as usize).collect(), whole)))
+        if asked.len() > 1 {
+            rows.sort_unstable();
+            rows.dedup();
+        }
+        Ok(Some((rows, whole)))
     }
 
     /// Whether `e` is made of names other than `param`, their fields, literals, operators and library
@@ -146,11 +162,34 @@ fn column(rows: &Rows, width: usize, c: usize) -> Option<&Cells> {
     rows.cols(width)?.get(c)?.kept_cells()
 }
 
-/// The field of `param` and the other side of the equality `e` is, or begins with (`… and …`).
-fn equality<'e>(mut e: &'e Expr, param: &str) -> Option<(&'e str, &'e Expr)> {
-    while let Expr::Binary(BinOp::And, first, _) = e {
-        e = first;
+/// Most equalities a condition may ask one of: a longer one goes through the rows.
+const MOST_ASKED: usize = 64;
+
+/// The equalities one of which holds in every row that `e` keeps, those it begins with (`… and …`) or has between its
+/// `or`s, and whether `e` asks nothing else; `None`: there are none.
+fn equalities<'e>(e: &'e Expr, param: &str, found: &mut Vec<(&'e str, &'e Expr)>) -> Option<bool> {
+    let mut whole = true;
+    // (the sides of an `or` still to read, the next one last)
+    let mut todo = vec![e];
+    while let Some(mut e) = todo.pop() {
+        while let Expr::Binary(BinOp::And, first, _) = e {
+            whole = false;
+            e = first;
+        }
+        if let Expr::Binary(BinOp::Or, a, b) = e {
+            todo.extend([&**b, &**a]);
+            continue;
+        }
+        if found.len() >= MOST_ASKED {
+            return None;
+        }
+        found.push(equality(e, param)?);
     }
+    Some(whole)
+}
+
+/// The field of `param` and the other side of the equality `e` is.
+fn equality<'e>(e: &'e Expr, param: &str) -> Option<(&'e str, &'e Expr)> {
     let Expr::Binary(BinOp::Eq, a, b) = e else {
         return None;
     };

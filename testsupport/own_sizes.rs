@@ -46,7 +46,10 @@ pub const SIZES: [[f64; 2]; 12] = [
 ];
 /// Under the smallest: what the title and the margins leave of 120 x 80 and of 160 x 120 pixels
 /// (G1065), and less.
-pub const TINY: [[f64; 2]; 6] = [
+pub const TINY: [[f64; 2]; 8] = [
+    // what a title and a subtitle on several lines leave
+    [150.0, 10.0],
+    [150.0, 12.0],
     [87.0, 48.0],
     [115.0, 47.0],
     [110.0, 52.0],

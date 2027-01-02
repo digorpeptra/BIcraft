@@ -21,8 +21,9 @@
 //! instead). A GroupBy-based hit reads those columns from the aggregation table, which no longer
 //! filter the detail table, so it is taken only when that table answers every part and nothing else
 //! reads the detail table. A measure also read where the detail table must answer keeps its detail
-//! expression. View as roles read the detail table (Learn: roles must filter both tables; BIcraft
-//! does not check that yet).
+//! expression. Under roles a table answers when each filter of a role that reaches the detail table reaches it too, by the
+//! keys of the same tables (Learn: roles must filter both tables), and the filters are written whole for the source
+//! (`preview_rls_groups.rs`); a query reads the detail table.
 //!
 //! A hit evaluates a copy of the model where each covered part reads the aggregation table and
 //! each covered implicit aggregation reads a hidden measure of it, on a state of its own
@@ -34,6 +35,7 @@
 //! A `dax.evaluate` query ([`for_query`]) is answered the same way, when aggregation tables answer
 //! every part of it and nothing else reads a detail table; its result carries the same note.
 
+use bicraft_model::NameCase;
 use std::sync::Arc;
 
 use bicraft_dax::Span;
@@ -58,7 +60,8 @@ use parts::{Cols, Found, Measures, Names, Part, Place, Simple, add_col, edited};
 /// Prefix of the hidden measures a hit adds to the copy.
 const HIDDEN: &str = "bicraft_agg_";
 /// Why nothing hits under View as.
-const UNDER_ROLES: &str = "View as roles apply: BIcraft reads the detail table under roles";
+const UNDER_ROLES: &str = "View as roles apply, whose filters cannot be told to the source whole: the rows they keep of the detail \
+                          table are read";
 /// Why nothing hits while a calculation group rewrites every measure: what its expression reads is
 /// not among a measure's own columns.
 const UNSELECTED: &str =
@@ -181,10 +184,10 @@ fn one_side<'a>(r: &'a Relationship, from: &str) -> Option<&'a str> {
     }
     let card = |c: &Option<String>, dflt: &str| c.as_deref().unwrap_or(dflt).to_ascii_lowercase();
     let (fc, tc) = (card(&r.from_cardinality, "many"), card(&r.to_cardinality, "one"));
-    if r.from_table.eq_ignore_ascii_case(from) && tc == "one" && (fc == "many" || fc == "one") {
+    if r.from_table.same_name(from) && tc == "one" && (fc == "many" || fc == "one") {
         return Some(&r.to_table);
     }
-    if r.to_table.eq_ignore_ascii_case(from) && fc == "one" && (tc == "many" || tc == "one") {
+    if r.to_table.same_name(from) && fc == "one" && (tc == "many" || tc == "one") {
         return Some(&r.from_table);
     }
     None
@@ -284,11 +287,7 @@ impl Read {
         }
         for v in &mut self.values {
             if let Kind::Measure { name, .. } = &v.kind
-                && let Some(i) = self
-                    .measures
-                    .all
-                    .iter()
-                    .position(|m| m.name.eq_ignore_ascii_case(name))
+                && let Some(i) = self.measures.all.iter().position(|m| m.name.same_name(name))
             {
                 v.parts = self
                     .measures
@@ -420,7 +419,7 @@ fn read_visual(names: &Names<'_>, v: &Visual, applied: &Applied) -> Result<Read,
             FieldRef::Column { table, column } => {
                 add_col(&mut out.cols, table, column);
                 if let Some(sort) = model_table(model, table)
-                    .and_then(|t| t.columns.iter().find(|c| c.name.eq_ignore_ascii_case(column)))
+                    .and_then(|t| t.columns.iter().find(|c| c.name.same_name(column)))
                     .and_then(|c| c.sort_by_column.as_deref())
                 {
                     add_col(&mut out.cols, table, sort);
@@ -695,7 +694,7 @@ fn same_keys(model: &SemanticModel, a: &AggTable<'_>, detail: &str, to: &str) ->
     // (what relates `from` to the table one step away: its column, that table, the column there)
     let step = |r: &'_ Relationship, from: &str| -> Option<(String, String, String)> {
         let next = one_side(r, from)?.to_string();
-        let (own, other) = match r.from_table.eq_ignore_ascii_case(from) {
+        let (own, other) = match r.from_table.same_name(from) {
             true => (&r.from_column, &r.to_column),
             false => (&r.to_column, &r.from_column),
         };
@@ -716,9 +715,7 @@ fn same_keys(model: &SemanticModel, a: &AggTable<'_>, detail: &str, to: &str) ->
         };
         model.relationships.iter().any(|d| {
             step(d, detail).is_some_and(|(c, n, k)| {
-                c.eq_ignore_ascii_case(mapped)
-                    && n.eq_ignore_ascii_case(&next)
-                    && k.eq_ignore_ascii_case(&key)
+                c.eq_ignore_ascii_case(mapped) && n.same_name(&next) && k.eq_ignore_ascii_case(&key)
             })
         })
     })
@@ -738,7 +735,7 @@ fn applies_unselected(model: &SemanticModel) -> bool {
 fn filters_back(model: &SemanticModel, table: &str) -> bool {
     let one = |c: &Option<String>, dflt: &str| c.as_deref().unwrap_or(dflt).eq_ignore_ascii_case("one");
     model.relationships.iter().any(|r| {
-        (r.from_table.eq_ignore_ascii_case(table) || r.to_table.eq_ignore_ascii_case(table))
+        (r.from_table.same_name(table) || r.to_table.same_name(table))
             && (r
                 .cross_filtering_behavior
                 .as_deref()
@@ -941,10 +938,14 @@ pub(super) fn compute(
     applied: &Applied,
     limits: &PreviewLimits,
 ) -> Option<Value> {
-    if st.dq_model.is_some() {
+    // (the tables as the roles of the caller leave them, `preview_rls_groups.rs`)
+    let seen = st.dq_seen.clone();
+    if let Some(over) = &st.dq_model
+        && seen.as_ref().is_none_or(|x| !Arc::ptr_eq(x, over))
+    {
         return None;
     }
-    let model = s.model.as_ref()?;
+    let model = seen.as_deref().or(s.model.as_ref())?;
     let aggs = agg_tables(model);
     if aggs.is_empty() {
         return None;
@@ -984,7 +985,7 @@ pub(super) fn compute(
         Ok(x) => x,
         Err(e) => return Some(miss(st, vec![format!("the visual has {e}")])),
     };
-    if st.security.is_some() || st.user.is_some() {
+    if st.held_to_roles() || st.user.is_some() && seen.is_none() {
         return Some(miss(st, vec![UNDER_ROLES.into()]));
     }
     if applies_unselected(model) {
@@ -1139,7 +1140,7 @@ pub(super) fn for_query(st: &State, model: &SemanticModel, text: &str, q: &Query
         .map(|a| a.table.name.clone())?;
     let spelled = |t: &str, c: &str| {
         let t = model_table(model, t);
-        let c = t.and_then(|t| t.columns.iter().find(|x| x.name.eq_ignore_ascii_case(c)));
+        let c = t.and_then(|t| t.columns.iter().find(|x| x.name.same_name(c)));
         Some(format!("{}[{}]", t?.name, c?.name))
     };
     let renamed = p
@@ -1177,7 +1178,7 @@ struct Hit {
 fn implicit_type(model: &SemanticModel, table: &str, column: &str, function: &str) -> String {
     match function {
         "Min" | "Max" => model_table(model, table)
-            .and_then(|t| t.columns.iter().find(|c| c.name.eq_ignore_ascii_case(column)))
+            .and_then(|t| t.columns.iter().find(|c| c.name.same_name(column)))
             .and_then(|c| c.data_type.as_tmsl())
             .unwrap_or("unknown")
             .to_string(),
@@ -1236,7 +1237,7 @@ fn rewrite_measures(
         }
         let text = edited(&m.text, e)?;
         for x in copy.tables.iter_mut().flat_map(|t| t.measures.iter_mut()) {
-            if x.name.eq_ignore_ascii_case(&m.name) {
+            if x.name.same_name(&m.name) {
                 x.expression = text.clone();
             }
         }
@@ -1289,12 +1290,9 @@ fn rewrite(
             continue;
         };
         let at = aggs.get(*ai)?.table.name.clone();
-        let ti = copy
-            .tables
-            .iter()
-            .position(|t| t.name.eq_ignore_ascii_case(&at))?;
+        let ti = copy.tables.iter().position(|t| t.name.same_name(&at))?;
         let fmt = model_table(model, table)
-            .and_then(|t| t.columns.iter().find(|c| c.name.eq_ignore_ascii_case(column)))
+            .and_then(|t| t.columns.iter().find(|c| c.name.same_name(column)))
             .and_then(|c| c.format_string.clone());
         let name = format!("{HIDDEN}m{n}");
         copy.tables.get_mut(ti)?.measures.push(Measure {
@@ -1321,13 +1319,10 @@ fn rewrite(
         .and_then(|(ai, _)| aggs.get(*ai))
         .map(|a| a.table.name.clone())?;
     if !p.swaps.is_empty() {
-        let ti = copy
-            .tables
-            .iter()
-            .position(|t| t.name.eq_ignore_ascii_case(&agg_name))?;
+        let ti = copy.tables.iter().position(|t| t.name.same_name(&agg_name))?;
         for (dt, dc, g) in &p.swaps {
             let sort = model_table(model, dt)
-                .and_then(|t| t.columns.iter().find(|c| c.name.eq_ignore_ascii_case(dc)))
+                .and_then(|t| t.columns.iter().find(|c| c.name.same_name(dc)))
                 .and_then(|c| c.sort_by_column.clone())
                 .and_then(|sc| swap_of(dt, &sc));
             if let Some(c) = copy
@@ -1335,7 +1330,7 @@ fn rewrite(
                 .get_mut(ti)?
                 .columns
                 .iter_mut()
-                .find(|c| c.name.eq_ignore_ascii_case(g))
+                .find(|c| c.name.same_name(g))
             {
                 c.sort_by_column = sort;
             }

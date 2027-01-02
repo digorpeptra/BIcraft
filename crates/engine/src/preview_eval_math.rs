@@ -16,7 +16,7 @@
 //! arguments and errors included:
 //! - a blank number argument gives the result for 0, or blank when that result is 0
 //!   (`SIN(BLANK())` and `CEILING(BLANK(), 1)` are blank, `COS(BLANK())` is 1), without the
-//!   domain check (`LN(BLANK())` is -Infinity, `LN(0)` an error); a result that is not a finite
+//!   domain check (`LN(BLANK())` is -Infinity, `LN(0)` an error; `ACOSH(BLANK())` is one too); a result that is not a finite
 //!   number is an error (`EXP(1000)`);
 //! - whole-number arguments are rounded half away from zero (`GCD(24.9, 36.2)` is 1,
 //!   `ISEVEN(3.9)` is TRUE, `TIME(1.9, 30.9, 0)` is 02:31), except the one of `FACT`, which is
@@ -126,8 +126,8 @@ const MAX_FACT: f64 = 170.0;
 /// `COT` takes angles below it.
 const MAX_ANGLE: f64 = 134_217_728.0;
 
-/// `GCD` takes numbers below it, and `LCM` gives numbers below it (2^53).
-const MAX_DIVISOR: i128 = 1 << 53;
+/// `LCM` gives numbers below it (2^53).
+const MAX_MULTIPLE: i128 = 1 << 53;
 
 /// `n!` for `0 <= n <= 170`.
 fn factorial(n: f64) -> f64 {
@@ -246,14 +246,18 @@ pub(super) fn round_half_away(x: f64) -> f64 {
     x.round()
 }
 
-/// The month (1–12) a word names in `loc` or in English, full or abbreviated.
-fn month_word(w: &str, loc: &Locale) -> Option<i64> {
+/// The month (1–12) a word names in `loc`, or in English too where `english` says so, full or abbreviated.
+fn month_word(w: &str, loc: &Locale, english: bool) -> Option<i64> {
     let w = w.trim_end_matches('.');
     if w.len() < 3 {
         return None;
     }
     let en = Locale::en_us();
-    for names in [&loc.months, &loc.months_abbr, &en.months, &en.months_abbr] {
+    let own = [&loc.months, &loc.months_abbr];
+    for names in own
+        .into_iter()
+        .chain([&en.months, &en.months_abbr].into_iter().filter(|_| english))
+    {
         if let Some(i) = names
             .iter()
             .position(|m| m.trim_end_matches('.').eq_ignore_ascii_case(w))
@@ -265,9 +269,11 @@ fn month_word(w: &str, loc: &Locale) -> Option<i64> {
 }
 
 /// The (month, day) of a `year_end_date` text, whose year is optional and ignored: month and day
-/// in the order of the culture (`6/30`, `30/06`), a year first (`2023-06-30`) or a month's name
-/// (`Jun 30`, `30 June 2023`), "any string that resolves to a month/day" as the reference of
-/// `STARTOFYEAR` and `ENDOFYEAR` says. February 29 is February's last day.
+/// in the order of the culture (`6/30`, `30/06`), a year first (`2023-06-30`) or a month's name in its
+/// language (`Jun 30`, `30 June 2023`), "any string that resolves to a month/day" as the reference of
+/// `STARTOFYEAR` and `ENDOFYEAR` says. February 29 is February's last day where a year or the month's name is written;
+/// `2/29` alone is no day of most years, and is read as a month and a year: the first of February 2029 (Power BI Desktop
+/// 2.161.851.0, docs/formats/dax-functions.md, "Odd calendars").
 pub(super) fn year_end_text(t: &str, loc: &Locale, day_first: bool) -> Option<(i64, i64)> {
     let parts: Vec<&str> = t
         .split(['/', '-', '.', ',', ' '])
@@ -281,7 +287,7 @@ pub(super) fn year_end_text(t: &str, loc: &Locale, day_first: bool) -> Option<(i
     for p in &parts {
         match p.parse() {
             Ok(n) => nums.push(n),
-            Err(_) if month.is_none() => month = Some(month_word(p, loc)?),
+            Err(_) if month.is_none() => month = Some(month_word(p, loc, false)?),
             Err(_) => return None,
         }
     }
@@ -295,6 +301,7 @@ pub(super) fn year_end_text(t: &str, loc: &Locale, day_first: bool) -> Option<(i
     }
     match (month, nums.as_slice()) {
         (Some(m), [d] | [d, _]) => month_day(m, *d),
+        (None, [2, 29] | [29, 2]) => Some((2, 1)),
         (None, [a, b] | [a, b, _]) if *a > 12 || *b <= 12 && day_first => month_day(*b, *a),
         (None, [a, b] | [a, b, _]) => month_day(*a, *b),
         _ => None,
@@ -346,7 +353,7 @@ pub(super) fn text_date(t: &str, loc: &Locale) -> Option<f64> {
                 for w in words {
                     match w.parse::<i64>() {
                         Ok(n) => nums.push(n),
-                        Err(_) => match month_word(w, loc) {
+                        Err(_) => match month_word(w, loc, true) {
                             Some(m) if month.is_none() => month = Some(m),
                             _ => return None,
                         },
@@ -523,7 +530,8 @@ fn multiple(up: &str, x: f64, m: f64) -> Result<f64, Fail> {
         "MROUND" if opposite => {
             return dax_error("MROUND(): the number and the multiple have different signs");
         }
-        "MROUND" => round_half_away(x / m) * m,
+        // (by the digits written: 0.15 is one and a half times 0.1)
+        "MROUND" => super::half_away(x / m) * m,
         _ if x > 0.0 && m < 0.0 => {
             return dax_error(format!(
                 "{up}(): the number and the significance have different signs"
@@ -692,15 +700,11 @@ pub(super) fn function<'c, 'a: 'c, R: Reads<'c, 'a>>(
         "COSH" => unary(r, up, args, s, f64::cosh),
         "TANH" => unary(r, up, args, s, f64::tanh),
         "ASINH" => unary(r, up, args, s, f64::asinh),
-        "ACOSH" => unary(r, up, args, s, f64::acosh),
+        // (a blank is 0, which has none)
+        "ACOSH" => finite(up, one(r)?.acosh()),
         "ATANH" => unary(r, up, args, s, f64::atanh),
-        "ACOT" => match num(&r.scalar(need(args, 0, up)?, s)?)? {
-            Some(x) if x < 0.0 => unsupported(
-                "ACOT() of a negative number: the reference does not say whether the angle is negative \
-                 or past a right angle",
-            ),
-            x => Ok(V::Num(1f64.atan2(x.unwrap_or(0.0)))),
-        },
+        // (past a right angle for a negative number)
+        "ACOT" => Ok(V::Num(1f64.atan2(one(r)?))),
         "ACOTH" => unary(r, up, args, s, |x| {
             (if x > 0.0 { 1.0 } else { -1.0 }) * 0.5 * (2.0 / (x.abs() - 1.0)).ln_1p()
         }),
@@ -749,9 +753,6 @@ pub(super) fn function<'c, 'a: 'c, R: Reads<'c, 'a>>(
                 return dax_error(format!("{up}(): the numbers are out of range"));
             }
             if up == "PERMUT" {
-                if n == 0.0 {
-                    return dax_error("PERMUT(): the number must be above 0");
-                }
                 return finite(up, permutations(n, k));
             }
             finite(up, combinations(n, k))
@@ -763,15 +764,13 @@ pub(super) fn function<'c, 'a: 'c, R: Reads<'c, 'a>>(
                 return dax_error(format!("{up}(): the numbers must be positive"));
             };
             let g = gcd(x, y);
-            let (r, most) = if up == "GCD" {
-                (i128::from(g), x.max(y).into())
-            } else {
-                // (two numbers below 2^63: within 128 bits)
-                let q = x.checked_div(g).unwrap_or(0);
-                let r = i128::from(q).saturating_mul(i128::from(y));
-                (r, r)
-            };
-            if most >= MAX_DIVISOR {
+            if up == "GCD" {
+                return Ok(V::whole_result(i128::from(g)));
+            }
+            // (two numbers below 2^63: within 128 bits)
+            let q = x.checked_div(g).unwrap_or(0);
+            let r = i128::from(q).saturating_mul(i128::from(y));
+            if r >= MAX_MULTIPLE {
                 return dax_error(format!("{up}(): a number is too large"));
             }
             Ok(V::whole_result(r))
@@ -1129,15 +1128,12 @@ impl Engine<'_, '_> {
     fn whole_day(&mut self, v: &V) -> Result<i64, Fail> {
         let x = match v {
             V::Text(t) => match text_date(t, self.culture(None)?) {
-                Some(x) => x,
+                Some(x) => V::Num(x),
                 None => return dax_error(format!("cannot convert value '{t}' of type Text to type Date")),
             },
-            other => num(other)?.unwrap_or(0.0),
+            other => return day_number(other),
         };
-        if !x.is_finite() || x.abs() > 3.0e6 {
-            return dax_error("date out of range");
-        }
-        Ok(x.floor() as i64)
+        day_number(&x)
     }
 
     /// `NETWORKDAYS` between two days, the week's end being that of `code`, the first column of `closed` the holidays.
@@ -1151,33 +1147,129 @@ impl Engine<'_, '_> {
             return Ok(V::Blank);
         }
         let (a, b) = (self.whole_day(from)?, self.whole_day(to)?);
-        let code = code.trunc() as i64;
-        let Some(weekend) = weekend_days(code) else {
-            return dax_error("NETWORKDAYS(): the weekend code is not valid");
-        };
+        let weekend = weekend_of(code)?;
         let mut holidays = Vec::new();
         for r in closed {
             if let Some(x) = r.first().map(num).transpose()?.flatten() {
-                holidays.push(x.floor() as i64);
+                holidays.push(x);
             }
         }
-        let (lo, hi, sign) = if a <= b { (a, b, 1.0) } else { (b, a, -1.0) };
-        self.tick(usize::try_from(hi - lo).unwrap_or(usize::MAX))?;
-        let mut n = 0i64;
-        for d in lo..=hi {
-            let w = usize::try_from((d + 6).rem_euclid(7)).unwrap_or(0);
-            if !weekend.get(w).copied().unwrap_or(false) && !holidays.contains(&d) {
-                n += 1;
-            }
-        }
-        Ok(V::Num(n as f64 * sign))
+        self.tick(holidays.len())?;
+        Ok(Closed::of(holidays).worked(a, b, weekend))
     }
+}
+
+/// The days of the week's end that the number `code` names.
+fn weekend_of(code: f64) -> Result<[bool; 7], Fail> {
+    match weekend_days(code.trunc() as i64) {
+        Some(days) => Ok(days),
+        None => dax_error("NETWORKDAYS(): the weekend code is not valid"),
+    }
+}
+
+/// The days of a list of holidays.
+pub(super) struct Closed {
+    /// In order, none twice.
+    days: Vec<i64>,
+    /// How many of those before each place, and after the last, fall on each day of the week.
+    before: Vec<[u32; 7]>,
+}
+
+impl Closed {
+    /// The days that the numbers `dates` fall on.
+    pub(super) fn of(dates: Vec<f64>) -> Closed {
+        let mut days: Vec<i64> = dates.into_iter().map(|x| x.floor() as i64).collect();
+        days.sort_unstable();
+        days.dedup();
+        let mut all = [0u32; 7];
+        let mut before = vec![all];
+        for d in &days {
+            if let Some(n) = all.get_mut(day_of_week(*d)) {
+                *n = n.saturating_add(1);
+            }
+            before.push(all);
+        }
+        Closed { days, before }
+    }
+
+    /// The days from `a` to `b`, both with them, that are neither of the `weekend` nor one of these; below 0 when `b` comes
+    /// first.
+    fn worked(&self, a: i64, b: i64, weekend: [bool; 7]) -> V {
+        let (lo, hi, sign) = if a <= b { (a, b, 1.0) } else { (b, a, -1.0) };
+        let at = |d: i64| {
+            let place = self.days.partition_point(|x| *x < d);
+            self.before.get(place).copied().unwrap_or_default()
+        };
+        let (from, to) = (at(lo), at(hi.saturating_add(1)));
+        let days = hi.saturating_sub(lo).saturating_add(1);
+        let first = day_of_week(lo) as i64;
+        let mut n = 0i64;
+        for (w, (from, to)) in (0i64..).zip(from.into_iter().zip(to)) {
+            if usize::try_from(w).ok().and_then(|w| weekend.get(w)) == Some(&false) {
+                // (whole weeks, and one more where it is among the days left)
+                let rest = i64::from((w - first).rem_euclid(7) < days % 7);
+                n = n.saturating_add(days / 7).saturating_add(rest);
+                n = n.saturating_sub(i64::from(to.saturating_sub(from)));
+            }
+        }
+        V::Num(n as f64 * sign)
+    }
+
+    /// [`Engine::working_days`] between two dates that are no texts.
+    pub(super) fn between(&self, [from, to]: [&V; 2], code: f64) -> Result<V, Fail> {
+        if from.is_blank() && to.is_blank() {
+            return Ok(V::Blank);
+        }
+        let (a, b) = (day_number(from)?, day_number(to)?);
+        Ok(self.worked(a, b, weekend_of(code)?))
+    }
+}
+
+/// 0 (Sunday) to 6, of the day number `d`.
+fn day_of_week(d: i64) -> usize {
+    usize::try_from(d.saturating_add(6).rem_euclid(7)).unwrap_or(0)
+}
+
+/// The day a date or a number falls on (blank: day 0, 1899-12-30).
+fn day_number(v: &V) -> Result<i64, Fail> {
+    let x = num(v)?.unwrap_or(0.0);
+    if !x.is_finite() || x.abs() > 3.0e6 {
+        return dax_error("date out of range");
+    }
+    Ok(x.floor() as i64)
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::serial;
     use super::{Locale, number_text, text_date, year_frac};
+
+    /// The working days between two dates are those counted one by one, whatever the week's end and the holidays.
+    #[test]
+    fn working_days_are_those_counted_one_by_one() {
+        let holidays = [7, 8, 8, 15, 21, 22, 40, 41, 100];
+        let closed = super::Closed::of(holidays.iter().map(|d| *d as f64 + 0.25).collect());
+        for code in (1..=7).chain(11..=17) {
+            let weekend = super::weekend_days(code).unwrap();
+            for from in -9i64..30 {
+                for to in -9i64..110 {
+                    let (lo, hi, sign) = if from <= to {
+                        (from, to, 1.0)
+                    } else {
+                        (to, from, -1.0)
+                    };
+                    // (day 1, 1899-12-31, is a Sunday)
+                    let open = |d: &i64| !weekend[(d - 1).rem_euclid(7) as usize] && !holidays.contains(d);
+                    let want = (lo..=hi).filter(open).count() as f64 * sign;
+                    assert_eq!(
+                        closed.worked(from, to, weekend),
+                        super::V::Num(want),
+                        "{code}: {from} to {to}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn year_fractions() {

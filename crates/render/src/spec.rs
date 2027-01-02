@@ -18,10 +18,12 @@ use crate::canvas::{Anchor, Base, Canvas, Rgb, Text, corner_rect_path};
 use crate::chart_pack::{GRID_STYLES, dashes, styled_line};
 use crate::charts::{Bx, font};
 use crate::data::{Ctx, Dataset};
+use crate::fmt::FormatUnit;
 use crate::identity::{self, Worn};
 use crate::inks::Ink;
 use crate::legends::{Key, LegendView, Place};
 use crate::look::clip_to;
+use crate::named::Named;
 use crate::room;
 use crate::side_legend;
 use crate::zones::{self, Described, Drawing, Pass, Zones};
@@ -250,7 +252,7 @@ impl Spec {
         }
         // the series the legend names, among which one is in colour
         let (spec, _) = resolve(self, data, &k.palette);
-        let items = legend_items(&spec, data, &k.palette);
+        let items = legend_items(&spec, data, &k.palette, &Named::default());
         k.led_by(items.iter().map(|(n, _, _)| n.as_str()))
     }
 
@@ -666,7 +668,7 @@ fn axis_of(v: Option<&Value>, at: &str, is_x: bool) -> Result<Axis, String> {
                     .and_then(parse_ref)
                     .ok_or_else(|| {
                         format!(
-                            "{sat}.field: `category`, `value`, `value.N` (N from 0 to {}) or `stack` (the stacked bars' total)",
+                            "{sat}.field: `category`, `value`, `value.N` (N from 0 to {}) or `stack` (the total of the stack)",
                             MAX_VALUES - 1
                         )
                     })?,
@@ -945,7 +947,7 @@ pub fn parse(v: &Value) -> Result<Spec, String> {
     }
     if x.sort.is_some_and(|s| s.by == SortBy::Stack) && !marks.iter().any(|m| m.stack) {
         return Err(
-            "spec.x.sort.field: `stack` sorts by the stacked bars' total, and no mark has `stack`".into(),
+            "spec.x.sort.field: `stack` sorts by the total of the stack, and no mark has `stack`".into(),
         );
     }
     Ok(Spec {
@@ -1051,7 +1053,7 @@ pub fn template(kind: &str) -> Option<Value> {
     Some(match kind {
         "bar" => json!({"version": 1, "marks": [{"type": "bar", "y": "value", "label": "value"}]}),
         "line" => json!({"version": 1, "marks": [
-            {"type": "line", "y": "value", "name": "Value"},
+            {"type": "line", "y": "value", "name": "{value}"},
             {"type": "point", "y": "value", "size": 3}
         ]}),
         "area" => json!({"version": 1, "marks": [
@@ -1065,8 +1067,8 @@ pub fn template(kind: &str) -> Option<Value> {
             {"type": "point", "x": "value", "y": "value.1", "size": {"field": "value.1", "range": [3, 10]}, "opacity": 0.8}
         ]}),
         "combo" => json!({"version": 1, "marks": [
-            {"type": "bar", "y": "value", "name": "First measure"},
-            {"type": "line", "y": "value.1", "name": "Second measure", "color": "#E07A1F"}
+            {"type": "bar", "y": "value", "name": "{value}"},
+            {"type": "line", "y": "value.1", "name": "{value}", "color": "#E07A1F"}
         ]}),
         "text" => json!({"version": 1, "y": {"axis": false, "grid": false}, "marks": [
             {"type": "text", "y": "value", "label": "value", "size": 14}
@@ -1104,6 +1106,9 @@ pub struct SpecData {
     /// selection highlighting this one: docs/formats/bicraft-visuals.md "Highlights"), by value
     /// column then row; empty when nothing is highlighted.
     pub highlights: Vec<Vec<Option<f64>>>,
+    /// The place of each row's category among those of every panel, in a small multiple with its own
+    /// scales: a category has one colour in all of them. Empty: the row's own place.
+    pub tints: Vec<usize>,
     /// The category column's format string: its dates are labelled with it.
     pub cat_format: String,
     /// The labels' language (a tag of [`crate::visual_words::languages`]: the UI's, as Power BI's `host.locale`).
@@ -1116,6 +1121,8 @@ pub struct SpecData {
     pub names: Vec<String>,
     /// The `facet` role's value of each row (empty: no small multiples).
     pub facets: Vec<Cat>,
+    /// That column's format string.
+    pub facet_format: String,
     /// The text of each value cell that is not a number (a measure returning text), by value
     /// column then row; empty when every value is a number or blank. A text mark's label shows
     /// it (G146).
@@ -1125,6 +1132,8 @@ pub struct SpecData {
     /// Each value's own format string, when its measure's is dynamic, by value column then row
     /// (empty without one).
     pub formats: Vec<Vec<Option<String>>>,
+    /// The format string of each value column.
+    pub value_formats: Vec<String>,
     /// How many rows are read, and of how many when that is known, when some are not.
     pub unread: Option<(usize, Option<usize>)>,
     /// The tags of its values that have an icon (`crate::value_icons`).
@@ -1147,8 +1156,8 @@ fn some_texts(texts: Vec<Vec<Option<String>>>) -> Vec<Vec<Option<String>>> {
 
 impl SpecData {
     /// The golden tests' form: `{categories: [text | number | {date: "2024-01-31"}], values:
-    /// [[number | null]], highlights?: [[number | null]], categoryFormat?, locale?, facets?:
-    /// [text | number | {date}], formats?: [[text | null]], unread?: {all}}`.
+    /// [[number | null]], highlights?: [[number | null]], categoryFormat?, valueFormats?: [text], locale?,
+    /// facets?: [text | number | {date}], facetFormat?, formats?: [[text | null]], unread?: {all}}`.
     pub fn from_json(v: &Value) -> SpecData {
         let len = |l: &Value| l.as_array().map_or(0, Vec::len);
         let given = v.get("values").and_then(Value::as_array).into_iter().flatten();
@@ -1179,6 +1188,7 @@ impl SpecData {
             cats,
             values: columns("values"),
             highlights: columns("highlights"),
+            tints: Vec::new(),
             cat_format: format_of(v.get("categoryFormat").and_then(Value::as_str).unwrap_or("")),
             lang: lang_of(v.get("locale").and_then(Value::as_str).unwrap_or("")),
             locale: v
@@ -1237,14 +1247,40 @@ impl SpecData {
                     })
                     .unwrap_or_default(),
             ),
+            facet_format: format_of(v.get("facetFormat").and_then(Value::as_str).unwrap_or("")),
+            value_formats: v
+                .get("valueFormats")
+                .and_then(Value::as_array)
+                .map(|l| {
+                    let of = |f: &Value| format_of(f.as_str().unwrap_or(""));
+                    l.iter().take(MAX_VALUES).map(of).collect()
+                })
+                .unwrap_or_default(),
             unread: crate::cuts::unread_of(v, given, MAX_ROWS),
         }
     }
 
-    /// Value `v`, `k` at row `i`, written with its own format string; `None` without one.
+    /// Value `v`, `k` at row `i`, written with its own format string, else with its measure's; `None` without one.
     fn own_text(&self, k: usize, i: usize, v: f64) -> Option<String> {
-        let f = self.formats.get(k)?.get(i)?.as_deref()?;
-        crate::bvis::number_text(v, f, &self.lang)
+        let own = self.formats.get(k).and_then(|c| c.get(i)?.as_deref());
+        own.and_then(|f| crate::bvis::number_text(v, f, &self.lang))
+            .or_else(|| crate::bvis::number_text(v, self.format(k), &self.lang))
+    }
+
+    /// The format string of value column `k` ("": none).
+    fn format(&self, k: usize) -> &str {
+        self.value_formats.get(k).map_or("", String::as_str)
+    }
+
+    /// The unit of the measures `of`, for their axis: the one they all have, else none.
+    fn unit_of(&self, of: impl Iterator<Item = usize>) -> FormatUnit {
+        let mut all = of.map(|k| FormatUnit::of(self.format(k), &self.lang));
+        let first = all.next().unwrap_or_default();
+        if all.all(|u| u == first) {
+            first
+        } else {
+            FormatUnit::default()
+        }
     }
 
     /// The text of value `k` at row `i` when it is not a number.
@@ -1267,6 +1303,11 @@ impl SpecData {
             .copied()
             .flatten()
             .filter(|x| x.is_finite())
+    }
+
+    /// The place that gives row `i`'s category its colour.
+    fn tint(&self, i: usize) -> usize {
+        self.tints.get(i).copied().unwrap_or(i)
     }
 
     /// Whether another visual's selection highlights this one.
@@ -1387,6 +1428,7 @@ pub(crate) fn data_of(ds: &Dataset, lang: &str) -> SpecData {
         cats,
         values,
         highlights,
+        tints: Vec::new(),
         cat_format: format_of(cat.and_then(|c| ds.cols.get(c)).map_or("", |c| c.fmt.as_str())),
         lang: lang_of(lang),
         locale: String::new(),
@@ -1418,6 +1460,12 @@ pub(crate) fn data_of(ds: &Dataset, lang: &str) -> SpecData {
                 })
                 .collect(),
         ),
+        facet_format: format_of(facet.and_then(|c| ds.cols.get(c)).map_or("", |c| c.fmt.as_str())),
+        value_formats: vals
+            .iter()
+            .take(MAX_VALUES)
+            .map(|k| ds.cols.get(*k).map(|c| format_of(&c.fmt)).unwrap_or_default())
+            .collect(),
         unread: crate::cuts::unread_of(
             &json!({"unread": crate::cuts::unread_value(ds)}),
             ds.rows.len(),
@@ -1726,19 +1774,22 @@ fn cat_text(c: Option<&Cat>) -> String {
     }
 }
 
-/// A category as a label: a date written with the category's format string (`date_label`),
+/// A category as a label: a date or a number written with the category's format string (`date_label`),
 /// else as [`cat_text`] writes it.
 fn cat_label(d: &SpecData, i: usize) -> String {
-    let c = d.cats.get(i);
-    if let Some(Cat::Date(ms)) = c
-        && let Some(l) = crate::fmt::date_label(*ms, &d.cat_format, &d.lang)
-    {
-        return l;
-    }
-    if let Some(Cat::Num(n)) = c {
-        return local_num(&fmt_auto(*n), &d.lang);
-    }
-    cat_text(c)
+    label_in(d.cats.get(i), &d.cat_format, &d.lang)
+}
+
+/// Value `c` of a column whose format string is `f`, as a label.
+fn label_in(c: Option<&Cat>, f: &str, lang: &str) -> String {
+    let written = match c {
+        Some(Cat::Date(ms)) => crate::fmt::date_label(*ms, f, lang),
+        Some(Cat::Num(n)) => {
+            crate::bvis::number_text(*n, f, lang).or_else(|| Some(local_num(&fmt_auto(*n), lang)))
+        }
+        _ => None,
+    };
+    written.unwrap_or_else(|| cat_text(c))
 }
 
 /// [`cat_label`] with the tag of its icon.
@@ -1913,11 +1964,26 @@ pub struct Deco {
     pub mark: identity::Mark,
     pub own: bool,
     pub lit: bool,
+    /// The value whose motif it takes (`crate::motif`).
+    pub motif: Option<std::sync::Arc<str>>,
     /// What an identity adds.
     pub worn: Option<Box<Worn>>,
+    /// The first point of a polygon's hole, a second outline after the first (0: none), so that no edge joins them.
+    pub hole: usize,
 }
 
 impl Deco {
+    /// Whether it adds an edge, and nothing else outside high contrast.
+    fn is_edge_alone(&self) -> bool {
+        self.role.is_empty()
+            && self.grad.is_empty()
+            && self.shadow <= 0.0
+            && self
+                .worn
+                .as_ref()
+                .is_none_or(|w| w.pic.is_none() && w.pat.is_none() && w.cast.is_none())
+    }
+
     /// Whether it adds nothing outside high contrast.
     fn plain(&self) -> bool {
         *self
@@ -1926,6 +1992,7 @@ impl Deco {
                 mark: self.mark,
                 own: self.own,
                 lit: self.lit,
+                motif: self.motif.clone(),
                 ..Deco::default()
             }
     }
@@ -1958,6 +2025,9 @@ impl Deco {
         }
         if let Some(w) = &self.worn {
             w.add_to(m);
+        }
+        if self.hole > 0 {
+            m.insert("hole".into(), json!(self.hole));
         }
     }
 }
@@ -2252,11 +2322,90 @@ pub(crate) fn domain(vals: &[f64], zero: bool, min: Option<f64>, max: Option<f64
 
 /// Whether a value axis's labels, written in full, pass the 36 px beside the plot and the padding
 /// before them: they are then written short (`10bn`).
-fn too_wide(ticks: &[f64], d: u32, lang: &str, t: &TextSet, tick: f64) -> bool {
+fn too_wide(ticks: &[String], t: &TextSet, tick: f64) -> bool {
     let room = 40.0 * t.size / tick;
-    ticks
+    ticks.iter().any(|s| est(s, t.size) > room)
+}
+
+/// `v` with `d` decimals and the unit its format says, in display units `units` (automatic from `max_abs`) unless the
+/// format counts in percent or in thousands itself.
+fn with_unit(
+    unit: &FormatUnit,
+    v: f64,
+    d: Option<u32>,
+    units: Option<f64>,
+    max_abs: f64,
+    lang: &str,
+) -> String {
+    let u = unit_of(units.filter(|_| !unit.counts()), max_abs);
+    let s = num_text(unit.count(v), d, u, lang);
+    // (without display units a number is alone but for its currency: that is how one drops `GWh`)
+    if units == Some(1.0) && unit.worded() && !unit.counts() {
+        s
+    } else {
+        unit.wrap(&s)
+    }
+}
+
+/// The labels of the ticks of value axis `y`, in the display units and decimals of its text settings `set`, with the unit
+/// of its measures; short (`10bn`) where they are too wide. `percent`: the axis of a 100 % stack.
+fn value_ticks(
+    y: &Domain,
+    set: Option<&Value>,
+    unit: &FormatUnit,
+    percent: bool,
+    lang: &str,
+    t: &TextSet,
+    tick: f64,
+) -> Vec<String> {
+    let get = |k: &str| set.and_then(|s| s.get(k));
+    let units = get("units").and_then(Value::as_f64).filter(|_| !percent);
+    let most = y.lo.abs().max(y.hi.abs());
+    let u = unit_of(units.filter(|_| !unit.counts()), most);
+    let d = get("decimals")
+        .and_then(Value::as_u64)
+        .and_then(|d| u32::try_from(d).ok())
+        .unwrap_or_else(|| tick_decimals(unit.count(y.step) / u));
+    let full = |v: &f64| {
+        let s = with_unit(unit, *v, Some(d), units, most, lang);
+        if percent { percent_text(s, lang) } else { s }
+    };
+    let all: Vec<String> = y.ticks.iter().map(full).collect();
+    if percent || get("units").is_some() || !too_wide(&all, t, tick) {
+        return all;
+    }
+    let short = |v: &f64| unit.wrap(&crate::chart_pack::compact(unit.count(*v), None, lang));
+    y.ticks.iter().map(short).collect()
+}
+
+/// The measures of the marks of one value axis, the right one or the left.
+fn measures_of(spec: &Spec, right: bool) -> impl Iterator<Item = usize> {
+    spec.marks
         .iter()
-        .any(|v| est(&num_text(*v, Some(d), 1.0, lang), t.size) > room)
+        .filter(move |m| m.right == right)
+        .flat_map(|m| [&m.y, &m.y2])
+        .filter_map(|e| match e {
+            Some(Enc::Field(Ref::Value(k))) => Some(*k),
+            _ => None,
+        })
+}
+
+/// The label of tick `v` of a linear x axis whose ticks are `step` apart: as the format of the category or of the
+/// measures it is of writes it; `None` for a part of a whole number (2017.5 on an axis of years in `0`).
+fn number_tick(spec: &Spec, data: &SpecData, v: f64, step: f64) -> Option<String> {
+    let ends = || spec.marks.iter().flat_map(|m| [&m.x, &m.x2]);
+    let of = ends().filter_map(|e| match e {
+        Some(Enc::Field(Ref::Value(k))) => Some(*k),
+        _ => None,
+    });
+    if ends().any(|e| matches!(e, Some(Enc::Field(Ref::Category))))
+        && let Some(s) = crate::chart_pack::tick_as(v, &data.cat_format, &data.lang)
+    {
+        return Some(s).filter(|s| !s.is_empty());
+    }
+    let unit = data.unit_of(of);
+    let d = tick_decimals(unit.count(step));
+    Some(unit.wrap(&local_num(&fmt_fixed(unit.count(v), d), &data.lang)))
 }
 
 /// The plot area and the scales of one layout.
@@ -2273,6 +2422,8 @@ struct Frame<'a> {
     look: crate::look::Look,
     /// The palette drawn with: the spec's, else the look's.
     pal: Vec<String>,
+    /// The colours given by name.
+    by_name: Named,
     /// By mark, a stacked mark's segment at each row: where it starts, its length and whether it
     /// is the outermost of its side (empty for a mark that is not stacked).
     stack: Vec<Vec<Seg>>,
@@ -2380,7 +2531,8 @@ impl Frame<'_> {
         }
     }
 
-    /// Where a value lies between the smallest and largest of a field (1 when they are equal).
+    /// Where a value lies between the smallest and largest of a field. When they are equal, 1: one category of 40 is the
+    /// most there is; but 0 where they are all zero, as a grid without a risk is not the worst one (G534).
     fn t_of(&self, r: Ref, i: usize) -> Option<f64> {
         let v = self.ref_value(r, i)?;
         let mut lo = f64::INFINITY;
@@ -2391,7 +2543,11 @@ impl Frame<'_> {
                 hi = hi.max(x);
             }
         }
-        Some(if hi > lo { (v - lo) / (hi - lo) } else { 1.0 })
+        Some(match hi > lo {
+            true => (v - lo) / (hi - lo),
+            false if hi == 0.0 => 0.0,
+            false => 1.0,
+        })
     }
 
     fn palette(&self, i: usize) -> String {
@@ -2411,7 +2567,9 @@ impl Frame<'_> {
     fn color_at(&self, m: &Mark, mi: usize, i: usize) -> String {
         match &m.color {
             Some(Color::Fixed(c)) => c.clone(),
-            Some(Color::ByCategory) => self.palette(i),
+            Some(Color::ByCategory) => self
+                .by_name
+                .ink(&cat_name(self.data, i), self.palette(self.data.tint(i))),
             Some(Color::ByValue(r, a, b)) => match self.t_of(*r, i) {
                 Some(t) => lerp_color(a, b, t),
                 None => a.clone(),
@@ -2460,7 +2618,15 @@ impl Frame<'_> {
                 {
                     return Some(s);
                 }
-                Some(num_text(v, d, unit_of(units, max_abs), &self.data.lang))
+                if units.is_none() && d.is_none() {
+                    return Some(local_num(&fmt_auto(v), &self.data.lang));
+                }
+                let (lang, unit) = (&self.data.lang, self.data.unit_of(std::iter::once(k)));
+                Some(if unit.counts() && d.is_none() {
+                    crate::bvis::number_text(v, self.data.format(k), lang).unwrap_or_default()
+                } else {
+                    with_unit(&unit, v, d, units, max_abs, lang)
+                })
             }
         }
     }
@@ -2518,6 +2684,16 @@ pub struct Hit {
     /// Drawn dimmed: another visual's selection highlights none of the row's values (a bar
     /// draws its highlighted part instead).
     pub fade: bool,
+    /// Of a line or an area: its colour and how far its plot reaches from the point.
+    pub(crate) line: Option<LineAt>,
+}
+
+/// The line a point is on.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct LineAt {
+    color: String,
+    /// The plot's left, top, right and bottom edges, from the point.
+    reach: [f64; 4],
 }
 
 /// [`layout`] in a report whose theme (`{colors, background?}`) gives the data colours and
@@ -2692,6 +2868,9 @@ fn series_name(d: &SpecData, k: usize) -> String {
     }
 }
 
+/// What a mark's name says in the place of its measure's name.
+const MEASURE_NAME: &str = "{value}";
+
 /// The spec as drawn over `data` (docs/formats/spec-visual.md "Series" and "Text"): every bound
 /// measure as its own series when the spec draws only the first one as one plain series; the
 /// text settings' `show` over the axes, the axis titles, the legend and the value labels. Also
@@ -2761,6 +2940,16 @@ pub fn resolve(spec: &Spec, data: &SpecData, pal: &[String]) -> (Spec, usize) {
             {
                 m.label = Some(*r);
             }
+        }
+    }
+    // a name may say its mark's measure (`{value}`)
+    for m in &mut out.marks {
+        let of = match &m.y {
+            Some(Enc::Field(Ref::Value(k))) => series_name(data, *k),
+            _ => String::new(),
+        };
+        if let Some(name) = m.name.as_mut().filter(|n| n.contains(MEASURE_NAME)) {
+            *name = clip(&name.replace(MEASURE_NAME, &of), MAX_TEXT);
         }
     }
     let value_names: Vec<String> = (0..cols.min(used.max(cols - hidden)))
@@ -2883,6 +3072,14 @@ fn subset(data: &SpecData, cats: Vec<Cat>, rows: &[Option<usize>]) -> SpecData {
         cats,
         values: cols(&data.values),
         highlights: cols(&data.highlights),
+        tints: match data.tints.is_empty() {
+            true => Vec::new(),
+            false => rows
+                .iter()
+                .enumerate()
+                .map(|(at, i)| i.and_then(|i| data.tints.get(i).copied()).unwrap_or(at))
+                .collect(),
+        },
         facets: Vec::new(),
         texts: kept(&data.texts),
         formats: kept(&data.formats),
@@ -3008,6 +3205,7 @@ pub(crate) fn laid_out(
         cuts.nothing(false);
     }
     let look = given.look(theme, data);
+    cuts.named(crate::pictures::MISSING, crate::pictures::missing(&look));
     let icons = icons_of(data, &look);
     // what an icon of a pictogram stands for is said under it
     if let Some(each) = icons.as_ref().map(|t| t.repeat()).filter(|n| *n > 0.0)
@@ -3106,8 +3304,14 @@ pub(crate) fn laid_out(
     cuts.say_empty(&mut prims, &look, &data.lang, (w, h), data.rows());
     if turned {
         crate::direction::mirror(&mut prims, w, &[]);
-        for (x, _) in hits.iter_mut().filter_map(|h| h.at.as_mut()) {
-            *x = r2(w - *x);
+        for h in &mut hits {
+            if let Some((x, _)) = &mut h.at {
+                *x = r2(w - *x);
+            }
+            if let Some(l) = &mut h.line {
+                let [left, top, right, bottom] = l.reach;
+                l.reach = [-right, top, -left, bottom];
+            }
         }
         if let Some(l) = &mut view {
             l.mirror(w);
@@ -3308,8 +3512,25 @@ fn ink_of(m: &Mark, n: usize) -> Ink {
     }
 }
 
+/// Gives the marks of the series that have a colour by their name, or by their measure's, that colour.
+fn named_marks(spec: &mut Spec, data: &SpecData, by_name: &Named) {
+    for m in &mut spec.marks {
+        if matches!(m.color, Some(Color::ByCategory | Color::ByValue(..))) {
+            continue;
+        }
+        let of_measure = match &m.y {
+            Some(Enc::Field(Ref::Value(k))) => by_name.ink(&series_name(data, *k), String::new()),
+            _ => String::new(),
+        };
+        let own = by_name.ink(m.name.as_deref().unwrap_or_default(), of_measure);
+        if !own.is_empty() {
+            m.color = Some(Color::Fixed(own));
+        }
+    }
+}
+
 /// The legend's items: the named marks, else the categories of a mark coloured by category.
-fn legend_items(spec: &Spec, data: &SpecData, pal: &[String]) -> Vec<(String, String, Ink)> {
+fn legend_items(spec: &Spec, data: &SpecData, pal: &[String], by_name: &Named) -> Vec<(String, String, Ink)> {
     let items: Vec<(String, String, Ink)> = spec
         .marks
         .iter()
@@ -3328,11 +3549,10 @@ fn legend_items(spec: &Spec, data: &SpecData, pal: &[String]) -> Vec<(String, St
     {
         return (0..data.rows().min(20))
             .map(|i| {
-                (
-                    cat_name(data, i),
-                    pal.get(i % pal.len().max(1)).cloned().unwrap_or_default(),
-                    ink_of(by, i),
-                )
+                let name = cat_name(data, i);
+                let own = pal.get(i % pal.len().max(1)).cloned().unwrap_or_default();
+                let own = by_name.ink(&name, own);
+                (name, own, ink_of(by, i))
             })
             .collect();
     }
@@ -3356,7 +3576,8 @@ fn legend_title_of(spec: &Spec, data: &SpecData) -> String {
 pub(crate) type Drawn = (Vec<Prim>, Vec<Hit>);
 
 /// A visual whose legend stands at one side: the legend in its column, then `plot` drawn in the
-/// width that is left (none: no side named, or no room for both). `card`: the card behind both.
+/// width that is left (none: no side named, or no room for both). `card`: the card behind both; `view`: that
+/// of a legend that overflows its column.
 fn with_side(
     spec: &Spec,
     data: &SpecData,
@@ -3364,6 +3585,7 @@ fn with_side(
     items: &[(String, String, Ink)],
     (w, h): (f64, f64),
     card: bool,
+    view: &mut Option<LegendView>,
     plot: &mut dyn FnMut(f64) -> Drawn,
 ) -> Option<Drawn> {
     if !side_legend::aside(spec.legend_side) {
@@ -3401,9 +3623,10 @@ fn with_side(
         title: &title,
         ink: &look.text,
         key: key_of(items),
+        first: data.legend_first,
     };
     let pairs = items.iter().map(|(n, c, _)| (n.as_str(), c.as_str()));
-    side_legend::draw(&mut out, look, &side, pairs, &t, (w, h), &|i| {
+    *view = side_legend::draw(&mut out, look, &side, pairs, &t, (w, h), &|i| {
         items.get(i).map_or(Ink::Plain, |(_, _, ink)| *ink)
     });
     let dx = if place == "Left" { wide } else { 0.0 };
@@ -3480,14 +3703,15 @@ fn push_legend(
         right: w - pad,
         top: head,
         height,
-        bar: head + height - 4.0,
+        // (under the names, whose lower edge it would cross)
+        bar: head + height - look.since(1.0, 4.0),
         gap: 12.0,
         size: tl.size,
         key: key_of(items).reach(look),
     };
     let row = crate::legends::row(&names, &|s| clip_to(s, 30), at, first, &look.text);
-    if row.entries.is_empty() && !title.is_empty() {
-        // the title left no room for an entry: the entries alone
+    if (row.entries.is_empty() || row.squeezed && !look.earlier) && !title.is_empty() {
+        // the title left too little room for the entries: the entries alone
         out.truncate(before);
         return push_legend(out, look, "", items, pad, head, w, tl, size, first);
     }
@@ -3579,6 +3803,8 @@ fn layout_rows(
         look.palette.clone()
     };
     let (mut spec, hidden) = resolve(given, data, &pal);
+    let by_name = Named::of(&look);
+    named_marks(&mut spec, data, &by_name);
     let legend_at = give_way(&mut spec, panel, w, h) && look.pass != Pass::Chart;
     let spec = &spec;
     let tx = text_set(spec, "x", tick, &look.text);
@@ -3592,7 +3818,7 @@ fn layout_rows(
     let items = if panel.title.is_some() || panel.beside {
         Vec::new()
     } else {
-        legend_items(spec, data, &pal)
+        legend_items(spec, data, &pal, &by_name)
     };
     let mut legend = legend_at && spec.legend.unwrap_or(true) && !items.is_empty();
     if legend && look.pass == Pass::Key {
@@ -3603,9 +3829,16 @@ fn layout_rows(
             beside: true,
             ..panel.clone()
         };
-        let drawn = with_side(spec, data, &look, &items, (w, h), true, &mut |room| {
-            layout_rows(given, data, room, h, theme, &beside, &mut More::default())
-        });
+        let drawn = with_side(
+            spec,
+            data,
+            &look,
+            &items,
+            (w, h),
+            true,
+            &mut more.view,
+            &mut |room| layout_rows(given, data, room, h, theme, &beside, &mut More::default()),
+        );
         if let Some(drawn) = drawn {
             return drawn;
         }
@@ -3732,6 +3965,7 @@ fn layout_rows(
         x: None,
         look,
         pal,
+        by_name,
         stack,
     };
     if spec.x.scale != ScaleKind::Band {
@@ -3810,7 +4044,11 @@ fn layout_rows(
                 .filter_map(|ai| spec.marks.get(*ai).map(|a| (*ai, a)))
             {
                 for r in runs_of(&f, a, ai) {
-                    stacked_area(&f, a, ai, &r, &f.mark_color(a, ai), &mut out);
+                    let c = f.mark_color(a, ai);
+                    stacked_area(&f, a, ai, &r, &c, false, &mut out);
+                    if lit_area(&f, a).is_some() {
+                        stacked_area(&f, a, ai, &r, &c, true, &mut out);
+                    }
                 }
             }
         }
@@ -3856,36 +4094,21 @@ fn layout_rows(
                 at: None,
                 label: true,
                 fade: data.faded(l.row),
+                line: None,
             });
         }
     }
     // axes
     if spec.y.axis {
-        let yt = spec.text.get("y");
-        let u = if percent {
-            1.0
+        // (a 100 % stack is in percent of its own)
+        let unit = if percent {
+            FormatUnit::default()
         } else {
-            unit_of(
-                yt.and_then(|t| t.get("units")).and_then(Value::as_f64),
-                f.y.lo.abs().max(f.y.hi.abs()),
-            )
+            data.unit_of(measures_of(spec, false))
         };
-        let d = yt
-            .and_then(|t| t.get("decimals"))
-            .and_then(Value::as_u64)
-            .and_then(|d| u32::try_from(d).ok())
-            .unwrap_or_else(|| tick_decimals(f.y.step / u));
-        let short = yt.is_none_or(|t| t.get("units").is_none()) && !percent;
-        let short = short && too_wide(&f.y.ticks, d, &data.lang, &ty, tick);
-        for t in f.y.ticks.iter().step_by(room::ticks(&f.y, bottom - top, ty.size)) {
-            let mut s = if short {
-                crate::chart_pack::compact(*t, None, &data.lang)
-            } else {
-                num_text(*t, Some(d), u, &data.lang)
-            };
-            if percent {
-                s = percent_text(s, &data.lang);
-            }
+        let all = value_ticks(&f.y, spec.text.get("y"), &unit, percent, &data.lang, &ty, tick);
+        let every = room::ticks(&f.y, bottom - top, ty.size);
+        for (t, s) in f.y.ticks.iter().zip(all).step_by(every) {
             out.push(styled(
                 text(left - 4.0, f.ys(*t), s, ty.size, &ty.color, "end", 0.0),
                 &ty,
@@ -3893,24 +4116,10 @@ fn layout_rows(
         }
     }
     if raxis && let Some(d2) = &y2dom {
-        let yt = spec.text.get("y");
-        let u = unit_of(
-            yt.and_then(|t| t.get("units")).and_then(Value::as_f64),
-            d2.lo.abs().max(d2.hi.abs()),
-        );
-        let d = yt
-            .and_then(|t| t.get("decimals"))
-            .and_then(Value::as_u64)
-            .and_then(|d| u32::try_from(d).ok())
-            .unwrap_or_else(|| tick_decimals(d2.step / u));
-        let short = yt.is_none_or(|t| t.get("units").is_none());
-        let short = short && too_wide(&d2.ticks, d, &data.lang, &ty, tick);
-        for t in d2.ticks.iter().step_by(room::ticks(d2, bottom - top, ty.size)) {
-            let s = if short {
-                crate::chart_pack::compact(*t, None, &data.lang)
-            } else {
-                num_text(*t, Some(d), u, &data.lang)
-            };
+        let unit = data.unit_of(measures_of(spec, true));
+        let all = value_ticks(d2, spec.text.get("y"), &unit, false, &data.lang, &ty, tick);
+        let every = room::ticks(d2, bottom - top, ty.size);
+        for (t, s) in d2.ticks.iter().zip(all).step_by(every) {
             out.push(styled(
                 text(right + 4.0, f.ys_in(d2, *t), s, ty.size, &ty.color, "start", 0.0),
                 &ty,
@@ -3943,7 +4152,6 @@ fn layout_rows(
                 }
             }
             Some(dx) => {
-                let d = tick_decimals(dx.step);
                 let mut end = f64::NEG_INFINITY;
                 for t in &dx.ticks {
                     let s = if spec.x.scale == ScaleKind::Time {
@@ -3953,7 +4161,10 @@ fn layout_rows(
                             .flatten()
                             .unwrap_or_else(|| date_text(*t, dx.step < MS_PER_DAY))
                     } else {
-                        local_num(&fmt_fixed(*t, d), &data.lang)
+                        let Some(s) = number_tick(spec, data, *t, dx.step) else {
+                            continue;
+                        };
+                        s
                     };
                     let x = inside(f.xs(*t), &s, tx.size, w);
                     let half = est(&s, tx.size) / 2.0;
@@ -4070,14 +4281,6 @@ fn give_way(spec: &mut Spec, panel: &Panel, w: f64, h: f64) -> bool {
     !place.is_empty()
 }
 
-/// A small multiple's title: its `facet` value.
-fn facet_label(c: &Cat, lang: &str) -> String {
-    match c {
-        Cat::Num(n) => local_num(&fmt_auto(*n), lang),
-        c => cat_text(Some(c)),
-    }
-}
-
 /// The line saying how many small multiples of `total` are left out where at most `most` are drawn.
 fn panels_notice(total: usize, most: usize, lang: &str) -> String {
     crate::visual_words::fill(
@@ -4138,7 +4341,9 @@ fn layout_facets(
     } else {
         look.palette.clone()
     };
-    let (spec, hidden) = resolve(given, data, &pal);
+    let (mut spec, hidden) = resolve(given, data, &pal);
+    let by_name = Named::of(&look);
+    named_marks(&mut spec, data, &by_name);
     let tl = text_set(&spec, "legend", size, &look.text);
     let pad = spec.padding;
     // the categories every panel shares: each once, in the data's order, sorted by their totals
@@ -4168,6 +4373,7 @@ fn layout_facets(
             cats: union.clone(),
             values: sums,
             highlights: Vec::new(),
+            tints: Vec::new(),
             facets: Vec::new(),
             ..data.clone()
         };
@@ -4192,7 +4398,11 @@ fn layout_facets(
                     .collect(),
             )
         };
-        let d = subset(data, cats, &map);
+        let mut d = subset(data, cats, &map);
+        if independent && !crate::look::whole_areas(theme) {
+            let place = |i: &usize| union.iter().position(|u| u == cat(*i)).unwrap_or(*i);
+            d.tints = rows.iter().map(place).collect();
+        }
         panels.push((d, map));
     }
     // shared scales: the domains over every panel
@@ -4228,16 +4438,23 @@ fn layout_facets(
     let items = if beside {
         Vec::new()
     } else {
-        legend_items(&spec, &subset(data, union.clone(), &none), &pal)
+        legend_items(&spec, &subset(data, union.clone(), &none), &pal, &by_name)
     };
     let mut legend = spec.legend.unwrap_or(true) && !items.is_empty() && look.pass != Pass::Chart;
     if legend && look.pass == Pass::Key {
         more.key = Some(described(&spec, data, &look, &items));
     }
     if legend {
-        let drawn = with_side(&spec, data, &look, &items, (w, h), false, &mut |room| {
-            layout_facets(given, data, (room, h), theme, true, &mut More::default(), left)
-        });
+        let drawn = with_side(
+            &spec,
+            data,
+            &look,
+            &items,
+            (w, h),
+            false,
+            &mut more.view,
+            &mut |room| layout_facets(given, data, (room, h), theme, true, &mut More::default(), left),
+        );
         if let Some(drawn) = drawn {
             return drawn;
         }
@@ -4270,7 +4487,7 @@ fn layout_facets(
     let panel = |p: usize| Panel {
         title: Some(
             keys.get(p)
-                .map_or_else(String::new, |k| facet_label(k, &data.lang)),
+                .map_or_else(String::new, |k| label_in(Some(k), &data.facet_format, &data.lang)),
         ),
         count: shown,
         ..shared.clone()
@@ -4386,17 +4603,50 @@ fn runs_of(f: &Frame<'_>, m: &Mark, mi: usize) -> Vec<Vec<(f64, f64, usize)>> {
     runs
 }
 
+/// The value whose highlighted part a bar or an area from zero draws over its dimmed whole, when another
+/// visual highlights this one.
+fn lit_value(f: &Frame<'_>, m: &Mark) -> Option<usize> {
+    match (&m.y, &m.y2) {
+        (Some(Enc::Field(Ref::Value(k))), None) if f.data.highlighted() => Some(*k),
+        _ => None,
+    }
+}
+
+/// [`lit_value`] of an area; `None` in a version of the visual that only dims its points.
+fn lit_area(f: &Frame<'_>, m: &Mark) -> Option<usize> {
+    lit_value(f, m).filter(|_| !f.look.whole_areas)
+}
+
+/// The share of its value that is highlighted at row `i`, 0 to 1.
+fn lit_share(f: &Frame<'_>, m: &Mark, i: usize) -> f64 {
+    let Some((k, v)) = lit_value(f, m).and_then(|k| Some((k, f.data.value(k, i)?))) else {
+        return 0.0;
+    };
+    crate::look::part(v, f.data.highlight(k, i)).map_or(0.0, |p| p / v)
+}
+
 /// A stacked area's layer over one run of its points: a polygon for each stretch of its values
 /// of 0 or more on the rises and one for each stretch of its negative values under the falls, a
 /// stretch reaching the next point of the other side at no height, so the layers of a row never
-/// cover each other. A point alone between missing ones is an upright stroke of its height.
-fn stacked_area(f: &Frame<'_>, m: &Mark, mi: usize, r: &[(f64, f64, usize)], c: &str, out: &mut Vec<Prim>) {
+/// cover each other. A point alone between missing ones is an upright stroke of its height. `lit`: the
+/// highlighted part alone of each value, over the layer.
+fn stacked_area(
+    f: &Frame<'_>,
+    m: &Mark,
+    mi: usize,
+    r: &[(f64, f64, usize)],
+    c: &str,
+    lit: bool,
+    out: &mut Vec<Prim>,
+) {
+    let behind = !lit && lit_area(f, m).is_some();
     // the ends of the layer on one side at the run's point `k`
     let ends = |k: usize, below: bool| -> Option<(f64, f64, f64, bool)> {
         let (x, _, i) = r.get(k)?;
         let (from, len, _) = f.stack_at(mi, *i)?;
         let (from, to, there) = if (len < 0.0) == below {
-            (from, from + len, len != 0.0)
+            let high = if lit { len * lit_share(f, m, *i) } else { len };
+            (from, from + high, high != 0.0)
         } else {
             // the other side's total of the marks before this one: this layer is flat there
             let at = f.side_total(mi, *i, below);
@@ -4406,7 +4656,7 @@ fn stacked_area(f: &Frame<'_>, m: &Mark, mi: usize, r: &[(f64, f64, usize)], c: 
         Some((*x, ys(to), ys(from), there))
     };
     if let [(x, _, i)] = r {
-        if let Some((from, len, _)) = f.stack_at(mi, *i) {
+        if let Some((from, len, _)) = f.stack_at(mi, *i).filter(|_| !lit) {
             let (y0, y1) = (f.ys_kept(from), f.ys_kept(from + len));
             out.push(line(*x, y0, *x, y1, c, 3.0));
         }
@@ -4426,7 +4676,7 @@ fn stacked_area(f: &Frame<'_>, m: &Mark, mi: usize, r: &[(f64, f64, usize)], c: 
             if ends && !piece.is_empty() {
                 let mut points: Vec<(f64, f64)> = piece.iter().map(|(x, to, _)| (*x, *to)).collect();
                 points.extend(piece.iter().rev().map(|(x, _, from)| (*x, *from)));
-                out.push(Prim::Poly {
+                let layer = Prim::Poly {
                     points,
                     fill: c.to_string(),
                     opacity: m.opacity,
@@ -4435,6 +4685,10 @@ fn stacked_area(f: &Frame<'_>, m: &Mark, mi: usize, r: &[(f64, f64, usize)], c: 
                         mark: identity::Mark::Area,
                         ..Deco::default()
                     },
+                };
+                out.push(match behind {
+                    true => crate::look::dim(layer).inked(Ink::Empty),
+                    false => layer,
                 });
                 piece.clear();
             }
@@ -4549,7 +4803,7 @@ fn mark(
             Some(t) if m.kind == MarkType::Rect => Ink::Size(t),
             _ => Ink::Plain,
         },
-        Some(Color::ByCategory) => ink_of(m, i),
+        Some(Color::ByCategory) => ink_of(m, f.data.tint(i)),
         _ => ink_of(m, mi),
     };
     // the primitive just pushed is row i's (`fade`: dimmed when the row is not highlighted)
@@ -4560,6 +4814,7 @@ fn mark(
             at: None,
             label: false,
             fade,
+            line: None,
         });
     };
     let hit = |hits: &mut Vec<Hit>, out: &[Prim], i: usize| hit_as(hits, out, i, f.data.faded(i));
@@ -4617,11 +4872,7 @@ fn mark(
                 };
                 // highlighted: a bar of a value from zero draws its highlighted part over the
                 // dimmed full value; other bars are dimmed with their row
-                let partial = match (&m.y, &m.y2) {
-                    (Some(Enc::Field(Ref::Value(k))), None) if f.data.highlighted() => Some(*k),
-                    _ => None,
-                };
-                match partial {
+                match lit_value(f, m) {
                     Some(k) => {
                         out.push(crate::look::dim(draw(len)).inked(Ink::Empty));
                         hit_as(hits, out, i, false);
@@ -4687,20 +4938,38 @@ fn mark(
                     }
                 } else if !m.stack {
                     // (the stacked areas are drawn together: `layout_rows`)
-                    let mut pts: Vec<(f64, f64)> = r.iter().map(|(x, y, _)| (*x, *y)).collect();
-                    for (x, _, i) in r.iter().rev() {
-                        pts.push((*x, r2(f.base(m, *i))));
+                    let filled = |r: &[(f64, f64, usize)]| {
+                        let mut pts: Vec<(f64, f64)> = r.iter().map(|(x, y, _)| (*x, *y)).collect();
+                        for (x, _, i) in r.iter().rev() {
+                            pts.push((*x, r2(f.base(m, *i))));
+                        }
+                        Prim::Poly {
+                            points: pts,
+                            fill: c.clone(),
+                            opacity: m.opacity,
+                            ink: Ink::Veil(mi),
+                            deco: Deco {
+                                mark: identity::Mark::Area,
+                                ..Deco::default()
+                            },
+                        }
+                    };
+                    match lit_area(f, m) {
+                        None => out.push(filled(r)),
+                        // highlighted: its part over the dimmed whole, down to the base where a row has none
+                        Some(k) => {
+                            out.push(crate::look::dim(filled(r)).inked(Ink::Empty));
+                            let part = |i: usize| {
+                                let v = f.data.value(k, i).unwrap_or(0.0);
+                                crate::look::part(v, f.data.highlight(k, i)).unwrap_or(0.0)
+                            };
+                            let lit: Vec<(f64, f64, usize)> =
+                                r.iter().map(|(x, _, i)| (*x, r2(f.ys(part(*i))), *i)).collect();
+                            if lit.iter().any(|(_, _, i)| part(*i) != 0.0) {
+                                out.push(filled(&lit));
+                            }
+                        }
                     }
-                    out.push(Prim::Poly {
-                        points: pts,
-                        fill: c.clone(),
-                        opacity: m.opacity,
-                        ink: Ink::Veil(mi),
-                        deco: Deco {
-                            mark: identity::Mark::Area,
-                            ..Deco::default()
-                        },
-                    });
                 }
                 for (x, y, i) in r {
                     hits.push(Hit {
@@ -4709,6 +4978,10 @@ fn mark(
                         at: Some((*x, *y)),
                         label: false,
                         fade: f.data.faded(*i),
+                        line: Some(LineAt {
+                            color: c.clone(),
+                            reach: [f.left - x, f.top - y, f.right - x, f.bottom - y],
+                        }),
                     });
                     match f.stack_at(mi, *i).filter(|_| m.kind == MarkType::Area) {
                         // a stacked area's label sits in the middle of its layer
@@ -4820,6 +5093,9 @@ pub(crate) fn theme_value(v: &Value, ctx: &Ctx<'_>) -> Value {
     if crate::data::get(v, "earlier_look").as_bool() == Some(true) {
         theme["earlier"] = json!(true);
     }
+    if crate::data::get(v, "whole_areas").as_bool() == Some(true) {
+        theme["whole_areas"] = json!(true);
+    }
     if let Some(id) = identity::of_visual(v) {
         theme["identity"] = id;
     }
@@ -4902,26 +5178,6 @@ fn decorated(
     {
         cv.stroke(&p, c, alpha, deco.sw as f32, None);
     }
-}
-
-/// A circle around `at` in `fill`, of opacity `alpha.0` (its edge, `alpha.1`), with what the look adds.
-pub(crate) fn dot(
-    cv: &mut Canvas,
-    at: (f32, f32),
-    r: f32,
-    fill: &str,
-    alpha: (f32, f32),
-    deco: &Deco,
-    assets: Option<&dyn crate::Assets>,
-) {
-    let (cx, cy) = at;
-    if deco.plain() || deco.role == "disc" {
-        cv.circle(cx, cy, r, Some((rgb(fill), alpha.0)), None);
-        return;
-    }
-    let r = r.max(0.05);
-    let shape = |dx: f32, dy: f32, grow: f32| tiny_skia::PathBuilder::from_circle(cx + dx, cy + dy, r + grow);
-    decorated(cv, &shape, cy - r, cy + r, fill, alpha.0, alpha.1, deco, assets);
 }
 
 /// A bar whose free end leans by `s` pixels, all of them before the value: its furthest point is at
@@ -5009,16 +5265,54 @@ fn trend(cv: &mut Canvas, prims: &[Prim], a: f64, alpha: &dyn Fn(usize) -> f64) 
     Some(n)
 }
 
+/// Which of the primitives are points that others hide wholly ([`crate::dots::covered`]): no list where there are
+/// none, and where each is kept (an outline, high contrast).
+fn covered(cv: &Canvas, prims: &[Prim], alpha: &dyn Fn(usize) -> f64) -> Vec<bool> {
+    if prims.len() <= crate::crowd::MANY || cv.recording() || crate::canvas::high_contrast_on() {
+        return Vec::new();
+    }
+    let mut at = Vec::new();
+    let mut discs = Vec::new();
+    for (i, p) in prims.iter().enumerate() {
+        if let Prim::Circle {
+            cx,
+            cy,
+            r,
+            opacity,
+            deco,
+            ..
+        } = p
+            && deco.is_edge_alone()
+        {
+            at.push(i);
+            discs.push(crate::dots::Disc {
+                x: *cx,
+                y: *cy,
+                r: *r,
+                past: deco.sw.max(0.0) / 2.0,
+                opacity: opacity * alpha(i),
+            });
+        }
+    }
+    let mut out = vec![false; prims.len()];
+    for (i, hidden) in at.into_iter().zip(crate::dots::covered(&discs)) {
+        if let Some(o) = out.get_mut(i) {
+            *o = hidden;
+        }
+    }
+    out
+}
+
 /// Draws the primitives onto a visual's body, primitive `i` at opacity `alpha(i)` (a point the
 /// selection leaves out is drawn at [`crate::hits::DIM`]; text is faded towards white).
 pub(crate) fn draw_with(cv: &mut Canvas, prims: &[Prim], ctx: &Ctx<'_>, alpha: &dyn Fn(usize) -> f64) {
     // high contrast: the marks drawn with an ink, which a text over them keeps clear of
     let hc = crate::canvas::high_contrast_on();
     let mut under: Vec<(f64, f64, f64, f64)> = Vec::new();
-    let mut dots = crate::dots::Dots::of(cv, prims);
     let mut drawn = 0;
+    let covered = covered(cv, prims, alpha);
     for (i, p) in prims.iter().enumerate() {
-        if i < drawn {
+        if i < drawn || covered.get(i) == Some(&true) {
             continue;
         }
         let a = alpha(i).clamp(0.0, 1.0);
@@ -5098,7 +5392,15 @@ pub(crate) fn draw_with(cv: &mut Canvas, prims: &[Prim], ctx: &Ctx<'_>, alpha: &
                 width,
                 ..
             } => {
-                cv.polyline(&pt(points), rgb(stroke), a as f32, *width as f32, None);
+                // dimmed, a piece of a curve (a flow of a map) has flat ends: round ones would
+                // show a dark bead where two lie over one another
+                match crate::canvas::poly(&pt(points), false) {
+                    Some(l) if a < 1.0 && points.len() == 2 => {
+                        cv.stroke_plain(&l, rgb(stroke), a as f32, *width as f32, None)
+                    }
+                    Some(l) => cv.stroke(&l, rgb(stroke), a as f32, *width as f32, None),
+                    None => {}
+                }
             }
             Prim::Poly {
                 points,
@@ -5115,7 +5417,12 @@ pub(crate) fn draw_with(cv: &mut Canvas, prims: &[Prim], ctx: &Ctx<'_>, alpha: &
                             .iter()
                             .map(|(x, y)| (*x as f32 + dx, *y as f32 + dy))
                             .collect();
-                        crate::canvas::poly(&moved, true)
+                        match moved.split_at_checked(deco.hole) {
+                            Some((outer, hole)) if deco.hole > 0 => {
+                                crate::canvas::rings_path([outer, hole].into_iter().map(<[_]>::to_vec))
+                            }
+                            _ => crate::canvas::poly(&moved, true),
+                        }
                     };
                     decorated(
                         cv,
@@ -5158,11 +5465,41 @@ pub(crate) fn draw_with(cv: &mut Canvas, prims: &[Prim], ctx: &Ctx<'_>, alpha: &
                     // (what an icon stands on: the icon has its own edge)
                     continue;
                 }
-                let (at, alpha) = ((*cx as f32, *cy as f32), ((*opacity * a) as f32, a as f32));
-                let paint =
-                    |cv: &mut Canvas, at: (f32, f32)| dot(cv, at, *r as f32, fill, alpha, deco, ctx.assets);
-                if !dots.set_down(cv, at, *r as f32, (fill, alpha, deco), &paint) {
-                    paint(cv, at);
+                if deco.plain() || deco.role == "disc" {
+                    cv.circle(
+                        *cx as f32,
+                        *cy as f32,
+                        *r as f32,
+                        Some((rgb(fill), (*opacity * a) as f32)),
+                        None,
+                    );
+                } else {
+                    let (cx, cy, r) = (*cx as f32, *cy as f32, (*r as f32).max(0.05));
+                    // (a point of thousands, with its edge)
+                    let edge = Rgb::parse(&deco.stroke).filter(|_| deco.sw > 0.0);
+                    if let (Some(edge), true) = (edge, deco.is_edge_alone())
+                        && cv.dot(
+                            (cx, cy, r),
+                            (rgb(fill), (*opacity * a) as f32),
+                            Some((edge, a as f32, deco.sw as f32)),
+                        )
+                    {
+                        continue;
+                    }
+                    let shape = |dx: f32, dy: f32, grow: f32| {
+                        tiny_skia::PathBuilder::from_circle(cx + dx, cy + dy, r + grow)
+                    };
+                    decorated(
+                        cv,
+                        &shape,
+                        cy - r,
+                        cy + r,
+                        fill,
+                        (*opacity * a) as f32,
+                        a as f32,
+                        deco,
+                        ctx.assets,
+                    );
                 }
             }
             Prim::Icon {
@@ -5298,6 +5635,7 @@ pub(crate) fn spec_body(
             t.at.extend(h.at);
         }
     }
+    read_lines(cv, &hits, &of_row, &mut targets, ctx);
     let ids = crate::own_hits::id_cols(ds, &["category", "facet"]);
     crate::own_hits::draw(cv, &prims, &targets, v, ds, &ids, ctx);
     crate::legends::regions(cv, legend.as_ref(), ctx);
@@ -5307,6 +5645,60 @@ pub(crate) fn spec_body(
         cuts.nothing(false);
     }
     Ok(cuts.note())
+}
+
+/// Records the plots of the lines and areas in `hits` (one per small multiple), read at any height by the category
+/// nearest in x ([`crate::hover`]). A row that is also a bar or a point keeps its own tooltip there.
+fn read_lines(
+    cv: &mut crate::canvas::Canvas,
+    hits: &[Hit],
+    of_row: &std::collections::HashMap<(usize, bool), usize>,
+    targets: &mut [crate::own_hits::Target],
+    ctx: &crate::data::Ctx<'_>,
+) {
+    use crate::hover::LinePoint;
+    let target = |h: &Hit| of_row.get(&(h.row, h.fade)).copied();
+    let marks: std::collections::HashSet<usize> = (hits.iter().filter(|h| h.prim.is_some() && !h.label))
+        .filter_map(target)
+        .collect();
+    // each plot by its corner: its area and its lines' points
+    let mut plots: Vec<([f64; 4], Vec<LinePoint>)> = Vec::new();
+    for h in hits {
+        let (Some((x, y)), Some(l), Some(of)) = (h.at, &h.line, target(h)) else {
+            continue;
+        };
+        let Some(color) = crate::canvas::Rgb::from_value(&json!(l.color)) else {
+            continue;
+        };
+        let [left, top, right, bottom] = l.reach;
+        let area = [x + left, y + top, x + right, y + bottom];
+        let point = LinePoint {
+            x: x as f32,
+            y: y as f32,
+            color,
+            of,
+        };
+        let here = |a: &[f64; 4]| (a[0] - area[0]).abs() < 1.0 && (a[1] - area[1]).abs() < 1.0;
+        match plots.iter_mut().rev().find(|(a, _)| here(a)) {
+            Some((_, l)) => l.push(point),
+            None => plots.push((area, vec![point])),
+        }
+    }
+    for ([left, top, right, bottom], points) in plots {
+        let area = (
+            left as f32,
+            top as f32,
+            (right - left) as f32,
+            (bottom - top) as f32,
+        );
+        let tip = |of: usize| targets.get(of).map_or(&[][..], |t| t.tip.as_slice());
+        let at = crate::hover::record_points(cv, ctx, area, points, &tip, (false, false));
+        for (of, stop) in at {
+            if let Some(t) = targets.get_mut(of).filter(|_| !marks.contains(&of)) {
+                t.stop = Some(stop);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

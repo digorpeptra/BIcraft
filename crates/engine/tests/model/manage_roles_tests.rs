@@ -357,3 +357,45 @@ fn role_set_writes_the_description_and_permission_in_one_undo_step() {
         assert_eq!(r["model_permission"], "none", "{format}");
     }
 }
+
+#[test]
+fn a_role_is_duplicated_with_its_filters_and_without_its_members() {
+    let mut s = shop();
+    {
+        let r = &mut s.model.as_mut().unwrap().roles[0];
+        r.extra
+            .insert("members".into(), json!([{"memberName": "someone@example.com"}]));
+        r.extra.insert("description".into(), json!("The East"));
+    }
+    let v = run(&mut s, "role.duplicate", json!({"name": "readers"}));
+    assert_eq!(v["role"], "Readers 2", "{v}");
+    assert_eq!(names(&s), ["Readers", "Readers 2", "Auditors"]);
+    let roles = s.model.as_ref().unwrap().roles.clone();
+    assert_eq!(roles[1].table_permissions, roles[0].table_permissions);
+    assert_eq!(roles[1].model_permission, roles[0].model_permission);
+    assert_eq!(roles[1].extra.get("description"), Some(&json!("The East")));
+    assert!(roles[1].extra.get("members").is_none(), "members are not copied");
+    assert!(roles[0].extra.get("members").is_some());
+    // again, and under a name of one's own
+    run(&mut s, "role.duplicate", json!({"name": "Readers"}));
+    let v = run(
+        &mut s,
+        "role.duplicate",
+        json!({"name": "Readers", "new_name": "West"}),
+    );
+    assert_eq!(v["copied_from"], "Readers", "{v}");
+    assert_eq!(
+        names(&s),
+        ["Readers", "West", "Readers 3", "Readers 2", "Auditors"]
+    );
+    for bad in ["auditors", "a,b", ""] {
+        fails(
+            &mut s,
+            "role.duplicate",
+            json!({"name": "Readers", "new_name": bad}),
+        );
+    }
+    fails(&mut s, "role.duplicate", json!({"name": "Nobody"}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(names(&s), ["Readers", "Readers 3", "Readers 2", "Auditors"]);
+}

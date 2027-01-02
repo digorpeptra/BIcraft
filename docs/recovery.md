@@ -9,6 +9,9 @@ save a project by itself.
 2. Open the file. A window says how many edits were kept, and when.
 3. Choose **Recover** to have them back, **Discard** to forget them, or **Later**.
 
+If one edit cannot be made again (another version of BIcraft made it, or the file changed), the others are not lost: a
+window names it, and **Leave it out and go on** brings back those after it. You can also save first and go on later.
+
 The edits come back unsaved: look, then save. Undo takes them back one by one. A report you never saved is listed as
 **New model, never saved**, and opens in a tab of its own.
 
@@ -53,7 +56,7 @@ nowhere. Deleting the folder forgets every edit that was not saved.
 
 - The app and a server given a folder note edits. `bicraft-cli` and an agent over `bicraft-cli mcp` do not.
 - When the file changed after the edits were made, they are made again on the file as it is now, so nothing that
-  somebody else saved is lost. An edit that no longer fits stops there, and the window says which.
+  somebody else saved is lost. An edit that no longer fits is named, and left out if you say so.
 - A folder of data files that has moved cannot come back with the edits: the tables that read it stay empty until
   you refresh.
 

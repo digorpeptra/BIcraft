@@ -69,12 +69,19 @@ pub mod func {
 /// Execute options.
 pub mod exec {
     pub const PARSE: u32 = 0x01;
+    /// The columns' types are given anew: those the client reads the values in.
+    pub const DEFINE: u32 = 0x10;
     pub const EXECUTE: u32 = 0x20;
     pub const FETCH: u32 = 0x40;
     pub const NOT_PLSQL: u32 = 0x8000;
     /// The execute flag clients send with a statement's text.
     pub const FLAG_IMPLICIT_RESULTSET: u32 = 0x8000;
 }
+
+/// A defined column's flag: its nulls are said.
+pub const USE_INDICATORS: u8 = 1;
+/// The largest value of a column defined as `LONG` or `LONG RAW`.
+pub const MAX_LONG: u32 = 0x7fff_ffff;
 
 /// The TNS protocol versions: the one asked for, the oldest offered, the oldest accepted (12.1).
 pub const VERSION_DESIRED: u16 = 319;
@@ -298,6 +305,11 @@ impl Fault {
 /// A protocol error (a malformed or truncated message): the connection is not reused.
 pub fn protocol(message: impl Into<String>) -> ConnectError {
     bicraft_data::wire::protocol(PRODUCT, message)
+}
+
+/// A limit met on this side, or what the connector does not do: `message` says it whole.
+pub fn stopped(message: impl Into<String>) -> ConnectError {
+    bicraft_data::wire::stopped(PRODUCT, message)
 }
 
 /// A protocol fault.
@@ -628,10 +640,10 @@ impl Wr {
 pub fn header(len: usize, ptype: u8, flags: u8, large: bool) -> Result<[u8; 8], ConnectError> {
     let mut h = [0u8; 8];
     if large {
-        let l = u32::try_from(len).map_err(|_| protocol("a packet too large"))?;
+        let l = u32::try_from(len).map_err(|_| stopped("a packet too large"))?;
         h[..4].copy_from_slice(&l.to_be_bytes());
     } else {
-        let l = u16::try_from(len).map_err(|_| protocol("a packet too large"))?;
+        let l = u16::try_from(len).map_err(|_| stopped("a packet too large"))?;
         h[..2].copy_from_slice(&l.to_be_bytes());
     }
     h[4] = ptype;
@@ -662,7 +674,7 @@ pub fn packet(ptype: u8, flags: u8, body: &[u8], large: bool) -> Result<Vec<u8>,
     let len = body
         .len()
         .checked_add(8)
-        .ok_or_else(|| protocol("a packet too large"))?;
+        .ok_or_else(|| stopped("a packet too large"))?;
     let mut p = Vec::with_capacity(len);
     p.extend_from_slice(&header(len, ptype, flags, large)?);
     p.extend_from_slice(body);
@@ -672,7 +684,7 @@ pub fn packet(ptype: u8, flags: u8, body: &[u8], large: bool) -> Result<Vec<u8>,
 /// The body of a connect packet for `connect_data` (written after it when it fits, else sent
 /// in a data packet of its own: [`MAX_CONNECT_DATA`]).
 pub fn connect_body(connect_data: &[u8], sdu: u32) -> Result<Vec<u8>, ConnectError> {
-    let len = u16::try_from(connect_data.len()).map_err(|_| protocol("connect data too long"))?;
+    let len = u16::try_from(connect_data.len()).map_err(|_| stopped("connect data too long"))?;
     let sdu16 = u16::try_from(sdu.min(u32::from(u16::MAX))).unwrap_or(u16::MAX);
     let nsi = NSI_SUPPORT_SECURITY_RENEG | NSI_NA_DISABLED;
     let mut w = Wr::new();

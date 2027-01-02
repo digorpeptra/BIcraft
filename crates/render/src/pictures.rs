@@ -14,6 +14,7 @@ use tiny_skia::{Path, Pixmap, PremultipliedColorU8, Transform};
 use crate::canvas::{Canvas, Rgb};
 use crate::identity::Identity;
 use crate::imgs;
+use crate::look::Look;
 use crate::spec::r2;
 
 /// The longer side of an image at 100 %, in pixels: a smaller one keeps its own size.
@@ -55,7 +56,7 @@ impl Known {
         out
     }
 
-    fn of(x: &Value) -> Option<Known> {
+    pub(crate) fn of(x: &Value) -> Option<Known> {
         let side = |k: &str| x.get(k)?.as_f64().filter(|n| (1.0..=20_000.0).contains(n));
         Some(Known {
             id: x.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
@@ -71,12 +72,18 @@ impl Known {
 pub struct Pic {
     pub name: String,
     pub image: Known,
+    /// The drawing of an icon on the 24-unit grid, in place of an image (empty: none).
+    pub art: Arc<str>,
+    /// It is a small motif over the mark's own colour (`crate::motif`).
+    pub motif: bool,
     /// The tile's size; of an image drawn once, the share of the size that fits, for both.
     pub w: f64,
     pub h: f64,
     /// `side`, `bricks`, `mirror`, `whole` or `cover`.
     pub repeat: String,
     pub gap: f64,
+    /// The space between two rows.
+    pub gap_y: f64,
     /// Degrees, clockwise.
     pub turn: f64,
     /// The colour of the stencil (empty: the image's own colours).
@@ -91,6 +98,31 @@ pub struct Pic {
 fn whole(n: f64) -> f64 {
     (n + 0.5).floor()
 }
+
+/// The images that the marks or the ground of `k` ask for and its report does not hold: those of a visual copied to
+/// another report by a program that leaves them behind (pictures.ts `missingImages`).
+pub(crate) fn missing(k: &Look) -> Vec<String> {
+    let Some(id) = &k.id else { return Vec::new() };
+    let marks: &[&str] = if id.text("fills", "kind") == "image" {
+        &["image1", "image2", "image3", "image4"]
+    } else {
+        &[]
+    };
+    let names = marks
+        .iter()
+        .map(|key| ("fills", *key))
+        .chain([("ground", "image")]);
+    let mut out: Vec<String> = Vec::new();
+    for name in names.map(|(s, key)| id.text(s, key)) {
+        if !name.is_empty() && id.get("images", name).is_none() && !out.iter().any(|n| n == name) {
+            out.push(name.to_string());
+        }
+    }
+    out
+}
+
+/// What is said of [`missing`].
+pub(crate) const MISSING: &str = "Images not in this report: {0}";
 
 impl Pic {
     fn once(&self) -> bool {
@@ -125,17 +157,19 @@ impl Pic {
             }
             (w, h)
         };
+        let gap = if matches!(repeat, "whole" | "cover") {
+            0.0
+        } else {
+            gap
+        };
         Some(Pic {
             name: name.to_string(),
             image,
             w,
             h,
             repeat: repeat.to_string(),
-            gap: if matches!(repeat, "whole" | "cover") {
-                0.0
-            } else {
-                gap
-            },
+            gap,
+            gap_y: gap,
             turn: num("imageTurn").unwrap_or(0.0),
             ink: if id.text(section, "imageInk") == "mark" {
                 ink.to_string()
@@ -144,7 +178,7 @@ impl Pic {
             },
             back: back.to_string(),
             opacity: r2(num("imageOpacity").unwrap_or(100.0) / 100.0),
-            from: None,
+            ..Pic::default()
         })
     }
 
@@ -163,7 +197,7 @@ impl Pic {
 
     /// The same drawn once over the whole of a small shape: a legend's swatch.
     pub(crate) fn sample(mut self) -> Pic {
-        (self.w, self.h, self.gap) = (1.0, 1.0, 0.0);
+        (self.w, self.h, self.gap, self.gap_y) = (1.0, 1.0, 0.0, 0.0);
         self.repeat = "cover".into();
         self.from = None;
         self
@@ -175,6 +209,9 @@ impl Pic {
             "name": self.name, "w": self.w, "h": self.h, "r": self.repeat, "g": self.gap, "a": self.turn,
             "ink": self.ink, "back": self.back, "o": self.opacity,
         });
+        if self.gap_y != self.gap {
+            o["gy"] = json!(self.gap_y);
+        }
         if let Some(b) = self.from {
             o["from"] = json!(b);
         }
@@ -186,7 +223,7 @@ impl Pic {
         let [x, y, bw, bh] = self.from.unwrap_or(b);
         let (iw, ih) = (self.image.w.max(1.0), self.image.h.max(1.0));
         if !self.once() {
-            let (w, h) = (self.w + self.gap, self.h + self.gap);
+            let (w, h) = (self.w + self.gap, self.h + self.gap_y);
             let (cw, ch) = match self.repeat.as_str() {
                 "bricks" => (w, 2.0 * h),
                 "mirror" => (2.0 * w, 2.0 * h),
@@ -354,14 +391,32 @@ fn set(to: &mut Pixmap, tile: &Pixmap, (x, y): (u32, u32), (across, down): (bool
     }
 }
 
+/// The icon `art` in `ink`, `w` by `h` pixels.
+fn icon(art: &str, ink: Rgb, w: u32, h: u32) -> Option<Pixmap> {
+    let mut out = Pixmap::new(w, h)?;
+    let scale = w.min(h) as f32 / 24.0;
+    let path = crate::value_icons::path_of(art, 0.0, 0.0, scale)?;
+    let line = tiny_skia::Stroke {
+        width: 2.0 * scale,
+        line_cap: tiny_skia::LineCap::Round,
+        line_join: tiny_skia::LineJoin::Round,
+        ..tiny_skia::Stroke::default()
+    };
+    out.stroke_path(&path, &ink.paint_raw(1.0), &line, Transform::identity(), None);
+    Some(out)
+}
+
 /// The cell of `p` laid as `l`, `s` device pixels for one, `times` over; of an image drawn once, with a
-/// clear line around it.
-fn cell(p: &Pic, l: &Laid, img: &Pixmap, s: f64, times: (u32, u32)) -> Option<Pixmap> {
+/// clear line around it. `img`: its image, when it is one.
+fn cell(p: &Pic, l: &Laid, img: Option<&Pixmap>, s: f64, times: (u32, u32)) -> Option<Pixmap> {
     let at = |n: f64| whole((n * s).clamp(0.0, 8_192.0)) as u32;
     let px = |n: f64| at(n).max(1);
     let ink = Rgb::parse(&p.ink);
     let sized = |w: u32, h: u32| {
-        let mut t = resized(img, w, h)?;
+        if !p.art.is_empty() {
+            return icon(&p.art, ink?, w, h);
+        }
+        let mut t = resized(img?, w, h)?;
         if let Some(ink) = ink {
             stencil(&mut t, ink, p.image.opaque);
         }
@@ -377,8 +432,8 @@ fn cell(p: &Pic, l: &Laid, img: &Pixmap, s: f64, times: (u32, u32)) -> Option<Pi
         return Some(out);
     }
     let mut one = Pixmap::new(cw, ch)?;
-    let (stepx, stepy) = (p.w + p.gap, p.h + p.gap);
-    let half = whole(p.gap / 2.0);
+    let (stepx, stepy) = (p.w + p.gap, p.h + p.gap_y);
+    let half = (whole(p.gap / 2.0), whole(p.gap_y / 2.0));
     let places: &[(f64, f64, bool, bool)] = &match p.repeat.as_str() {
         "bricks" => vec![(0.0, 0.0, false, false), (stepx / 2.0, stepy, false, false)],
         "mirror" => vec![
@@ -391,7 +446,7 @@ fn cell(p: &Pic, l: &Laid, img: &Pixmap, s: f64, times: (u32, u32)) -> Option<Pi
     };
     for (x, y, across, down) in places {
         // each ends on the pixel the next one starts on, whatever the scale
-        let (x, y) = (x + half, y + half);
+        let (x, y) = (x + half.0, y + half.1);
         let (x0, y0) = (at(x), at(y));
         let end = |n: f64, cell: f64, side: u32| {
             if n > cell {
@@ -472,7 +527,11 @@ pub(crate) fn draw(
     let b = path.bounds();
     let l = p.laid([b.left(), b.top(), b.width(), b.height()].map(f64::from));
     // on paper, the image's own pixels
-    let sharp = (p.image.w / l.tile.0.max(1.0)).clamp(1.0, 4.0);
+    let sharp = if p.art.is_empty() {
+        (p.image.w / l.tile.0.max(1.0)).clamp(1.0, 4.0)
+    } else {
+        4.0
+    };
     let s = if cv.recording() {
         sharp.max(f64::from(cv.scale))
     } else {
@@ -490,11 +549,12 @@ pub(crate) fn draw(
     let s = s.min((MAX_CELL / area.max(1.0)).sqrt());
     let part = p.opacity * f64::from(alpha.clamp(0.0, 1.0));
     let key = format!(
-        "{} {:?} {:?} {} {} {} {s} {times:?} {part}",
-        p.image.id, l.tile, l.cell, p.repeat, p.gap, p.ink
+        "{}{} {:?} {:?} {} {} {} {} {s} {times:?} {part}",
+        p.image.id, p.art, l.tile, l.cell, p.repeat, p.gap, p.gap_y, p.ink
     );
     let made = kept(&key, || {
-        cell(p, &l, &*source()?, s, times).map(|c| faded(c, part))
+        let img = if p.art.is_empty() { Some(source()?) } else { None };
+        cell(p, &l, img.as_deref(), s, times).map(|c| faded(c, part))
     });
     let Some(made) = made else {
         cv.fill_path(path, plain, alpha);
@@ -538,7 +598,7 @@ pub const MAX_TILE_SIDE: u32 = 512;
 
 /// The pixels of an image file; an SVG is drawn once, its longer side `side` pixels long. Why one is not
 /// drawn is said in words.
-fn pixels(bytes: &[u8], side: u32) -> Result<Pixmap, String> {
+pub(crate) fn pixels(bytes: &[u8], side: u32) -> Result<Pixmap, String> {
     let img = imgs::decode(bytes).ok_or(
         "the image cannot be read: a PNG, JPEG, WebP or SVG of at most 16 million pixels is needed (an SVG \
          without script, with at most 64 elements one within another)",
@@ -644,12 +704,20 @@ pub fn mosaic(bytes: &[u8], settings: &Value, w: f64, h: f64) -> Result<Vec<u8>,
         .ok_or("internal: no setting of an image")?;
     let mut p = Pic::of(&id, "ground", "ground", ink, "").ok_or("internal: no image")?;
     p.from = Some([0.0, 0.0, w, h]);
+    page_of(&p, Some(&img), w, h)
+}
+
+/// The picture of a page `w` by `h` covered with `p`, see-through where it is not; `img`: its image, when it is
+/// one.
+pub(crate) fn page_of(p: &Pic, img: Option<&Pixmap>, w: f64, h: f64) -> Result<Vec<u8>, String> {
     let l = p.laid([0.0, 0.0, w, h]);
     // as sharp as the image is, twice the page at most
-    let sharp = (f64::from(img.width()) / l.tile.0.max(1.0)).clamp(1.0, 2.0);
+    let sharp = img.map_or(2.0, |i| {
+        (f64::from(i.width()) / l.tile.0.max(1.0)).clamp(1.0, 2.0)
+    });
     let s = sharp.min((MAX_CELL / (w * h).max(1.0)).sqrt());
     let mut cv = Canvas::new(w as f32, h as f32, s as f32).ok_or("the page is too large")?;
-    let made = cell(&p, &l, &img, s, (1, 1)).ok_or("the image is too large to lay")?;
+    let made = cell(p, &l, img, s, (1, 1)).ok_or("the image is too large to lay")?;
     let page = tiny_skia::Rect::from_xywh(0.0, 0.0, w as f32, h as f32)
         .map(tiny_skia::PathBuilder::from_rect)
         .ok_or("the page has no size")?;

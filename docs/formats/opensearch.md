@@ -1,10 +1,11 @@
 # OpenSearch connectors (`crates/opensearch`)
 
-Status: implemented 2026-12-16 (G21). **It has not been tried against a real cluster or compared
-with Power BI.** No OpenSearch cluster or Amazon OpenSearch Service domain was available. The SQL
-plugin's REST API is implemented from the sources below, and the connector is tested only against
+Status: implemented 2026-12-16 (G21). It has not been compared with Power BI, nor tried on an Amazon OpenSearch Service
+domain. The SQL plugin's REST API is implemented from the sources below, and the connector is tested against
 the scripted HTTP server of `crates/opensearch/src/fake.rs`, which checks each request's sign-in
-(it recomputes every AWS signature on its own).
+(it recomputes every AWS signature on its own), and against a real OpenSearch 2.19.9 in a container (2027-01-01, `crates/opensearch/tests/real_server.rs`,
+`oracles/real-servers/opensearch.sh`): TLS and a password, an index of every type read over cursor pages, and 22 steps (filters, lists, sorts,
+a grouping) whose answers are those of the rows read whole.
 
 It runs `OpenSearchProject.Contents(Server, Port, UseSSL)` and
 `AmazonOpenSearchService.Contents(Server, Port, UseSSL)`, the functions of Power Query's
@@ -53,8 +54,8 @@ The same crate also runs `ElasticSearch.Database`, over Elasticsearch's SQL API,
 - `HostnameVerification = false` accepts any server certificate. That is wider than the driver's
   option, which only skips the name check. The default is `true`.
 - `FetchSize` is the number of rows per page:
-  - `null` or `-1` gives BIcraft's default of 1,000, the plugin's documented default;
-  - `0` sends no `fetch_size`, so the answer comes in one unpaged reply;
+  - `null`, `-1` or `0` gives BIcraft's default of 1,000, the plugin's documented default. An unpaged reply, which `0` asks
+    for, holds the first 10,000 rows at most (`plugins.query.size_limit`) and does not say that it was cut;
   - any other value from 1 to 10,000 is used as given.
 
 Anything else is refused by name.
@@ -177,9 +178,11 @@ egui_kittest against the fake cluster (`crates/ui/src/tests/get_data_service_ui_
 ## Elasticsearch
 
 Status: implemented 2026-12-16 (G21); document identifiers, URL path prefixes and the array
-decision added the same day. **It has not been tried against a real cluster or compared with
-Power BI.** No cluster was available. It is tested only against the same scripted server in its
-Elasticsearch mode (`fake::Script::elasticsearch`), which also serves the search API.
+decision added the same day. **It has not been compared with Power BI.** It is tested against the
+same scripted server in its Elasticsearch mode (`fake::Script::elasticsearch`), which also serves the search API, and against a
+real Elasticsearch 8.17.0 in a container (2027-01-01, `crates/opensearch/tests/real_elasticsearch.rs`,
+`oracles/real-servers/elasticsearch.sh`): TLS and a password, an index of eleven columns over cursor pages, the same rows with
+their identifiers through the search API, and 22 steps whose answers are those of the rows read whole.
 
 Sources: Microsoft Learn, *Elasticsearch* (Power Query connector page, updated 2026-10-12:
 function `ElasticSearch.Database`, a required `url` and an optional nullable `keyColumnName`,
@@ -284,4 +287,3 @@ Not done for Elasticsearch:
 - API keys and other sign-ins Learn does not list.
 - Arrays: refused (above), since neither Learn nor Elastic says what Power Query shows for them.
 - Filters folded into the search's `query` with a key column (they apply after the read).
-- A real cluster.

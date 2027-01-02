@@ -25,6 +25,10 @@ spec:
         - path:
             type: PathPrefix
             value: /.well-known/oauth-protected-resource
+        # a provider's sign-out, 404 unless an issuer lists its clients
+        - path:
+            type: Exact
+            value: /oidc/backchannel-logout
       timeouts:
         request: {{ .Values.httpRoute.timeout }}
       backendRefs:

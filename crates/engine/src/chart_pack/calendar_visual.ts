@@ -13,6 +13,8 @@ import { objectValue, rowFormat } from "./runtime/data";
 import { formatValue } from "./runtime/format";
 import { card, color, group, number, toggle } from "./runtime/formatting";
 import { word } from "./runtime/strings";
+import { MAX_ROWS } from "./runtime/cuts";
+import { fillsOfView } from "./runtime/fills";
 import { Look, bold } from "./runtime/style";
 
 export class Visual extends PackVisual implements IVisual {
@@ -45,6 +47,7 @@ export class Visual extends PackVisual implements IVisual {
         return {
             rows: rowsOf(this.cols),
             formats: formatsOf(this.cols),
+            fills: fillsOfView(dv, MAX_ROWS),
             own: ownFormatsOf(this.cols),
             names: namesOfColumns(this.cols),
             options: {
@@ -58,6 +61,8 @@ export class Visual extends PackVisual implements IVisual {
                 legendAlign: objectValue(dv, "legend", "align", ""),
                 legendTitleShow: objectValue(dv, "legend", "showTitle", false),
                 legendTitle: objectValue(dv, "legend", "titleText", ""),
+                limit1: objectValue(dv, "legend", "limit1", null),
+                limit2: objectValue(dv, "legend", "limit2", null),
                 stripes: objectValue(dv, "range", "stripes", false),
                 monthsOnly: objectValue(dv, "range", "months", false),
                 sundayFirst: objectValue(dv, "range", "sundayFirst", false),
@@ -117,7 +122,10 @@ export class Visual extends PackVisual implements IVisual {
             ]),
         ]);
         const legend = card("legend", L("Legend"), [
-            group("legend_group", L("Legend"), [toggle("legend", "show", L("Show"), objectValue(dv, "legend", "show", true)), ...this.legendRows("Bottom", "end")]),
+            group("legend_group", L("Legend"), [toggle("legend", "show", L("Show"), objectValue(dv, "legend", "show", true)), ...this.legendRows("Bottom", "end"),
+                number("legend", "limit1", L("First limit marked"), objectValue(dv, "legend", "limit1", null) as any),
+                number("legend", "limit2", L("Second limit marked"), objectValue(dv, "legend", "limit2", null) as any),
+            ]),
         ]);
         const range = card("range", L("Dates"), [
             group("range_group", L("Dates"), [

@@ -12,7 +12,8 @@
 //! The golden file was recorded from the hand-written calendar code before it moved to `chrono`
 //! (M11.9), so the port is held to the same answers; the move from `chrono` to `jiff` (M11.43)
 //! is held to them too. `BICRAFT_BLESS=1` rewrites it: only do that for a
-//! change you mean, and say why in the commit (docs/formats/dax.md, "Calendar").
+//! change you mean, and say why in the commit (docs/formats/dax-functions.md, "Calendar").
+//! One line was changed on 2027-01-01: `HOUR(-1.25)` is 6, as Power BI Desktop reads the time of a number below 0.
 
 use std::fmt::Write as _;
 use std::path::PathBuf;

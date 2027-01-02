@@ -133,7 +133,7 @@ All integers are little-endian (the client asks for that byte order).
 A statement, its fetches and its close must finish within `CommandTimeout`, however slowly the
 server sends (one byte within each read timeout still stops there); the sign-in within the connect
 and command timeouts. A table's description (`SELECT * FROM t LIMIT 0`) takes no row: a server
-that answers it with rows is refused at the first one ([fuzzing.md](../dev/fuzzing.md#servers-that-never-stop-database-clients)).
+that answers it with rows is refused at the first one ([checks.md](../dev/checks.md#servers-that-never-stop)).
 
 ### Result-set metadata
 
@@ -164,9 +164,16 @@ name is a length byte and CESU-8 bytes. The column is named by its display name 
 | SECONDTIME (64) | Time | int4: seconds since midnight plus 1; 86402 is null |
 | BOOLEAN (28) | Logical | one byte: 0 false, 1 null, 2 true |
 
-LOBs (CLOB 25, NCLOB 26, BLOB 27, TEXT 51, BINTEXT 53, the locators 31 and 32) and spatial
+**Large objects** (CLOB 25, NCLOB 26, BLOB 27, TEXT 51, BINTEXT 53; 2027-01-01). A row holds a descriptor: source type (1 bytes, 2 single-byte
+text, 3 CESU-8 text), options (1 null, and nothing follows; 2 data included; 4 last data), two bytes unused, the length in characters and in
+bytes (int8 each), an 8-byte locator, the length of the first piece (int4) and that piece. The rest is asked for with `READLOB` (message type 16; part 17: locator,
+position from 1, length int4, 4 bytes unused), 262,144 at a time; the answer's part 18 has the locator, the options, the piece's length
+(int4), 3 bytes unused and the piece. Positions count bytes, or UTF-16 units for source type 3. One past the largest value (256 MiB) is refused before it is read.
+Facts from node-hdb 2.31.1 (`lib/protocol/Reader.js`, `Lob.js`, `data/ReadLobRequest.js`, `data/ReadLobReply.js`); **not seen on a real server**.
+
+Locators (31 and 32) and spatial
 values (ST_GEOMETRY 74, ST_POINT 75) are refused with a message naming the column: "SAP HANA:
-column `X` is a large object (NCLOB), which BIcraft does not read yet". Other codes (FIXED8,
+column `X` is a spatial value (ST_POINT), which BIcraft does not read yet". Other codes (FIXED8,
 FIXED12, FIXED16, ABAP types) are refused the same way. Since 2026-12-23 a table is
 described with them: a load leaves `BLOB` and the spatial columns out
 ([data-sources.md](data-sources.md#binary-columns)), and a query that removes the others runs. Integers, `DOUBLE`, `DECIMAL`, `DATE`,
@@ -191,12 +198,12 @@ returned; the password's `Debug` is hidden.
 ## Tested
 
 Against the fake server only (`crates/hana/tests/fake_hana.rs`, `crates/hana/tests/fuzz_smoke.rs`
-and the cargo-fuzz target `hana_replies`, [fuzzing.md](../dev/fuzzing.md),
+and the cargo-fuzz target `hana_replies`, [checks.md](../dev/checks.md#fuzzing),
 `crates/engine/tests/model/hana_tests.rs`, the `hana` module of
 `crates/engine/src/direct_query_fold_tests.rs`): the handshake and both SCRAM methods (the fake
 computes the proof from the password it holds and refuses a wrong one; it sends its own proof,
 and a wrong or missing one stops the connection before any statement), every mapped type with
-nulls, rows over several fetches, an SQL error, LOBs refused, TLS with the fake's test CA, the
+nulls, rows over several fetches, an SQL error, large objects by pieces, TLS with the fake's test CA, the
 plain connection, the refusal of an unencrypted HANA Cloud host, `Value.NativeQuery`, Get data's
 M, preview, load and refresh (also Get data's SAP HANA database entry,
 `crates/ui/src/tests/get_data_ui_tests.rs`), and a DirectQuery visual's grouped query equal to
@@ -208,7 +215,7 @@ real server can settle it.
 
 - Not tried against a real HANA server; byte layouts to be checked against SAP's reference.
 - Desktop's navigation of packages and calculation views (cubes), `Cube.*` steps.
-- LOBs, spatial values, FIXED types, prepared statements with parameters (`Value.NativeQuery`
+- Spatial values, FIXED types, prepared statements with parameters (`Value.NativeQuery`
   with parameters or `EnableFolding = true`), compressed packets, distributed (multi-host)
   connections, JWT/SAML/Kerberos sign-ins.
 - The server's proof for `SCRAMSHA256` (SAP's own client checks none; the layout of what a

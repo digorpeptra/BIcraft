@@ -268,7 +268,7 @@ fn fixture_like(dir: &Path) -> Vec<(String, String)> {
     out
 }
 
-/// F1 (docs/dev/fuzzing.md, found by the `tmdl_read` target): an expression
+/// F1 (docs/dev/checks.md, "What the readers cap", found by the `tmdl_read` target): an expression
 /// with a line that is just ``` and whitespace that would ask for a fence is written indented,
 /// since the ``` line would close the fence early. It reads back unchanged.
 #[test]

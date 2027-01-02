@@ -43,6 +43,7 @@
 //! - a group with such an expression filtered on its ordinal column alone is refused (whether
 //!   that selects an item, or counts as filtered, is not documented).
 
+use bicraft_model::NameCase;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -54,7 +55,7 @@ use serde_json::Value;
 
 use super::super::store::ColData;
 use super::super::{Fail, Miss};
-use super::{ColId, Engine, Env, FCtx, MeasureDef, RowB, Scope, TabId, V, arg, unsupported};
+use super::{ColId, Engine, Env, FCtx, MeasureDef, RowB, TabId, V, unsupported};
 
 /// The calculation groups already applied in a filter context, by their place in `Engine::groups`: a bit each, the first 64
 /// at hand, the others of a model that has more in as many words as the last of them needs (none empty at the end, so that
@@ -69,13 +70,6 @@ impl AppliedGroups {
     /// The word of the group `gi` among `more` (`None`: it is in `first`), and its bit.
     fn at(gi: usize) -> (Option<usize>, u64) {
         ((gi / 64).checked_sub(1), 1u64 << (gi % 64))
-    }
-
-    /// All of the `n` groups of a model.
-    pub(super) fn every(n: usize) -> AppliedGroups {
-        let mut all = AppliedGroups::default();
-        (0..n).for_each(|gi| all.add(gi));
-        all
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -170,14 +164,6 @@ pub(super) struct Spent {
 }
 
 impl Spent {
-    /// All of the `n` groups of a model.
-    pub(super) fn every(n: usize) -> Spent {
-        Spent {
-            now: AppliedGroups::every(n),
-            of: Vec::new(),
-        }
-    }
-
     /// Whether no group has applied anything.
     pub(super) fn is_empty(&self) -> bool {
         self.now.is_empty() && self.of.is_empty()
@@ -251,7 +237,7 @@ impl CalcGroup {
 
     /// The item of this name.
     pub(super) fn item_named(&self, name: &str) -> Option<Applies> {
-        let at = self.items.iter().position(|i| i.name.eq_ignore_ascii_case(name));
+        let at = self.items.iter().position(|i| i.name.same_name(name));
         at.map(Applies::Item)
     }
 
@@ -476,7 +462,7 @@ pub(in super::super) fn item_rows(t: &bicraft_model::Table) -> Option<usize> {
 /// or column.
 pub(in super::super) fn item_column(t: &bicraft_model::Table, column: &str) -> Option<Result<ColData, Miss>> {
     let rows = rows_of(t)?;
-    let c = t.columns.iter().find(|c| c.name.eq_ignore_ascii_case(column))?;
+    let c = t.columns.iter().find(|c| c.name.same_name(column))?;
     let source = c.source_column.as_deref()?;
     let values: Vec<CellValue> = if source.eq_ignore_ascii_case("Name") {
         rows.iter().map(|r| CellValue::Text(r.1.to_string())).collect()
@@ -493,6 +479,9 @@ pub(super) fn one_name(written: &str, def: &str) -> bool {
     crate::dax_rename::without_models_mark(def)
         .eq_ignore_ascii_case(&crate::dax_rename::without_models_mark(written))
 }
+
+#[path = "preview_eval_calc_aside.rs"]
+mod aside;
 
 impl Engine<'_, '_> {
     pub(super) fn group_of_table(&self, t: TabId) -> Option<&CalcGroup> {
@@ -604,7 +593,7 @@ impl Engine<'_, '_> {
             let Some(g) = self.groups.get(gi) else {
                 continue;
             };
-            if let Some(ii) = g.items.iter().position(|i| i.name.eq_ignore_ascii_case(&name)) {
+            if let Some(ii) = g.items.iter().position(|i| i.name.same_name(&name)) {
                 out.push((gi, Applies::Item(ii)));
             }
         }
@@ -760,7 +749,7 @@ impl Engine<'_, '_> {
             return Some(items.chain([None, none, several]).collect());
         };
         let mut found: Vec<usize> = (listed.iter())
-            .filter_map(|n| g.items.iter().position(|i| i.name.eq_ignore_ascii_case(n)))
+            .filter_map(|n| g.items.iter().position(|i| i.name.same_name(n)))
             .collect();
         found.sort_unstable();
         found.dedup();
@@ -817,143 +806,8 @@ impl Engine<'_, '_> {
         }
         told.flatten()
     }
-
-    /// `fc` with group `gi` consumed, `what` applied.
-    fn consumed(fc: &FCtx, gi: usize, what: Applies) -> FCtx {
-        let mut out = fc.child();
-        out.applied.take(gi, what);
-        out
-    }
-
-    /// Evaluates `e` with `def` as the selected measure.
-    #[track_caller]
-    pub(super) fn with_selected(
-        &mut self,
-        def: &Rc<MeasureDef>,
-        e: &Expr,
-        fc: &FCtx,
-        s: &Scope,
-    ) -> Result<V, Fail> {
-        let door = self.enter();
-        let r = self.with_selected_inside(def, e, fc, s);
-        self.leave(door);
-        r
-    }
-
-    fn with_selected_inside(
-        &mut self,
-        def: &Rc<MeasureDef>,
-        e: &Expr,
-        fc: &FCtx,
-        s: &Scope,
-    ) -> Result<V, Fail> {
-        let env = Env::new();
-        let inner = Scope {
-            fc,
-            rc: &[],
-            env: &env,
-            depth: s.depth.saturating_add(1),
-            mdepth: s.mdepth.saturating_add(1),
-        };
-        self.selected.push(Rc::clone(def));
-        self.selected_in.push(fc.child());
-        let r = self.scalar(e, &inner);
-        self.selected.pop();
-        self.selected_in.pop();
-        r
-    }
-
-    /// A measure reference in `fc` (row contexts already transitioned): the first applicable
-    /// item with this measure selected, else the measure's own expression.
-    pub(super) fn measure_with_items(
-        &mut self,
-        def: &Rc<MeasureDef>,
-        fc: &FCtx,
-        s: &Scope,
-    ) -> Result<Option<V>, Fail> {
-        if self.groups.is_empty() {
-            return Ok(None);
-        }
-        let Some(&(gi, what)) = self.applicable(fc)?.first() else {
-            return Ok(None);
-        };
-        let Some(expr) = self
-            .groups
-            .get(gi)
-            .and_then(|g| g.applied(what))
-            .map(|i| i.expr.clone())
-        else {
-            return Ok(None);
-        };
-        let Some(expr) = expr else {
-            return unsupported("a calculation item, or a group's selection expression, that does not parse");
-        };
-        let fc2 = Self::consumed(fc, gi, what);
-        self.with_selected(def, &expr, &fc2, s).map(Some)
-    }
-
-    /// The format string of measure `def` in `fc` (see the module notes).
-    #[track_caller]
-    pub(super) fn format_of(&mut self, def: &Rc<MeasureDef>, fc: &FCtx, s: &Scope) -> Result<V, Fail> {
-        let door = self.enter();
-        let r = self.format_of_inside(def, fc, s);
-        self.leave(door);
-        r
-    }
-
-    fn format_of_inside(&mut self, def: &Rc<MeasureDef>, fc: &FCtx, s: &Scope) -> Result<V, Fail> {
-        let mut cur = fc.child();
-        for (gi, what) in self.applicable(fc)? {
-            let f = self
-                .groups
-                .get(gi)
-                .and_then(|g| g.applied(what))
-                .and_then(|i| i.format.clone());
-            match f {
-                Some(f) => {
-                    let fc2 = Self::consumed(&cur, gi, what);
-                    return self.with_selected(def, &f, &fc2, s);
-                }
-                None => cur.applied.take(gi, what),
-            }
-        }
-        match def.format_expr.clone() {
-            // the measure's own dynamic format string sees the items applied
-            Some(fe) => self.with_selected(def, &fe, fc, s),
-            None => Ok(def.format.clone().map_or(V::Blank, V::Text)),
-        }
-    }
-
-    /// `SELECTEDMEASURE`, `SELECTEDMEASURENAME`, `ISSELECTEDMEASURE`,
-    /// `SELECTEDMEASUREFORMATSTRING`.
-    pub(super) fn selected_measure(&mut self, up: &str, args: &[Option<Expr>], s: &Scope) -> Result<V, Fail> {
-        let Some(def) = self.selected.last().cloned() else {
-            return Err(no_selected());
-        };
-        match up {
-            // a reference to the measure: a row context becomes filters, as for any other
-            "SELECTEDMEASURE" => self.eval_measure(&def, s),
-            "SELECTEDMEASURENAME" => Ok(V::Text(crate::dax_rename::without_models_mark(&def.name).into())),
-            "SELECTEDMEASUREFORMATSTRING" => {
-                let transitioned;
-                let fc = if s.rc.is_empty() {
-                    s.fc
-                } else {
-                    transitioned = self.transitioned(s.fc, s.rc)?;
-                    &transitioned
-                };
-                self.format_of(&def, fc, s)
-            }
-            _ => {
-                let mut hit = false;
-                for i in 0..args.len() {
-                    match arg(args, i) {
-                        Some(Expr::Column { name, .. }) => hit |= one_name(name, &def.name),
-                        _ => return unsupported("ISSELECTEDMEASURE() of something other than a measure"),
-                    }
-                }
-                Ok(V::Bool(hit))
-            }
-        }
-    }
 }
+
+#[cfg(test)]
+#[path = "preview_eval_calc_judge.rs"]
+mod judge;

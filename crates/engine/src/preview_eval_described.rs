@@ -5,26 +5,33 @@
 //!
 //! Sources: each function's page of the public DAX reference (learn.microsoft.com/dax,
 //! `<name>-function-dax`, read 2026-12-23). The texts have the layout of the pages' examples, whose
-//! tables hold whole numbers and texts; how other values are written (dates, decimals, logical
-//! values, blanks, a text that holds the separator) is not said, so such a table is refused
-//! (`docs/formats/dax-functions.md`, "Tables as text").
+//! tables hold whole numbers and texts. `TOCSV` writes the others as Power BI Desktop 2.161.851.0 did on
+//! 2027-01-01; what was not asked is refused: a fixed decimal number, a moment of the day, a text on several
+//! lines, another culture than `en-US`, and all of them in `TOJSON` (`docs/formats/dax-functions.md`, "Tables as
+//! text").
 
+#[cfg(test)]
+use super::Scope;
+#[cfg(test)]
+use super::arg;
+#[cfg(test)]
+use super::need;
+#[cfg(test)]
+use bicraft_dax::ast::Expr;
 use std::sync::Arc;
 
-use bicraft_dax::ast::Expr;
 use bicraft_model::DataType;
 use bicraft_vertipaq::CellValue;
 
 use super::super::Fail;
 use super::text::MAX_TEXT;
-use super::{
-    Engine, Scope, TCol, Tab, V, arg, dax_error, need, num, order_vals, text_of, truth, unsupported,
-};
+use super::{Engine, TCol, Tab, V, dax_error, num, order_vals, text_of, truth, unsupported};
 
 /// Rows written when the call does not say how many, as the pages tell.
 const DEFAULT_ROWS: f64 = 10.0;
 
 /// Functions of this module that give a text.
+#[cfg(test)]
 pub(super) fn handles_text(up: &str) -> bool {
     matches!(up, "TOCSV" | "TOJSON")
 }
@@ -34,9 +41,18 @@ fn quoted(text: &str) -> String {
     serde_json::Value::from(text).to_string()
 }
 
+/// What the two functions say of a value whose text is not known.
+fn untold<R>(up: &str, more: &str) -> Result<R, Fail> {
+    unsupported(format!(
+        "{up}() of a table that holds more than whole numbers and texts{more}: the reference does not say how \
+         the others are written"
+    ))
+}
+
 impl Engine<'_, '_> {
     /// `TOCSV(table [, max_rows [, delimiter [, include_headers]]])` and
     /// `TOJSON(table [, max_rows])`.
+    #[cfg(test)]
     pub(super) fn table_as_text(&mut self, up: &str, args: &[Option<Expr>], s: &Scope) -> Result<V, Fail> {
         let t = self.table(need(args, 0, up)?, s)?;
         let mut given = Vec::new();
@@ -74,6 +90,7 @@ impl Engine<'_, '_> {
         let rows = self.tab_values(&super::subset(t, &picked))?;
         let mut lines: Vec<String> = Vec::with_capacity(rows.len().saturating_add(1));
         let mut bytes = 0usize;
+        let english = super::convert_locale().name.eq_ignore_ascii_case("en-US");
         if headers && !json {
             lines.push(names.join(&comma));
         }
@@ -84,17 +101,17 @@ impl Engine<'_, '_> {
                 cells.push(match (v, ty) {
                     (V::Num(_), Some(DataType::Int64)) | (V::Whole(_), _) => text_of(v),
                     (V::Text(x), _) if json => quoted(x),
-                    (V::Text(x), _) if !x.contains(['"', '\n', '\r']) && !x.contains(&comma) => x.clone(),
+                    (V::Text(x), _) if x.contains(['\n', '\r']) => return untold(up, " on one line"),
+                    (V::Text(x), _) if x.contains('"') || x.contains(&comma) => {
+                        format!("\"{}\"", x.replace('"', "\"\""))
+                    }
+                    (V::Text(x), _) => x.clone(),
+                    (V::Blank | V::Bool(_), _) if !json => text_of(v),
+                    (V::Num(_), _) if !json && english => text_of(v),
+                    (V::Date(x), _) if !json && english && x.fract() == 0.0 => text_of(v),
                     _ => {
-                        return unsupported(format!(
-                            "{up}() of a table that holds more than whole numbers and texts{}: the \
-                             reference does not say how the others are written",
-                            if json {
-                                ""
-                            } else {
-                                " without quotes, line ends or delimiters"
-                            }
-                        ));
+                        let more = ", or in TOCSV decimal numbers, dates, logical values and blanks in en-US";
+                        return untold(up, more);
                     }
                 });
             }

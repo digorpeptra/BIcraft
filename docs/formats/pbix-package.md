@@ -687,7 +687,7 @@ records (`crates/opc/src/package.rs`).
 
 ### Packages over 4 GiB (BIcraft)
 
-A `/DataModel` over 4 GiB is held neither in memory nor decompressed:
+A `/DataModel` over 4 GiB is never held in memory whole, nor decompressed whole:
 
 - **Deferred parts.** `Package::open` (any source that can be opened again,
   `bicraft_opc::ArchiveSource`; a file through `FileSource`) does not read an entry whose
@@ -714,10 +714,10 @@ A `/DataModel` over 4 GiB is held neither in memory nor decompressed:
   usually read in two passes over the part. A bare ABF part (no XPress9 framing) that is stored
   is read by seeking. The same path serves an in-memory part whose backup declares more than
   `DataModelLimits::max_bytes` (4 GiB) but stays within `max_ratio` of the part.
-- **Limits.** Model edits cannot be saved into such a package (`Error::DataModelTooLargeToWrite`:
-  the backup would have to be rewritten); report edits can, and the part is copied through. The
-  data preview and conversions that need the `DataModel` bytes (to PBIT/PBIP `cache.abf`) refuse
-  it with a message.
+- **Questions, edits, refreshes.** A part written in blocks that can be read one by one (§6.1 of [xpress9.md](xpress9.md), what BIcraft writes) is asked, edited, refreshed and saved as any
+  other: each column is read from its blocks, and a save copies the blocks that did not change (`may_hold` in `crates/engine/src/preview.rs`, `crates/engine/src/write_memory.rs`).
+  One that is not is opened for its report: its figures are not shown and its model is not saved (`Error::DataModelTooLargeToWrite`); the part is copied through.
+- **Limits.** A project's `cache.abf` is read up to 4 GiB, so such a package is not converted to a project, nor to a PBIT with its rows.
 - **Tests, without 4 GiB of memory or disk.** Archives held sparsely (zero runs not stored): a
   5 GiB stored part between two small ones written, read back deferred, written again byte for
   byte, with the Zip64 fields checked (`crates/opc/tests/large.rs`); a bare 5 GiB backup whose

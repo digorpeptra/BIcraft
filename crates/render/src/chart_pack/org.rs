@@ -15,7 +15,8 @@ use super::{
 use crate::hits::ScrollView;
 use crate::inks::Ink;
 use crate::look::{mix, text_w};
-use crate::spec::{Prim, dressed, fmt_auto, local_num, styled, unit_text};
+use crate::named::Named;
+use crate::spec::{Prim, dressed, fmt_auto, local_num, styled};
 
 pub use crate::cuts::MAX_ROWS;
 /// Most nodes drawn.
@@ -708,6 +709,14 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let heads = vis.iter().filter_map(|n| nodes.get(*n));
     let heads = heads.filter(|n| n.depth <= 1).map(|n| n.label.as_str());
     let hued = lk.clone().led_by(heads);
+    // (a branch takes the colour given to the name of its head)
+    let by_name = Named::of(&hued);
+    let branch_names: Vec<String> = vis
+        .iter()
+        .filter_map(|n| nodes.get(*n))
+        .filter(|n| n.depth == 1)
+        .map(|n| n.label.clone())
+        .collect();
     // connectors: the parent's stem, the bar over its children, each child's stem (left to
     // right: from the parent's right edge, the bar left of the children)
     for &n in &vis {
@@ -753,6 +762,8 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     }
     // the values' largest size, for automatic display units
     let lang = super::lang_of(input);
+    let format = super::format_in(input, 3);
+    let unit = super::unit_of(input, format, lang);
     let most = nodes
         .iter()
         .filter_map(|n| n.value)
@@ -772,10 +783,15 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         if seen_w < 2.0 || seen_h < 2.0 {
             continue;
         }
-        let pc = match branch.get(&n) {
-            Some(b) if by_branch => paint(hued.color((b + 1).max(0) as usize)),
-            _ => paint(color0.clone()),
+        let own = match branch.get(&n) {
+            Some(b) if by_branch => hued.color((b + 1).max(0) as usize),
+            _ => color0.clone(),
         };
+        let head = branch
+            .get(&n)
+            .and_then(|b| usize::try_from(*b).ok())
+            .and_then(|b| branch_names.get(b));
+        let pc = paint(by_name.ink(head.unwrap_or(&node.label), own));
         // a node with an image: a round avatar at the box's left (its picture is drawn over it), the
         // texts centred in the rest of the box
         let strip = strip_of(bw);
@@ -790,7 +806,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         } else {
             out.hit(node.row as i64, json!({"id": node.id}));
         }
-        let hit_at = out.hits.len() - 1;
+        let (hit_at, first) = (out.hits.len() - 1, out.prims.len());
         if lk.minimal() && !lk.rounded && !lk.shadow {
             // high contrast: an outline, which its texts read on
             let node = rect(l, t, seen_w, seen_h, &pc.color, 1.0).marked(crate::identity::Mark::Plate);
@@ -854,8 +870,9 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             let value = match node.value {
                 Some(v) if valued_in(node, bh, foot) => {
                     let s = super::own_text(input, 3, node.row, v)
+                        .or_else(|| crate::bvis::number_text(v, format, lang))
                         .unwrap_or_else(|| local_num(&fmt_auto(v), lang));
-                    unit_text(&tl, v, most, lang, s)
+                    unit.label(&tl, v, most, lang, s)
                 }
                 _ => String::new(),
             };
@@ -891,6 +908,14 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                     &tl,
                 ));
             }
+        }
+        // its bar, its avatar and its texts fade with its box
+        let more: Vec<usize> = (first + 1..out.prims.len()).collect();
+        if !lk.earlier
+            && !more.is_empty()
+            && let Some(Value::Object(h)) = out.hits.get_mut(hit_at)
+        {
+            h.insert("more".into(), json!(more));
         }
         // on the box's bottom edge (left to right: its right edge)
         let (tx, ty) = if ltr {

@@ -63,6 +63,22 @@ pub(crate) struct Frame {
     hides: Option<usize>,
 }
 
+impl Frame {
+    /// The scope of a function called with `values`, `names` being those of its parameters.
+    fn of_values(names: Vec<Rc<str>>, values: Vec<Value>, parent: Env) -> Self {
+        Frame {
+            names,
+            slots: values
+                .into_iter()
+                .map(|v| RefCell::new(Slot::Done(v, 0)))
+                .collect(),
+            parent,
+            sealed: false,
+            hides: None,
+        }
+    }
+}
+
 impl Drop for Frame {
     fn drop(&mut self) {
         let_go((std::mem::take(&mut self.slots), self.parent.take()));
@@ -108,9 +124,14 @@ pub(crate) struct Interp {
     pub any_case: bool,
     /// While a filter folds: whether its source runs [`crate::connect::Pred::Not`].
     pub folds_not: bool,
+    /// While a filter folds: whether its source compares moments ([`crate::connect::Source::folds_moments`]).
+    pub folds_moments: bool,
     /// While a step folds: whether its source orders the texts it compares exactly
     /// ([`crate::connect::Source::folds_text_order`]).
     pub text_order: bool,
+    /// While a grouping folds: the decimals among its rows' columns that hold whole numbers alone
+    /// ([`crate::connect::Source::whole_decimals`]).
+    pub whole_decimals: Vec<String>,
     /// The source requests of the evaluation (query diagnostics), when kept.
     pub requests: Option<Vec<super::folding::SourceRequest>>,
     /// The caller's record of the requests ([`crate::SourceOptions::requests`]).
@@ -287,7 +308,9 @@ impl Interp {
             wider_text: opts.wider_text,
             any_case: false,
             folds_not: false,
+            folds_moments: false,
             text_order: false,
+            whole_decimals: Vec::new(),
             random_draws: 0,
             row_hint: None,
             peek_rows: false,
@@ -978,6 +1001,7 @@ impl Interp {
                 parameters: Value::Null,
                 code: Value::Null,
                 view: false,
+                file: None,
                 described: false,
             }),
             Value::Record(r) => {
@@ -992,6 +1016,7 @@ impl Interp {
                     parameters: r.get("Message.Parameters").cloned().unwrap_or(Value::Null),
                     code: r.get("ErrorCode").cloned().unwrap_or(Value::Null),
                     view: r.view_error,
+                    file: None,
                     described: r.index("Message.Format").is_some(),
                 })
             }
@@ -1163,13 +1188,8 @@ impl Interp {
                         return lib::conv_err(v.plain(), lib::kind_title(t.kind));
                     }
                 }
-                let frame = Rc::new(Frame {
-                    names: params.iter().map(|p: &Param| p.name.clone()).collect(),
-                    slots: args.into_iter().map(|v| RefCell::new(Slot::Done(v, 0))).collect(),
-                    parent: env.clone(),
-                    sealed: false,
-                    hides: None,
-                });
+                let names = params.iter().map(|p: &Param| p.name.clone()).collect();
+                let frame = Rc::new(Frame::of_values(names, args, env.clone()));
                 self.eval_whole(body, &Some(frame))
             }
             Func::Builtin(b) => {

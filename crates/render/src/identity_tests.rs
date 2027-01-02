@@ -153,11 +153,15 @@ fn no_end_of_a_bar_goes_past_its_value() {
 /// A text wider than the layout took it to be is not cut at the edge and touches no other of its line.
 #[test]
 fn a_text_is_measured_with_its_own_font() {
+    for mono in ["Consolas, monospace", "Menlo, monospace"] {
+        measured_with_its_own_font(mono);
+    }
+}
+
+fn measured_with_its_own_font(mono: &str) {
     let k = Look::of(
         None,
-        Some(
-            &json!({"identity": {"names": {"family": "Consolas, monospace"}, "values": {"family": "'Arial Black'"}}}),
-        ),
+        Some(&json!({"identity": {"names": {"family": mono}, "values": {"family": "'Arial Black'"}}})),
     );
     let label = |x: f64, s: &str| crate::look::text_w(x, 20.0, s.into(), 12.0, "#000000", "middle", 0.0, 400);
     let wide = |p: &Prim| match p {
@@ -179,6 +183,38 @@ fn a_text_is_measured_with_its_own_font() {
     let (a, b) = (wide(&close[0]), wide(&close[1]));
     assert!(a.0 >= 0.0 && a.1 < b.0, "{a:?} {b:?}");
     assert!(a.2 < 12.0 && a.2 == b.2, "{a:?} {b:?}");
+}
+
+/// A wide font chosen in a text card keeps its words off their neighbours and inside the visual, without an
+/// identity too; the default font's texts stay as the layout wrote them.
+#[test]
+fn a_wide_font_of_a_text_card_keeps_the_room_of_the_layout() {
+    let k = Look::of(None, None);
+    let label = |x: f64, family: &str| {
+        let mut p = crate::look::text_w(x, 20.0, "Consulting".into(), 12.0, "#000000", "middle", 0.0, 400);
+        if let Prim::Text { font, .. } = &mut p {
+            font.family = family.into();
+        }
+        p
+    };
+    for family in ["Verdana", "'Courier New', monospace", "Georgia"] {
+        // side by side as the layouts put them, 0.55 of the size a letter and a little
+        let drawn = |family: &str| {
+            let mut prims = vec![label(34.0, family), label(104.0, family)];
+            dress(&mut prims, &k, 140.0, 300.0);
+            prims
+        };
+        let boxes: Vec<[f64; 4]> = drawn(family)
+            .iter()
+            .filter_map(|p| box_of(p, em_of(family, 400.0)))
+            .collect();
+        let [a, b] = boxes[..] else { panic!("{boxes:?}") };
+        assert!(a[0] >= 0.0 && a[2] < b[0] && b[2] <= 140.0, "{family} {boxes:?}");
+        assert_eq!(
+            drawn("Segoe UI"),
+            [label(34.0, "Segoe UI"), label(104.0, "Segoe UI")]
+        );
+    }
 }
 
 /// A value the layout wrote inside a bar, for want of room over it, is under a slanted end, not across it.
@@ -215,6 +251,29 @@ fn a_monospaced_title_ends_inside_the_visual() {
     // a letter of these fonts is three fifths of its size wide
     let end = x + words.chars().count() as f64 * (size * 0.6 + 1.0);
     assert!(end <= 400.0 - 14.0, "{end}");
+}
+
+/// A title written smaller than asked has its letters as much closer: one a third of its size had gaps wider than its letters.
+#[test]
+fn the_letters_of_a_smaller_title_are_as_much_closer() {
+    let of = |zone: Value, w: f64, h: f64| {
+        let id = json!({"title": {"show": true, "size": 40, "spacing": 8}, "titleZone": zone});
+        let k = Look::of(None, Some(&json!({"identity": id})));
+        let f = frame_of(&k, "Growth of the workshops", w, h, false).unwrap();
+        let title = f.prims.iter().find_map(|p| match p {
+            Prim::Text { size, font, .. } => Some((*size, font.spacing)),
+            _ => None,
+        });
+        title.unwrap()
+    };
+    for zone in [Value::Null, json!({"side": "top", "size": 20})] {
+        assert_eq!(of(zone.clone(), 2_000.0, 900.0), (40.0, 8.0));
+        let (size, spacing) = of(zone, 420.0, 260.0);
+        assert!(
+            size < 40.0 && (spacing / size - 0.2).abs() < 0.01,
+            "{size} {spacing}"
+        );
+    }
 }
 
 /// So does one in a zone of its own, with the line under it in the same font: each line of it is in the zone.

@@ -108,8 +108,36 @@ fn objects() -> Reply {
     )
 }
 
-/// A view with large objects, whose values BIcraft does not read.
+/// A view with large objects.
 const RECENT: &str = "\"SHOP\".\"RECENT\"";
+
+const LARGE: &str = "SELECT LARGE";
+
+/// Large objects longer than a packet, short, repeated and null, beside values of other types.
+fn large() -> Reply {
+    let text = |t: &str| Some(t.to_string());
+    let mut rows: Vec<Vec<Option<String>>> = [1usize, 20, 20, 9_000, 3]
+        .iter()
+        .map(|n| {
+            vec![
+                text("12.5"),
+                text(&"Zoë 5€ ".repeat(*n)),
+                text(&"Zoë 😀 ".repeat(*n)),
+                text("né"),
+                text(&"00FF80".repeat(*n)),
+            ]
+        })
+        .collect();
+    rows.push(vec![None; 5]);
+    let columns = vec![
+        Col::new("N", ora::NUMBER),
+        Col::new("DOC", ora::CLOB),
+        Col::national_large("NOTE"),
+        Col::new("T", ora::VARCHAR),
+        Col::new("RAW", ora::BLOB),
+    ];
+    Reply::Rows { columns, rows }
+}
 
 /// The answers of the fake server.
 fn answer(q: &str) -> Reply {
@@ -152,7 +180,11 @@ fn answer(q: &str) -> Reply {
         "SELECT \"ID\" FROM \"SHOP\".\"RECENT\"" => {
             Reply::rows(&[Col::new("ID", ora::NUMBER)], &[&[Some("7")]])
         }
-        "SELECT LOB" => Reply::rows(&[Col::new("ID", ora::NUMBER), Col::new("DOC", ora::CLOB)], &[]),
+        LARGE => large(),
+        "SELECT \"ID\", \"NOTE\" FROM \"SHOP\".\"RECENT\"" => Reply::rows(
+            &[Col::new("ID", ora::NUMBER), Col::new("NOTE", ora::CLOB)],
+            &[&[Some("7"), Some("né")]],
+        ),
         "SELECT SPAN" => Reply::rows(&[Col::new("D", ora::INTERVAL_DS)], &[]),
         _ => Reply::error(942, "ORA-00942: table or view does not exist"),
     }
@@ -576,12 +608,6 @@ fn errors_and_refused_types_are_m_errors() {
         }
     }
     let srv = fake::start(script()).unwrap();
-    let e = native(&srv, "SELECT LOB").unwrap_err();
-    assert!(
-        e.message
-            .contains("column `DOC` is a large object (CLOB or NCLOB)"),
-        "{e:?}"
-    );
     let e = native(&srv, "SELECT SPAN").unwrap_err();
     assert!(e.message.contains("INTERVAL DAY TO SECOND"), "{e:?}");
     // a garbled answer is a protocol error, never a panic
@@ -606,8 +632,33 @@ fn no_raw<T>(v: Vec<T>) -> Vec<T> {
         .collect()
 }
 
-/// A table with large objects is described, and loads once the text one is removed: the one of
-/// bytes is left out, said. The text one is refused by name, not left out in silence.
+/// Large objects come whole in their rows, over several fetches, the server sending a repeated value once or not.
+#[test]
+fn large_objects_are_read_in_their_rows() {
+    let Reply::Rows { rows, .. } = large() else {
+        unreachable!()
+    };
+    for (block, dedupe) in [(2, true), (100, false)] {
+        let srv = fake::start(Script {
+            block,
+            dedupe,
+            ..script()
+        })
+        .unwrap();
+        let got = native(&srv, LARGE).unwrap();
+        assert_eq!(got.rows.len(), rows.len());
+        for (got, sent) in got.rows.iter().zip(&rows) {
+            let text = |i: usize| sent[i].clone().map_or(RemoteValue::Null, RemoteValue::Text);
+            let number = sent[0].clone().map_or(RemoteValue::Null, RemoteValue::Decimal);
+            let raw = sent[4].as_ref().map_or(RemoteValue::Null, |h| {
+                RemoteValue::Binary([0, 255, 128].repeat(h.len() / 6))
+            });
+            assert!(*got == [number, text(1), text(2), text(3), raw]);
+        }
+    }
+}
+
+/// A table with large objects loads: the one of bytes is left out, said.
 #[test]
 fn a_table_with_large_objects_loads_its_other_columns() {
     let srv = fake::start(script()).unwrap();
@@ -618,8 +669,39 @@ fn a_table_with_large_objects_loads_its_other_columns() {
         );
         load_m_with(&m, &options(&connector()))
     };
-    let t = load("Table.RemoveColumns(T, {\"NOTE\"})").unwrap();
+    let t = load("T").unwrap();
     assert_eq!((t.row_count(), t.left_out()), (1, &["DOC".to_string()][..]));
-    assert_eq!(t.columns().len(), 1);
-    assert!(load("Table.SelectColumns(T, {\"ID\", \"NOTE\"})").is_err());
+    assert_eq!(
+        t.column("NOTE").unwrap().values,
+        [bicraft_data::CellValue::Text("né".into())]
+    );
+    assert_eq!(
+        load("Table.RemoveColumns(T, {\"NOTE\"})")
+            .unwrap()
+            .columns()
+            .len(),
+        1
+    );
+}
+
+#[path = "../../../testsupport/told.rs"]
+mod told;
+
+/// Sources of one question, each with a connector of its own, ask the server for a table once between them.
+#[test]
+fn sources_of_a_question_ask_for_a_table_once() {
+    let srv = fake::start(script()).unwrap();
+    told::a_question_describes_a_table_once(
+        &|told, right| {
+            let password = if right { PASSWORD } else { "not the password" };
+            let c = Arc::try_unwrap(connector_with(USER, password, trusted()))
+                .ok()
+                .unwrap()
+                .with_told(told);
+            c.open("Oracle.Database", &[Arg::Text(srv.server(false))])
+                .unwrap()
+        },
+        &["SHOP.ORDERS"],
+        &|| srv.seen().queries.len(),
+    );
 }

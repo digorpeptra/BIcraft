@@ -3,7 +3,7 @@
 //! labels right-aligned in its `titleFontColor`, values in its `valueFontColor`, at its
 //! `fontSize`; a line chart's category as a bold head and a dot in each line's colour before its
 //! row. Without a theme style, Desktop's own: white, #333333, 9 pt. The colours are the report's
-//! (like the page), not the app's chrome.
+//! (like the page), not the app's chrome: white on black when the page is drawn in high contrast.
 //!
 //! Role: render visual value (ui, desktop-compatible)
 
@@ -36,6 +36,8 @@ pub struct Look {
     pub background: Color32,
     pub label: Color32,
     pub value: Color32,
+    /// The box's edge, which high contrast needs on a page as dark as it.
+    pub edge: Option<Color32>,
     /// Text size in points (egui points are CSS pixels: 4/3 of the font size in pt).
     pub size: f32,
 }
@@ -46,6 +48,7 @@ impl Default for Look {
             background: DEFAULT_BG,
             label: DEFAULT_TEXT,
             value: DEFAULT_TEXT,
+            edge: None,
             size: DEFAULT_PT * 4.0 / 3.0,
         }
     }
@@ -60,6 +63,21 @@ fn hex(v: Option<&Value>) -> Option<Color32> {
     Some(Color32::from_rgb(byte(0)?, byte(2)?, byte(4)?))
 }
 
+/// The tooltip look of the report `app` shows: its theme's, or white on black in high contrast, like its page.
+pub fn look_of(app: &App) -> Look {
+    let look = app.loaded.as_ref().map(|l| look(&l.snap)).unwrap_or_default();
+    if !app.prefs.report_contrast {
+        return look;
+    }
+    Look {
+        background: Color32::BLACK,
+        label: Color32::WHITE,
+        value: Color32::WHITE,
+        edge: Some(Color32::WHITE),
+        ..look
+    }
+}
+
 /// The tooltip look of the report in `snap` (the theme's `*` `visualTooltip` style).
 pub fn look(snap: &Value) -> Look {
     let style = snap.pointer("/report/theme/styles/*/visualTooltip");
@@ -69,6 +87,7 @@ pub fn look(snap: &Value) -> Look {
         background: hex(get("background")).unwrap_or(d.background),
         label: hex(get("titleFontColor")).unwrap_or(d.label),
         value: hex(get("valueFontColor")).unwrap_or(d.value),
+        edge: None,
         size: get("fontSize")
             .and_then(Value::as_f64)
             .filter(|x| x.is_finite())
@@ -108,7 +127,7 @@ pub fn show_hover(app: &App, ui: &Ui, h: &Hover<'_>, p: Pos2) {
     if rows.is_empty() {
         return;
     }
-    let look = app.loaded.as_ref().map(|l| look(&l.snap)).unwrap_or_default();
+    let look = look_of(app);
     let tip = Tip {
         head,
         rows,
@@ -183,6 +202,7 @@ pub fn show(ui: &mut Ui, look: &Look, tip: Tip<'_>) {
     };
     egui::Frame::NONE
         .fill(look.background)
+        .stroke(look.edge.map_or(Stroke::NONE, |c| Stroke::new(1.0, c)))
         .inner_margin(egui::Margin::same(PADDING))
         .shadow(ui.style().visuals.popup_shadow)
         .show(ui, |ui| {

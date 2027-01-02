@@ -5,7 +5,7 @@ Sources: our own format. Each visual is a custom visual of BIcraft's, built as
 MIT `powerbi-visuals-api` 5.3.0 types: `IVisual`, `VisualUpdateOptions`, the categorical data
 view, `FormattingModel`, `ISelectionIdBuilder`); the drawing is SVG in the visual's sandbox.
 ROADMAP M12.3 (first pack, part A), chosen by the needs ledger of
-[community-visuals.md](../dev/community-visuals.md). Names, drawing and code are ours; no existing
+[community-visuals.md](../history/community-visuals.md#ledger). Names, drawing and code are ours; no existing
 visual's code, listing text or image was used.
 
 `visual.set_bicraft_visual {page, visual, kind, options?}` turns a visual into one of them.
@@ -24,17 +24,17 @@ Since 2026-12-23 the histogram and box plot are 1.7.0.0, the bullet chart and th
 Style card's reading direction ([community-visuals.md](../dev/community-visuals.md#reading-direction), G274);
 unset, they draw as before.
 Since 1.14.0.0 (box plot) and 1.15.0.0 (bullet, dumbbell; 2026-12-28, G1017) the categories without room scroll, on the
-scale of them all ([drawing-limits.md](../dev/drawing-limits.md#the-scroll-of-the-bullet-the-dumbbell-the-box-plot-and-the-gauge));
+scale of them all ([render.md](../dev/render.md#items-that-scroll));
 the histogram 1.14.0.0 changes only in what it bundles.
 Since 1.13.0.0 (histogram, box plot) and 1.14.0.0 (bullet, dumbbell; 2026-12-28) each gives way in a small place
-([drawing-limits.md](../dev/drawing-limits.md#in-a-small-place), G1016): the dumbbell and the bullet keep a scale of 48 px before their values'
+([render.md](../dev/render.md#in-a-small-place), G1016): the dumbbell and the bullet keep a scale of 48 px before their values'
 labels, the histogram labels every other bar, the box plot names every other box, and a slope's name is cut before its value.
 Since 1.13.0.0 (2026-12-28, G151) the dumbbell and slope chart take the Outline card: a border on their points. The
 bullet 1.13.0.0, the histogram and box plot 1.12.0.0 change only in what they bundle.
 Since 1.11.0.0 (histogram, box plot) and 1.12.0.0 (bullet, dumbbell; 2026-12-24) what the visual leaves out is said on a
-line under the drawing ([drawing-limits.md](../dev/drawing-limits.md), G462, G110).
+line under the drawing ([render.md](../dev/render.md#limits-of-bicrafts-own-visuals), G462, G110).
 Since 1.10.0.0 (histogram, box plot) and 1.11.0.0 (bullet, dumbbell) a row's value is written with its own
-dynamic format ([community-visuals.md](../dev/community-visuals.md#dynamic-format-strings-2026-12-23), G345).
+dynamic format ([community-visuals.md](../dev/community-visuals.md#dynamic-format-strings), G345).
 
 | kind | Display name | guid (visual type) | Roles (kind, most fields) |
 |---|---|---|---|
@@ -97,6 +97,7 @@ checked: an unknown option or a value out of range is refused):
 |---|---|---|---|
 | `histogram` | `bins.count` | whole number 1–200 | 10 |
 | | `bins.size` | number ≥ 0 (0: from `bins.count`) | 0 |
+| | `bins.time` | `none`, `days`, `hours`, `minutes`, `seconds`: what the values count; but for `none` the axis and the tooltips write them in hours and minutes, with their seconds where a step is under a minute, on steps of whole minutes, hours or days (since 2.7.0.0) | `none` |
 | | `bins.cumulative` | bool: each bar counts its bin and the bins before it | false |
 | | `bins.density` | bool: bars of density, their areas adding up to 1 (cumulative: shares of the total) | false |
 | | `bins.curve` | bool: the density curve over the bars (not when cumulative) | false |
@@ -112,6 +113,7 @@ checked: an unknown option or a value out of range is refused):
 | | `box.violin` | bool: a violin behind each box | false |
 | | `box.shape` | `boxes`, `ranges`, `values` ("Ranges and each value" below) | `boxes` |
 | | `box.center` | `median`, `mean`: what the dot of a range or the stroke of a shape marks | `median` |
+| | `box.order` | `data` (as the report sorts them), `highest`, `lowest`: the groups by the middle value drawn, the mean where `center` draws it; equal ones, and those without a value, keep their order (since 2.7.0.0) | `data` |
 | | `box.key` | bool: a key says what the marks of these two shapes stand for | true |
 | | `colors.low`, `colors.middle`, `colors.high` | colours of the ranges' scale | from the boxes' colour |
 | | `colors.fill` | colour | `#1F6F8B` |
@@ -203,8 +205,9 @@ stay inside the visual and one that would come within 4 px of the previous one i
 
 The rows with a number in `values` and, when `frequency` is bound, a positive frequency (else a
 weight of 1). With `bins.size` > 0, bins of that width start at the largest multiple of it not
-above the smallest value, `floor((max − start) / size) + 1` of them (each `[from, to)`); more than
-200 are widened to 200 over the same range, which the visual says since 1.11.0.0. Else `bins.count` bins of equal width from the
+above the smallest value, `floor((max − start) / size) + 1` of them (each `[from, to)`); for more than
+200, `size` is the least multiple of it that makes 200 or fewer, so that the bins stay on the steps of the data (2.6.1.0; before,
+200 over the same range, every few of which held a step more), which the visual says since 1.11.0.0. Else `bins.count` bins of equal width from the
 smallest value to the largest (the largest in the last bin); a single distinct value gets one bin
 of width 1 around it. A bin's count is the sum of its weights.
 
@@ -537,7 +540,7 @@ target marks, bars), the slope chart (`style.slope`) and the box plot drew the s
 `report.render`. Only a screenshot was taken that day.
 
 On 2026-11-24 the same Desktop ran the four from a PBIX `bicraft` wrote with `visual.add`
-([community-visuals.md](../dev/community-visuals.md) Runtime, "Seen in Desktop"): tooltips with
+([community-visuals.md](../history/community-visuals.md#seen-in-desktop-215912310-2026-11-24) "Seen in Desktop"): tooltips with
 formatted values, selection, Ctrl+click and cross-filtering of a column chart, the column chart's
 selection filtering them, the context menu, the landing page of a Bullet without Value, the format
 pane's French cards, and the histogram's bin count and labels changed there, saved (`5L`, `true`)
@@ -558,7 +561,7 @@ in French (Valeurs, Fréquence; Catégorie, Valeur, Cible, Plages, Maximum; Cat�
 Valeur; Catégorie, Début, Fin), and they draw under the Modern, Bold and Minimal looks as
 `bicraft-cli render` draws them ([visual-look.md](visual-look.md) "Seen in Desktop"); their
 interactions with a column chart, a table, a card and slicers are in
-[community-visuals.md](../dev/community-visuals.md) "Interactions with built-in visuals".
+[community-visuals.md](../history/community-visuals.md#interactions-with-built-in-visuals-215912310-2026-11-24) "Interactions with built-in visuals".
 
 The dumbbell 1.3.1.0 in Power BI Desktop 2.160.1151.0 (French UI, 2026-11-25), from a PBIX
 `bicraft` wrote with the six close teams of the `slope_crowded` golden case as a slope chart and

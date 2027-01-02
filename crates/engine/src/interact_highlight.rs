@@ -301,6 +301,7 @@ pub(crate) fn restore<'a>(
                     points,
                     measure: cell_measure(v, h),
                     marks: Vec::new(),
+                    parts: Vec::new(),
                 },
             );
             return true;

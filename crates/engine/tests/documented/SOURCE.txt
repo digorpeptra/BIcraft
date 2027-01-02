@@ -11,7 +11,7 @@ several ways, and what goes before (Early) and after (Late) them, a year back or
 
 questions.json: for each model, questions in our own words and on our own data. `says` is the public page of Microsoft's DAX
 reference whose rule or example settles the answer, or the stored verdict that does (`crates/dax/tests/oracle/signatures.json`),
-or the gap that holds the question. `rows` are worked out from the data by a small program apart from BIcraft, `error` is a part
+or the gap that holds the question, or the answers of desktop.json it follows from. `rows` are worked out from the data by a small program apart from BIcraft, `error` is a part
 of our own message. `only_by_blocks`: the evaluator that leaves in 0.16.0 answers otherwise, told in the gap named.
 No text or data of the pages is copied. Asked by `what_is_documented_is_answered_so_in_every_way`
 (crates/engine/src/preview_eval_batch_documented_tests.rs).
@@ -20,5 +20,17 @@ asked.bim: small tables, each made for one doubt about what Power BI answers, as
 (xtask/src/desktop_session/model.rs, without the tables of the questions on numbers); a role, `Reader`.
 desktop.json: questions of docs/dev/desktop-session.md on filters, windows, blank members and roles, with what Power BI Desktop
 2.161.851.0 answered on 2026-12-28 (`rows`), or `error` where it refused, then a part of our own message; `columns`: the names
-of the columns, where the answer has no row; `role`: read as that role. Asked by
+of the columns, where the answer has no row; `count`: how many rows, where there are too many to list; `role`: read as that role. Asked by
 `what_desktop_answered_is_answered_so_in_every_way`, same file.
+
+catalog.bim: seven products of a year and a colour and their sales, each a power of ten, so that a sum names its rows: in one
+table ('Catalog'), and in two that the sales lead to (Years, Colours, Star). Asked on 2027-01-01 with each value filter
+behavior of the model: a name of desktop.json that ends with -independent or -coalesced is the same model with that setting,
+one without is the model as it is, which says none. Of each question Desktop's answer is the figures under ALL, REMOVEFILTERS
+and ALLEXCEPT; the sum beside them that no measure changes is counted from the rows.
+
+Of 2027-01-01, asked through the public client on its local port: the cases that say so, on shop.bim and the two models below.
+`culture`: that of the model while the question is asked; there, Desktop ran on a Windows in French over a model in en-US.
+
+halves.bim: ten amounts whose half falls between two ten-thousandths.
+lost.bim: Family, Product and Sales of linked.bim, both relationships applying security both ways, and the role "Lost".

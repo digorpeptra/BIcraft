@@ -637,6 +637,39 @@ fn color_scales_named_by_select_ref_are_applied() {
     assert!(props.get("conditional").is_none(), "{props}");
 }
 
+/// A new card's figure, label, fill, border and bar take a colour by rule, for all its cards: written in
+/// the entry of their state, read back, and evaluated at the total.
+#[test]
+fn a_new_cards_elements_take_a_conditional_colour() {
+    let mut s = shop();
+    let v = add_visual(
+        &mut s,
+        "cardVisual",
+        json!([{"role": "Data", "field": "[Total]"}]),
+    );
+    let rule =
+        json!({"rules": {"field": "[Total]", "cases": [{"op": ">", "value": 1000, "color": "#00AA00"}]}});
+    let names = ["value", "label", "fill", "outline", "bar"].map(|n| format!("card_{n}_color"));
+    let list: Vec<Value> = names.iter().map(|n| json!({"target": n, "rule": rule})).collect();
+    let p = json!({"page": "Main", "visual": v, "conditional": list});
+    run(&mut s, "visual.conditional", p);
+    let r = s.report.as_ref().unwrap();
+    let card = r.pages.iter().find_map(|p| p.visual(&v)).unwrap();
+    assert_eq!(
+        card.visual_extra["objects"]["value"][0]["selector"],
+        json!({"id": "default"})
+    );
+    let props = crate::visual_props::extract_props(card);
+    assert_eq!(props["conditional"].as_array().map(Vec::len), Some(5), "{props}");
+    let d = data(&s, &v);
+    for n in &names {
+        assert_eq!(d["visual_styles"][n], "#00AA00", "{d}");
+    }
+    let p = json!({"page": "Main", "visual": v, "conditional": [{"target": names[0], "rule": null}]});
+    run(&mut s, "visual.conditional", p);
+    assert!(data(&s, &v)["visual_styles"][&names[0]].is_null());
+}
+
 /// The whole-visual conditional formats (title text and colour, background, border) are
 /// evaluated once in the visual's filter context (`data.visual_styles`); a chart's data label
 /// colour by rule is evaluated per point (`cell_styles` `label`).
@@ -1097,9 +1130,9 @@ fn the_culture_of_the_reader_follows_the_language_chosen() {
 }
 
 /// What a table is when a call leaves it out, or takes away its filters: a calculated column's own, and
-/// not told where the blank row of a sale without a product would be one of its rows (G442).
+/// with the blank row of a sale without a product where the filters kept leave it (Power BI Desktop 2.161.851.0).
 #[test]
-fn a_table_left_out_is_the_columns_own_and_a_doubtful_row_is_refused() {
+fn a_table_left_out_is_the_columns_own_and_one_without_its_filters_has_the_blank_row() {
     let mut s = shop();
     run(
         &mut s,
@@ -1116,9 +1149,9 @@ fn a_table_left_out_is_the_columns_own_and_a_doubtful_row_is_refused() {
     let n = ask("COUNTROWS(Product)").unwrap();
     assert_eq!(ask("MAX(Product[Of])").unwrap(), n);
     assert!(ask("COUNTROWS()").unwrap_err().contains("without a table"));
-    // the blank row is left by no filter, and not by one on the column kept
+    // the blank row is left where there is no filter, and not by one on the column kept
     let kept = "COUNTROWS(ALLEXCEPT(Product, Product[Category]))";
-    assert!(ask(kept).unwrap_err().contains("blank row"));
+    assert_eq!(ask(kept).unwrap(), ask("COUNTROWS(ALL(Product))").unwrap());
     assert_eq!(
         ask(&format!("CALCULATE({kept}, Product[Category] = \"Toys\")")).unwrap(),
         ask("CALCULATE(COUNTROWS(Product), Product[Category] = \"Toys\")").unwrap()
@@ -1304,6 +1337,33 @@ fn a_kpi_has_its_last_step_and_its_direction() {
     }
 }
 
+/// The levels of a tree past those drawn, and a visual's formats past those applied, are said.
+#[test]
+fn levels_and_formats_past_the_limits_are_said() {
+    let mut s = shop();
+    let fields =
+        json!([{"role": "Analyze", "field": "[Total]"}, {"role": "ExplainBy", "field": "Product[Category]"}]);
+    let tree = add_visual(&mut s, "decompositionTreeVisual", fields);
+    let level = json!({"queryRefs": ["Product.Category"], "isPinned": true});
+    let states = |n: usize| json!([{"roles": ["ExplainBy"], "levels": vec![level.clone(); n], "root": {}}]);
+    let lacks = |s: &mut Session, n: usize| {
+        let mut visuals = s
+            .report
+            .as_mut()
+            .unwrap()
+            .pages
+            .iter_mut()
+            .flat_map(|p| &mut p.visuals);
+        let v = visuals.find(|x| x.name == tree).unwrap();
+        v.visual_extra.insert("expansionStates".into(), states(n));
+        data(s, &tree)["cut_short"].clone()
+    };
+    assert!(lacks(&mut s, 16).is_null());
+    let said = lacks(&mut s, 19);
+    assert_eq!(said[0]["what"], "items", "{said}");
+    assert!(said[0]["why"].as_str().unwrap().contains("3 more"), "{said}");
+}
+
 /// A decomposition tree's level of more members than it reads says so: it was cut at 1,000 without a word.
 #[test]
 fn a_cut_level_of_a_decomposition_tree_is_said() {
@@ -1347,4 +1407,59 @@ fn a_cut_level_of_a_decomposition_tree_is_said() {
         assert_eq!(d["truncated"], members > 1_000);
         assert_eq!(d["total_rows"], members + 1);
     }
+}
+
+/// A calculated column or table that no save has written is computed again when an edit changes what it reads, through a
+/// measure, another column or a relationship, and by no other edit (G1124). What it shows is always what a session that
+/// had never computed it shows.
+#[test]
+fn an_edit_computes_again_what_reads_it_alone() {
+    let mut s = shop();
+    let column = |name: &str, dax: &str| json!({"table": "Sales", "name": name, "expression": dax});
+    for (name, dax) in [
+        ("Twice", "Sales[Amount] * 2"),
+        ("Four", "Sales[Twice] * 2"),
+        ("Share", "DIVIDE(Sales[Amount], CALCULATE([Total], ALL(Sales)))"),
+        ("Of", "RELATED(Product[Category])"),
+    ] {
+        run(&mut s, "column.add", column(name, dax));
+    }
+    let rows = "SELECTCOLUMNS(FILTER(Sales, Sales[Amount] > 40), \"P\", Sales[Product])";
+    let big = json!({"name": "Big", "partition": {"source_type": "calculated", "expression": rows}});
+    run(&mut s, "table.add", big);
+    let q = "EVALUATE ROW(\"four\", SUM(Sales[Four]), \"share\", SUM(Sales[Share]), \"of\", COUNTA(Sales[Of]), \"big\", COUNTROWS(Big))";
+    let ask = |s: &mut Session| {
+        let before = super::COLUMNS_COMPUTED.with(std::cell::Cell::get);
+        let got = run(s, "dax.evaluate", json!({"query": q}))["results"].clone();
+        let computed = super::COLUMNS_COMPUTED.with(std::cell::Cell::get) - before;
+        let mut other = Session::new();
+        other.model = s.model.clone();
+        assert_eq!(
+            run(&mut other, "dax.evaluate", json!({"query": q}))["results"],
+            got
+        );
+        computed
+    };
+    // (the columns of the text, and those they read)
+    assert_eq!(ask(&mut s), 4);
+    let measure = |name: &str, dax: &str| json!({"table": "Sales", "name": name, "expression": dax});
+    for (id, params, computed) in [
+        ("measure.set", measure("Lines", "COUNTROWS(Sales) + 1"), 0),
+        ("measure.add", measure("New", "1"), 0),
+        // read by [Share]
+        ("measure.set", measure("Total", "SUM(Sales[Amount]) * 2"), 1),
+        // read by [Four], and by [Share], whose row turned into filters holds every column
+        (
+            "column.set",
+            json!({"table": "Sales", "name": "Twice", "expression": "Sales[Amount] * 3"}),
+            3,
+        ),
+    ] {
+        run(&mut s, id, params);
+        assert_eq!(ask(&mut s), computed, "{id}");
+    }
+    let r = s.model.as_ref().unwrap().relationships[0].name.clone();
+    run(&mut s, "relationship.remove", json!({"name": r}));
+    // (without it, no category is related)
+    assert!(s.execute("dax.evaluate", &json!({"query": q})).is_err());
 }

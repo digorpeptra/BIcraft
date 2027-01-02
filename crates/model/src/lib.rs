@@ -18,6 +18,7 @@
 use serde::{Deserialize, Serialize};
 
 pub mod order;
+pub mod rows_kept;
 
 /// Unmodelled properties, keyed by TMSL name, in source order.
 pub type Properties = serde_json::Map<String, serde_json::Value>;
@@ -50,6 +51,20 @@ pub struct SemanticModel {
     /// Unmodelled properties and collections of the model object (TMSL `model` / TMDL `model`).
     #[serde(default, skip_serializing_if = "Properties::is_empty")]
     pub extra: Properties,
+    /// What the file says of the model that its reader does not know, to tell the user.
+    #[serde(skip)]
+    pub unread: Unread,
+}
+
+/// Notes of a reader, one for each thing left out. They are no part of the model: two models are equal
+/// whatever theirs.
+#[derive(Debug, Clone, Default)]
+pub struct Unread(pub Vec<String>);
+
+impl PartialEq for Unread {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -300,7 +315,36 @@ impl SemanticModel {
 fn named(own: &str, name: &str) -> bool {
     #[cfg(feature = "count-lookups")]
     NAMES_READ.with(|n| n.set(n.get().saturating_add(1)));
-    own.eq_ignore_ascii_case(name)
+    own.same_name(name)
+}
+
+/// Names as DAX compares them: the case of a letter does not count, in any script (`[été]` is the measure
+/// `Été`). An accent does.
+pub trait NameCase {
+    /// Equal for two names that are one: a key for maps and sets.
+    fn name_key(&self) -> String;
+    fn same_name(&self, other: &str) -> bool;
+}
+
+/// The characters of `s` without their case. Both small sigmas are one letter, which a word's end alone tells apart.
+fn without_case(s: &str) -> impl Iterator<Item = char> {
+    s.chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| if c == 'ς' { 'σ' } else { c })
+}
+
+impl NameCase for str {
+    fn name_key(&self) -> String {
+        match self.is_ascii() {
+            true => self.to_ascii_uppercase(),
+            false => without_case(self).map(|c| c.to_ascii_uppercase()).collect(),
+        }
+    }
+
+    fn same_name(&self, other: &str) -> bool {
+        self.eq_ignore_ascii_case(other)
+            || (!(self.is_ascii() && other.is_ascii()) && without_case(self).eq(without_case(other)))
+    }
 }
 
 #[cfg(feature = "count-lookups")]
@@ -433,11 +477,8 @@ impl SemanticModel {
     /// else the table of its default hierarchy or default column.
     pub fn variation_table(&self, table: &str, column: &str, v: &Variation) -> Option<&Table> {
         let by_relationship = v.relationship.as_deref().and_then(|name| {
-            let r = self
-                .relationships
-                .iter()
-                .find(|r| r.name.eq_ignore_ascii_case(name))?;
-            let is = |t: &str, c: &str| t.eq_ignore_ascii_case(table) && c.eq_ignore_ascii_case(column);
+            let r = self.relationships.iter().find(|r| r.name.same_name(name))?;
+            let is = |t: &str, c: &str| t.same_name(table) && c.same_name(column);
             if is(&r.from_table, &r.from_column) {
                 Some(r.to_table.as_str())
             } else if is(&r.to_table, &r.to_column) {
@@ -469,23 +510,19 @@ impl Table {
     pub fn column(&self, name: &str) -> Option<&Column> {
         self.columns
             .iter()
-            .find(|c| !c.is_row_number() && c.name.eq_ignore_ascii_case(name))
+            .find(|c| !c.is_row_number() && c.name.same_name(name))
     }
 
     pub fn column_mut(&mut self, name: &str) -> Option<&mut Column> {
-        self.columns
-            .iter_mut()
-            .find(|c| c.name.eq_ignore_ascii_case(name))
+        self.columns.iter_mut().find(|c| c.name.same_name(name))
     }
 
     pub fn measure(&self, name: &str) -> Option<&Measure> {
-        self.measures.iter().find(|m| m.name.eq_ignore_ascii_case(name))
+        self.measures.iter().find(|m| m.name.same_name(name))
     }
 
     pub fn measure_mut(&mut self, name: &str) -> Option<&mut Measure> {
-        self.measures
-            .iter_mut()
-            .find(|m| m.name.eq_ignore_ascii_case(name))
+        self.measures.iter_mut().find(|m| m.name.same_name(name))
     }
 }
 

@@ -51,6 +51,10 @@ pub fn decompress<'a>(codec: i32, input: &'a [u8], size: usize, spare: Vec<u8>) 
         }
         return Ok(Cow::Borrowed(input));
     }
+    // a page of blanks may have no byte of values, which is no stream of any codec
+    if input.is_empty() && size == 0 {
+        return Ok(Cow::Borrowed(input));
+    }
     let mut spare = spare;
     let read = match codec {
         GZIP => crate::inflate::gzip(input, size, std::mem::take(&mut spare)),

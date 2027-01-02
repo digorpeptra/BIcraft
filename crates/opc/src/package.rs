@@ -4,7 +4,7 @@
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::sync::Arc;
 
-use bicraft_env::aside::FileBytes;
+use bicraft_env::aside::{FileBytes, SetAside};
 use zip::{CompressionMethod, ZipArchive};
 
 use crate::deferred::{ArchiveSource, Deferred, FileSource, MemorySource, ReadSeek};
@@ -17,7 +17,7 @@ pub const MAX_PART_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 /// Default cap on the decompressed bytes of all parts of one package read into memory: 8 GiB.
 /// Many parts that each stay under [`MAX_PART_BYTES`] (or entries that share compressed data)
-/// must not add up to more (docs/dev/fuzzing.md, F4). Deferred parts do not count.
+/// must not add up to more (docs/dev/checks.md, "What the readers cap", F4). Deferred parts do not count.
 pub const MAX_PACKAGE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
 /// Decompression caps for [`Package::read_with`].
@@ -85,6 +85,29 @@ impl Part {
             source: Arc::new(MemorySource::new(data)),
         });
         part
+    }
+
+    /// Puts the bytes of a stored part, held in memory, in a temporary file by `aside`; `false`: they stay where they are (few, in a file
+    /// already, or the disk does not take them).
+    pub fn set_aside(&mut self, aside: &SetAside) -> bool {
+        if self.deferred.is_some() || !self.stored || self.data.is_empty() {
+            return false;
+        }
+        let bytes = aside.keep(std::mem::take(&mut self.data));
+        if !bytes.is_aside() {
+            // (held by nobody else: given back as they were)
+            self.data = bytes.into_vec().unwrap_or_default();
+            return false;
+        }
+        let size = bytes.len() as u64;
+        self.deferred = Some(Deferred {
+            data_offset: 0,
+            compressed_size: size,
+            size,
+            crc32: bytes.crc32(),
+            source: Arc::new(MemorySource::new(bytes)),
+        });
+        true
     }
 
     /// Decompressed size.
@@ -249,7 +272,7 @@ impl Package {
     /// [`Package::open_with`], also leaving in the file the parts named in `defer` (compared
     /// case-insensitively, stored or deflated) whatever their size: their bytes are read when
     /// needed ([`Part::reader`], [`Part::bytes`]) and copied from the file on write. For a large
-    /// `DataModel` under a memory budget (`docs/dev/beyond-ram.md`).
+    /// `DataModel` under a memory budget (`docs/dev/memory-and-files.md`, "The backup under a limit").
     pub fn open_deferring(path: &std::path::Path, limits: &ReadLimits, defer: &[&str]) -> Result<Self> {
         let source: Arc<dyn ArchiveSource> = Arc::new(FileSource::new(path)?);
         let reader = source.open()?;
@@ -603,7 +626,7 @@ mod tests {
         assert!(pkg.require("Missing").is_err());
     }
 
-    /// F4 (docs/dev/fuzzing.md): the decompressed size of all parts together is capped, part by
+    /// F4 (docs/dev/checks.md, "What the readers cap"): the decompressed size of all parts together is capped, part by
     /// part, on top of the per-part cap.
     #[test]
     fn total_decompressed_size_is_capped() {

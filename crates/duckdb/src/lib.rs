@@ -25,6 +25,7 @@ mod block;
 mod catalog;
 mod chimp;
 mod compress;
+mod expr;
 mod fsst;
 mod geometry;
 mod groups;
@@ -32,6 +33,7 @@ mod roaring;
 mod serial;
 mod table;
 mod value;
+mod variant;
 mod wal;
 mod zstd;
 
@@ -49,6 +51,9 @@ pub const MAX_ROW_GROUP_ROWS: u64 = 1 << 20;
 /// Why a DuckDB file could not be read.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// The file could not be read from the disk.
+    #[error("{0}")]
+    Io(#[from] std::io::Error),
     /// The bytes are not a DuckDB database at all.
     #[error("not a DuckDB database: {0}")]
     NotDuckDb(&'static str),

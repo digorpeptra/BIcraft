@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use crate::Session;
 use crate::merge::{Bytes, Keep, OnConflict, Ways, merge_texts};
 use crate::merge_check::{Content, introduced};
+use crate::merge_names::{self, Files, Places, Side};
 
 /// Most files read in one version.
 const MAX_FILES: usize = 100_000;
@@ -27,9 +28,6 @@ const MAX_FILES: usize = 100_000;
 const MAX_BYTES: u64 = 2 << 30;
 /// Deepest folder read.
 const MAX_DEPTH: usize = 24;
-
-/// The files of a project by their path from its folder, `/`-separated.
-type Files = BTreeMap<String, Bytes>;
 
 /// The names of a project's items in its folder.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -55,6 +53,10 @@ pub(crate) struct Outcome {
     pub problems: Vec<Value>,
     /// What the merge changes in ours' files.
     pub changes: Vec<Value>,
+    /// The names one side changed that the other's formulas and fields follow.
+    pub followed: Vec<Value>,
+    /// What was checked, when it reads.
+    pub content: Option<Content>,
 }
 
 /// Whether `path` names a project: its folder, one of its item folders, or its `.pbip` file.
@@ -208,7 +210,19 @@ pub(crate) fn merge(
         model: ours.items.model.clone().or_else(|| theirs.items.model.clone()),
         report: ours.items.report.clone().or_else(|| theirs.items.report.clone()),
     };
-    let merged = Merge::run(&items, &base.files, &ours.files, &theirs.files);
+    let read = |files: &Files| read_content(files, &items);
+    let followed = names_followed(&items, [&base, &ours, &theirs], read);
+    let [base_files, ours_files, theirs_files] = match &followed {
+        Some(f) => [&f.base, &f.ours, &f.theirs],
+        None => [&base.files, &ours.files, &theirs.files],
+    };
+    let pages = items.report.as_ref().map(|d| format!("{d}/definition/pages/"));
+    let moved = pages.and_then(|p| folders_followed(&p, [base_files, ours_files, theirs_files]));
+    let [base_files, ours_files, theirs_files] = match &moved {
+        Some(files) => files.each_ref(),
+        None => [base_files, ours_files, theirs_files],
+    };
+    let merged = Merge::run(&items, base_files, ours_files, theirs_files);
     let way = |w: OnConflict| -> &Files {
         match w {
             OnConflict::Markers => &merged.marked,
@@ -228,16 +242,16 @@ pub(crate) fn merge(
             problems.push(json!({"severity": "warning", "object": what, "message": said}));
         }
     }
-    let mut unread = None;
-    let read = |files: &Files| read_content(files, &items);
+    let (mut unread, mut merged_content) = (None, None);
     match read(checked) {
         Ok(content) => {
+            merged_content = Some(content.clone());
             // a side that did not read before the merge has nothing to compare with
             let side = |files: &Files| read(files).unwrap_or_default();
             problems.extend(introduced(
-                &side(&base.files),
-                side(&ours.files),
-                side(&theirs.files),
+                &side(base_files),
+                side(ours_files),
+                side(theirs_files),
                 content,
             ));
         }
@@ -270,7 +284,143 @@ pub(crate) fn merge(
         conflicts: merged.conflicts,
         problems,
         changes: changes(&ours.files, result),
+        followed: followed.map(|f| f.names).unwrap_or_default(),
+        content: merged_content,
     })
+}
+
+/// The three versions with the names each side changed followed in the two others.
+fn names_followed(
+    items: &Items,
+    versions: [&Version; 3],
+    read: impl Fn(&Files) -> Result<Content, String>,
+) -> Option<merge_names::Followed> {
+    let contents = versions.map(|v| read(&v.files).ok());
+    let [Some(b), Some(o), Some(t)] = &contents else {
+        return None;
+    };
+    let [base, ours, theirs] = versions;
+    let model = items.model.as_ref().map(|d| match ours.model {
+        ModelFormat::Tmsl => format!("{d}/model.bim"),
+        _ => format!("{d}/definition/"),
+    });
+    let report = items.report.as_ref().map(|d| format!("{d}/"));
+    let at = Places {
+        model: model.as_deref(),
+        report: report.as_deref(),
+    };
+    let side = |content, v| {
+        let v: &Version = v;
+        Side {
+            content,
+            files: &v.files,
+        }
+    };
+    let (base, ours, theirs) = (side(b, base), side(o, ours), side(t, theirs));
+    merge_names::follow(&at, &base, &ours, &theirs)
+}
+
+/// Each folder of a list of pages or visuals, by the name its file says.
+type Folders = BTreeMap<String, String>;
+
+/// The folders directly in `at` that hold `file`, by the `name` in it, else their own. `None`: two have one name.
+fn folders_in(files: &Files, at: &str, file: &str) -> Option<Folders> {
+    let mut out = Folders::new();
+    for (path, bytes) in files
+        .range(at.to_string()..)
+        .take_while(|(p, _)| p.starts_with(at))
+    {
+        let Some((folder, rest)) = path.get(at.len()..).and_then(|p| p.split_once('/')) else {
+            continue;
+        };
+        if rest != file {
+            continue;
+        }
+        let text = std::str::from_utf8(bytes).unwrap_or_default();
+        let doc: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_default();
+        let name = doc.get("name").and_then(Value::as_str).unwrap_or(folder);
+        if out.insert(name.to_string(), folder.to_string()).is_some() {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// The folder each name has in the merge: the one a side gave it, ours' when both did. `None`: two would share one, or
+/// both sides added one of a name.
+fn folders_merged([base, ours, theirs]: [&Folders; 3]) -> Option<Folders> {
+    let names: BTreeSet<&String> = base.keys().chain(ours.keys()).chain(theirs.keys()).collect();
+    let mut taken = HashSet::new();
+    let mut out = Folders::new();
+    for name in names {
+        let was = base.get(name);
+        // (added on both sides: two objects, whatever their name)
+        if was.is_none()
+            && ours
+                .get(name)
+                .is_some_and(|o| theirs.get(name).is_some_and(|t| t != o))
+        {
+            return None;
+        }
+        let changed = [ours, theirs].map(|side| side.get(name).filter(|f| Some(*f) != was));
+        let folder = changed.into_iter().flatten().next().or(was)?;
+        if !taken.insert(names::key(folder)) {
+            return None;
+        }
+        out.insert(name.clone(), folder.clone());
+    }
+    Some(out)
+}
+
+/// The three versions with each page and each visual in one folder, the new one where a side renamed it by hand:
+/// the `name` in its file says which it is. `None`: none was renamed, or they cannot be told apart.
+fn folders_followed(pages: &str, versions: [&Files; 3]) -> Option<[Files; 3]> {
+    let read = |files: &Files| folders_in(files, pages, "page.json");
+    let [b, o, t] = versions.map(read);
+    let own = [b?, o?, t?];
+    let merged = folders_merged(own.each_ref())?;
+    // (the folder in a version, with its final `/`; the one it has in the merge)
+    let mut moves: [BTreeMap<String, String>; 3] = Default::default();
+    for (name, folder) in &merged {
+        let to = format!("{pages}{folder}/");
+        let at = own
+            .each_ref()
+            .map(|f| f.get(name).map(|f| format!("{pages}{f}/")));
+        let mut visuals: [Folders; 3] = Default::default();
+        for ((files, at), list) in versions.iter().zip(&at).zip(&mut visuals) {
+            if let Some(at) = at {
+                *list = folders_in(files, &format!("{at}visuals/"), "visual.json")?;
+            }
+        }
+        let inside = folders_merged(visuals.each_ref())?;
+        for ((moves, at), list) in moves.iter_mut().zip(&at).zip(&visuals) {
+            let Some(at) = at else { continue };
+            moves.insert(at.clone(), to.clone());
+            for (visual, own) in list {
+                let new = inside.get(visual)?;
+                moves.insert(format!("{at}visuals/{own}/"), format!("{to}visuals/{new}/"));
+            }
+        }
+    }
+    if moves.iter().flatten().all(|(from, to)| from == to) {
+        return None;
+    }
+    let moved = |files: &Files, moves: &BTreeMap<String, String>| -> Files {
+        let new = |path: &String| {
+            // the visual's folder, else its page's
+            let ends = path.match_indices('/').rev().map(|(i, _)| i.saturating_add(1));
+            let (rest, to) = ends
+                .filter_map(|i| path.split_at_checked(i))
+                .find_map(|(folder, rest)| Some((rest, moves.get(folder)?)))?;
+            Some(format!("{to}{rest}"))
+        };
+        let all = files.iter();
+        all.map(|(p, b)| (new(p).unwrap_or_else(|| p.clone()), b.clone()))
+            .collect()
+    };
+    let [b, o, t] = versions;
+    let [mb, mo, mt] = &moves;
+    Some([moved(b, mb), moved(o, mo), moved(t, mt)])
 }
 
 /// What `result` changes in `ours`: `[{file, change: added|removed|changed}]`.

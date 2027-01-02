@@ -10,6 +10,19 @@ use super::grid_tests::{add, run};
 use super::said_tests::{asked, fields};
 use crate::Session;
 
+#[path = "preview_visual_query_clicks_tests.rs"]
+mod clicks;
+#[path = "preview_visual_query_kinds_tests.rs"]
+mod kinds;
+#[path = "preview_visual_query_live_tests.rs"]
+mod live;
+#[path = "preview_visual_query_long_tests.rs"]
+mod long;
+#[path = "preview_visual_query_models_tests.rs"]
+mod models;
+#[path = "preview_visual_query_one_tests.rs"]
+mod one;
+
 /// Columns a visual groups by.
 const GROUPS: [&[&str]; 7] = [
     &["Cal[Month]"],
@@ -51,6 +64,33 @@ const MEASURES: [(&str, &str); 17] = [
     ("Words", "IF(ISBLANK([Total]), \"none\", \"some\")"),
 ];
 
+/// Measures that read what is selected of one table, which a filter on pairs of columns of two leaves whole (G1487).
+const SELECTED: [(&str, &str); 3] = [
+    (
+        "Of dates",
+        "DIVIDE([Total], CALCULATE([Total], ALLSELECTED(Cal)))",
+    ),
+    ("Chosen lands", "CALCULATE([Total], ALLSELECTED(Land))"),
+    ("Chosen months", "COUNTROWS(ALLSELECTED(Cal[Month]))"),
+];
+
+/// A number that the nightly run sets (`BICRAFT_FUZZ_CASES`: how many times the cases of the quick check;
+/// `BICRAFT_FUZZ_SEED`: the rows, and which cases).
+fn asked_for(name: &str) -> Option<usize> {
+    bicraft_env::var(name).ok()?.parse().ok()
+}
+
+/// Whether the case of the number `of` is compared: one of `step` in the quick check, more and others in the nightly run.
+fn is_drawn(of: usize, step: usize) -> bool {
+    let times = asked_for("BICRAFT_FUZZ_CASES").unwrap_or(1).max(1);
+    (of + asked_for("BICRAFT_FUZZ_SEED").unwrap_or(0)).is_multiple_of((step / times).max(1))
+}
+
+/// What the rows are drawn from.
+fn seed() -> u32 {
+    asked_for("BICRAFT_FUZZ_SEED").map_or(7, |x| x as u32)
+}
+
 /// Three months of sales in five lands, one without a sale, some months without one in a land.
 fn sold() -> Session {
     let mut s = Session::new();
@@ -65,7 +105,7 @@ fn sold() -> Session {
             cal += &format!("2024-0{m}-{d},2024-0{m}\n");
         }
     }
-    let mut seed = 7_u32;
+    let mut seed = seed();
     let mut next = |n: u32| {
         seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
         (seed >> 16) % n
@@ -85,21 +125,22 @@ fn sold() -> Session {
     for (from, to) in [("Sales[Day]", "Cal[Day]"), ("Sales[Land]", "Land[Land]")] {
         run(&mut s, "relationship.add", json!({"from": from, "to": to}));
     }
-    for (name, expression) in MEASURES {
+    for (name, expression) in MEASURES.iter().chain(&SELECTED) {
         let m = json!({"table": "Sales", "name": name, "expression": expression});
         run(&mut s, "measure.add", m);
     }
     s
 }
 
-/// The filters of a visual that groups by `by`: what the visual is given, and the same as a query writes it.
-fn filters(by: &[&str]) -> Vec<(&'static str, Vec<Value>, Vec<String>)> {
+/// The filters of a visual that groups by `by` and shows `measure`: what the visual is given, and the same as a query writes it.
+fn filters(by: &[&str], measure: &str) -> Vec<(&'static str, Vec<Value>, Vec<String>)> {
     let by = by.join(", ");
     let above = json!({"field": "[Total]", "op": ">", "value": 30});
     let south = json!({"field": "Land[Zone]", "in": ["South"]});
     let in_south = "TREATAS({\"South\"}, Land[Zone])".to_string();
     let kept = |of: String| format!("FILTER(KEEPFILTERS({of}), [t] > 30)");
-    let asked = format!("SUMMARIZECOLUMNS({by}, \"t\", [Total])");
+    // (a group where the visual shows nothing is not one of those kept: G1181)
+    let asked = format!("SUMMARIZECOLUMNS({by}, \"v\", {measure}, \"t\", IGNORE([Total]))");
     let asked_there = format!("CALCULATETABLE({asked}, {in_south})");
     vec![
         ("none", vec![], vec![]),
@@ -119,11 +160,12 @@ fn filters(by: &[&str]) -> Vec<(&'static str, Vec<Value>, Vec<String>)> {
     ]
 }
 
-/// Rows in one order, 13 and 13.0 the same figure.
+/// Rows in one order, 13 and 13.0 the same figure, a date and its midnight the same day.
 fn told<'a>(rows: impl Iterator<Item = Vec<&'a Value>>) -> Vec<String> {
+    // (a date is written with its midnight or without)
     let cell = |v: &Value| match v.as_f64() {
         Some(x) => format!("{x:.6}"),
-        None => v.to_string(),
+        None => v.to_string().replace("T00:00:00", ""),
     };
     let mut out: Vec<String> = rows
         .map(|r| r.into_iter().map(cell).collect::<Vec<_>>().join(" | "))
@@ -146,9 +188,9 @@ fn every_visual_has_the_rows_and_the_figures_of_its_query() {
             shapes.push(("lineChart", category[..by.len()].to_vec(), "Y"));
             shapes.push(("clusteredColumnChart", category[..by.len()].to_vec(), "Y"));
         }
-        for (of, given, written) in filters(by) {
-            for (name, _) in MEASURES {
-                let measure = format!("[{name}]");
+        for (name, _) in MEASURES.iter().chain(&SELECTED) {
+            let measure = format!("[{name}]");
+            for (of, given, written) in filters(by, &measure) {
                 let mut q = by.iter().map(|c| c.to_string()).collect::<Vec<_>>();
                 q.extend(written.iter().cloned());
                 q.push(format!("\"v\", {measure}"));

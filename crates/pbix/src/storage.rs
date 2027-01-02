@@ -3,16 +3,20 @@
 //! rest of the backup. Storage statistics (`model.storage_stats`, VPAX export) need only the
 //! small files (`.idfmeta` segment maps) and every file's size.
 //!
-//! A backup within [`DataModelLimits`] is decompressed in memory once; a larger one (or a part
-//! left in the file, see `bicraft_opc::Part::deferred`) is decoded as a stream
+//! Only the blocks that hold what is asked for are read and decompressed ([`RangedDataModel`]). Where the
+//! framing of a backup does not allow it, one within [`DataModelLimits`] is decompressed in memory once; a
+//! larger one (or a part left in the file, see `bicraft_opc::Part::deferred`) is decoded as a stream
 //! ([`bicraft_xpress9::stream_datamodel`]), keeping only the header page, the virtual
 //! directory, the BackupLog and the requested files, as [`crate::large`] does for the model.
 
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
+use std::ops::Range;
+use std::sync::{Mutex, PoisonError};
 
 use bicraft_abf::{FileEntry, PAGE_SIZE};
-use bicraft_opc::Part;
+use bicraft_opc::{Part, ReadSeek};
+use bicraft_xpress9::{PartReader, PartSource, RangedDataModel};
 
 use crate::large::MAX_STREAMED_FILE_BYTES;
 use crate::{DataModelLimits, Error};
@@ -43,6 +47,14 @@ pub type Want<'a> = &'a dyn Fn(&FileEntry) -> bool;
 /// [`StorageFiles`] of a package part (a `DataModel`): read from memory, or streamed from the
 /// file when the part was left there.
 pub fn read_part(part: &Part, want: Want<'_>, limits: &DataModelLimits) -> Result<StorageFiles, Error> {
+    let size = usize::try_from(part.len()).unwrap_or(usize::MAX);
+    let open: Open<'_> = Box::new(|| {
+        let seekable = part.seekable().map_err(std::io::Error::other)?;
+        seekable.ok_or_else(|| std::io::ErrorKind::Unsupported.into())
+    });
+    if let Some(files) = ranged(&OnDisk { size, open }, want) {
+        return Ok(files);
+    }
     if !part.is_deferred() {
         return read_bytes(&part.data, want, limits);
     }
@@ -83,14 +95,90 @@ pub fn read_bytes(bytes: &[u8], want: Want<'_>, limits: &DataModelLimits) -> Res
     })
 }
 
-/// [`StorageFiles`] of a `DataModel` (or `cache.abf`) file on disk: read in memory when it is
-/// small enough for `limits`, streamed otherwise.
+/// Compressed bytes that are read where they are, each range through a reader of its own.
+struct OnDisk<'a> {
+    size: usize,
+    open: Open<'a>,
+}
+
+/// Opens the bytes of an [`OnDisk`].
+type Open<'a> = Box<dyn Fn() -> std::io::Result<Box<dyn ReadSeek + 'a>> + Send + Sync + 'a>;
+
+/// One opened [`OnDisk`].
+struct Opened<'a>(Mutex<Box<dyn ReadSeek + 'a>>);
+
+impl PartSource for OnDisk<'_> {
+    fn size(&self) -> usize {
+        self.size
+    }
+
+    fn reader(&self) -> Result<Box<dyn PartReader + '_>, bicraft_xpress9::Error> {
+        let open = (self.open)().map_err(unread)?;
+        Ok(Box::new(Opened(Mutex::new(open))))
+    }
+}
+
+impl PartReader for Opened<'_> {
+    fn read(&self, at: usize, buf: &mut [u8]) -> Result<(), bicraft_xpress9::Error> {
+        let mut file = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        file.seek(SeekFrom::Start(at as u64))
+            .and_then(|_| file.read_exact(buf))
+            .map_err(unread)
+    }
+}
+
+fn unread(e: std::io::Error) -> bicraft_xpress9::Error {
+    bicraft_xpress9::Error::Read(e.to_string())
+}
+
+/// [`StorageFiles`] of `source`, only the blocks that hold them decompressed. `None`: they cannot be read so, and
+/// the backup is to be decompressed whole, which reads it or says what is wrong with it.
+fn ranged(source: &dyn PartSource, want: Want<'_>) -> Option<StorageFiles> {
+    let backup = RangedDataModel::new(source).ok()?;
+    let within = |at: u64, len: u64| -> Option<Range<usize>> {
+        let start = usize::try_from(at).ok()?;
+        let end = start.checked_add(usize::try_from(len).ok()?)?;
+        (end <= backup.len()).then_some(start..end)
+    };
+    let (index, sqlitedb) = crate::backup_index_at(&mut |at, len| {
+        let range = within(at, len).ok_or(Error::Verify("backup range"))?;
+        Ok(backup.read(range)?)
+    })
+    .ok()?;
+    let wanted: Vec<&FileEntry> = index.files.iter().filter(|f| want(f)).collect();
+    let mut total = 0u64;
+    let mut ranges = Vec::with_capacity(wanted.len());
+    for f in &wanted {
+        total = total.saturating_add(f.size as u64);
+        ranges.push(within(f.offset as u64, f.size as u64)?);
+    }
+    if total > MAX_SELECTED_BYTES {
+        return None;
+    }
+    let read = backup.read_each(&ranges).ok()?;
+    let paths = wanted.iter().map(|f| f.path.clone());
+    let contents = paths.zip(read).collect();
+    Some(StorageFiles {
+        files: index.files,
+        sqlitedb,
+        contents,
+        streamed: false,
+    })
+}
+
+/// [`StorageFiles`] of a `DataModel` (or `cache.abf`) file on disk: the blocks that hold them, else read in
+/// memory when it is small enough for `limits`, streamed otherwise.
 pub fn read_file(
     path: &std::path::Path,
     want: Want<'_>,
     limits: &DataModelLimits,
 ) -> Result<StorageFiles, Error> {
     let len = std::fs::metadata(path).map_err(bicraft_opc::Error::Io)?.len();
+    let size = usize::try_from(len).unwrap_or(usize::MAX);
+    let open: Open<'_> = Box::new(|| Ok(Box::new(std::fs::File::open(path)?)));
+    if let Some(files) = ranged(&OnDisk { size, open }, want) {
+        return Ok(files);
+    }
     if len <= u64::try_from(limits.max_bytes).unwrap_or(u64::MAX) {
         let bytes = std::fs::read(path).map_err(bicraft_opc::Error::Io)?;
         return read_bytes(&bytes, want, limits);

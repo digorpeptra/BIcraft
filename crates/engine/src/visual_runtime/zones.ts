@@ -8,7 +8,7 @@
 
 import { Ink } from "./contrast";
 import { lower, shift } from "./direction";
-import { Key, LegendView, keyOf, legendRowOf, pushKey, reach, legendTitleBefore, settleRow } from "./legend";
+import { Key, LegendView, keyOf, legendLines, legendRowOf, legendStrip, pushKey, reach, legendTitleBefore, settleRow } from "./legend";
 import { Identity, setting } from "./marks";
 import { nameIn } from "./room";
 import { aside, placed, sideWidth } from "./side_legend";
@@ -224,6 +224,10 @@ export function arrange<T extends Drawing>(k: Look, turned: boolean, first: numb
         area = cut(area, notice.top ? "Top" : "Bottom", notice.row)[1];
     }
     const key = lay("key", area[2], area[3]).key || null;
+    if (!key && z.legendZone) {
+        // (the names stand at the ends of the lines, or beside the parts, or it is switched off)
+        lose("noLegend");
+    }
     const pass: Pass = key ? "chart" : "alone";
     const num = (section: string, name: string): number | null => setting(z, section, name, null);
     const inset = Math.min(num("chartZone", "margin") || 0, area[2] / 6, area[3] / 6);
@@ -419,7 +423,7 @@ function itemIn(key: Described, i: number, width: number): string {
 /** A row of a legend: where its last item ends, and its items (their left and their number). */
 interface Line { end: number; items: number[][]; }
 
-/** Draws legend `key` in box `b`: one item a row in a `column`, else side by side on as many rows as the box holds, `align` along its side. A single row that overflows scrolls (its view); more count what is left out. */
+/** Draws legend `key` in box `b`: one item a row in a `column`, else side by side on as many rows as the box holds, `align` along its side. What overflows scrolls (its view): a single row by its items, more by their lines, and a column under its title. */
 function drawKey(out: any[], k: Look, key: Described, b: number[], column: boolean, align: number, margin: number, first: number): LegendView | null {
     const size = key.size;
     const tall = Math.max(size, 10);
@@ -439,18 +443,16 @@ function drawKey(out: any[], k: Look, key: Described, b: number[], column: boole
     const long = (n: string) => after + estW(n, size);
     const title = fitted(key.title, size, column ? wide : Math.min(wide, 140));
     // the items of each row, the title in the first
-    const lines: Line[] = [];
-    if (column) {
-        if (title !== "") {
-            lines.push({ end: estW(title, size), items: [] });
+    const wrapped = (wide: number): Line[] => {
+        if (column) {
+            return names.map((n, i) => ({ end: long(n), items: [[0, i]] }));
         }
-        names.forEach((n, i) => lines.push({ end: long(n), items: [[0, i]] }));
-    } else {
+        const all: Line[] = [];
         let x = title === "" ? 0 : estW(title, size) + 14;
         let line: Line = { end: title === "" ? 0 : x - 14, items: [] };
         names.forEach((n, i) => {
             if (x > 0 && x + long(n) > wide) {
-                lines.push(line);
+                all.push(line);
                 line = { end: 0, items: [] };
                 x = 0;
             }
@@ -458,17 +460,29 @@ function drawKey(out: any[], k: Look, key: Described, b: number[], column: boole
             line.items.push([x, i]);
             x += long(n) + 14;
         });
-        lines.push(line);
-    }
+        all.push(line);
+        return all;
+    };
+    let lines = wrapped(wide);
+    // a column's title has a line of its own, which stays in place
+    let pinned = column && title !== "" ? 1 : 0;
     const extra = Math.max(size - k.name, 0);
     const written = (x: number, y: number, s: string) => out.push(key.dress(textW(x, y, s, size, key.ink, "start", 0, 400)));
     if (!column && rows === 1 && lines.length > 1) {
         // one row: the reader scrolls it
         const cy = b[1] + b[3] / 2;
         const from = out.length;
-        const x1 = legendTitleBefore(out, k, key.title, x0, cy, right, size, key.dress);
-        const at = { x0: x1, right, top: cy - 9 - extra / 2, height: 20 + extra, bar: cy + 7 + extra / 2, gap: 14, size, key: after };
-        const row = legendRowOf(key.items.map((_, i) => itemIn(key, i, 140)), (s) => fitted(s, size, 140), at, first, k.text);
+        const rowed = (title: string) => {
+            const x1 = legendTitleBefore(out, k, title, x0, cy, right, size, key.dress);
+            const at = { x0: x1, right, top: cy - 9 - extra / 2, height: 20 + extra, bar: cy + 7 + extra / 2, gap: 14, size, key: after };
+            return legendRowOf(key.items.map((_, i) => itemIn(key, i, 140)), (s) => fitted(s, size, 140), at, first, k.text);
+        };
+        let row = rowed(key.title);
+        if (row.squeezed && !k.earlier && key.title !== "") {
+            // the title left too little room for the entries: the entries alone
+            out.length = from;
+            row = rowed("");
+        }
         for (const e of row.entries) {
             const it = key.items[e.i];
             pushKey(out, k, key.key, e.x, cy, it.color, it.ink, it.n);
@@ -480,33 +494,50 @@ function drawKey(out: any[], k: Look, key: Described, b: number[], column: boole
         settleRow(out, from, row.end, right, k);
         return row.view;
     }
+    let titled = title !== "";
     let left = 0;
-    if (lines.length > rows) {
-        // the last row says how many are left out
-        const shown = column ? rows - 1 : rows;
-        left = lines.slice(shown).reduce((n, l) => n + l.items.length, 0);
-        lines.length = shown;
+    let whole: { first: number; shown: number; count: number; seen: Set<number> } | null = null;
+    if (lines.length + pinned > rows) {
+        // the last row says how many are out of view, where every row leaves it its place
         if (column) {
-            lines.push({ end: estW("+" + left, size), items: [] });
+            if (rows < 2 + pinned) {
+                pinned = 0;
+                titled = false;
+            }
         } else {
-            const last = lines[lines.length - 1];
-            while (last.end + 14 + estW("+" + left, size) > wide && last.items.length > 0) {
-                const [x] = last.items.pop() as number[];
-                left += 1;
-                last.end = Math.max(x - 14, 0);
+            lines = wrapped(wide - 14 - estW("+" + names.length, size));
+        }
+        const shown = Math.max(rows - (column ? 1 + pinned : 0), 0);
+        const count = lines.length;
+        const from = shown === 0 ? 0 : Math.min(first, Math.max(count - shown, 0));
+        titled = titled && (column || from === 0);
+        lines = lines.slice(from, from + shown);
+        const seen = new Set<number>();
+        for (const l of lines) {
+            for (const x of l.items) {
+                seen.add(x[1]);
             }
         }
+        left = names.length - seen.size;
+        whole = shown > 0 ? { first: from, shown, count, seen } : null;
     }
-    const used = lines.length * step - 6;
+    const used = (pinned + lines.length + (left > 0 && column ? 1 : 0)) * step - 6;
     let cy = (column ? b[1] + (b[3] - high) / 2 + (high - used) * align : b[1] + (b[3] - used) / 2) + tall / 2;
+    const named = (x: number) => out.push(key.dress(textW(x, cy, title, size, k.label, "start", 0, 600)));
+    if (pinned > 0) {
+        named(x0);
+        cy += step;
+    }
+    const top = cy - tall / 2;
+    const more = left > 0 ? "+" + left : "";
+    let mark = [0, 0, 0, 0];
     lines.forEach((l, n) => {
-        const mark = left > 0 && n + 1 === lines.length;
-        const more = mark ? "+" + left : "";
-        const gap = l.end > 0 && !column ? 14 : 0;
-        const total = mark && !column ? l.end + gap + estW(more, size) : l.end;
+        const marked = left > 0 && !column && n + 1 === lines.length;
+        const gap = l.end > 0 ? 14 : 0;
+        const total = marked ? l.end + gap + estW(more, size) : l.end;
         const x = column ? x0 : x0 + (wide - total) * align;
-        if (n === 0 && title !== "") {
-            out.push(key.dress(textW(x, cy, title, size, k.label, "start", 0, 600)));
+        if (n === 0 && titled && !column) {
+            named(x);
         }
         for (const [dx, i] of l.items) {
             const it = key.items[i];
@@ -516,10 +547,22 @@ function drawKey(out: any[], k: Look, key: Described, b: number[], column: boole
                 written(x + dx + after, cy, names[i]);
             }
         }
-        if (mark) {
-            written(column ? x0 : x + l.end + gap, cy, more);
+        if (marked) {
+            mark = [x + l.end + gap, cy - tall / 2 - 3, estW(more, size), step];
         }
         cy += step;
     });
-    return null;
+    if (left > 0 && column) {
+        mark = [x0, cy - tall / 2 - 3, estW(more, size), step];
+    }
+    if (left > 0) {
+        written(mark[0], mark[1] + tall / 2 + 3, more);
+    }
+    if (!whole) {
+        return null;
+    }
+    const { first: from, shown, count, seen } = whole;
+    const foot = top + shown * step - 6;
+    const rest = key.items.map((it) => it.name).filter((_, i) => !seen.has(i));
+    return legendLines(from, shown, count, step, b, legendStrip(b[0] + b[2] - 2, top, foot), mark, k.text, rest);
 }

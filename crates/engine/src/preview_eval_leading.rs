@@ -1,5 +1,5 @@
 //! `TOPN` over a grouping in the order of its own columns: the first groups are read from the rows
-//! that can hold them (`docs/dev/storage-engine.md`, "The first rows of many groups").
+//! that can hold them (`docs/dev/engine.md`, "Lists of rows").
 //! Role: group table row (fast-path)
 //!
 //! A table visual by two columns of many values asks for its first 502 rows, and its grouping has a
@@ -21,7 +21,7 @@
 //!   aggregations and operators around them, with no `CALCULATE` ([`Engine::unmoved`]), blank where
 //!   the tables they read show no row ([`Engine::rows_behind`]).
 
-use std::rc::Rc;
+use bicraft_model::NameCase;
 use std::sync::Arc;
 
 use bicraft_dax::ast::Expr;
@@ -36,12 +36,8 @@ use super::ranks::{first_codes, first_texts, in_order};
 use super::storage::cells::CellItem;
 use super::storage::fewrows::{Led, Left};
 use super::storage::{Lut, pure_function};
-use super::tables::{pairs, sort_cmp};
 use super::topn::TopKey;
-use super::{
-    Agg, Bind, ColId, Combos, Engine, Env, FCtx, FKind, Filter, MAX_EXPR_DEPTH, Narrowed, Scope, TCol, Tab,
-    TabId, V, arg, compares, negate,
-};
+use super::{Agg, ColId, Combos, Engine, Env, FCtx, FKind, Filter, MAX_EXPR_DEPTH, Narrowed, TabId, V};
 use crate::preview::{bound, limit};
 
 /// Rows of the tables read from which the groups are looked for in some of them: over fewer, the scans that
@@ -239,15 +235,6 @@ pub(super) trait Maker<'c, 'a> {
     fn part(&mut self, cut: &Cut, fc: &FCtx, rows: Option<Left>) -> Result<(), Self::Stop>;
 }
 
-/// The evaluator, asked for the first rows of `source`, a grouping without its filter arguments.
-struct Evaluated<'m, 'c, 'a> {
-    eng: &'m mut Engine<'c, 'a>,
-    source: &'m Expr,
-    keys_of: &'m [(&'m Expr, bool)],
-    env: &'m Env,
-    out: Vec<Vec<V>>,
-}
-
 /// How many of a column's first values are taken: until they are as many as `values`, or have `rows` rows and are
 /// as many as `least`.
 #[derive(Clone, Copy)]
@@ -266,249 +253,7 @@ pub(super) struct Alone {
     pub(super) valued: Option<ColId>,
 }
 
-/// `SUMMARIZECOLUMNS(…)`, maybe inside a `FILTER` on its values, taken apart.
-struct Parts<'e> {
-    groups: Vec<ColId>,
-    /// The grouping columns as written.
-    columns: Vec<&'e Expr>,
-    /// The name of the column that marks the grand total.
-    total: Option<&'e str>,
-    filters: Vec<Option<Expr>>,
-    items: Vec<(String, &'e Expr)>,
-}
-
 impl Engine<'_, '_> {
-    /// `TOPN(n, source, keys…)` by the first values of the grouping columns `source` is ordered by;
-    /// `None`: another shape, or reading every group costs no more.
-    pub(super) fn leading_groups(
-        &mut self,
-        n: f64,
-        source: &Expr,
-        keys_of: &[(&Expr, bool)],
-        s: &Scope,
-    ) -> Result<Option<Tab>, Fail> {
-        if self.store.is_none() || !(1.0..=MOST_ASKED).contains(&n) || !self.groups.is_empty() {
-            return Ok(None);
-        }
-        // (no room for what these steps hold: the whole grouping has ways that need less)
-        let Expr::Name { name, .. } = source else {
-            return self.unless_refused(|eng| eng.leading_parts(n as usize, source, keys_of, s));
-        };
-        let lower = name.to_lowercase();
-        let Some((_, Bind::L(l))) = s.env.iter().rev().find(|(x, _)| *x == lower) else {
-            return Ok(None);
-        };
-        let l = Rc::clone(l);
-        if l.cell.get().is_some() || l.fact.is_some() {
-            return Ok(None);
-        }
-        // evaluated where the variable is defined: the query's top level
-        let fc = FCtx::default();
-        let scope = Scope {
-            fc: &fc,
-            rc: &[],
-            env: &l.env,
-            depth: 0,
-            mdepth: 0,
-        };
-        let saved = self.take_dynamic();
-        let r = self.unless_refused(|eng| eng.leading_parts(n as usize, &l.expr, keys_of, &scope));
-        self.restore_dynamic(saved);
-        r
-    }
-
-    fn leading_parts(
-        &mut self,
-        take: usize,
-        source: &Expr,
-        keys_of: &[(&Expr, bool)],
-        s: &Scope,
-    ) -> Result<Option<Tab>, Fail> {
-        // a condition on the values of the grouping leaves some of its rows
-        let (grouping, kept) = match source {
-            Expr::Call { name, args, .. } if name.eq_ignore_ascii_case("FILTER") => {
-                match (arg(args, 0), arg(args, 1)) {
-                    (Some(g), Some(c)) if args.len() == 2 => (g, Some(c)),
-                    _ => return Ok(None),
-                }
-            }
-            other => (other, None),
-        };
-        let Some(p) = self.taken_apart(grouping, s)? else {
-            return Ok(None);
-        };
-        let named = |x: &str| p.items.iter().any(|(n, _)| n.eq_ignore_ascii_case(x));
-        let names: Vec<&str> = p.items.iter().map(|(n, _)| n.as_str()).collect();
-        if kept.is_some_and(|c| p.total.is_some() || Kept::of(c, &names, 0).is_none()) {
-            return Ok(None);
-        }
-        // the order: the mark of the grand total, then grouping columns
-        let mut keys_of = keys_of;
-        let mut total_first = false;
-        if let Some(total) = p.total {
-            match keys_of.split_first() {
-                Some((
-                    (
-                        Expr::Column {
-                            table: None,
-                            name,
-                            variation: None,
-                            ..
-                        },
-                        desc,
-                    ),
-                    rest,
-                )) if name.eq_ignore_ascii_case(total) && !named(total) => {
-                    total_first = *desc;
-                    keys_of = rest;
-                }
-                _ => return Ok(None),
-            }
-        }
-        let mut by: Vec<(ColId, bool)> = Vec::new();
-        for (e, desc) in keys_of {
-            let Expr::Column {
-                table: Some(tn),
-                name,
-                variation: None,
-                ..
-            } = e
-            else {
-                break;
-            };
-            match self.col_id(tn, name).filter(|c| p.groups.contains(c)) {
-                Some(c) if self.measure_def(Some(tn), name).is_none() => {
-                    if !by.iter().any(|(b, _)| *b == c) {
-                        by.push((c, *desc));
-                    }
-                }
-                _ => break,
-            }
-        }
-        if by.is_empty() {
-            return Ok(None);
-        }
-        let mut counted = Vec::with_capacity(p.items.len());
-        let mut items = Vec::with_capacity(p.items.len());
-        let mut all_direct = true;
-        for (_, e) in &p.items {
-            let (e, ignored) = match e {
-                Expr::Call { name, args, .. } if name.eq_ignore_ascii_case("IGNORE") => match arg(args, 0) {
-                    Some(x) => (x, true),
-                    None => return Ok(None),
-                },
-                other => (*other, false),
-            };
-            // (a condition on a value compares numbers)
-            let direct = self.direct_agg(e, s.env, 0).is_some();
-            all_direct &= direct;
-            let alone = kept.is_none() && direct;
-            if !alone && !self.unmoved(e, s.env, &mut Vec::new(), 0) {
-                return Ok(None);
-            }
-            items.push(e);
-            if !ignored {
-                counted.push(e);
-            }
-        }
-        if counted.is_empty() || !self.all_within(p.items.iter().map(|(_, e)| *e), s.env)? {
-            return Ok(None);
-        }
-        let scope = Scope { rc: &[], ..*s };
-        let fc = match p.filters.len() {
-            0 | 1 => s.fc.child(),
-            _ => self.calc_ctx(&p.filters, &scope)?,
-        };
-        let asked = Grouping {
-            groups: &p.groups,
-            by,
-            items,
-            counted,
-            direct: all_direct,
-            unmoved: true,
-            kept: kept.is_some(),
-            total: p.total.is_some(),
-            crossed: false,
-        };
-        let Some((mut cut, few, enough)) = self.cut_of(asked, s.env, &fc, take)? else {
-            return Ok(None);
-        };
-
-        let call = |name: &str, args: Vec<Option<Expr>>| Expr::Call {
-            name: name.into(),
-            name_span: grouping.span(),
-            args,
-            span: grouping.span(),
-        };
-        let named_items = || {
-            p.items.iter().flat_map(|(n, e)| {
-                let name = Expr::Str {
-                    value: n.clone(),
-                    span: e.span(),
-                };
-                [Some(name), Some((*e).clone())]
-            })
-        };
-        let columns = p.columns.iter().map(|c| Some((*c).clone()));
-        let mut detail = call("SUMMARIZECOLUMNS", columns.chain(named_items()).collect());
-        if let Some(c) = kept {
-            detail = call("FILTER", vec![Some(detail), Some(c.clone())]);
-        }
-        // (the grand total's row counts among the first when it comes first)
-        let left = match total_first {
-            true => take.saturating_sub(1),
-            false => take,
-        };
-        cut.take = left;
-        let mut maker = Evaluated {
-            eng: self,
-            source: &detail,
-            keys_of,
-            env: s.env,
-            out: Vec::new(),
-        };
-        if left > 0 && (few || !leading(&mut maker, &cut, 0, &fc, None, enough)?) {
-            // (the grand total aside, a grouping of aggregations is read from its scans)
-            if !(all_direct && p.total.is_some()) {
-                return Ok(None);
-            }
-            maker.out.clear();
-            maker.part(&cut, &fc, None)?;
-        }
-        let mut rows = maker.out;
-        #[cfg(test)]
-        LEADING.with(|c| c.set(c.get().saturating_add(1)));
-        let mut cols: Vec<TCol> = p.groups.iter().map(|c| TCol::of(*c)).collect();
-        if let Some(total) = p.total {
-            cols.push(TCol::named(total, Some(DataType::Boolean)));
-        }
-        for (n, e) in &p.items {
-            cols.push(TCol::named(n.clone(), self.static_type(e, 0)));
-        }
-        if p.total.is_some() {
-            let width = p.groups.len();
-            for r in &mut rows {
-                r.insert(width.min(r.len()), V::Bool(false));
-            }
-            if total_first || rows.len() < take {
-                let whole = call("SUMMARIZECOLUMNS", named_items().collect());
-                let scope = Scope { fc: &fc, ..scope };
-                let t = self.table(&whole, &scope)?;
-                let row = self.tab_values(&t)?.iter().next().map(|items| {
-                    let blank = std::iter::repeat_n(V::Blank, width);
-                    let mark = std::iter::once(V::Bool(true));
-                    blank.chain(mark).chain(items.iter().cloned()).collect::<Vec<V>>()
-                });
-                match row {
-                    Some(row) => rows.insert(if total_first { 0 } else { rows.len() }, row),
-                    // no value at all: no row either
-                    None => rows.clear(),
-                }
-            }
-        }
-        Ok(Some(Tab::tuples(cols, rows)))
-    }
-
     /// How the first `take` rows of `g`, in `fc`, are read from the first values of its columns: the parts, whether
     /// the whole costs as little (the grand total read apart), and the rows a part is to have. `None`: it does.
     pub(super) fn cut_of(
@@ -775,8 +520,8 @@ impl Engine<'_, '_> {
     }
 
     /// How the first `take` rows of `g`, in `fc`, from the largest `agg(v)`, are read by the values of one of its columns, that of the most
-    /// values: `agg(v)` of a group is no more than that of the rows that have the group's value there. The parts, and these
-    /// rows. `None`: it may be more, or the whole costs as little.
+    /// values: `agg(v)` of a group is no more than that of the rows that have the group's value there, or than the greatest `v` of
+    /// these for an average ([`bound_of`]). The parts, and these rows. `None`: it may be more, or the whole costs as little.
     pub(super) fn cut_by_value(
         &mut self,
         g: Grouping<'_>,
@@ -824,6 +569,12 @@ impl Engine<'_, '_> {
         let bounded = match agg {
             Agg::CountRows | Agg::Count => true,
             Agg::Sum => self.col(v)?.only_numbers() && span(&*self.col(v)?).0 >= 0.0,
+            // (the values of some rows are among those of more)
+            Agg::Distinct | Agg::DistinctNoBlank => true,
+            Agg::Avg | Agg::Min | Agg::Max => {
+                let (least, most) = span(&*self.col(v)?);
+                self.col(v)?.only_numbers() && least.is_finite() && most.is_finite()
+            }
             _ => false,
         };
         if !bounded {
@@ -986,80 +737,6 @@ impl Engine<'_, '_> {
         })))
     }
 
-    /// `e` taken apart, when it is a `SUMMARIZECOLUMNS` whose only subtotal is the grand total.
-    fn taken_apart<'e>(&mut self, e: &'e Expr, s: &Scope) -> Result<Option<Parts<'e>>, Fail> {
-        let Expr::Call { name, args, .. } = e else {
-            return Ok(None);
-        };
-        if !name.eq_ignore_ascii_case("SUMMARIZECOLUMNS") {
-            return Ok(None);
-        }
-        let f = "SUMMARIZECOLUMNS";
-        let mut p = Parts {
-            groups: Vec::new(),
-            columns: Vec::new(),
-            total: None,
-            filters: vec![None],
-            items: Vec::new(),
-        };
-        let mut plain = false;
-        let mut i = 0usize;
-        while let Some(a) = arg(args, i) {
-            i = i.saturating_add(1);
-            let columns: Vec<&Expr> = match a {
-                Expr::Str { .. } => {
-                    i = i.saturating_sub(1);
-                    break;
-                }
-                Expr::Column { table, name, .. } if self.measure_def(table.as_deref(), name).is_none() => {
-                    plain = true;
-                    vec![a]
-                }
-                Expr::Call { name, args: ra, .. } if name.eq_ignore_ascii_case("ROLLUPADDISSUBTOTAL") => {
-                    let (Some(of), Some(Expr::Str { value, .. }), 2, None) =
-                        (arg(ra, 0), arg(ra, 1), ra.len(), p.total)
-                    else {
-                        return Ok(None);
-                    };
-                    p.total = Some(value);
-                    match of {
-                        Expr::Column { .. } => vec![of],
-                        Expr::Call { name, args: ga, .. } if name.eq_ignore_ascii_case("ROLLUPGROUP") => {
-                            ga.iter().flatten().collect()
-                        }
-                        _ => return Ok(None),
-                    }
-                }
-                Expr::Call { name, .. } if super::topn::is_grouping_modifier_name(name) => return Ok(None),
-                other if self.is_table_expr(other, s.env) => {
-                    p.filters.push(Some(other.clone()));
-                    continue;
-                }
-                _ => return Ok(None),
-            };
-            for c in columns {
-                let Expr::Column { variation: None, .. } = c else {
-                    return Ok(None);
-                };
-                let Ok(id) = self.col_arg(c, &[], f) else {
-                    return Ok(None);
-                };
-                if p.groups.contains(&id) {
-                    return Ok(None);
-                }
-                p.groups.push(id);
-                p.columns.push(c);
-            }
-        }
-        let Ok(items) = pairs(args, i, f) else {
-            return Ok(None);
-        };
-        p.items = items;
-        // (a column beside the subtotal's has a total of its own for each value)
-        let shape = !(p.groups.is_empty() || p.items.is_empty() || plain && p.total.is_some());
-        Ok(shape.then_some(p))
-    }
-
     /// Whether `e` is a number made of aggregations by operators that no value makes fail: one more
     /// filter on a grouping column changes it in no group the filter keeps.
     pub(super) fn unmoved(&mut self, e: &Expr, env: &Env, names: &mut Vec<String>, depth: usize) -> bool {
@@ -1067,7 +744,7 @@ impl Engine<'_, '_> {
             return false;
         }
         let d = depth.saturating_add(1);
-        if names.is_empty()
+        if names_none(e, &|n| names.iter().any(|x| x.same_name(n)), 0)
             && let Some((agg, c)) = self.direct_agg(e, env, 0)
         {
             return match agg {
@@ -1081,7 +758,7 @@ impl Engine<'_, '_> {
         match e {
             // (a far larger one may pass what Currency holds)
             Expr::Number { text, .. } => text.len() <= 6,
-            Expr::Name { name, .. } => names.iter().any(|n| n.eq_ignore_ascii_case(name)),
+            Expr::Name { name, .. } => names.iter().any(|n| n.same_name(name)),
             Expr::Column {
                 table,
                 name,
@@ -1188,6 +865,14 @@ impl Engine<'_, '_> {
                     self.is_told(c, env, names, d)?
                         && self.none_fails(rest.iter().map(Option::as_ref), env, names, d)?
                 }
+                ("SWITCH", [Some(of), rest @ ..]) => {
+                    self.switch_is_told(of, rest, env, names, d)?
+                        && self.none_fails(switched(rest).map(Option::as_ref), env, names, d)?
+                }
+                ("ABS" | "INT", [Some(x)]) => self.errs_nowhere(x, env, names, d)?,
+                ("ROUND" | "ROUNDUP" | "ROUNDDOWN", [Some(x), Some(Expr::Number { text, .. })]) => {
+                    text.len() == 1 && self.errs_nowhere(x, env, names, d)?
+                }
                 ("CALCULATE", [Some(x), filters @ ..]) => {
                     filters
                         .iter()
@@ -1198,7 +883,7 @@ impl Engine<'_, '_> {
                     self.same_everywhere(days, 0) && self.errs_nowhere(x, env, names, d)?
                 }
                 ("SUMX" | "AVERAGEX" | "MINX" | "MAXX", [Some(Expr::Name { name, .. }), Some(x)]) => {
-                    let own = |n: &str| n.eq_ignore_ascii_case(name);
+                    let own = |n: &str| n.same_name(name);
                     if names.iter().any(|n| own(n)) || env.iter().any(|(n, _)| own(n)) {
                         return Ok(false);
                     }
@@ -1213,6 +898,89 @@ impl Engine<'_, '_> {
             },
             _ => false,
         })
+    }
+
+    /// [`Engine::errs_nowhere`] of a value that is shown, a number or a text: one that a condition tells among several is an error in
+    /// no group either.
+    pub(super) fn shows_no_error(
+        &mut self,
+        e: &Expr,
+        env: &Env,
+        names: &mut Vec<String>,
+        depth: usize,
+    ) -> Result<bool, Fail> {
+        if depth > MAX_EXPR_DEPTH {
+            return Ok(false);
+        }
+        let d = depth.saturating_add(1);
+        if self.errs_nowhere(e, env, names, depth)? {
+            return Ok(true);
+        }
+        let mut each = |eng: &mut Self, all: &mut dyn Iterator<Item = &Option<Expr>>| -> Result<bool, Fail> {
+            for x in all {
+                match x {
+                    Some(x) if eng.shows_no_error(x, env, names, d)? => {}
+                    _ => return Ok(false),
+                }
+            }
+            Ok(true)
+        };
+        Ok(match e {
+            Expr::Str { .. } => true,
+            Expr::Column {
+                table,
+                name,
+                variation: None,
+                ..
+            } => {
+                let def = self.measure_def(table.as_deref(), name);
+                match def.as_ref().and_then(|d| d.expr.as_ref()) {
+                    Some(b) => self.shows_no_error(b, &Env::new(), &mut Vec::new(), d)?,
+                    None => false,
+                }
+            }
+            Expr::Call { name, args, .. } => match (name.to_ascii_uppercase().as_str(), args.as_slice()) {
+                ("IF", [Some(c), rest @ ..]) if matches!(rest.len(), 1 | 2) => {
+                    each(self, &mut rest.iter())? && self.is_told(c, env, names, d)?
+                }
+                ("SWITCH", [Some(of), rest @ ..]) => {
+                    each(self, &mut switched(rest))? && self.switch_is_told(of, rest, env, names, d)?
+                }
+                _ => false,
+            },
+            _ => false,
+        })
+    }
+
+    /// Whether which of the results of `SWITCH(of, rest…)` is taken is told in every group: conditions beside `TRUE()`, or numbers beside
+    /// a number that never fails.
+    fn switch_is_told(
+        &mut self,
+        of: &Expr,
+        rest: &[Option<Expr>],
+        env: &Env,
+        names: &mut Vec<String>,
+        depth: usize,
+    ) -> Result<bool, Fail> {
+        let conditions = match of {
+            Expr::Bool { value, .. } => *value,
+            Expr::Call { name, args, .. } => name.eq_ignore_ascii_case("TRUE") && args.is_empty(),
+            _ => false,
+        };
+        if rest.len() < 2 || !conditions && !self.errs_nowhere(of, env, names, depth)? {
+            return Ok(false);
+        }
+        for [case, _] in rest.as_chunks::<2>().0 {
+            let told = match case.as_ref() {
+                Some(c) if conditions => self.is_told(c, env, names, depth)?,
+                Some(Expr::Number { .. }) => true,
+                _ => false,
+            };
+            if !told {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn none_fails<'e>(
@@ -1296,7 +1064,7 @@ impl Engine<'_, '_> {
                         days && count && matches!(args.next(), Some(Some(Expr::Name { .. })))
                     }
                     "KEEPFILTERS" => args.all(|a| a.as_ref().is_some_and(|a| self.same_everywhere(a, d))),
-                    "ALL" | "REMOVEFILTERS" | "ALLEXCEPT" => args.all(|a| match a {
+                    "ALL" | "REMOVEFILTERS" | "ALLEXCEPT" | "ALLSELECTED" => args.all(|a| match a {
                         Some(Expr::Name { name, .. }) => self.table_id(name).is_some(),
                         Some(a @ Expr::Column { .. }) => self.same_everywhere(a, d),
                         _ => false,
@@ -1560,58 +1328,6 @@ impl Engine<'_, '_> {
             }
         }
         Ok(Some(out))
-    }
-}
-
-impl<'c, 'a> Maker<'c, 'a> for Evaluated<'_, 'c, 'a> {
-    type Stop = Fail;
-
-    fn eng(&mut self) -> &mut Engine<'c, 'a> {
-        self.eng
-    }
-
-    fn made(&self) -> usize {
-        self.out.len()
-    }
-
-    fn part(&mut self, cut: &Cut, fc: &FCtx, rows: Option<Left>) -> Result<(), Fail> {
-        #[cfg(test)]
-        PARTS.with(|c| c.set(c.get().saturating_add(1)));
-        let scope = Scope {
-            fc,
-            rc: &[],
-            env: self.env,
-            depth: 0,
-            mdepth: 0,
-        };
-        let lacks = cut.take.saturating_sub(self.out.len()) as f64;
-        if let (Some(mut rows), Some(a)) = (rows, &cut.alone)
-            && self.eng.lead(&mut rows, fc, &a.groups, &a.aggs)?
-        {
-            let t = self.eng.top_n_of(lacks, self.source, self.keys_of, &scope);
-            self.eng.led = None;
-            let t = self.eng.tab_values(&t?)?;
-            // (rows that tie are in the order of the whole grouping's, which these groups are not)
-            let places: Vec<usize> = cut
-                .by
-                .iter()
-                .filter_map(|(c, _)| a.groups.iter().position(|g| g == c))
-                .collect();
-            let lang = self.eng.lang;
-            let same = |x: &Vec<V>, y: &Vec<V>| {
-                let at = |r: &Vec<V>, i: usize| r.get(i).cloned().unwrap_or(V::Blank);
-                let mut places = places.iter();
-                places.all(|i| sort_cmp(lang, &at(x, *i), &at(y, *i)).is_eq())
-            };
-            let made: Vec<&Vec<V>> = t.iter().collect();
-            if !made.windows(2).any(|w| matches!(w, [x, y] if same(x, y))) {
-                self.out.extend(made.into_iter().cloned());
-                return Ok(());
-            }
-        }
-        let t = self.eng.top_n_of(lacks, self.source, self.keys_of, &scope)?;
-        self.out.extend(self.eng.tab_values(&t)?.iter().cloned());
-        Ok(())
     }
 }
 
@@ -1898,6 +1614,20 @@ fn first_tried<'c, 'a: 'c, M: Maker<'c, 'a>>(
     Ok(Some(rest))
 }
 
+/// Whether the call or the measure `e` names nothing that `known`, the variables it is within, says to be one: an aggregation of a
+/// column after a `VAR` is what it is before it.
+pub(super) fn names_none(e: &Expr, known: &dyn Fn(&str) -> bool, depth: usize) -> bool {
+    match e {
+        Expr::Name { name, .. } => !known(name),
+        Expr::Column { .. } => true,
+        Expr::Call { args, .. } if depth < 4 => {
+            let d = depth.saturating_add(1);
+            args.iter().flatten().all(|a| names_none(a, known, d))
+        }
+        _ => false,
+    }
+}
+
 /// Whether a row without a value in the column aggregated changes nothing of `agg`.
 pub(super) fn blind(agg: Agg) -> bool {
     matches!(agg, Agg::Sum | Agg::Avg | Agg::Count | Agg::Min | Agg::Max)
@@ -1993,93 +1723,6 @@ fn span(d: &ColData) -> (f64, f64) {
         })
     };
     *d.derived.get().span.once(find)
-}
-
-/// A condition on the values of a grouping (`FILTER(SUMMARIZECOLUMNS(…, "x", …), [x] > 100)`) that
-/// compares numbers, so that no row makes it fail.
-#[derive(Debug)]
-pub(super) enum Kept {
-    Both(Box<[Kept; 2]>),
-    Either(Box<[Kept; 2]>),
-    Compare(String, Side, Side),
-}
-
-/// A side of a comparison of [`Kept`]: the value of an item, or a constant.
-#[derive(Debug)]
-pub(super) enum Side {
-    Item(usize),
-    Is(V),
-}
-
-impl Kept {
-    /// The condition `e` on the items of `names`; `None`: it reads something else.
-    pub(super) fn of(e: &Expr, names: &[&str], depth: usize) -> Option<Kept> {
-        if depth > MAX_EXPR_DEPTH {
-            return None;
-        }
-        let d = depth.saturating_add(1);
-        let two = |a: &Expr, b: &Expr| Some(Box::new([Kept::of(a, names, d)?, Kept::of(b, names, d)?]));
-        match e {
-            Expr::Binary { op, lhs, rhs, .. } => match op.as_str() {
-                "&&" => two(lhs, rhs).map(Kept::Both),
-                "||" => two(lhs, rhs).map(Kept::Either),
-                "<" | "<=" | ">" | ">=" | "=" | "<>" => {
-                    let (a, b) = (Side::of(lhs, names)?, Side::of(rhs, names)?);
-                    Some(Kept::Compare(op.clone(), a, b))
-                }
-                _ => None,
-            },
-            Expr::Call { name, args, .. } => match args.as_slice() {
-                [Some(a), Some(b)] if name.eq_ignore_ascii_case("AND") => two(a, b).map(Kept::Both),
-                [Some(a), Some(b)] if name.eq_ignore_ascii_case("OR") => two(a, b).map(Kept::Either),
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
-    /// Whether it holds where the items have the values `at` gives; `None`: a value does not compare.
-    pub(super) fn holds(&self, lang: TextOrder, at: &impl Fn(usize) -> V) -> Option<bool> {
-        match self {
-            Kept::Both(k) => {
-                let [a, b] = &**k;
-                Some(a.holds(lang, at)? && b.holds(lang, at)?)
-            }
-            Kept::Either(k) => {
-                let [a, b] = &**k;
-                Some(a.holds(lang, at)? || b.holds(lang, at)?)
-            }
-            Kept::Compare(op, a, b) => {
-                let value = |s: &Side| match s {
-                    Side::Item(i) => at(*i),
-                    Side::Is(v) => v.clone(),
-                };
-                compares(lang, op, &value(a), &value(b))
-            }
-        }
-    }
-}
-
-impl Side {
-    fn of(e: &Expr, names: &[&str]) -> Option<Side> {
-        match e {
-            Expr::Number { text, .. } => V::literal(text).map(Side::Is),
-            Expr::Unary { op, operand, .. } if op == "-" => match operand.as_ref() {
-                Expr::Number { text, .. } => negate(&V::literal(text)?).ok().map(Side::Is),
-                _ => None,
-            },
-            Expr::Column {
-                table: None,
-                name,
-                variation: None,
-                ..
-            } => names
-                .iter()
-                .position(|n| n.eq_ignore_ascii_case(name))
-                .map(Side::Item),
-            _ => None,
-        }
-    }
 }
 
 /// The first values of the column `d` in the order [`super::tables::sort_cmp`] gives them (`desc`: from
@@ -2187,3 +1830,24 @@ thread_local! {
 
 #[path = "preview_eval_leading_shown.rs"]
 pub(super) mod shown;
+
+#[path = "preview_eval_leading_near.rs"]
+pub(super) mod near;
+
+/// What bounds the value `agg` of some rows, asked of more of them.
+pub(super) fn bound_of(agg: Agg) -> Agg {
+    match agg {
+        Agg::Avg | Agg::Min => Agg::Max,
+        agg => agg,
+    }
+}
+
+/// The results of a `SWITCH`, from the arguments after its first one: the second of each pair, and the one of no pair.
+fn switched(rest: &[Option<Expr>]) -> impl Iterator<Item = &Option<Expr>> {
+    let last = rest.len().saturating_sub(1);
+    let alone = !rest.len().is_multiple_of(2);
+    (0usize..)
+        .zip(rest)
+        .filter(move |(i, _)| !i.is_multiple_of(2) || alone && *i == last)
+        .map(|(_, x)| x)
+}

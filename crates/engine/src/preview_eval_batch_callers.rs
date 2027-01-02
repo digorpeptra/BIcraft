@@ -1,6 +1,6 @@
-//! What the rest of the product asks of the plan by blocks (`docs/dev/batch-evaluation.md`, "Who asks"): the rows of a
+//! What the rest of the product asks of the plan by blocks (`docs/dev/engine.md`, "Who asks the engine"): the rows of a
 //! calculated table, the value of an expression in rows of a table (a calculated column, a role's filter), the values of a
-//! visual's fields in its cells. `None`: the evaluator answers, as for a query.
+//! visual's fields in its cells. In the tests that ask the judge (`preview_eval_judge.rs`), it answers in place of the plan.
 //!
 //! Role: evaluate dax-expression visual (fast-path)
 
@@ -18,7 +18,7 @@ use super::super::super::{Out as Shown, whole};
 use super::super::{Agg, ColId, Combos, Engine, Env, FCtx, Fail, MeasureDef, Scope, TCol, Tab, TabId, V};
 use super::cols::{Column, Data, TASK, Wrong, some_value};
 use super::plan::{Planner, X};
-use super::{Asked, Out, Stop, on, refuse, run, told};
+use super::{Asked, Out, Stop, refuse, run, told};
 
 /// A value of a visual.
 pub(in super::super) enum Item {
@@ -40,6 +40,33 @@ pub(in super::super) struct RowValues {
 
 /// Rows between two looks at what a growing column holds.
 const HOLD_EVERY: usize = crate::preview::limit(1 << 16, 256);
+
+#[cfg(test)]
+impl RowValues {
+    /// Those given, one a row.
+    pub(in super::super) fn of(values: &[Result<V, Wrong>]) -> RowValues {
+        RowValues {
+            column: given(values),
+            n: values.len(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl InCells {
+    /// Those given, the `n` of each item.
+    pub(in super::super) fn of(items: &[Values], n: usize) -> InCells {
+        InCells {
+            columns: items.iter().map(|of| given(of)).collect(),
+            n,
+        }
+    }
+}
+
+#[cfg(test)]
+fn given(values: &[Result<V, Wrong>]) -> Column {
+    super::cols::built(values.len(), |i| values.get(i).cloned().unwrap_or(Ok(V::Blank)))
+}
 
 impl RowValues {
     /// The value of each row, or the error it is.
@@ -232,11 +259,8 @@ impl InCells {
 }
 
 impl Engine<'_, '_> {
-    /// `f`, where questions are evaluated by blocks; what is noted of types is noted again by whoever comes next.
-    fn planned_alone<R>(&mut self, f: impl FnOnce(&mut Self) -> Out<R>) -> Option<Result<R, Fail>> {
-        if !on() || self.store.is_none() {
-            return None;
-        }
+    /// `f`, a question of its own; what is noted of types is noted again by whoever comes next.
+    fn planned_alone<R>(&mut self, f: impl FnOnce(&mut Self) -> Out<R>) -> Result<R, Fail> {
         let from = std::time::Instant::now();
         let (types, defined) = (self.type_tables.len(), self.type_defined);
         let outer = self.outer.child();
@@ -248,24 +272,26 @@ impl Engine<'_, '_> {
         self.outer = outer;
         match r {
             Ok(r) => {
-                self.entered.left(None);
                 told(None, from);
-                Some(Ok(r))
+                Ok(r)
             }
-            Err(stop) => Some(Err(self.stopped(stop, from))),
+            Err(stop) => Err(self.stopped(stop, from)),
         }
     }
 
     /// The table `e` without a filter.
-    pub(in super::super) fn table_by_plan(&mut self, e: &Expr) -> Option<Result<Tab, Fail>> {
-        let made = self.planned_alone(|eng| match eng.answered(&[], &[Asked::table(e)])? {
+    pub(in super::super) fn table_by_plan(&mut self, e: &Expr) -> Result<Tab, Fail> {
+        #[cfg(test)]
+        if self.is_judge() {
+            return self.judged_table(e);
+        }
+        self.planned_alone(|eng| match eng.answered(&[], &[Asked::table(e)])? {
             Ok(mut made) => match made.pop() {
                 Some(made) => Ok(made.map(|m| m.tab)),
                 None => refuse("a table without rows"),
             },
             Err((_, f)) => Ok(Err(f)),
-        });
-        made.map(|r| r.and_then(|t| t))
+        })?
     }
 
     /// The value of `e` in each of the rows `rows` of the table `t` (`None`: in every one), nothing filtering.
@@ -274,7 +300,11 @@ impl Engine<'_, '_> {
         t: TabId,
         e: &Expr,
         rows: Option<&[u32]>,
-    ) -> Option<Result<RowValues, Fail>> {
+    ) -> Result<RowValues, Fail> {
+        #[cfg(test)]
+        if self.is_judge() {
+            return self.judged_rows(t, e, rows);
+        }
         self.planned_alone(|eng| {
             let n = match rows {
                 Some(rows) => rows.len(),
@@ -303,6 +333,10 @@ impl Engine<'_, '_> {
         e: &Expr,
         values: impl FnOnce(Vec<CellValue>) -> Vec<CellValue>,
     ) -> Option<Result<ColData, Fail>> {
+        #[cfg(test)]
+        if self.is_judge() {
+            return None;
+        }
         let mut coded = None;
         let made = self.planned_alone(|eng| {
             let n = eng.rows(t)?;
@@ -319,7 +353,7 @@ impl Engine<'_, '_> {
                     Ok(Vec::new())
                 },
             )
-        })?;
+        });
         if let Err(f) = made {
             return Some(Err(f));
         }
@@ -340,9 +374,9 @@ impl Engine<'_, '_> {
         base: &FCtx,
         groups: &[ColId],
         combos: &Combos,
-    ) -> Option<Result<Vec<Values>, Fail>> {
+    ) -> Result<Vec<Values>, Fail> {
         let made = self.held_by_plan(items, base, groups, combos)?;
-        Some(made.map(|made| made.columns.iter().map(|c| values(c, made.n)).collect()))
+        Ok(made.columns.iter().map(|c| values(c, made.n)).collect())
     }
 
     /// [`Engine::cells_by_plan`], the values held as they were made.
@@ -352,13 +386,17 @@ impl Engine<'_, '_> {
         base: &FCtx,
         groups: &[ColId],
         combos: &Combos,
-    ) -> Option<Result<InCells, Fail>> {
+    ) -> Result<InCells, Fail> {
+        #[cfg(test)]
+        if self.is_judge() {
+            return self.judged_cells(items, base, groups, combos);
+        }
         self.planned_alone(|eng| {
             let columns = eng.columns(
                 |p| items.iter().map(|i| Ok((0, p.item(i)?))).collect(),
                 |run, top, xs| {
                     let xs: Vec<&X> = xs.iter().map(|(_, x)| x).collect();
-                    run.in_cells(&xs, base.child(), groups, combos, top)
+                    run.in_cells(&xs, (base.child(), true), groups, combos, top)
                 },
             )?;
             Ok(InCells {
@@ -375,7 +413,7 @@ impl Engine<'_, '_> {
         items: &[Item],
         base: &FCtx,
         levels: &[(Vec<ColId>, Combos)],
-    ) -> Option<Result<Vec<InCells>, Fail>> {
+    ) -> Result<Vec<InCells>, Fail> {
         self.planned_alone(|eng| {
             let mut out: Vec<InCells> = Vec::with_capacity(levels.len());
             let (mut work, mut start) = (eng.work, eng.start);
@@ -410,7 +448,13 @@ impl Engine<'_, '_> {
     }
 
     /// The value of `e` in the row of `t` that the rows of other tables without a match lead to: blank in every column.
-    pub(in super::super) fn blank_row_by_plan(&mut self, t: TabId, e: &Expr) -> Option<Result<V, Fail>> {
+    pub(in super::super) fn blank_row_by_plan(&mut self, t: TabId, e: &Expr) -> Result<V, Fail> {
+        #[cfg(test)]
+        if self.is_judge() {
+            let cols = self.value_cols(t).into_iter().map(TCol::of).collect::<Vec<_>>();
+            let blank = vec![V::Blank; cols.len()];
+            return self.judged_row(cols, blank, e);
+        }
         let made = self.planned_alone(|eng| {
             let cols: Vec<TCol> = eng.value_cols(t).into_iter().map(TCol::of).collect();
             let rel = run::Rel {
@@ -431,8 +475,8 @@ impl Engine<'_, '_> {
             )?;
             Ok(made.first().map_or_else(Vec::new, |c| values(c, 1)))
         })?;
-        let first = |v: Values| v.into_iter().next().unwrap_or(Ok(V::Blank));
-        Some(made.and_then(|v| first(v).map_err(|e| Fail::clone(&e))))
+        let first = made.into_iter().next().unwrap_or(Ok(V::Blank));
+        first.map_err(|e| Fail::clone(&e))
     }
 
     /// The value of `e` in rows of one column, `name`, whose values are `of`, nothing filtering.
@@ -441,18 +485,43 @@ impl Engine<'_, '_> {
         e: &Expr,
         name: &str,
         of: Vec<V>,
-    ) -> Option<Result<Values, Fail>> {
+    ) -> Result<Values, Fail> {
+        self.values_in_by_plan(e, &[TCol::named(name, None)], 0, of)
+    }
+
+    /// The value of `e` in rows of the columns `cols`, all of them blank but the one at `at`, whose values are `of`; nothing
+    /// filters.
+    pub(in super::super) fn values_in_by_plan(
+        &mut self,
+        e: &Expr,
+        cols: &[TCol],
+        at: usize,
+        of: Vec<V>,
+    ) -> Result<Values, Fail> {
+        #[cfg(test)]
+        if self.is_judge() {
+            let one = |v: V| {
+                let mut vals = vec![V::Blank; cols.len()];
+                vals.get_mut(at).into_iter().for_each(|x| *x = v.clone());
+                self.judged_row(cols.to_vec(), vals, e)
+            };
+            return Ok(of.into_iter().map(one).map(|v| v.map_err(Wrong::from)).collect());
+        }
         self.planned_alone(|eng| {
             let n = of.len();
-            let cols = [TCol::named(name, None)];
+            let given = Column::of(super::cols::Data::Vals(Arc::new(of)));
+            let column = |i: usize| match i == at {
+                true => given.clone(),
+                false => Column::constant(V::Blank),
+            };
             let rel = run::Rel {
                 n,
-                cols: vec![Column::of(super::cols::Data::Vals(Arc::new(of)))],
+                cols: (0..cols.len()).map(column).collect(),
                 model: None,
             };
             let made = eng.columns(
                 |p| {
-                    let (own, xs) = p.in_rows_with(&cols, &[e])?;
+                    let (own, xs) = p.in_rows_with(cols, &[e])?;
                     Ok(xs.into_iter().map(|x| (own, x)).collect())
                 },
                 |run, top, xs| {
@@ -465,10 +534,12 @@ impl Engine<'_, '_> {
         })
     }
 
-    /// The value of `e`, a part of an expression over rows that reads none of them, once for all: by the plan by blocks
-    /// where it is on.
-    #[track_caller]
+    /// The value of `e`, a part of an expression over rows that reads none of them, once for all.
     pub(in super::super) fn value_once(&mut self, e: &Expr, s: &Scope) -> Result<V, Fail> {
+        #[cfg(test)]
+        if self.is_judge() || !s.rc.is_empty() {
+            return self.scalar(e, s);
+        }
         let made = self.inside_another(s, |eng| {
             let made = eng.columns_in(
                 s,
@@ -478,21 +549,21 @@ impl Engine<'_, '_> {
             let first = |c: &Column| c.read(0).map(std::borrow::Cow::into_owned);
             Ok(made.first().map_or(Ok(V::Blank), first))
         });
-        match made {
-            Some(made) => made?.map_err(|e| Fail::clone(&e)),
-            None => self.scalar(e, s),
-        }
+        made?.map_err(|e| Fail::clone(&e))
     }
 
-    /// The value of `e` in each of the rows `rows` of `t` under the scope `s`, for a part of an expression over them;
-    /// `None`: the plan by blocks is off, or leaves it.
+    /// The value of `e` in each of the rows `rows` of `t` under the scope `s`, for a part of an expression over them.
     pub(in super::super) fn part_by_plan(
         &mut self,
         t: TabId,
         rows: &[u32],
         e: &Expr,
         s: &Scope,
-    ) -> Option<Result<Values, Fail>> {
+    ) -> Result<Values, Fail> {
+        #[cfg(test)]
+        if self.is_judge() || !s.rc.is_empty() {
+            return self.judged_part(t, rows, e, s);
+        }
         self.inside_another(s, |eng| {
             let n = rows.len();
             let rows = Arc::new(rows.to_vec());
@@ -508,8 +579,7 @@ impl Engine<'_, '_> {
         })
     }
 
-    /// [`Engine::part_by_plan`], or the evaluator where the plan leaves it: the values, or the first error among them.
-    #[track_caller]
+    /// [`Engine::part_by_plan`]: the values, or the first error among them.
     pub(in super::super) fn values_there(
         &mut self,
         t: TabId,
@@ -517,24 +587,99 @@ impl Engine<'_, '_> {
         e: &Expr,
         s: &Scope,
     ) -> Result<Vec<V>, Fail> {
-        match self.part_by_plan(t, &rows, e, s) {
-            Some(made) => made?
-                .into_iter()
-                .map(|v| v.map_err(|e| Fail::clone(&e)))
-                .collect(),
-            None => self.each_row(&Tab::rows_of(t, rows), e, s),
-        }
+        let made = self.part_by_plan(t, &rows, e, s)?.into_iter();
+        made.map(|v| v.map_err(|e| Fail::clone(&e))).collect()
     }
 
-    /// `f`, a question of its own within another: what is noted for that one stays. `None`: rows are around, the plan by
-    /// blocks is off, or it leaves it.
-    fn inside_another<R>(
+    /// The value of `e` in the cells `combos` of the columns `groups`, under the filters and the variables of `s`.
+    pub(in super::super) fn in_cells_by_plan(
         &mut self,
+        e: &Expr,
         s: &Scope,
-        f: impl FnOnce(&mut Self) -> Out<R>,
-    ) -> Option<Result<R, Fail>> {
-        if !on() || self.store.is_none() || !s.rc.is_empty() {
-            return None;
+        groups: &[ColId],
+        combos: &Combos,
+    ) -> Result<Values, Fail> {
+        self.inside_another(s, |eng| {
+            let made = eng.columns_in(
+                s,
+                |p| Ok(vec![(0, p.alone_value(e)?)]),
+                |run, at, xs| {
+                    let xs: Vec<&X> = xs.iter().map(|(_, x)| x).collect();
+                    run.in_cells(&xs, (s.fc.child(), false), groups, combos, at)
+                },
+            )?;
+            Ok(made.first().map_or_else(Vec::new, |c| values(c, combos.len())))
+        })
+    }
+
+    /// The filters that the filter arguments of `CALCULATE`, `args`, make of those of `s`, where the rows of `t` are to be read
+    /// under them; `None`: they are no list of filters.
+    pub(in super::super) fn context_by_plan(
+        &mut self,
+        args: &[Option<Expr>],
+        t: TabId,
+        s: &Scope,
+    ) -> Result<Option<FCtx>, Fail> {
+        let made = self.contexts_by_plan(args, t, s, std::slice::from_ref(s.fc))?;
+        Ok(made.and_then(|all| all.into_iter().next()))
+    }
+
+    /// [`Engine::context_by_plan`] for each of `under` in the place of the filters of `s`, translated once: they differ by their
+    /// filters alone. `None`: one of them is no list of filters.
+    pub(in super::super) fn contexts_by_plan(
+        &mut self,
+        args: &[Option<Expr>],
+        t: TabId,
+        s: &Scope,
+        under: &[FCtx],
+    ) -> Result<Option<Vec<FCtx>>, Fail> {
+        #[cfg(test)]
+        if self.is_judge() {
+            let one = |fc| self.calc_ctx(args, &Scope { fc, ..*s });
+            return under.iter().map(one).collect::<Result<_, _>>().map(Some);
+        }
+        let Some(home) = self.tabs.get(t).map(|t| t.name.clone()) else {
+            return super::super::internal();
+        };
+        let span = args.iter().flatten().next().map(Expr::span).unwrap_or_default();
+        let call = |name: &str, args: Vec<Option<Expr>>| Expr::Call {
+            name: name.to_string(),
+            name_span: span,
+            args,
+            span,
+        };
+        let home = Expr::Name {
+            name: home,
+            quoted: true,
+            span,
+        };
+        let mut all = vec![Some(call("COUNTROWS", vec![Some(home)]))];
+        all.extend(args.iter().skip(1).cloned());
+        let e = call("CALCULATE", all);
+        let mut made = Vec::with_capacity(under.len());
+        self.inside_another(s, |eng| {
+            eng.columns_in(
+                s,
+                |p| Ok(vec![(0, p.alone_value(&e)?)]),
+                |run, _, xs| {
+                    for (fc, (_, x)) in under.iter().flat_map(|fc| xs.iter().map(move |x| (fc, x))) {
+                        let at = run.under_filters(fc);
+                        match run.filters_of(x, &at)? {
+                            Some(fc) => made.push(fc),
+                            None => break,
+                        }
+                    }
+                    Ok(Vec::new())
+                },
+            )
+        })?;
+        Ok((made.len() == under.len()).then_some(made))
+    }
+
+    /// `f`, a question of its own within another, no row around it: what is noted for that one stays.
+    fn inside_another<R>(&mut self, s: &Scope, f: impl FnOnce(&mut Self) -> Out<R>) -> Result<R, Fail> {
+        if !s.rc.is_empty() {
+            return super::super::internal();
         }
         let noted = (self.type_tables.clone(), self.type_defined);
         let types = (
@@ -547,12 +692,9 @@ impl Engine<'_, '_> {
         (self.measure_types, self.var_types) = types;
         self.outer = outer;
         match r {
-            Ok(r) => Some(Ok(r)),
-            Err(Stop::Failed(f)) => Some(Err(f)),
-            Err(Stop::Refused(why)) => {
-                self.entered.left(Some(why));
-                Some(Err(Fail::Unsupported(why.to_string())))
-            }
+            Ok(r) => Ok(r),
+            Err(Stop::Failed(f)) => Err(f),
+            Err(Stop::Refused(why)) => Err(Fail::Unsupported(why.to_string())),
         }
     }
 
@@ -567,8 +709,6 @@ impl Engine<'_, '_> {
             fc: &fc,
             rc: &[],
             env: &env,
-            depth: 0,
-            mdepth: 0,
         };
         self.columns_in(&nothing, plan, compute)
     }
@@ -586,6 +726,11 @@ impl Engine<'_, '_> {
             self.shown_under(back);
         }
         let mut planner = Planner::new(self, known.clone(), s.env.clone());
+        let around =
+            s.fc.filters
+                .iter()
+                .chain(s.fc.back.iter().flat_map(|b| &b.filters));
+        planner.sees_pairs(around.into_iter().any(|f| f.cols.len() > 1));
         let tables = planner.take_vars(s.env)?;
         let xs = plan(&mut planner)?;
         let items = planner.finish()?;

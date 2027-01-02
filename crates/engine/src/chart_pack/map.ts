@@ -5,17 +5,19 @@
 // TypeScript twin of crates/render/src/chart_pack/map.rs.
 "use strict";
 
-import { Hit, Out, PAD, Prim, cellLabel, cellNum, cellText, circle, compact, dressed, est, fit, highlighted, hlNum, langOf, legend, legendAside, legendFoot, legendPlace, legendRow, legendTitle, line, lookOfInput, named, optBool, optColor, optEnum, optNum, optionsOf, otherInk, placesOf, poly, r2, rect, rowsOf, shownOr, textIn, unitText } from "./kit";
-import { ALONE, Area, Beside, CONTINENT, COUNTRY, MapData, Meaning, Place, Pt, REGION, allCountries, at, besideOf, data, meaningOf, placeAll, pointOf, ringOf, turnOf, world } from "./map_places";
+import { Hit, Out, PAD, Prim, cellLabel, cellNum, cellText, circle, dressed, est, fit, formatIn, highlighted, hlNum, langOf, legend, legendAside, legendFoot, legendPlace, legendRow, legendTitle, line, lookOfInput, named, optBool, optColor, optEnum, optNum, optionsOf, otherInk, placesOf, poly, r2, rect, rowsOf, shownOr, textIn } from "./kit";
+import { ALONE, Area, Beside, CONTINENT, COUNTRY, MapData, Meaning, OWN, Place, Pt, REGION, allCountries, at, besideOf, data, fold, meaningOf, placeAll, pointOf, ringOf, turnOf, world } from "./map_places";
+import { Own, ownOf } from "./map_own";
 import { Field, Grid, LOOKS, MOST_STEPS, RAMPS, SQRT3, Scale, TILE, beside, cellSize, corners, dot, leastSize, reachOf } from "./map_density";
 import { Along, GLOBE, PLANS, Pose, UNIT, greatCircle, latitude, rowAt, topOf, turned as turnedBy, wrapped } from "./map_plan";
 import { Ink, inked } from "./runtime/contrast";
+import { namedInks } from "./runtime/named";
 import { Cut, MAX_ROWS, cut, namedCut, nothing, sums } from "./runtime/cuts";
 import { Row, wider } from "./runtime/identity";
 import { markOf, marked, owned } from "./runtime/marks";
 import { word } from "./runtime/strings";
-import { Look, color as colorOf, ledBy, mix, onColor, pushCard, textW, widthUnits } from "./runtime/style";
-import { TextOpts } from "./spec";
+import { Look, color as colorOf, contrast, ledBy, mix, onColor, pushCard, textW, widthUnits } from "./runtime/style";
+import { FormatUnit, TextOpts } from "./spec";
 
 export const MAX_BUBBLES = 2000;
 export const MAX_FLOWS = 500;
@@ -24,6 +26,7 @@ export const STYLES = ["light", "flows", "areas", "density"];
 const STEPS = 5;
 const NEAR = 70;
 const LEAST_DEGREES = 8;
+const LEAST_OWN = 0.4;
 const MOST_SIDE = 400000;
 const LANDS = [0.14, 0.695];
 const SAME = 0.75;
@@ -42,6 +45,8 @@ const LATITUDE = 1;
 const LONGITUDE = 2;
 const DESTINATION = 3;
 const LEGEND = 4;
+/** The most fields that say where a location is (map.rs `MAX_WITHIN`). */
+export const MAX_WITHIN = 3;
 const VALUE = 5;
 
 /** A finished map's view: its centre in the world's square (ten-millionths), the world's side in pixels, the least and the most it can be, the map's place in the visual, and whether it is the view the map opens on, and the plan it is of (none: Mercator). */
@@ -93,6 +98,10 @@ interface Spot {
 
 /** The locations that are on no place, and those that could be another, each once. */
 interface Doubts {
+    /** Several places have the name, and nothing says which. */
+    several: Set<string>;
+    /** A number alone, which is a department only beside its country. */
+    numbers: Set<string>;
     missing: Set<string>;
     guessed: Set<string>;
 }
@@ -142,28 +151,57 @@ function meaning(input: any, k: number): Meaning {
     return meaningOf(input && Array.isArray(input.meanings) ? input.meanings[k] : "");
 }
 
+/** What the fields of the Country, region role say of each row, from the widest (map.rs `within_of`). */
+function withinOf(input: any): { meaning: Meaning; texts: string[] }[] {
+    const l: any[] = input && Array.isArray(input.within) ? input.within.slice(0, MAX_WITHIN) : [];
+    return l.map((f) => ({
+        meaning: meaningOf(f ? f.meaning : ""),
+        texts: f && Array.isArray(f.values) ? f.values.slice(0, MAX_ROWS).map((v: any) => cellText(v)) : [],
+    }));
+}
+
 /** The place of each row's column `k`, by name or code. */
-function placed(input: any, rows: any[][], k: number, doubts: Doubts): (Spot | null)[] {
+function placed(input: any, own: Own | null, rows: any[][], k: number, doubts: Doubts): (Spot | null)[] {
     const texts = rows.map((r) => cellText(r[k]));
+    // (outlines of one's own: a location is one of theirs, or is not found)
+    if (own !== null) {
+        return texts.map((t, i) => {
+            const area = own.named.get(fold(t));
+            if (area === undefined) {
+                if (t.trim() !== "") {
+                    doubts.missing.add(cellLabel(input, k, rows[i][k]));
+                }
+                return null;
+            }
+            const geo = own.areas[area].at;
+            return { at: world(geo[0], geo[1]), geo, place: { k: OWN, i: area } };
+        });
+    }
     const legends = rows.map((r) => cellText(r[LEGEND]));
     const m = k === LOCATION && named(input, LEGEND) ? meaning(input, LEGEND) : "city";
     const says = m === "continent" || m === "country" || m === "region" || (m === "any" && allCountries(legends));
     const read = new Map<string, Beside>();
-    const beside = legends.map((l) => {
-        if (!says) {
+    // (the fields above the location first, as a hierarchy's upper levels)
+    const above = k === LOCATION ? withinOf(input) : [];
+    const beside = legends.map((l, i) => {
+        if (!says && above.length === 0) {
             return ALONE;
         }
-        let by = read.get(l);
+        const said = above.map((f) => f.texts[i] || "").concat(says ? l : "");
+        const key = said.join("\u0001");
+        let by = read.get(key);
         if (by === undefined) {
-            by = besideOf(l, m);
-            read.set(l, by);
+            by = Object.assign({}, ALONE) as Beside;
+            said.forEach((t, j) => besideOf(t, j < above.length ? above[j].meaning : m, by as Beside));
+            read.set(key, by);
         }
         return by;
     });
     return placeAll(texts, beside, meaning(input, k)).map((a, i) => {
         const place = a ? a.place : null;
         if (place === null || (a && a.guessed)) {
-            (place === null ? doubts.missing : doubts.guessed).add(cellLabel(input, k, rows[i][k]));
+            const why = place !== null ? doubts.guessed : a && a.several ? doubts.several : /^[0-9]{1,3}$/.test(texts[i].trim()) ? doubts.numbers : doubts.missing;
+            why.add(cellLabel(input, k, rows[i][k]));
         }
         if (place === null) {
             return null;
@@ -174,9 +212,9 @@ function placed(input: any, rows: any[][], k: number, doubts: Doubts): (Spot | n
 }
 
 /** The place of each row: its latitude and longitude, else what its location names. */
-function spots(input: any, rows: any[][], doubts: Doubts): (Spot | null)[] {
+function spots(input: any, own: Own | null, rows: any[][], doubts: Doubts): (Spot | null)[] {
     if (!(named(input, LATITUDE) && named(input, LONGITUDE))) {
-        return placed(input, rows, LOCATION, doubts);
+        return placed(input, own, rows, LOCATION, doubts);
     }
     return rows.map((r) => {
         const lat = cellNum(r[LATITUDE]);
@@ -190,8 +228,13 @@ function spots(input: any, rows: any[][], doubts: Doubts): (Spot | null)[] {
 }
 
 /** The bounds a place asks the view for, in the world's square. */
-function boundsOf(d: MapData, m: Mark): number[] {
+function boundsOf(d: MapData, own: Own | null, m: Mark): number[] {
     const p = m.place;
+    if (own !== null && p !== null && p.k === OWN) {
+        const b = own.areas[p.i].bounds;
+        const [[x0, y1], [x1, y0]] = [world(b[0], b[1]), world(b[2], b[3])];
+        return [x0, y0, x1, y1];
+    }
     const area: Area | null = p === null ? null : p.k === COUNTRY ? d.nations[p.i] : p.k === REGION ? d.regions[p.i] : null;
     const main = p !== null && p.k === CONTINENT ? d.continents[p.i].view : area ? area.main : null;
     if (main === null) {
@@ -227,8 +270,8 @@ function stretch(boxes: number[][], strict: boolean): number[] {
     return long > 0.8 && !over && !strict ? [0, 1] : [gap[1], long];
 }
 
-/** The view of a map at (`x`, `y`), `w`×`h`: the reader's (the input's `view`), else the one that fits `boxes` with `pad` pixels around. */
-function frame(input: any, boxes: number[][], x: number, y: number, w: number, h: number, pad: number): Frame {
+/** The view of a map at (`x`, `y`), `w`×`h`: the reader's (the input's `view`), else the one that fits `boxes` with `pad` pixels around, `narrowest` degrees wide at least. */
+function frame(input: any, boxes: number[][], x: number, y: number, w: number, h: number, pad: number, narrowest: number): Frame {
     const least = Math.floor(Math.max(Math.min(w, h / (LANDS[1] - LANDS[0])), 1));
     const given: number[] = input && Array.isArray(input.view) ? input.view.filter((v: any) => cellNum(v) !== null) : [];
     let cx: number;
@@ -249,7 +292,7 @@ function frame(input: any, boxes: number[][], x: number, y: number, w: number, h
         }
         cx = x0 + long / 2;
         cy = (y0 + y1) / 2;
-        s = Math.min((w - 2 * pad) / Math.max(long, 1e-9), (h - 2 * pad) / Math.max(y1 - y0, 1e-9), w / (LEAST_DEGREES / 360));
+        s = Math.min((w - 2 * pad) / Math.max(long, 1e-9), (h - 2 * pad) / Math.max(y1 - y0, 1e-9), w / (narrowest / 360));
     }
     s = Math.floor(Math.min(Math.max(s, least), Math.max(MOST_SIDE, least)));
     const half = h / 2 / s;
@@ -288,13 +331,13 @@ function turnedOf(o: any, style: string): Turned | null {
 }
 
 /** `frame` for a plan or a centre that is set: the centre is the middle of the first view, which holds all of `boxes` and of the flows `lines`; a globe is seen whole. */
-function turnedFrame(input: any, t: Turned, boxes: number[][], lines: Pt[][], x: number, y: number, w: number, h: number, pad: number): Frame {
+function turnedFrame(input: any, t: Turned, boxes: number[][], lines: Pt[][], x: number, y: number, w: number, h: number, pad: number, narrowest: number): Frame {
     const plan = t.plan;
     const top = topOf(plan);
     // (a round world keeps its outline off the edges)
     const room = plan === PLANS[0] ? Math.min(w, h / (LANDS[1] - LANDS[0])) : plan === GLOBE ? (Math.min(w, h) - 8) / (2 * top) : Math.min(w - 8, (h - 8) / (2 * top));
     const least = Math.floor(Math.max(room, 1));
-    const f = frame(input, [], x, y, w, h, pad);
+    const f = frame(input, [], x, y, w, h, pad, narrowest);
     f.turned = plan;
     f.least = least;
     if (f.whole) {
@@ -332,7 +375,7 @@ function turnedFrame(input: any, t: Turned, boxes: number[][], lines: Pt[][], x:
         }
         f.cx = cx;
         f.cy = 0.5 - (low + high) / 2;
-        f.s = Math.min((w - 2 * pad) / Math.max(2 * far, 1e-9), (h - 2 * pad) / Math.max(high - low, 1e-9), w / (LEAST_DEGREES / 360));
+        f.s = Math.min((w - 2 * pad) / Math.max(2 * far, 1e-9), (h - 2 * pad) / Math.max(high - low, 1e-9), w / (narrowest / 360));
         if (plan === GLOBE) {
             f.cy = 0.5 - (t.lat === null ? clamp((low + high) * 180, -60, 60) : t.lat) / 360;
             f.s = least;
@@ -499,6 +542,9 @@ function pathP(points: Pt[], stroke: string, width: number): Prim {
     return { t: "path", points: points.map((q) => [r2(q[0]), r2(q[1])]), stroke, width: r2(width) };
 }
 
+/** How far a land goes over the meridian it is cut at, in pixels. */
+const OVER = 0.6;
+
 /** Draws a ring of the world's square, its fill then its border, on each turn of the world in view; the primitives filled. */
 function land(out: Prim[], f: Frame, ring: Pt[], fill: string, border: string, width: number): number[] {
     const filled: number[] = [];
@@ -524,7 +570,8 @@ function land(out: Prim[], f: Frame, ring: Pt[], fill: string, border: string, w
         }
         let pts: Pt[] = [];
         for (const p of ring) {
-            const q = [sx(p[0]), sy(p[1])];
+            // (the two halves of a land cut at the 180th meridian go over it, so that no line of the sea shows between them)
+            const q = [sx(p[0]) + (p[0] <= 0 ? -OVER : p[0] >= 1 ? OVER : 0), sy(p[1])];
             const l = pts[pts.length - 1];
             if (!l || Math.abs(l[0] - q[0]) + Math.abs(l[1] - q[1]) >= SAME) {
                 pts.push(q);
@@ -546,7 +593,7 @@ function land(out: Prim[], f: Frame, ring: Pt[], fill: string, border: string, w
         }
         // no border where the land is cut, nor along the 180th meridian and the pole
         const by = (a: number, b: number) => Math.abs(a - b) < 0.01;
-        const edges = [sx(-turn), sx(1 - turn), sx(0), sx(1), c[0], c[2]];
+        const edges = [sx(-turn), sx(1 - turn), sx(0) - OVER, sx(1) + OVER, c[0], c[2]];
         const levels = [c[1], c[3], sy(world(0, -85)[1])];
         const hidden = (a: Pt, b: Pt) => edges.some((e) => by(a[0], e) && by(b[0], e)) || levels.some((e) => by(a[1], e) && by(b[1], e));
         let run: Pt[] = [];
@@ -666,6 +713,8 @@ type Line = { s: string; weight: number; size: number };
 /** The words over a map: none on another, none out of it. */
 class Words {
     public readonly taken: number[][] = [];
+    /** The bubbles: their middle and their radius. */
+    public readonly discs: number[][] = [];
     /** The size and the ink of the names, and how much wider than usual the names and the values are. */
     private readonly name: { size: number; ink: string };
     private readonly wider: number[];
@@ -697,22 +746,53 @@ class Words {
         return b[0] >= a[0] && b[1] >= a[1] && b[2] <= a[2] && b[3] <= a[3] && !this.taken.some((t) => meet(t, b));
     }
 
-    /** Writes the words beside the point `p`, `gap` pixels away, on the first side that is free. */
+    /** How clearly box `b` is of the bubble at `p`: 2 when it is nearer to no other bubble, 1 when it is nearer to `p` than to any other middle, else less, the more so the nearer another is. */
+    private clearOfOthers(p: Pt, b: number[]): number {
+        const far = (x: number, y: number) => {
+            const dx = Math.max(b[0] - x, x - b[2], 0);
+            const dy = Math.max(b[1] - y, y - b[3], 0);
+            return Math.sqrt(dx * dx + dy * dy);
+        };
+        const own = far(p[0], p[1]);
+        const others = this.discs.filter(([x, y]) => x !== p[0] || y !== p[1]);
+        if (others.every(([x, y, r]) => far(x, y) >= r + GAP)) {
+            return 2;
+        }
+        const least = others.reduce((a, [x, y]) => Math.min(a, far(x, y)), Infinity);
+        return least > own ? 1 : least / Math.max(own, 1);
+    }
+
+    /** Writes the words beside the point `p`, `gap` pixels away: on the free side that is the most clearly its own (the first of equals), or in its own bubble where that holds them and no side is nearer to no other. */
     public beside(out: Prim[], p: Pt, gap: number, name: string, value: string): void {
         const { l, wide } = this.lines(name, value);
         const high = this.high(l);
         if (l.length === 0) {
             return;
         }
+        const half = wide / 2 + 1;
+        const foot = 4 + high;
+        const own = gap - GAP;
         const sides: [string, number, number][] = [["start", p[0] + gap, p[1]], ["end", p[0] - gap, p[1]], ["middle", p[0], p[1] - gap - high / 2], ["middle", p[0], p[1] + gap + high / 2]];
-        for (const [anchor, x, y] of sides) {
+        if (this.discs.length > 0 && own > 0 && half * half + foot * foot <= own * own) {
+            sides.push(["middle", p[0], p[1] + 4 + high / 2]);
+        }
+        let best: { clear: number; anchor: string; x: number; y: number; b: number[] } | null = null;
+        sides.forEach(([anchor, x, y], i) => {
             const left = anchor === "start" ? x : anchor === "end" ? x - wide : x - wide / 2;
             const b = [left - 1, y - high / 2, left + wide + 1, y + high / 2];
-            if (this.free(b)) {
-                this.write(out, l, x, y, anchor, [this.name.ink, this.tl.set.color], this.halo);
-                this.taken.push(b);
+            if (!this.free(b)) {
                 return;
             }
+            // (the words in a bubble are its own, beside them those of another would do as well)
+            const clear = i === 4 ? 1.5 : this.clearOfOthers(p, b);
+            if (best === null || clear > best.clear) {
+                best = { clear, anchor, x, y, b };
+            }
+        });
+        const to = best as { anchor: string; x: number; y: number; b: number[] } | null;
+        if (to !== null) {
+            this.write(out, l, to.x, to.y, to.anchor, [this.name.ink, this.tl.set.color], this.halo);
+            this.taken.push(to.b);
         }
     }
 
@@ -732,6 +812,9 @@ class Words {
         });
     }
 }
+
+/** How far a name is from the edge of its bubble. */
+const GAP = 3;
 
 /** Where a name is tried in its area, from the area's own point. */
 const NUDGES = [[0, 0], [0, -10], [0, 10], [-12, 0], [12, 0], [-24, 0], [24, 0], [-12, 12], [12, 12]];
@@ -958,6 +1041,16 @@ function drawDense(out: Out, input: any, m: Dense, look: string, scale: Scale, g
     }
 }
 
+/** The look of what is drawn over a land of the reader's own colour ("": none), when it is dark in a light report or light in a dark one: inks that read on it, scales that start from it. */
+function overLand(k: Look, land: string): Look {
+    const night = land !== "" && contrast("#FFFFFF", land) >= contrast("#000000", land);
+    if (land === "" || night === k.night) {
+        return k;
+    }
+    const label = night ? "#F0EFEC" : "#1F1E1C";
+    return Object.assign({}, k, { night, surface: land, label, text: mix(label, land, 0.2) });
+}
+
 /** The colour of the land unless it is set, a shade paler under a density. */
 export function landColor(k: Look, dense: boolean): string {
     return mix(k.surface, k.text, k.night ? 0.14 : dense ? 0.11 : 0.13);
@@ -985,9 +1078,10 @@ export function layoutMap(input: any, w: number, h: number, d: MapData = data())
         style = "light";
     }
     const sized = named(input, VALUE);
-    const doubts: Doubts = { missing: new Set(), guessed: new Set() };
-    const from = spots(input, rows, doubts);
-    const to = style === "flows" ? placed(input, rows, DESTINATION, doubts) : [];
+    const doubts: Doubts = { several: new Set(), numbers: new Set(), missing: new Set(), guessed: new Set() };
+    const own = ownOf(o.outlines);
+    const from = spots(input, own, rows, doubts);
+    const to = style === "flows" ? placed(input, own, rows, DESTINATION, doubts) : [];
     // the legend's groups
     const grouped = named(input, LEGEND) && (style === "light" || style === "flows");
     const labels = grouped ? rows.map((r) => cellLabel(input, LEGEND, r[LEGEND])) : [];
@@ -1053,11 +1147,13 @@ export function layoutMap(input: any, w: number, h: number, d: MapData = data())
     }
     const added = style === "density" && sized && optEnum(o, "densityBy", ["sum", "count"], "sum") === "sum" && marks.length > 1;
     sums(cuts, input, added || marks.some((m) => m.rows.length > 1));
+    namedCut(cuts, "Several places of this name, add the country: {0}", Array.from(doubts.several));
+    namedCut(cuts, "Numbers alone, add the country: {0}", Array.from(doubts.numbers));
     namedCut(cuts, "Places not found: {0}", Array.from(doubts.missing));
     namedCut(cuts, "Places to check: {0}", Array.from(doubts.guessed));
     const boxes = marks.map((m) => {
         if (style !== "flows") {
-            return boundsOf(d, m);
+            return boundsOf(d, own, m);
         }
         const top = (m.at[1] + m.to[1]) / 2 - ((m.to[0] - m.at[0]) * BEND) / 2;
         return [Math.min(m.at[0], m.to[0]), Math.min(m.at[1], m.to[1], top), Math.max(m.at[0], m.to[0]), Math.max(m.at[1], m.to[1], top)];
@@ -1065,16 +1161,21 @@ export function layoutMap(input: any, w: number, h: number, d: MapData = data())
     const turned = turnedOf(o, style);
     // the ways of the flows on a plan of their own are longer than what is between their ends
     const lines = turned !== null && style === "flows" ? marks.map((m) => wayOf(m, turned.plan)) : [];
-    const framed = (x: number, y: number, w: number, h: number) => (turned === null ? frame(input, boxes, x, y, w, h, pad) : turnedFrame(input, turned, boxes, lines, x, y, w, h, pad));
+    const narrowest = own === null ? LEAST_DEGREES : LEAST_OWN;
+    const framed = (x: number, y: number, w: number, h: number) => (turned === null ? frame(input, boxes, x, y, w, h, pad, narrowest) : turnedFrame(input, turned, boxes, lines, x, y, w, h, pad, narrowest));
     const most = marks.reduce((a, m) => Math.max(a, m.value), 0);
     const low = Math.min(w, h);
     const radius = (optNum(o, "bubbleSize", 10, 400, 100) / 100) * clamp(low * 0.07, 5, 34);
     const pad = style === "light" && sized ? Math.min(radius + 10, low * 0.18) : style === "areas" ? Math.min(10, low * 0.1) : Math.min(22, low * 0.12);
     pushCard(out.prims, k, w, h);
+    const over = overLand(k, optColor(o, "landColor", ""));
     const color = optColor(o, "markColor", colorOf(k, 0));
-    const tl = textIn(input, "labels", optNum(o, "fontSize", 8, 24, k.value), k.label);
+    const tl = textIn(input, "labels", optNum(o, "fontSize", 8, 24, k.value), over.label);
     const tg = textIn(input, "legend", k.name, k.label);
-    const write = (v: number, most: number) => unitText(tl, v, most, lang, compact(v, null, lang));
+    // (a number of places is no amount)
+    const places = !sized || (style === "density" && optEnum(o, "densityBy", ["sum", "count"], "sum") === "count");
+    const unit = new FormatUnit(places ? "" : formatIn(input, VALUE), lang);
+    const write = (v: number, most: number) => unit.label(tl, v, most, unit.short(v));
     const place = legendPlace(input, "Top", w, h);
     const dense = style === "density";
     // the density, over the map as it is with its legend in a row
@@ -1092,17 +1193,18 @@ export function layoutMap(input: any, w: number, h: number, d: MapData = data())
         // (colours of one's own are asked for by setting one)
         const ramp = optEnum(o, "densityRamp", RAMPS, own.some((c) => c !== "") ? "custom" : "theme");
         const asked = { look, ramp, steps: optNum(o, "densitySteps", 0, MOST_STEPS, 0), color, own };
-        scale = new Scale(k, asked, values, measured.halo ? measured.halo.field.most : values.reduce((a, v) => Math.max(a, v), 0));
+        scale = new Scale(over, asked, values, measured.halo ? measured.halo.field.most : values.reduce((a, v) => Math.max(a, v), 0));
     }
     // the steps of colour of the areas and of the density
     const values = style === "areas" && sized ? marks.map((m) => m.value) : [];
     const steps = scale ? scale.steps || [] : boundsOfSteps(values);
     const greatest = scale ? scale.greatest() : values.reduce((a, v) => Math.max(a, Math.abs(v)), 0);
     const told = scale && scale.steps === null ? scale.told(count) : [];
-    const shades = scale ? [0].concat(steps).map((_, i) => (scale as Scale).step(i)) : ramp(k, color, steps.length + 1);
+    const shades = scale ? [0].concat(steps).map((_, i) => (scale as Scale).step(i)) : ramp(over, color, steps.length + 1);
     // the legend: the groups' colours, or the steps'
     let names = groups;
-    let colors = groups.map((_, i) => (more > 0 && i + 1 === groups.length ? otherInk(k) : colorOf(k, i)));
+    const byName = namedInks(k);
+    let colors = groups.map((g, i) => (more > 0 && i + 1 === groups.length ? otherInk(k) : byName(g, colorOf(k, i))));
     if (!grouped) {
         names = stepNames(steps, false, (v) => write(v, greatest));
         if (names.reduce((a, n) => a + est(n, tg.set.size) + 28, 2 * PAD) > w) {
@@ -1121,7 +1223,7 @@ export function layoutMap(input: any, w: number, h: number, d: MapData = data())
         const kind: Ink["kind"] = grouped ? "shape" : style === "density" ? "size" : "hatch";
         const inks = names.map((_, i) => (grouped ? i : style === "density" ? told[i] ? told[i][1] : i / Math.max(names.length, 2) : names.length - 1 - i));
         const shape = grouped ? "disc" : "bar";
-        const side = legendAside(out, k, place, title, names, colors, w, h, tg, kind, 0, shape, inks);
+        const side = legendAside(out, input, k, place, title, names, colors, w, h, tg, kind, 0, shape, inks);
         aw -= side;
         // (the map moves itself: the views of the reader count from its place)
         ax = out.moved ? out.moved.by : 0;
@@ -1169,7 +1271,7 @@ export function layoutMap(input: any, w: number, h: number, d: MapData = data())
     const under = sea === "" ? k.surface : sea;
     const ground = optColor(o, "landColor", landColor(k, dense));
     const border = optColor(o, "borderColor", under);
-    const words = new Words([ax + 2, ay + 2, ax + aw - 2, ay + ah - 2], tl, mix(k.surface, ground, 0.5), k);
+    const words = new Words([ax + 2, ay + 2, ax + aw - 2, ay + ah - 2], tl, mix(over.surface, ground, 0.5), over);
     const namedOn = shownOr(tl, optBool(o, "showLabels", true));
     const valued = sized && optBool(o, "showValues", true);
     const mostLabels = Math.floor(optNum(o, "labelCount", 0, 200, Math.min(2 + Math.floor((aw * ah) / 16000), 16)));
@@ -1247,6 +1349,10 @@ export function layoutMap(input: any, w: number, h: number, d: MapData = data())
             painted(REGION + ":" + l.i, l.ring, l.raw, 0.5);
         }
     });
+    // the outlines of one's own, those with data in their colour (a density covers the land)
+    for (const r of own === null || dense ? [] : own.rings) {
+        painted(OWN + ":" + r.area, r.square, r.raw, 0.5);
+    }
     // the frame of a round world, over the lands that touch it
     if (edgeOfWorld.length > 0) {
         strokeIn(out.prims, edgeOfWorld.map((p): [Pt, boolean] => [p, false]), cutBox(f), mix(k.surface, k.text, 0.3), 1);
@@ -1261,7 +1367,7 @@ export function layoutMap(input: any, w: number, h: number, d: MapData = data())
     }
     const labelValue = (m: Mark) => (valued ? write(m.value, most) : "");
     if (style === "flows") {
-        flows(out, input, k, marks, f, colors, grouped, words, namedOn, mostLabels);
+        flows(out, input, over, marks, f, colors, grouped, words, namedOn, mostLabels);
     } else if (style === "areas") {
         for (const i of largest(marks)) {
             const m = marks[i];
@@ -1304,7 +1410,7 @@ export function layoutMap(input: any, w: number, h: number, d: MapData = data())
         drawDense(out, input, m, look, scale as Scale, ground, drawn.filter((p) => p.t === "path"));
     } else {
         const order = largest(marks);
-        const opacity = optNum(o, "bubbleOpacity", 0, 100, k.night ? 45 : 30) / 100;
+        const opacity = optNum(o, "bubbleOpacity", 0, 100, over.night ? 45 : 30) / 100;
         const size = (m: Mark) => (!sized || most <= 0 ? 5 : Math.max(radius * Math.sqrt(m.value / most), 2.5));
         const inView = order.map((i) => marks[i]).filter((m) => holds(f, spotOf(f, m.at, m.geo)));
         for (const m of inView) {
@@ -1322,14 +1428,15 @@ export function layoutMap(input: any, w: number, h: number, d: MapData = data())
             for (const m of inView.slice(0, 4 * mostLabels)) {
                 const p = spotOf(f, m.at, m.geo);
                 words.taken.push([p[0] - 2.5, p[1] - 2.5, p[0] + 2.5, p[1] + 2.5]);
+                words.discs.push([p[0], p[1], size(m)]);
             }
             for (const m of inView.slice(0, mostLabels)) {
-                words.beside(out.prims, spotOf(f, m.at, m.geo), size(m) + 3, m.name, labelValue(m));
+                words.beside(out.prims, spotOf(f, m.at, m.geo), size(m) + GAP, m.name, labelValue(m));
             }
         }
     }
     if (buttons) {
-        drawButtons(out, k, bx, by, f.whole);
+        drawButtons(out, over, bx, by, f.whole);
     }
     out.kept = [{ from: fromPrim, to: out.prims.length, cx: midOf(f)[0] }];
     out.view = {

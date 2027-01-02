@@ -67,11 +67,13 @@ struct Inner {
 }
 
 /// What the type step of a column changed: a number it rounded, as it came (of a column of dates, a moment whose
-/// time of day it dropped), and one it read from a text whose separators are not where thousands are (`1,5`, read as 15).
+/// time of day it dropped), one it read from a text whose separators are not where thousands are (`1,5`, read as 15), and
+/// a code it read as a number without its zeros in front (`00123`).
 #[derive(Debug, Clone)]
 pub(crate) struct Losing {
     rounded: Least,
     grouped: Least,
+    zeros: LeastCode,
     /// Whether the type is one of whole numbers.
     rounds: bool,
     /// Whether it notes the dates that lose a time of day, not the numbers.
@@ -83,6 +85,7 @@ impl Losing {
         Self {
             rounded: Least::new(),
             grouped: Least::new(),
+            zeros: LeastCode::new(),
             rounds: false,
             times,
         }
@@ -98,6 +101,11 @@ impl Losing {
         self.rounds
     }
 
+    /// Whether [`Losing::note`] of `x` would change what is told: a smaller number was not noted before it.
+    pub(crate) fn would_note(&self, x: f64) -> bool {
+        self.rounded.is_over(x)
+    }
+
     /// Notes that `x` was rounded.
     pub(crate) fn note(&self, x: f64) {
         self.rounded.note(x);
@@ -106,6 +114,60 @@ impl Losing {
     /// Notes that `x` was read from a text with a separator out of place.
     pub(crate) fn note_grouped(&self, x: f64) {
         self.grouped.note(x);
+    }
+
+    /// Notes the digits `b`, read as a number, when they start with a zero that the number does not keep.
+    #[inline]
+    pub(crate) fn note_zeros(&self, b: &[u8]) {
+        if !self.times
+            && let [b'0', b'0'..=b'9', ..] = b
+            && b.iter().all(u8::is_ascii_digit)
+        {
+            self.zeros.note(b);
+        }
+    }
+}
+
+/// The first of some codes that start with zeros, by the number of zeros then by their digits, in one word as
+/// [`Least`]: 7 bits of zeros, then the first 17 digits after them.
+#[derive(Debug, Clone)]
+struct LeastCode(Arc<AtomicU64>);
+
+impl LeastCode {
+    const NONE: u64 = u64::MAX;
+    const DIGITS: usize = 17;
+    const SHIFT: u32 = 57;
+
+    fn new() -> Self {
+        Self(Arc::new(AtomicU64::new(Self::NONE)))
+    }
+
+    /// `code`: two ASCII digits or more, the first a zero.
+    fn note(&self, code: &[u8]) {
+        // (the last digit is the number's, be it a zero)
+        let zeros = code.iter().take_while(|c| **c == b'0').count();
+        let zeros = zeros.min(code.len().saturating_sub(1));
+        let digits = code.iter().skip(zeros).take(Self::DIGITS);
+        let value = digits.fold(0u64, |v, c| {
+            v.saturating_mul(10)
+                .saturating_add(u64::from(c.saturating_sub(b'0')))
+        });
+        let key = ((zeros.min(126) as u64) << Self::SHIFT) | value;
+        if key < self.0.load(Ordering::Relaxed) {
+            self.0.fetch_min(key, Ordering::Relaxed);
+        }
+    }
+
+    /// The code as it was written; one of more digits than are kept ends with `…`.
+    fn noted(&self) -> Option<String> {
+        let key = self.0.load(Ordering::Relaxed);
+        if key == Self::NONE {
+            return None;
+        }
+        let zeros = usize::try_from(key >> Self::SHIFT).ok()?;
+        let value = (key & ((1 << Self::SHIFT) - 1)).to_string();
+        let cut = if value.len() < Self::DIGITS { "" } else { "…" };
+        Some(format!("{}{value}{cut}", "0".repeat(zeros)))
     }
 }
 
@@ -122,15 +184,24 @@ impl Least {
         Self(Arc::new(AtomicU64::new(Self::NONE)))
     }
 
-    fn note(&self, x: f64) {
+    /// `x` as a word in the order of the numbers.
+    fn key(x: f64) -> u64 {
         let bits = x.to_bits();
-        // in the order of the numbers
-        let key = if bits & Self::SIGN == 0 {
+        if bits & Self::SIGN == 0 {
             bits | Self::SIGN
         } else {
             !bits
-        };
-        if key < self.0.load(Ordering::Relaxed) {
+        }
+    }
+
+    /// Whether `x` is under the least noted.
+    fn is_over(&self, x: f64) -> bool {
+        Self::key(x) < self.0.load(Ordering::Relaxed)
+    }
+
+    fn note(&self, x: f64) {
+        let key = Self::key(x);
+        if self.is_over(x) {
             self.0.fetch_min(key, Ordering::Relaxed);
         }
     }
@@ -280,6 +351,17 @@ impl Trace {
             let noted = i.losing.iter();
             noted
                 .filter_map(|(c, l)| Some((c.clone(), l.grouped.noted()?)))
+                .collect()
+        })
+    }
+
+    /// The columns with codes read as numbers without their zeros in front (`00123`, read as 123), each with one of
+    /// them as it is written.
+    pub fn unzeroed_columns(&self) -> Vec<(String, String)> {
+        self.with(|i| {
+            let noted = i.losing.iter();
+            noted
+                .filter_map(|(c, l)| Some((c.clone(), l.zeros.noted()?)))
                 .collect()
         })
     }

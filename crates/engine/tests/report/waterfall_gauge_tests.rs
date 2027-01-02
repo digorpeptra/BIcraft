@@ -1,4 +1,4 @@
-//! BIcraft Waterfall+ and BIcraft Gauge / KPI+ (docs/formats/chart-pack.md "Waterfall+" and
+//! BIcraft Waterfall+ and BIcraft Gauge / KPI+ (docs/formats/waterfall-gauge.md "Waterfall+" and
 //! "Gauge / KPI+"), two visuals of BIcraft's chart pack: the renderer's Rust layouts against
 //! `waterfall_gauge_golden.json` (a case for each option, hostile inputs, highlights), the
 //! visuals' TypeScript layouts against the Rust under Node (a development check that prints a
@@ -902,6 +902,21 @@ pub(crate) fn cases() -> Vec<(&'static str, &'static str, Value, f64, f64)> {
             500.0,
             400.0,
         ),
+        // one scale for all the multiples
+        (
+            "gauge_multiples_same_scale",
+            "gauge",
+            json!({"rows": multiples(), "options": {"gaugeStyle": "bullet", "sameScale": true, "threshold1": 50}}),
+            600.0,
+            320.0,
+        ),
+        (
+            "gauge_multiples_zone_same_scale",
+            "gauge",
+            json!({"rows": multiples(), "options": {"gaugeStyle": "zone", "sameScale": true, "target": 130}}),
+            600.0,
+            420.0,
+        ),
         // the value's own dynamic format; the scale's stays the field's
         (
             "gauge_own_format",
@@ -1324,6 +1339,44 @@ fn waterfall_steps_run_and_subtotals_close_groups() {
     );
 }
 
+/// With one scale asked for all, every gauge of a grid has the ends of the widest, and those of a page of a scrolled
+/// grid keep it; without it each has its own.
+#[test]
+fn the_multiples_share_one_scale_when_asked() {
+    let ends = |first: usize, same: bool| -> Vec<(f64, f64)> {
+        let rows: Vec<Value> = (0..40)
+            .map(|i| {
+                json!([
+                    null,
+                    if i == 35 { 940 } else { i - 3 },
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    format!("Store {i}")
+                ])
+            })
+            .collect();
+        let input = json!({"rows": rows, "$first": first,
+                           "options": {"gaugeStyle": "bullet", "sameScale": same}});
+        let out = chart_pack::layout("gauge", &input, 360.0, 240.0).json();
+        let hits = out["hits"].as_array().unwrap().iter();
+        hits.filter(|h| h["part"] == "value")
+            .map(|h| (h["min"].as_f64().unwrap(), h["max"].as_f64().unwrap()))
+            .collect()
+    };
+    for first in [0, 8] {
+        let all = ends(first, true);
+        assert!(all.len() > 1 && all.iter().all(|e| *e == all[0]), "{all:?}");
+        assert!(all[0].0 < 0.0 && all[0].1 >= 940.0, "{all:?}");
+    }
+    let own = ends(0, false);
+    assert!(own.iter().any(|e| *e != own[0]), "{own:?}");
+}
+
 /// Several measures broken down by category: a step for each category of each measure on the
 /// running total, each selecting its row and measure, a subtotal named after each measure
 /// (G117).
@@ -1570,7 +1623,7 @@ fn the_packaged_visuals_run_under_node() {
     let got: Value = serde_json::from_str(&std::fs::read_to_string(&out_path).unwrap()).unwrap();
     let want = json!({
         "waterfall": {
-            "landing": "BIcraft Waterfall+|Add fields to Values to draw this visual.",
+            "landing": "BIcraft Waterfall+|No data yet. This visual is drawn from fields in Values.",
             "missing": "Ajoutez des champs dans Valeurs pour dessiner ce visuel.",
             "role": "listbox",
             "label": "Month: Feb, Profit: -4, Running total: 6, Change: -40.0%",
@@ -1579,7 +1632,7 @@ fn the_packaged_visuals_run_under_node() {
             "fr_cards": ["Cascade", "Barres", "Remplissage", "Contour et ombre", "Titre", "Toutes les valeurs", "Tous les noms", "Fond et lignes", "Ce qui ressort", "Icônes", "Zone du titre", "Zone de la légende", "Zone du graphique", "Zone des axes", "Zone de l'avis", "Couleurs", "Étiquettes", "Cible", "Axe Y", "Légende", "Axe X", "Zone de traçage", "Contour", "Style"]
         },
         "gauge": {
-            "landing": "BIcraft Gauge / KPI+|Add fields to Value to draw this visual.",
+            "landing": "BIcraft Gauge / KPI+|No data yet. This visual is drawn from fields in Value.",
             "missing": "Ajoutez des champs dans Valeur pour dessiner ce visuel.",
             "role": "listbox",
             "label": "Day: 2024-01-01, Sales: 50",
@@ -2104,7 +2157,7 @@ fn both_visuals_are_added_by_name_drawn_formatted_and_kept() {
         drawn(&mut t, &[&wf, &bridge, &gauge]);
     }
     // both are in the pack and registered with their versions
-    for (kind, version) in [("waterfall", "2.4.1.0"), ("gauge", "2.4.1.0")] {
+    for (kind, version) in [("waterfall", "2.7.0.0"), ("gauge", "2.7.0.0")] {
         let d = find(kind).unwrap();
         assert_eq!(d.version, version);
         assert!(VISUALS.iter().any(|x| x.guid == d.guid));

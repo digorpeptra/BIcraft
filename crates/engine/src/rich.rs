@@ -24,7 +24,7 @@ use bicraft_report::{FieldRef, Page, Position, Report, Resource, Visual};
 use serde_json::{Map, Value, json};
 
 use crate::Session;
-use crate::params::{allow, opt_str, str_param};
+use crate::params::{allow, opt_bool, opt_str, str_param};
 use crate::refs::field_text;
 use crate::report::{
     check_coordinate, check_size, new_object_name, opt_num, outside_page_warning, page_at_mut, page_index,
@@ -277,7 +277,7 @@ struct RunIn {
     url: Option<String>,
 }
 
-struct ParaIn {
+pub(crate) struct ParaIn {
     align: Option<&'static str>,
     list: Option<&'static str>,
     runs: Vec<RunIn>,
@@ -543,7 +543,7 @@ fn paragraphs_param(
     }
 }
 
-fn set_text(v: &mut Visual, paras: &[ParaIn]) -> Result<(usize, usize), String> {
+pub(crate) fn set_text(v: &mut Visual, paras: &[ParaIn]) -> Result<(usize, usize), String> {
     let (paragraphs, values) = write_paragraphs(paras);
     let n_values = values.len();
     let general = object_list(v, "objects", "general")?;
@@ -559,6 +559,15 @@ fn set_text(v: &mut Visual, paras: &[ParaIn]) -> Result<(usize, usize), String> 
         objects.insert("values".into(), Value::Array(values));
     }
     Ok((paras.len(), n_values))
+}
+
+/// The paragraphs `value` gives a text box, checked as `textbox.set`'s.
+pub(crate) fn paragraphs_of(
+    s: &Session,
+    value: &Value,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<ParaIn>, String> {
+    parse_paragraphs(s, value, warnings)
 }
 
 /// `textbox.add {page, x?, y?, width?, height?, paragraphs? | text?}`.
@@ -645,6 +654,7 @@ fn ext_of(mime: &str) -> &'static str {
         "image/jpeg" => "jpg",
         "image/gif" => "gif",
         "image/webp" => "webp",
+        "image/bmp" => "bmp",
         _ => "svg",
     }
 }
@@ -662,7 +672,7 @@ fn check_image(bytes: Vec<u8>, name: String, warnings: &mut Vec<String>) -> Resu
         ));
     }
     let (mime, _) = crate::images::sniff(&bytes)
-        .ok_or("not an image BIcraft reads (PNG, JPEG, GIF, WebP or SVG, by its content)")?;
+        .ok_or("not an image BIcraft reads (PNG, JPEG, GIF, WebP, BMP or SVG, by its content)")?;
     let (w, h) = bicraft_render::image_size(&bytes).ok_or(
         "the image cannot be decoded (damaged, more than 16 million pixels or 16,384 pixels a side, \
          or an SVG BIcraft cannot draw)",
@@ -720,7 +730,7 @@ pub(crate) fn image_data(data_key: &str, d: &str) -> Result<Vec<u8>, String> {
     } else {
         d
     };
-    crate::images::base64(body).ok_or_else(|| format!("`{data_key}` is not valid base64"))
+    bicraft_env::encode::unbase64(body).ok_or_else(|| format!("`{data_key}` is not valid base64"))
 }
 
 /// The image of `p`: `path` (a file) or `data` (base64 or a `data:` URL), with `name`.
@@ -1128,16 +1138,122 @@ pub(crate) fn image_add(s: &mut Session, p: &Value) -> Result<Value, String> {
     Ok(out)
 }
 
-/// `image.set {page, visual, path? | data?, name?, scaling?}`.
+/// A button's states, as its entries' selectors name them.
+pub const BUTTON_STATES: &[&str] = &["default", "hover", "press", "disabled"];
+
+/// The properties of a button's `object` (`fill`, `icon`) in `state`: of the entry its selector
+/// names, for the default state also of the one without a selector, else of a new one.
+fn state_props<'a>(
+    v: &'a mut Visual,
+    object: &str,
+    state: &str,
+) -> Result<&'a mut Map<String, Value>, String> {
+    let list = object_list(v, "objects", object)?;
+    let named = |e: &Value| e.pointer("/selector/id").and_then(Value::as_str) == Some(state);
+    let plain = |e: &Value| e.is_object() && e.get("selector").is_none_or(Value::is_null);
+    let at = list
+        .iter()
+        .position(named)
+        .or_else(|| list.iter().position(plain).filter(|_| state == "default"));
+    let at = at.unwrap_or_else(|| {
+        list.push(json!({"properties": {}, "selector": {"id": state}}));
+        list.len().saturating_sub(1)
+    });
+    let entry = list.get_mut(at).and_then(Value::as_object_mut);
+    let props = entry
+        .ok_or("internal: no object entry")?
+        .entry("properties")
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !props.is_object() {
+        *props = Value::Object(Map::new());
+    }
+    props
+        .as_object_mut()
+        .ok_or_else(|| "internal: no properties".to_string())
+}
+
+/// Gives a button's `object` in `state` the image `item` (`Some(None)`: takes it away) and how it
+/// fits; the item it had.
+fn set_button_image(
+    v: &mut Visual,
+    (object, state): (&str, &str),
+    item: Option<Option<&str>>,
+    scaling: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let bare = |v: &Visual| {
+        let list = v.visual_extra.get("objects").and_then(|o| o.get(object));
+        !list.is_some_and(|l| l.to_string().contains("\"image\""))
+    };
+    if item == Some(None) && bare(v) {
+        return Ok(Vec::new());
+    }
+    let props = state_props(v, object, state)?;
+    let mut had = Vec::new();
+    if let Some(i) = props.get("image") {
+        referenced(i, &mut had, 0);
+    }
+    let fit = props
+        .get("image")
+        .and_then(|i| lit_text(i.pointer("/image/scaling")));
+    match item {
+        Some(None) => {
+            props.shift_remove("image");
+            if object == "icon" && lit_text(props.get("shapeType")).as_deref() == Some("custom") {
+                props.insert("shapeType".into(), text_lit("blank"));
+            }
+        }
+        Some(Some(name)) => {
+            let fit = scaling.map(str::to_string).or(fit);
+            let inner = json!({"name": text_lit(name), "url": resource_url(name),
+                "scaling": text_lit(fit.as_deref().unwrap_or("Fit"))});
+            props.insert("image".into(), json!({"image": inner}));
+            props.insert("show".into(), bool_lit(true));
+            if object == "icon" {
+                props.insert("shapeType".into(), text_lit("custom"));
+            }
+        }
+        None => {
+            let inner = props
+                .get_mut("image")
+                .and_then(|i| i.get_mut("image"))
+                .and_then(Value::as_object_mut)
+                .ok_or_else(|| format!("the button's {object} has no image in the state {state}"))?;
+            if let Some(s) = scaling {
+                inner.insert("scaling".into(), text_lit(s));
+            }
+        }
+    }
+    had.retain(|h| item.is_some_and(|n| n.is_none_or(|n| !n.eq_ignore_ascii_case(h))));
+    Ok(had)
+}
+
+/// `image.set {page, visual, path? | data?, name?, scaling?, part?, state?, remove?}`.
 pub(crate) fn image_set(s: &mut Session, p: &Value) -> Result<Value, String> {
-    allow(p, &["page", "visual", "path", "data", "name", "scaling"])?;
+    allow(
+        p,
+        &[
+            "page", "visual", "path", "data", "name", "scaling", "part", "state", "remove",
+        ],
+    )?;
     let key = str_param(p, "page")?;
     let visual = str_param(p, "visual")?;
     let scaling = scaling_param(p, "scaling")?;
     let mut warnings = Vec::new();
     let img = image_param(p, "path", "data", &mut warnings)?;
-    if img.is_none() && scaling.is_none() {
-        return Err("image.set needs an image (`path` or `data`) or `scaling`".into());
+    let part = opt_str(p, "part")?;
+    let state = opt_str(p, "state")?;
+    let remove = opt_bool(p, "remove")?.unwrap_or(false);
+    if remove && img.is_some() {
+        return Err("give an image or `remove`, not both".into());
+    }
+    if img.is_none() && scaling.is_none() && !remove {
+        return Err("image.set needs an image (`path` or `data`), `scaling` or `remove`".into());
+    }
+    if part.is_some_and(|x| !["fill", "icon"].contains(&x)) {
+        return Err("`part` must be fill or icon".into());
+    }
+    if state.is_some_and(|x| !BUTTON_STATES.contains(&x)) {
+        return Err(format!("`state` must be one of {}", BUTTON_STATES.join(", ")));
     }
     let (_, r) = parts(s)?;
     let pi = page_index(r, key)?;
@@ -1147,18 +1263,47 @@ pub(crate) fn image_set(s: &mut Session, p: &Value) -> Result<Value, String> {
         .visuals
         .get(vi)
         .ok_or("internal: visual index out of range")?;
-    if !v
-        .visual_type
-        .as_deref()
-        .is_some_and(|t| t.eq_ignore_ascii_case("image"))
-    {
+    let is = |t: &str| {
+        v.visual_type
+            .as_deref()
+            .is_some_and(|x| x.eq_ignore_ascii_case(t))
+    };
+    let button = is("actionButton");
+    if !button && !is("image") {
         return Err(format!(
-            "visual `{visual}` is a {}, not an image",
+            "visual `{visual}` is a {}, not an image or a button",
             v.visual_type.as_deref().unwrap_or("group")
         ));
     }
+    if button && part.is_none() {
+        return Err("a button's image is its `part` fill (behind its text) or icon".into());
+    }
+    if !button && (part.is_some() || state.is_some() || remove) {
+        return Err("`part`, `state` and `remove` are of a button's images".into());
+    }
     let old = image_item(v);
     let before = r.clone();
+    if let Some(object) = part {
+        let item = img.map(|i| register_image(r, i)).transpose()?;
+        let new = if remove {
+            Some(None)
+        } else {
+            item.as_deref().map(Some)
+        };
+        let page = page_at_mut(r, pi)?;
+        let v = page
+            .visuals
+            .get_mut(vi)
+            .ok_or("internal: visual index out of range")?;
+        let at = (object, state.unwrap_or("default"));
+        let had = set_button_image(v, at, new, scaling)?;
+        drop_unreferenced(r, &had);
+        let changed = *r != before;
+        if changed {
+            s.report_dirty = true;
+        }
+        return Ok(json!({"visual": visual, "resource": item, "changed": changed, "warnings": warnings}));
+    }
     let item = img.map(|i| register_image(r, i)).transpose()?;
     let page = page_at_mut(r, pi)?;
     let v = page
@@ -1806,6 +1951,60 @@ fn lay_mosaic(l: &mut Layer, m: &Value, (w, h): (f64, f64)) -> Result<(), String
     Ok(())
 }
 
+/// Puts as the image of a page's background the picture of the page `w` by `h` with a small motif repeated over
+/// it, as `m` says: an icon, or the image given with it; `paper`: the page's colour.
+fn lay_motif(l: &mut Layer, m: &Value, paper: &str, (w, h): (f64, f64)) -> Result<(), String> {
+    const WHAT: &str = "`background_motif` is {icon?, size?, gap?, rows?: bricks|straight, turn?, ink?: auto|white|dark|lighter|darker|own, color?: #RRGGBB, strength?}, or the name of an icon";
+    let m = match m {
+        Value::String(name) => &json!({"icon": name}),
+        m => m,
+    };
+    let mut set = m.as_object().cloned().ok_or(WHAT)?;
+    let icon = set.shift_remove("icon");
+    for (key, x) in &set {
+        let name = bicraft_render::motif::setting_of(key);
+        let good = !matches!(key.as_str(), "s" | "where")
+            && bicraft_render::identity::KEYS
+                .iter()
+                .find(|k| k.section == "ground" && k.key == name)
+                .is_some_and(|k| bicraft_render::identity::checked(x, k.kind).is_some());
+        if !good {
+            return Err(format!("{WHAT} (`{}` is not)", clip(key, 40)));
+        }
+    }
+    let art = match &icon {
+        Some(Value::String(n)) => crate::icons::icon_named(n)?
+            .outline()
+            .ok_or_else(|| format!("the icon `{}` has no drawing", clip(n, 60)))?,
+        Some(_) => return Err(WHAT.into()),
+        None => String::new(),
+    };
+    let given = l.image.take().flatten();
+    if art.is_empty() == given.is_none() {
+        return Err(
+            "`background_motif` repeats an icon (`icon`) or the image given in `background_image_path` or \
+             `background_image`: one of the two"
+                .into(),
+        );
+    }
+    let bytes = given.as_ref().map(|i| i.bytes.as_slice());
+    // (a page is large: larger and further apart than over a visual)
+    for (key, n) in [("size", 28), ("gap", 56)] {
+        set.entry(key).or_insert(json!(n));
+    }
+    let picture = bicraft_render::motif::picture("ground", &art, bytes, &Value::Object(set), paper, (w, h))?;
+    l.image = Some(Some(ImageIn {
+        bytes: picture,
+        mime: "image/png",
+        ext: "png",
+        width: w,
+        height: h,
+        name: given.map_or_else(|| "motif.png".into(), |i| i.name),
+    }));
+    l.scaling = scaling_param(&json!({"s": "fit"}), "s")?;
+    Ok(())
+}
+
 /// `page.format {page, background_*?, wallpaper_*?, size?, width?, height?, vertical_alignment?}`.
 pub(crate) fn page_format(s: &mut Session, p: &Value) -> Result<Value, String> {
     let mut allowed = vec!["page", "size", "width", "height", "vertical_alignment"];
@@ -1816,6 +2015,7 @@ pub(crate) fn page_format(s: &mut Session, p: &Value) -> Result<Value, String> {
         "background_image_path",
         "background_scaling",
         "background_mosaic",
+        "background_motif",
         "wallpaper_color",
         "wallpaper_transparency",
         "wallpaper_image",
@@ -1866,12 +2066,20 @@ pub(crate) fn page_format(s: &mut Session, p: &Value) -> Result<Value, String> {
     };
     let nothing = dims.is_none()
         && valign.is_none()
-        && p.get("background_mosaic").is_none_or(Value::is_null)
+        && ["background_mosaic", "background_motif"]
+            .iter()
+            .all(|k| p.get(*k).is_none_or(Value::is_null))
         && layers.iter().all(|l| {
             l.color.is_none() && l.transparency.is_none() && l.image.is_none() && l.scaling.is_none()
         });
     if nothing {
         return Err("page.format needs something to change (background_*, wallpaper_*, size, width, height, vertical_alignment)".into());
+    }
+    if ["background_mosaic", "background_motif"]
+        .iter()
+        .all(|k| p.get(*k).is_some_and(|m| !m.is_null()))
+    {
+        return Err("give `background_mosaic` or `background_motif`, not both".into());
     }
     let (_, r) = parts(s)?;
     let pi = page_index(r, key)?;
@@ -1881,6 +2089,25 @@ pub(crate) fn page_format(s: &mut Session, p: &Value) -> Result<Value, String> {
         let size = (w.unwrap_or(page.width), h.unwrap_or(page.height));
         let [ground, _] = &mut layers;
         lay_mosaic(ground, m, size)?;
+    }
+    if let Some(m) = p.get("background_motif").filter(|m| !m.is_null()) {
+        let page = r.pages.get(pi).ok_or("internal: page index out of range")?;
+        let (w, h) = dims.unwrap_or((None, None));
+        let size = (w.unwrap_or(page.width), h.unwrap_or(page.height));
+        let [ground, _] = &mut layers;
+        let paper = match &ground.color {
+            Some(Some(c)) if bicraft_render::bvis::is_color(c) => c.clone(),
+            _ => {
+                let theme = crate::theme::resolve(r);
+                let c = crate::theme::page_background(page, theme.as_ref());
+                let c = c.get("color").and_then(Value::as_str).unwrap_or("");
+                Some(c)
+                    .filter(|c| bicraft_render::bvis::is_color(c))
+                    .unwrap_or("#FFFFFF")
+                    .to_string()
+            }
+        };
+        lay_motif(ground, m, &paper, size)?;
     }
     // (only a new or dropped image reaches further than the page: its file and its registration)
     let whole = layers.iter().any(|l| l.image.is_some()).then(|| r.clone());

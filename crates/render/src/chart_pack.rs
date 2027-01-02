@@ -20,6 +20,7 @@ use crate::canvas::Canvas;
 use crate::charts::Bx;
 use crate::cuts::{self, Cuts};
 use crate::data::{Ctx, Dataset, arr, get, sk};
+use crate::fmt::FormatUnit;
 use crate::inks::Ink;
 use crate::legends::{Key, LegendView, Place};
 use crate::look::{Look, clip_to, width_units};
@@ -36,14 +37,17 @@ pub mod linearea;
 pub mod map;
 pub mod map_data;
 pub mod map_density;
+pub mod map_own;
 pub mod map_plan;
 pub mod matrix;
 pub mod mekko;
+pub(crate) mod multiples;
 pub mod org;
 mod pivot;
 mod ranking;
 pub mod ring;
 pub mod sankey;
+pub(crate) mod scales;
 pub mod scatter;
 pub mod slicer;
 mod story;
@@ -80,7 +84,7 @@ pub fn roles(kind: &str) -> &'static [&'static str] {
         "mekko" => &["category", "series", "value"],
         "calendar" => &["date", "value"],
         "sankey" => &["source", "destination", "weight", "steps"],
-        "scatter" => &["details", "legend", "x", "y", "size"],
+        "scatter" => &["details", "legend", "x", "y", "size", "cellColors"],
         "linearea" => &["axis", "series", "value", "value2", "note", "events"],
         "waterfall" => &["category", "group", "subtotal", "target", "values"],
         "gauge" => &[
@@ -96,7 +100,7 @@ pub fn roles(kind: &str) -> &'static [&'static str] {
             "multiples",
         ],
         "card" => &["category", "values"],
-        "ring" => &["category", "value"],
+        "ring" => &["category", "value", "around", "multiples"],
         "slicer" => &["field"],
         "matrix" => &["Rows", "Columns", "Values"],
         "map" => &[
@@ -125,6 +129,9 @@ pub fn multi_role(kind: &str) -> Option<(&'static str, usize)> {
     }
 }
 
+/// Most points of a selection that a drawing is told of.
+const MAX_SELECTED: usize = 1000;
+
 /// The most fields a Tooltips well takes (G151).
 pub const MAX_TOOLTIPS: usize = 10;
 
@@ -142,16 +149,32 @@ pub(crate) fn tooltip_lines(ds: &Dataset, row: usize, ctx: &Ctx<'_>) -> Vec<(Str
         .collect()
 }
 
+/// A value of a line chart of thousands of points, which has no target of its own: its place from the plot's corner,
+/// its line's colour and what it stands for, as a hit.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Near {
+    pub x: f64,
+    pub y: f64,
+    pub color: String,
+    pub hit: Value,
+}
+
 /// A layout's result: the primitives and the elements that belong to data.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Out {
     pub prims: Vec<Prim>,
     /// `{row, prim, …}`: `prim` indexes `prims`, `row` the input row (or -1).
     pub hits: Vec<Value>,
+    /// The points of thousands that others hide from the pointer: their primitive, their row and whether they
+    /// are faded. A selection dims them as the others.
+    pub(crate) under: Vec<(usize, usize, bool)>,
     /// The primitives a visual read from right to left keeps as they are (a dial).
     pub kept: Vec<crate::direction::Kept>,
-    /// A line chart's plot area (x, y, w, h), its points among the hits (`series`, `point`).
+    /// A line chart's plot area (x, y, w, h), its points among the hits (`series`, `point`) or in `near`.
     pub plot: Option<(f64, f64, f64, f64)>,
+    pub(crate) near: Vec<Near>,
+    /// The events each mark over a line chart stands for, by its primitive.
+    pub(crate) events: HashMap<usize, Value>,
     /// The scroll bars (the table pack's visuals, an organization chart larger than its visual, a
     /// gauge's small multiples).
     pub scroll: Vec<table::Scroll>,
@@ -328,7 +351,7 @@ pub fn layout(kind: &str, input: &Value, w: f64, h: f64) -> Out {
     let lang = lang_of(input);
     let mut drawn_rows = Vec::new();
     if k.id.is_some() || icons.is_some() {
-        let cells = rows_of(input, cuts::MAX_ROWS);
+        let cells = rows_of(input, most_rows(kind));
         let drawn: Vec<(usize, usize)> = out
             .hits
             .iter()
@@ -353,6 +376,11 @@ pub fn layout(kind: &str, input: &Value, w: f64, h: f64) -> Out {
         if icons.is_some() {
             drawn_rows.clone_from(&rows);
         }
+        match kind {
+            "sankey" => sankey::rows_of_flows(&out, &mut rows),
+            "calendar" => calendar::values_of_days(&out, &mut rows),
+            _ => {}
+        }
         crate::identity::stand_out(&mut out.prims, &k, rows);
     }
     crate::readable::settle(&mut out.prims, &k, w, h);
@@ -375,14 +403,16 @@ pub fn layout(kind: &str, input: &Value, w: f64, h: f64) -> Out {
     let drawn = out
         .hits
         .iter()
-        .any(|h| h.get("part").and_then(Value::as_str) != Some("col"));
+        .any(|h| !matches!(h.get("part").and_then(Value::as_str), Some("col" | "corner")));
     let unplaced = KINDS.contains(&kind) && out.cuts.unplaced(drawn, items, w, h);
     if out.cuts.empty() || unplaced {
         out.prims.clear();
         out.hits.clear();
+        out.under.clear();
         out.scroll.clear();
         out.legend = None;
         out.plot = None;
+        out.near.clear();
         out.view = None;
         out.zones = None;
     } else if said {
@@ -396,6 +426,9 @@ pub fn layout(kind: &str, input: &Value, w: f64, h: f64) -> Out {
         crate::direction::mirror(&mut out.prims, w, &out.kept);
         if let Some((x, _, wide, _)) = &mut out.plot {
             *x = w - *x - *wide;
+            for q in &mut out.near {
+                q.x = *wide - q.x;
+            }
         }
         for s in &mut out.scroll {
             s.mirror(w);
@@ -503,6 +536,14 @@ fn turned_input(input: &Value) -> bool {
     crate::direction::turned(direction, locale)
 }
 
+/// The most rows read by the visuals of `kind`.
+fn most_rows(kind: &str) -> usize {
+    match kind {
+        "scatter" => scatter::MAX_POINTS,
+        _ => cuts::MAX_ROWS,
+    }
+}
+
 /// The layout of a `w`×`h` visual whose notice leaves `room` of its height, each part in its zone
 /// when one is set (`crate::zones`).
 fn laid_out(kind: &str, input: &Value, k: &Look, (w, h): (f64, f64), room: f64) -> Out {
@@ -518,17 +559,14 @@ fn laid_out(kind: &str, input: &Value, k: &Look, (w, h): (f64, f64), room: f64) 
     } else {
         layout_of(kind, input, w, room)
     };
-    let most = if kind == "scatter" {
-        scatter::MAX_POINTS
-    } else {
-        cuts::MAX_ROWS
-    };
-    match cuts::unread(input, most) {
+    match cuts::unread(input, most_rows(kind)) {
         // Scatter+ names its points in its own note
         Some((_, Some(_))) if kind == "scatter" => {}
         Some((read, all)) => out.cuts.rows(read, all),
         None => {}
     }
+    out.cuts
+        .named(crate::pictures::MISSING, crate::pictures::missing(k));
     out
 }
 
@@ -667,7 +705,7 @@ fn named(input: &Value, k: usize) -> bool {
     }
 }
 
-/// Cell `k` of a row as a label: a date written with its column's format string (the input's
+/// Cell `k` of a row as a label: a date or a number written with its column's format string (the input's
 /// `formats[k]`, [`crate::fmt::date_label`]), else as [`cell_text`] writes it.
 pub(crate) fn cell_label(input: &Value, k: usize, v: Option<&Value>) -> String {
     let f: String = input
@@ -690,7 +728,9 @@ pub(crate) fn cell_label(input: &Value, k: usize, v: Option<&Value>) -> String {
         None | Some(Value::Null) if named(input, k) => {
             crate::visual_words::word(lang_of(input), "(Blank)").to_string()
         }
-        Some(Value::Number(_)) => crate::spec::local_num(&cell_text(v), lang_of(input)),
+        Some(Value::Number(_)) => cell_num(v)
+            .and_then(|n| crate::bvis::number_text(n, &f, lang_of(input)))
+            .unwrap_or_else(|| crate::spec::local_num(&cell_text(v), lang_of(input))),
         Some(Value::String(s)) => crate::value_icons::tagged(input, s, cell_text(v)),
         _ => cell_text(v),
     }
@@ -718,6 +758,11 @@ pub(crate) fn cell_num(v: Option<&Value>) -> Option<f64> {
 /// highlighted part of each row's measure (docs/formats/bicraft-visuals.md "Highlights").
 pub(crate) fn highlighted(input: &Value) -> bool {
     input.get("highlights").is_some_and(Value::is_array)
+}
+
+/// What the engine says of every row, when the input has some of them ([`crate::whole`]).
+pub(crate) fn whole_of(input: &Value) -> &Value {
+    input.get(crate::whole::KEY).unwrap_or(&Value::Null)
 }
 
 /// Row `i`'s highlighted part (`None`: not highlighted).
@@ -753,6 +798,22 @@ pub(crate) fn rows_of(input: &Value, max: usize) -> Vec<&[Value]> {
         .unwrap_or_default()
 }
 
+/// Where the rows of `input` stand among those of the whole result, and how many it has (`window`: `{offset, all}`, set where
+/// the app reads them as the reader scrolls, `crate::further`): `(0, None)` for all there are.
+pub(crate) fn window_of(input: &Value) -> (usize, Option<usize>) {
+    let at = |k: &str| {
+        input
+            .get("window")?
+            .get(k)?
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+    };
+    match at("all") {
+        Some(all) => (at("offset").unwrap_or(0), Some(all.min(1_000_000_000))),
+        None => (0, None),
+    }
+}
+
 pub(crate) fn options_of(input: &Value) -> &Value {
     match input.get("options") {
         Some(o @ Value::Object(_)) => o,
@@ -778,6 +839,31 @@ pub(crate) fn opt_num(o: &Value, k: &str, lo: f64, hi: f64, def: f64) -> f64 {
         .map_or(def, |v| v.max(lo).min(hi))
 }
 
+/// The format string of cell `k` of the input's rows ("": none; kit.ts `formatIn`).
+pub(crate) fn format_in(input: &Value, k: usize) -> &str {
+    let f = input.get("formats").and_then(|l| l.get(k));
+    f.and_then(Value::as_str).unwrap_or("")
+}
+
+/// The label of tick `v` of an axis of numbers that are names (a year, a rank), as their format `f` writes it:
+/// empty for a part of a whole number the format does not write (2017.5 in `0`), `None` without a format
+/// (format.ts `tickText`).
+pub(crate) fn tick_as(v: f64, f: &str, lang: &str) -> Option<String> {
+    let s = crate::bvis::number_text(v, f, lang)?;
+    let whole = v.round();
+    let hidden = (v - whole).abs() >= 1e-9 && crate::bvis::number_text(whole, f, lang).as_ref() == Some(&s);
+    Some(if hidden { String::new() } else { s })
+}
+
+/// What format string `f` says of the numbers written short or on an axis; nothing in a visual of an earlier
+/// version, which wrote them without their unit (kit.ts `unitIn`).
+pub(crate) fn unit_of(input: &Value, f: &str, lang: &str) -> FormatUnit {
+    if input.pointer("/theme/earlier").and_then(Value::as_bool) == Some(true) {
+        return FormatUnit::default();
+    }
+    FormatUnit::of(f, lang)
+}
+
 /// A number option within ±1e15 as set, else none (an axis end left automatic; kit.ts
 /// `optNumOrNull`).
 pub(crate) fn opt_num_or_none(o: &Value, k: &str) -> Option<f64> {
@@ -800,17 +886,23 @@ pub(crate) fn opt_color(o: &Value, k: &str, def: &str) -> String {
 }
 
 /// `named` as `texts` spell them: a name that is one of them itself, else the first of them equal to
-/// it up to the case of ASCII letters, else the name (the TypeScript's `respelled`, which has no
-/// better rule: Power BI does not tell a visual the model's language). BIcraft's own drawing has
-/// the values already as the model tells them apart ([`spell`]).
-pub(crate) fn respelled<'a>(named: &[String], texts: impl Iterator<Item = &'a str> + Clone) -> Vec<String> {
+/// it in the model's language, the options' `modelLanguage` ("": up to the case of ASCII letters), else
+/// the name (the TypeScript's `respelled`). BIcraft's own drawing has the values already as the model
+/// tells them apart ([`spell`]).
+pub(crate) fn respelled<'a>(
+    options: &Value,
+    named: &[String],
+    texts: impl Iterator<Item = &'a str> + Clone,
+) -> Vec<String> {
     let all: HashSet<&str> = texts.clone().collect();
     if named.iter().all(|n| all.contains(n.as_str())) {
         return named.to_vec();
     }
-    let mut low: HashMap<String, &str> = HashMap::new();
+    let language = opt_text(options, "modelLanguage", 35);
+    let same = TextIdentity::for_culture(Some(language.as_str()).filter(|l| !l.is_empty()));
+    let mut low: HashMap<EquivalenceKey, &str> = HashMap::new();
     for t in texts {
-        low.entry(t.to_ascii_lowercase()).or_insert(t);
+        low.entry(same.key(t)).or_insert(t);
     }
     named
         .iter()
@@ -818,7 +910,7 @@ pub(crate) fn respelled<'a>(named: &[String], texts: impl Iterator<Item = &'a st
             if all.contains(n.as_str()) {
                 return n.clone();
             }
-            low.get(&n.to_ascii_lowercase())
+            low.get(&same.key(n))
                 .map_or_else(|| n.clone(), |t| (*t).to_string())
         })
         .collect()
@@ -954,7 +1046,7 @@ pub(crate) fn respelled_in<'a>(
     if input.get("spelled") == Some(&Value::Bool(true)) {
         named
     } else {
-        respelled(&named, texts)
+        respelled(options_of(input), &named, texts)
     }
 }
 
@@ -1108,6 +1200,11 @@ pub(crate) fn legend(
     };
     let want = table::whole(input.get("legendFirst"), 1_000_000, 0);
     let row = crate::legends::row(names, &|s| fit(s, size, 140.0), at, want, &k.text);
+    if row.squeezed && !k.earlier && !title.is_empty() {
+        // the title left too little room for the entries: the entries alone
+        out.prims.truncate(from);
+        return legend(out, input, k, "", names, colors, x0, y, right, t, key, ink);
+    }
     for (i, x, name) in row.entries {
         let color = colors.get(i).map_or("", String::as_str);
         key.push(&mut out.prims, k, x, cy, color, ink(i));
@@ -1173,6 +1270,7 @@ pub(crate) fn legend_title(input: &Value, field: usize) -> String {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn legend_aside(
     out: &mut Out,
+    input: &Value,
     k: &Look,
     place: &'static str,
     title: &str,
@@ -1195,12 +1293,13 @@ pub(crate) fn legend_aside(
             title,
             ink: &k.label,
             key,
+            first: table::whole(input.get("legendFirst"), 1_000_000, 0),
         };
         let items = names
             .iter()
             .map(String::as_str)
             .zip(colors.iter().map(String::as_str));
-        side_legend::draw(&mut out.prims, k, &side, items, t, (w, h), ink);
+        out.legend = side_legend::draw(&mut out.prims, k, &side, items, t, (w, h), ink);
         out.beside(place, wide);
     }
     wide
@@ -1502,6 +1601,19 @@ pub fn input_of(v: &Value, ds: &Dataset, lang: &str) -> Value {
         "scatter" => &["details", "legend"],
         "mekko" => &["category", "series"],
         "gauge" => &["trend", "multiples"],
+        "card" => &["category"],
+        "ring" => &["category", "legend"],
+        "map" => &[
+            "location",
+            "latitude",
+            "longitude",
+            "destination",
+            "legend",
+            map::WITHIN,
+        ],
+        "org" => &["id", "parent", "label"],
+        "sankey" => &["source", "destination"],
+        "calendar" => &["date"],
         _ => &[],
     };
     if !ds.row_colors.is_empty()
@@ -1521,12 +1633,22 @@ pub fn input_of(v: &Value, ds: &Dataset, lang: &str) -> Value {
     if let Some(t) = cp.get("today").and_then(Value::as_f64).filter(|t| t.is_finite()) {
         input["today"] = json!(t);
     }
+    let whole = &get(v, "data")[crate::whole::KEY];
+    if matches!(kind, "mekko" | "linearea") && whole.is_object() {
+        input[crate::whole::KEY] = whole.clone();
+    }
+    // what the engine says of all of a Scatter+'s points, when it gives some of them (`crate::crowd`)
+    let crowd = &get(v, "data")[crate::crowd::KEY];
+    if kind == "scatter" && crowd.is_object() {
+        input["crowd"] = crowd.clone();
+        input["figures"] = get(crowd, "figures").clone();
+    }
     // the measures of Scatter+'s thresholds, each its values row by row (`bands::thresholds`)
     if kind == "scatter" && !ds.empty {
-        let of = |role: &str| -> Vec<Value> {
+        let of = |role: &str, most: usize| -> Vec<Value> {
             let own = ds.cols.iter().enumerate();
             own.filter(|(_, c)| c.role.eq_ignore_ascii_case(role))
-                .take(bands::MAX_THRESHOLDS)
+                .take(most)
                 .map(|(i, _)| {
                     ds.rows
                         .iter()
@@ -1535,9 +1657,15 @@ pub fn input_of(v: &Value, ds: &Dataset, lang: &str) -> Value {
                 })
                 .collect()
         };
-        let (x, y) = (of("xThresholds"), of("yThresholds"));
-        if !(x.is_empty() && y.is_empty()) {
-            input["limits"] = json!({"x": x, "y": y});
+        let most = bands::MAX_THRESHOLDS;
+        let (x, y) = (of("xThresholds", most), of("yThresholds", most));
+        // (and those of its zones' names and colours: `bands::told`)
+        let (names, colors) = (
+            of("zoneNames", bands::MAX_ZONES),
+            of("zoneColors", bands::MAX_ZONES),
+        );
+        if ![&x, &y, &names, &colors].iter().all(|l| l.is_empty()) {
+            input["limits"] = json!({"x": x, "y": y, "names": names, "colors": colors});
         }
     }
     // the value a ranking of cards compares with
@@ -1601,6 +1729,15 @@ pub(crate) fn matrix_totals_shown(v: &Value, ctx: &Ctx<'_>) -> crate::tables::To
     )
 }
 
+/// The first figure BIcraft Card `v` shows, as it is written there; `None`: it makes a card for each value of a
+/// category.
+pub(crate) fn card_figure(v: &Value, ds: &Dataset, ctx: &Ctx<'_>) -> Option<String> {
+    let mut input = input_of(v, ds, &ctx.own_lang);
+    input["theme"] = crate::spec::theme_value(v, ctx);
+    input["locale"] = json!(ctx.locale);
+    card::figure(&input)
+}
+
 /// The body of a visual of the pack: its layout over its data, drawn as its TypeScript draws
 /// it in Power BI (unselected, every node as its saved collapse state says); what it leaves out
 /// past its limits, in English.
@@ -1626,10 +1763,21 @@ pub(crate) fn body(
     if kind == "slicer" {
         slicer::add_input(&mut input, v);
     }
+    // the rows past these are read as the reader scrolls: nothing is left out
+    if matches!(kind, "slicer" | "card")
+        && ctx.reads_further()
+        && let Some(all) = ds.total_rows
+        && let Some(o) = input.as_object_mut()
+    {
+        o.remove("unread");
+        let all = all.max(ds.offset.saturating_add(ds.rows.len()));
+        o.insert("window".into(), json!({"offset": ds.offset, "all": all}));
+    }
     join_spellings(&mut input, kind, ctx.identity);
     spell(&mut input, kind, ctx.identity);
     if kind == "matrix" {
         input["firstAcross"] = json!(ctx.scrolled_across());
+        input["sort"] = pivot::sort_input(v);
         let pivot = pivot::Pivot::read(&mut input, ds, ctx);
         let out = layout(kind, &input, f64::from(b.w), f64::from(b.h));
         pivot.draw(cv, &input, &out, v, ds, ctx);
@@ -1662,7 +1810,12 @@ pub(crate) fn body(
         // a file has no button to press
         input["options"]["still"] = json!(!ctx.ix.on());
     }
-    if kind == "gauge" {
+    if kind == "scatter" {
+        input["asks"] = json!(ctx.ix.on());
+        // (its labels may be those of the points selected)
+        input["selected"] = json!(ctx.ix.rows_selected(MAX_SELECTED));
+    }
+    if matches!(kind, "gauge" | "ring") {
         crate::item_scroll::Reader::add(&mut input, ctx);
     }
     if kind == "map" {
@@ -1672,7 +1825,7 @@ pub(crate) fn body(
     crate::legends::push_bar(&mut out.prims, out.legend.as_ref(), ctx);
     let mut targets = targets(kind, &input, &out, ds, ctx);
     if let Some(area) = out.plot.filter(|_| ctx.ix.on()) {
-        linearea::stops(cv, &out, area, &mut targets, ds, ctx);
+        linearea::stops(cv, (kind, &input, &out), area, &mut targets, ds, ctx);
     }
     // the columns of the selection ids (the TypeScript's `idOf` columns)
     let id_roles: &[&str] = match kind {
@@ -1684,7 +1837,8 @@ pub(crate) fn body(
         "linearea" => &["axis", "series"],
         "waterfall" => &["category", "group", "subtotal"],
         "gauge" => &["trend", "multiples"],
-        "card" | "ring" => &["category"],
+        "card" => &["category"],
+        "ring" => &["category", "around", "multiples"],
         "map" => &["location", "latitude", "longitude", "destination", "legend"],
         _ => &["source", "destination", "steps"],
     };
@@ -1971,6 +2125,20 @@ fn row_targets(
                 let sel = day.and_then(|z| days.get(&z)).cloned();
                 (sel.unwrap_or_else(|| one(row)), tip)
             }
+            // the words that draw the points the other way
+            "scatter" if h.get("drawing").is_some() => {
+                let what = match sk(h, "drawing") {
+                    "points" => "Show the points",
+                    _ => "Show the heat map",
+                };
+                list.push(Target {
+                    prims: vec![prim],
+                    tip: vec![(String::new(), word(ctx, what))],
+                    send: Some(json!({"action": "scatter_drawing", "drawing": sk(h, "drawing")})),
+                    ..Target::default()
+                });
+                continue;
+            }
             "scatter" => match h.get("rows").and_then(Value::as_array) {
                 // a density cell: its rows, and how many points it holds
                 Some(all) => {
@@ -1983,6 +2151,26 @@ fn row_targets(
                         tip.push((word(ctx, "Zone"), s(h, "zone")));
                     }
                     tip.push((word(ctx, "Points"), num_text(ds, None, num(h, "n"), ctx)));
+                    let lead = get(h, "lead");
+                    if let (Some(name), Some(n)) = (lead.get(0).and_then(Value::as_str), lead.get(1)) {
+                        let n = num_text(ds, None, n.as_f64().unwrap_or(0.0), ctx);
+                        tip.push((word(ctx, "Most of them"), format!("{name} ({n})")));
+                    }
+                    if let Some(c) = col("cellColors").filter(|_| num(h, "value").is_finite()) {
+                        let name = ds.cols.get(c).map(|c| c.name.clone()).unwrap_or_default();
+                        let said = crate::visual_words::fill(&ctx.ui_lang, "Average of {0}", &[&name]);
+                        tip.push((said, num_text(ds, Some(c), num(h, "value"), ctx)));
+                    }
+                    for (role, key) in [("x", "x"), ("y", "y")] {
+                        let ends = get(h, key);
+                        let of = |i: usize| ends.get(i).and_then(Value::as_f64);
+                        if let (Some(c), Some(a), Some(b)) = (col(role), of(0), of(1)) {
+                            let name = ds.cols.get(c).map(|c| c.name.clone()).unwrap_or_default();
+                            let (a, b) = (num_text(ds, Some(c), a, ctx), num_text(ds, Some(c), b, ctx));
+                            tip.push((name, if a == b { a } else { format!("{a} – {b}") }));
+                        }
+                    }
+                    let part = h.get("part").filter(|p| p.is_object()).cloned();
                     if let Some(more) = h.get("more").and_then(Value::as_array) {
                         // a zone's name: its swatch, its words and its number in the zone
                         let more = more.iter().filter_map(|p| usize::try_from(p.as_u64()?).ok());
@@ -1990,6 +2178,17 @@ fn row_targets(
                             rows: sel,
                             prims: std::iter::once(prim).chain(more).collect(),
                             tip,
+                            part,
+                            ..Target::default()
+                        });
+                        continue;
+                    }
+                    if part.is_some() {
+                        list.push(Target {
+                            prims: vec![prim],
+                            tip,
+                            part,
+                            faded: h.get("fade").and_then(Value::as_bool) == Some(true),
                             ..Target::default()
                         });
                         continue;
@@ -2018,6 +2217,7 @@ fn row_targets(
                         prims: vec![prim],
                         tip: tip.iter().map(|l| (part(l, 0), part(l, 1))).collect(),
                         event: Some(s(h, "link")),
+                        events: out.events.get(&prim).cloned(),
                         ..Target::default()
                     });
                     continue;
@@ -2072,15 +2272,26 @@ fn row_targets(
                 }
             }
         };
+        // what is drawn with the mark (an org chart's bar, avatar and texts) goes with it
+        let more = h.get("more").and_then(Value::as_array).into_iter().flatten();
+        let more = more.filter_map(|p| usize::try_from(p.as_u64()?).ok());
         list.push(Target {
             rows: rows_sel,
             prims: vec![prim],
+            with: more.collect(),
             at: Vec::new(),
             tip,
             faded: h.get("fade").and_then(Value::as_bool) == Some(true),
             ..Target::default()
         });
     }
+    list.extend(out.under.iter().map(|(prim, row, faded)| Target {
+        rows: vec![*row],
+        prims: vec![*prim],
+        faded: *faded,
+        under: true,
+        ..Target::default()
+    }));
     list
 }
 

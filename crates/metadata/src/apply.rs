@@ -89,6 +89,48 @@ pub(crate) fn apply_fresh(
     d.ed.finish()
 }
 
+/// The rows of `base` for a model of another `culture`, whose identifier is `lcid`: the columns are then stored
+/// under it. Their texts are the caller's to write again, in its order.
+pub(crate) fn reculture(
+    base: &MetadataTables,
+    culture: &str,
+    lcid: u32,
+    now: i64,
+) -> Result<MetadataTables, Error> {
+    let mut ed = Editor::new(base, now, None)?;
+    for (pos, _) in sorted(base, "Model") {
+        ed.set("Model", pos, "Culture", culture.into())?;
+    }
+    for (pos, r) in sorted(base, "ColumnStorage") {
+        if r.int("Locale").is_some_and(|l| l != 0) {
+            ed.set("ColumnStorage", pos, "Locale", i64::from(lcid).into())?;
+        }
+    }
+    ed.finish()
+}
+
+/// The rows of `base` with other texts for the queries of the partitions of the tables named: (table, text).
+pub(crate) fn restate(
+    base: &MetadataTables,
+    texts: &[(String, String)],
+    now: i64,
+) -> Result<MetadataTables, Error> {
+    let mut ed = Editor::new(base, now, None)?;
+    for (table, text) in texts {
+        let named = |r: &Row<'_>| r.string("Name").is_some_and(|n| n == *table);
+        let id = sorted(base, "Table").into_iter().find(|(_, r)| named(r));
+        let id = id.and_then(|(_, r)| r.id());
+        let id = id.ok_or_else(|| Error::Invalid(format!("table `{table}` is not in the metadata")))?;
+        for (pos, _) in sorted(base, "Partition")
+            .into_iter()
+            .filter(|(_, r)| r.int("TableID") == Some(id))
+        {
+            ed.set("Partition", pos, "QueryDefinition", text.as_str().into())?;
+        }
+    }
+    ed.finish()
+}
+
 // ---------------------------------------------------------------------------------------------
 // Index: base row positions aligned with the collections of `build(base)`.
 
@@ -1122,7 +1164,8 @@ impl<'a> Differ<'a> {
     }
 
     /// The name, the query group, the plain properties, the annotations and the nested objects of the
-    /// partitions are metadata; any other difference is new data.
+    /// partitions are metadata, and so is the query of a table that keeps its rows
+    /// ([`bicraft_model::rows_kept`]); any other difference is new data.
     fn partitions(&mut self, o: &Table, t: &Table, at: At, object: &str) -> Result<(), Error> {
         let nested = |k: &str| {
             k == "annotations"
@@ -1130,10 +1173,14 @@ impl<'a> Differ<'a> {
                 || handles(spec::PARTITION_CHILDREN, k)
                 || scalars::find(scalars::PARTITION, k).is_some()
         };
+        let kept = bicraft_model::rows_kept::same_queries(o, t);
         let plain = |p: &Partition| {
             let mut p = p.clone();
             p.extra.retain(|k, _| !nested(k));
             p.name.clear();
+            if kept {
+                p.expression = None;
+            }
             p
         };
         let rows: Vec<At> = sorted(self.base, "Partition")
@@ -1158,6 +1205,11 @@ impl<'a> Differ<'a> {
                 if a.name != b.name {
                     self.ed
                         .set("Partition", row.pos, "Name", b.name.as_str().into())?;
+                }
+                if a.expression != b.expression {
+                    let text = b.expression.as_deref().unwrap_or_default();
+                    self.ed
+                        .set("Partition", row.pos, "QueryDefinition", text.into())?;
                 }
                 self.scalars("Partition", row.pos, scalars::PARTITION, extras, &object)?;
                 let group = |p: &Partition| {

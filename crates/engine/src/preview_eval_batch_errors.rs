@@ -1,4 +1,4 @@
-//! Errors carried beside the values of a column (`docs/dev/batch-evaluation.md`): which rows have one, and each
+//! Errors carried beside the values of a column (`docs/dev/engine.md`, "Errors"): which rows have one, and each
 //! different error once. One that no expression asks for goes away with its rows; one that reaches the answer is
 //! told in the evaluator's words, that of the first row it would have read.
 //!
@@ -18,7 +18,7 @@ use super::{Codes, Failing, gathered};
 use crate::preview::seam;
 
 /// Why a row has no value.
-pub(in super::super) type Wrong = Arc<Fail>;
+pub(in super::super::super) type Wrong = Arc<Fail>;
 
 /// The errors of some rows.
 #[derive(Clone, Debug)]
@@ -113,7 +113,7 @@ impl Listing {
 
 /// The failure of the engine as the error of a value, or as the end of the question: its time, its work or its
 /// memory is over, or its data are not there.
-pub(in super::super) fn carried(f: Fail) -> Result<Wrong, Fail> {
+pub(in super::super::super) fn carried(f: Fail) -> Result<Wrong, Fail> {
     match f {
         Fail::Miss(_) => Err(f),
         f if stops(&f) => Err(f),

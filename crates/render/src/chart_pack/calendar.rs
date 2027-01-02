@@ -17,9 +17,9 @@ use crate::look::{LEGACY_PALETTE, Look, mix, text_w};
 use crate::side_legend;
 use crate::spec::{
     Prim, TextOpts, civil_from_days, days_from_civil, dressed, fmt_auto, local_num, parse_iso, r2, text_opts,
-    unit_text,
 };
 use crate::visual_words;
+use crate::zones::Pass;
 
 #[path = "calendar_stripes.rs"]
 mod stripes;
@@ -163,6 +163,7 @@ fn minimal_cell(aw: f64, ah: f64, weeks: i64, rows: f64) -> f64 {
 
 /// What the modern drawing of the days needs.
 struct Grid<'a> {
+    input: &'a Value,
     /// The rows of weeks, one over the other: a year each, or the parts of one year.
     blocks: &'a [Block],
     weeks: i64,
@@ -197,6 +198,9 @@ struct Values {
     t: TextOpts,
     most: f64,
     lang: &'static str,
+    /// The measure's format string, and what it says of a number.
+    format: String,
+    unit: crate::fmt::FormatUnit,
     /// The days one row gives, written with its value's own dynamic format.
     own: HashMap<i64, String>,
 }
@@ -211,12 +215,10 @@ fn day_value(
     s: &Values,
 ) {
     let size = s.t.set.size;
-    let plain = s
-        .own
-        .get(&z)
-        .cloned()
-        .unwrap_or_else(|| local_num(&fmt_auto(v), s.lang));
-    let label = unit_text(&s.t, v, s.most, s.lang, plain);
+    let plain = s.own.get(&z).cloned().unwrap_or_else(|| {
+        crate::bvis::number_text(v, &s.format, s.lang).unwrap_or_else(|| local_num(&fmt_auto(v), s.lang))
+    });
+    let label = s.unit.label(&s.t, v, s.most, s.lang, plain);
     if est(&label, size) + 2.0 <= w && size + 1.0 <= h {
         let ink = lk.on(c, c);
         out.prims.push(dressed(
@@ -242,7 +244,11 @@ fn day_cell(
     values: Option<&Values>,
 ) {
     out.hit(row as i64, json!({"day": z, "value": v}));
-    let tile = lk.tile(x, y, w, h, c, corner, false);
+    let cell = |y: f64, h: f64| {
+        lk.tile(x, y, w, h, c, corner, false)
+            .marked(crate::identity::Mark::Flow)
+    };
+    let tile = cell(y, h);
     let Some(parts) = parts else {
         out.prims.push(tile.inked(Ink::Size(scale)));
         if let Some(s) = values {
@@ -254,7 +260,7 @@ fn day_cell(
     if let Some(p) = crate::look::part(v, parts.get(&z).copied()) {
         let ph = h * p / v;
         out.hit(row as i64, json!({"day": z, "value": v}));
-        out.prims.push(lk.tile(x, y + h - ph, w, ph, c, corner, false));
+        out.prims.push(cell(y + h - ph, ph));
     }
 }
 
@@ -294,7 +300,7 @@ fn modern(
     let year_gap = YEAR_GAP;
     // the scale at the left or right takes its column from the days
     let full = w;
-    let scale = Scale::new(g.title, g.vmin, g.vmax, g.low, g.high, g.lang);
+    let scale = Scale::new(g.title, (g.vmin, g.vmax), (g.low, g.high), g.input, g.lang);
     let side = if g.show_legend {
         scale.width(lk, g.place, &tg, 15.0, (w, h))
     } else {
@@ -433,12 +439,16 @@ fn modern(
     }
     if rowed {
         // the lowest value, five steps and the highest, right-aligned under the grid
-        let (min_text, max_text) = (scale.lo, scale.hi);
         let s = 12.0;
+        let size = tg.set.size;
+        let wide = est(&scale.lo, size) + est(&scale.hi, size) + 84.0;
+        let scale = scale.in_row(size, wide, w - 2.0 * PAD);
+        let more = scale.before(f64::INFINITY, size);
+        let (min_text, max_text) = (scale.lo.clone(), scale.hi.clone());
         let ly = if legend_top { head } else { y0 + total } + (legend_h - s) / 2.0;
-        let wide = est(&min_text, tg.set.size) + est(&max_text, tg.set.size) + 84.0;
+        let wide = wide + more;
         let right = (x0 + gw - gap).max(lk.since(PAD + wide, 0.0)).min(w - PAD);
-        let xs = right - est(&max_text, tg.set.size) - 6.0 - 5.0 * (s + 3.0) + 3.0;
+        let xs = right - est(&max_text, tg.set.size) - 6.0 - 5.0 * (s + 3.0) + 3.0 - more;
         let from = xs - 6.0 - est(&min_text, tg.set.size);
         let start = out.prims.len();
         if from >= PAD {
@@ -449,17 +459,21 @@ fn modern(
                     &tg,
                 ));
             }
+            let mut steps = Vec::new();
             for k in if scale.flat { 4 } else { 0 }..5 {
                 let kf = f64::from(k);
                 let c = shade(lk, g.low, g.high, kf / 4.0);
+                let x = xs + kf * (s + 3.0) + scale.before(kf / 4.0, size);
+                steps.push((kf / 4.0, x));
                 out.prims.push(
-                    lk.tile(xs + kf * (s + 3.0), ly, s, s, &c, lk.since(2.0, 3.0), false)
+                    lk.tile(x, ly, s, s, &c, lk.since(2.0, 3.0), false)
                         .inked(Ink::Size(kf / 4.0)),
                 );
             }
+            scale.mark_limits(out, lk, &tg, &steps, (ly + s / 2.0, s + 6.0));
             out.prims.push(dressed(
                 text(
-                    xs + 5.0 * (s + 3.0) - 3.0 + 6.0,
+                    xs + more + 5.0 * (s + 3.0) - 3.0 + 6.0,
                     ly + s / 2.0,
                     max_text,
                     tg.set.size,
@@ -492,6 +506,52 @@ fn shade(lk: &Look, low: &str, high: &str, t: f64) -> String {
     }
 }
 
+/// Describes the scale for a zone of its own: its five steps, the lowest and the highest value beside
+/// the first and the last, and what the dash of a day without data (`missing`: its colour) stands for.
+fn scale_key(
+    out: &mut Out,
+    lk: &Look,
+    scale: &Scale<'_>,
+    place: &'static str,
+    lang: &str,
+    t: &TextOpts,
+    missing: Option<&str>,
+) {
+    let steps: Vec<f64> = if scale.flat {
+        vec![1.0]
+    } else {
+        (0..5).map(|i| f64::from(i) / 4.0).collect()
+    };
+    let last = steps.len() - 1;
+    let mut names: Vec<String> = (0..=last)
+        .map(|i| match i {
+            i if i == last => scale.hi.clone(),
+            0 => scale.lo.clone(),
+            _ => String::new(),
+        })
+        .collect();
+    let mut colors: Vec<String> = steps
+        .iter()
+        .map(|t| shade(lk, scale.low, scale.high, *t))
+        .collect();
+    // (each limit after the last step under it)
+    for (at, s) in &scale.limits {
+        let under = steps.iter().rposition(|t| t <= at);
+        if let Some(n) = under.and_then(|i| names.get_mut(i)) {
+            let sep = if n.is_empty() { "| " } else { " | " };
+            n.push_str(sep);
+            n.push_str(s);
+        }
+    }
+    if let Some(c) = missing {
+        names.push(visual_words::word(lang, "Day without data").to_string());
+        colors.push(c.to_string());
+    }
+    let ink = |i: usize| steps.get(i).map_or(Ink::Empty, |t| Ink::Size(*t));
+    let place = if place.is_empty() { "Bottom" } else { place };
+    out.describe(lk, place, scale.title, &names, &colors, t, Key::Bar, &ink);
+}
+
 /// Moves the scale's row, drawn from primitive `start` on against the days' end with its first text
 /// at `from`, to the place along the days the look gives: its title (`head`, where it ends, from
 /// [`PAD`]) goes with it from their start `x0`.
@@ -511,6 +571,12 @@ fn row_along(prims: &mut [Prim], start: usize, lk: &Look, (x0, head): (f64, f64)
     }
 }
 
+/// `v`, a value of the calendar, as its measure's format writes it.
+fn figure(input: &Value, v: f64, lang: &str) -> String {
+    crate::bvis::number_text(v, super::format_in(input, 1), lang)
+        .unwrap_or_else(|| local_num(&fmt_auto(v), lang))
+}
+
 /// The legend's scale: its title, its lowest and highest values as text and in colour.
 struct Scale<'a> {
     /// Every day has the same value: one step of the scale, and its value.
@@ -520,17 +586,78 @@ struct Scale<'a> {
     hi: String,
     low: &'a str,
     high: &'a str,
+    /// The author's limits between the lowest and the highest value: where on the scale (0 to 1), and as text.
+    limits: Vec<(f64, String)>,
 }
 
+/// The width of a limit in the scale's row beside its text: its line and the space round both.
+const LIMIT: f64 = 14.0;
+
 impl<'a> Scale<'a> {
-    fn new(title: &'a str, vmin: f64, vmax: f64, low: &'a str, high: &'a str, lang: &str) -> Self {
+    fn new(
+        title: &'a str,
+        (vmin, vmax): (f64, f64),
+        (low, high): (&'a str, &'a str),
+        input: &Value,
+        lang: &str,
+    ) -> Self {
+        let o = super::options_of(input);
+        let mut limits: Vec<(f64, String)> = ["limit1", "limit2"]
+            .iter()
+            .filter_map(|k| super::opt_num_or_none(o, k))
+            .filter(|v| *v > vmin && *v < vmax)
+            .map(|v| ((v - vmin) / (vmax - vmin), figure(input, v, lang)))
+            .collect();
+        limits.sort_by(|a, b| a.0.total_cmp(&b.0));
+        limits.dedup_by(|a, b| a.1 == b.1);
         Self {
             flat: vmax <= vmin,
             title,
-            lo: local_num(&fmt_auto(vmin), lang),
-            hi: local_num(&fmt_auto(vmax), lang),
+            lo: figure(input, vmin, lang),
+            hi: figure(input, vmax, lang),
             low,
             high,
+            limits,
+        }
+    }
+
+    /// The same, its limits only where a row with them fits in `room` pixels, `wide` being its width without.
+    fn in_row(mut self, size: f64, wide: f64, room: f64) -> Self {
+        if wide + self.before(f64::INFINITY, size) > room {
+            self.limits.clear();
+        }
+        self
+    }
+
+    /// The width the limits under step `t` take in the row.
+    fn before(&self, t: f64, size: f64) -> f64 {
+        let under = self.limits.iter().filter(|l| l.0 < t);
+        under.map(|l| est(&l.1, size) + LIMIT).sum()
+    }
+
+    /// The limits of a row whose steps are at `step(t)`, each before the first step over it: a line across the
+    /// row, `high` pixels high, and its value.
+    fn mark_limits(
+        &self,
+        out: &mut Out,
+        lk: &Look,
+        t: &TextOpts,
+        steps: &[(f64, f64)],
+        (y, high): (f64, f64),
+    ) {
+        let size = t.set.size;
+        for (i, (at, s)) in self.limits.iter().enumerate() {
+            let Some((_, x)) = steps.iter().find(|(k, _)| k > at) else {
+                continue;
+            };
+            // (two under one step stand side by side)
+            let over = steps.iter().find(|(k, _)| k > at).map_or(1.0, |s| s.0);
+            let after = self.limits.iter().skip(i).filter(|l| l.0 < over);
+            let x = x - after.map(|l| est(&l.1, size) + LIMIT).sum::<f64>() + 2.0;
+            out.prims
+                .push(super::line(x, y - high / 2.0, x, y + high / 2.0, &lk.label, 1.5));
+            let p = text(x + 4.0, y, s.clone(), size, &lk.text, "start");
+            out.prims.push(dressed(p, t));
         }
     }
 
@@ -543,7 +670,9 @@ impl<'a> Scale<'a> {
             side_legend::width(
                 lk,
                 self.title,
-                [self.lo.as_str(), self.hi.as_str()],
+                [self.lo.as_str(), self.hi.as_str()]
+                    .into_iter()
+                    .chain(self.limits.iter().map(|l| l.1.as_str())),
                 Key::Bar,
                 size,
                 w,
@@ -577,8 +706,23 @@ impl<'a> Scale<'a> {
         };
         out.prims.push(value(&self.hi, y));
         y += size + 4.0;
+        let head = y;
+        let mut free = f64::INFINITY;
         for k in (if self.flat { 4 } else { 0 }..5).rev() {
             let kf = f64::from(k) / 4.0;
+            // a limit: a line between the step over it and the one under it, its value beside them
+            for (_, v) in self.limits.iter().rev().filter(|l| l.0 >= kf && l.0 < kf + 0.25) {
+                let edge = y - gap / 2.0;
+                let beside = Key::Bar.reach(lk).max(s + 2.0);
+                let v = fit(v, size, side_legend::room(lk, wide, beside));
+                out.prims
+                    .push(super::line(x - 2.0, edge, x + s, edge, &lk.label, 1.5));
+                if !v.is_empty() && (free.is_infinite() || edge - free >= size + 1.0) {
+                    free = edge;
+                    let p = text(x + beside, edge.max(head), v, size, &lk.text, "start");
+                    out.prims.push(dressed(p, t));
+                }
+            }
             let c = shade(lk, self.low, self.high, kf);
             out.prims.push(
                 lk.tile(x, y, s, s, &c, lk.since(2.0, 3.0), false)
@@ -692,11 +836,13 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         mix(&high, if lk.night { &lk.surface } else { "#FFFFFF" }, 0.86)
     };
     let low = opt_color(o, "low", &tint);
-    let empty = opt_color(o, "empty", if own { "#EFEFEF" } else { &lk.empty });
+    let empty = opt_color(o, "empty", if own && lk.earlier { "#EFEFEF" } else { &lk.empty });
     let text9 = input.get("text").unwrap_or(&Value::Null);
     // a stroke per day over the whole height (`stripes`)
     let striped = opt_bool(o, "stripes", false) && !lk.earlier;
-    let show_legend = text_opts(text9, "legend", 9.0, &lk.text).shown(opt_bool(o, "showLegend", true));
+    // (in a zone of its own, the scale is drawn there: `scale_key`)
+    let show_legend = lk.pass != Pass::Chart
+        && text_opts(text9, "legend", 9.0, &lk.text).shown(opt_bool(o, "showLegend", true));
     let tx9 = text_opts(text9, "x", 9.0, &lk.text);
     let tg9 = text_opts(text9, "legend", 9.0, &lk.text);
     let show_x9 = tx9.shown(true);
@@ -771,8 +917,11 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         }
     }
     let tl = text_opts(text9, "labels", lk.tick, &lk.label);
+    let format = super::format_in(input, 1).to_string();
     let values = tl.shown(false).then(|| Values {
         t: tl,
+        unit: super::unit_of(input, &format, lang),
+        format,
         most: vmin.abs().max(vmax.abs()),
         lang,
         own: own.into_iter().filter_map(|(z, t)| Some((z, t?))).collect(),
@@ -801,6 +950,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         let left = years.iter().filter(|y| **y < first_year).count();
         out.cuts.add("Years not drawn: {0}", left);
         let s = stripes::Stripes {
+            input,
             o,
             lk: &lk,
             text: text9,
@@ -834,7 +984,12 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         30.0
     };
     // the scale at the left or right takes its column from the days
-    let scale = Scale::new(&title, vmin, vmax, &low, &high, lang);
+    let scale = Scale::new(&title, (vmin, vmax), (&low, &high), input, lang);
+    if show_legend {
+        let own = text_opts(text9, "legend", lk.tick, &lk.text);
+        let t = if lk.minimal() { &tg9 } else { &own };
+        scale_key(&mut out, &lk, &scale, place, lang, t, None);
+    }
     let side = if !show_legend {
         0.0
     } else if lk.minimal() {
@@ -917,6 +1072,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         // Modern and Bold: the cells fill the visual
         let edge = opt_color(o, "monthEdge", if lk.staged() { &lk.label } else { &lk.axis });
         let g = Grid {
+            input,
             blocks: &blocks,
             weeks,
             sunday_first,
@@ -1030,12 +1186,16 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         } else {
             lk.since(foot + 12.0, h).min(h - PAD - 12.0)
         };
-        let (min_text, max_text) = (scale.lo, scale.hi);
-        let wide = est(&min_text, tg9.set.size) + est(&max_text, tg9.set.size) + 68.0;
+        let size = tg9.set.size;
+        let wide = est(&scale.lo, size) + est(&scale.hi, size) + 68.0;
+        let scale = scale.in_row(size, wide, w - 2.0 * PAD);
+        let more = scale.before(f64::INFINITY, size);
+        let (min_text, max_text) = (scale.lo.clone(), scale.hi.clone());
+        let wide = wide + more;
         let right = (x0 + weeks as f64 * c - gap)
             .max(lk.since(PAD + wide, w))
             .min(w - PAD);
-        let xs = right - est(&max_text, tg9.set.size) - 4.0 - 5.0 * 12.0;
+        let xs = right - est(&max_text, tg9.set.size) - 4.0 - 5.0 * 12.0 - more;
         let from = xs - 4.0 - est(&min_text, tg9.set.size);
         let start = out.prims.len();
         if from >= PAD {
@@ -1046,24 +1206,20 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                     &tg9,
                 ));
             }
+            let mut steps = Vec::new();
             for k in if scale.flat { 4 } else { 0 }..5 {
                 let kf = f64::from(k);
+                let x = xs + kf * 12.0 + scale.before(kf / 4.0, size);
+                steps.push((kf / 4.0, x));
                 out.prims.push(
-                    lk.tile(
-                        xs + kf * 12.0,
-                        ly,
-                        10.0,
-                        10.0,
-                        &shade(&lk, &low, &high, kf / 4.0),
-                        2.0,
-                        false,
-                    )
-                    .inked(Ink::Size(kf / 4.0)),
+                    lk.tile(x, ly, 10.0, 10.0, &shade(&lk, &low, &high, kf / 4.0), 2.0, false)
+                        .inked(Ink::Size(kf / 4.0)),
                 );
             }
+            scale.mark_limits(&mut out, &lk, &tg9, &steps, (ly + 5.0, 14.0));
             out.prims.push(dressed(
                 text(
-                    xs + 5.0 * 12.0 + 2.0,
+                    xs + more + 5.0 * 12.0 + 2.0,
                     ly + 5.0,
                     max_text,
                     tg9.set.size,
@@ -1076,4 +1232,15 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         }
     }
     out
+}
+/// Gives each of `rows` its day's value: the cells of a calendar are all of one size.
+pub(super) fn values_of_days(out: &Out, rows: &mut [crate::identity::Row]) {
+    let of: HashMap<u64, f64> = out
+        .hits
+        .iter()
+        .filter_map(|h| Some((h.get("row")?.as_u64()?, h.get("value")?.as_f64()?)))
+        .collect();
+    for r in rows {
+        r.value = of.get(&(r.row as u64)).copied();
+    }
 }

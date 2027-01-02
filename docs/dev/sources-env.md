@@ -1,22 +1,14 @@
-# Data sources and environment profiles
+# Sources and environment profiles: how
 
-A Power BI model often points at a different place in each environment. File sources use absolute
-paths, such as `C:\Users\me\Finance\sales.xlsx`. Databases use a development server, and
-Databricks uses a development workspace. Power BI Desktop has no relative paths for Excel and CSV
-sources, and deployment rules in the service cover only some cases. BIcraft rewrites these sources
-in the model's M text, without running it:
+How to move a report from test to production, the options and what a profile holds: [the guide](../guide/sources-env.md). What this page was before: [the history](../history/sources-env.md).
 
-- `sources.list` lists every data source and its arguments;
-- `sources.rebase` moves file paths to another root folder, optionally relative to a text
-  parameter, and maps servers, databases, Databricks hosts and URLs;
-- `env.apply` and `env.check` use named profiles from a versioned file, `bicraft.env.yaml`.
+BIcraft rewrites the places in the model's M text without running it. Code: `crates/engine/src/sources.rs` (`sources.list`, `sources.rebase`), `crates/engine/src/envprofile.rs` (`env.list`, `env.check`,
+`env.apply`), `apps/bicraft-cli/src/env_cmd.rs`.
 
-All of them work on PBIP projects (TMDL and TMSL), model.bim files and PBIT templates. On a PBIX
-that stores data, a rewrite that touches only tables of files loads them again from their new place in the same edit
-(`reload_pbix` in `crates/engine/src/sources.rs`, through `query.apply`; outside a server, `to` is the folder allowed), and changes
-nothing when a file is not there. The others are refused (only `dry_run` works): a database, a table of several partitions, a
-new parameter, because the stored rows would no longer match the queries. Save the PBIX as a PBIP first, then refresh it (`bicraft-cli refresh`,
-or Desktop).
+On a PBIX that stores data, a rewrite that touches only tables of files loads them again from their new place in the same edit (`reload`, through `query.apply`; outside a server, `to` is the folder
+allowed). Where a table moved reads a database or the web, has several partitions, or a new parameter comes with the rewrite, nothing is read: each table keeps its rows (`rows_kept`) and is said to be older than the
+model until a refresh. Its annotation `BIcraft_RowsKept` tells the save that they are still its own, and the next session where they came from
+([which rows are read](../formats/data-sources.md#bicraft-data-snapshot-bicraft_datastore)). A table whose rows are not in the file yet is saved first.
 
 ## What counts as a source
 
@@ -70,8 +62,7 @@ tokenize is listed under `unparsed` and left alone.
 - The rest of the path takes the new root's separator, so a root can move from Windows to Linux.
   A trailing separator is kept.
 - Text parameters whose value is a path under the root are rebased too.
-- When the new root is not an absolute path, a warning says so: Power Query reads files by
-  absolute path.
+- When the new root is not an absolute path, a warning says so.
 
 **Relative to a parameter.** With `param`, a path under `from` becomes
 `RootFolder & "rest\of\path.xlsx"`. The parameter is set to `to` (default `from`) with a trailing
@@ -101,40 +92,8 @@ or `computed`.
 
 ## Environment profiles
 
-`bicraft.env.yaml` (or `.yml`, `.json`) sits next to the project. `env_file` can name another
-file or give the profiles inline.
-
-```yaml
-version: 1
-profiles:
-  dev:
-    parameters:
-      RootFolder: 'C:\Data\Finance\'
-  prod:
-    description: production
-    parameters:
-      RootFolder: '\\files\share\fin\'
-      Year: 2026
-      Live: true
-      Start: 2026-01-01
-    paths:
-      'C:\Data\Finance': '\\files\share\fin'
-    servers:
-      dev-sql.contoso.local: prod-sql.contoso.local
-    databases:
-      FinanceDev: Finance
-    hosts:
-      adb-1.azuredatabricks.net: adb-2.azuredatabricks.net
-    http_paths:
-      /sql/1.0/warehouses/dev: /sql/1.0/warehouses/prod
-    urls:
-      'https://dev.example.com/': 'https://api.example.com/'
-```
-
-- Single quotes keep backslashes as written in YAML.
-- Unknown keys are errors, so a typo in a deployment file is reported instead of being ignored.
-- Mappings may list several old values for one new value, so one profile can bring a model from
-  any other environment.
+`bicraft.env.yaml` (or `.yml`, `.json`) sits next to the project ([its parts](../guide/sources-env.md#settings)); `env_file` names another file or gives the profiles inline. A profile may have a
+`description`. Unknown keys are errors, so a typo in a deployment file is reported. A mapping may give several old values one new value: one profile then brings a model from any other environment.
 
 **Typed values.** Each value is checked against the parameter's `Type`, or the type of its current
 value when it has none:
@@ -175,24 +134,10 @@ parameters forms run it to offer the profiles in a picker.
 - no anchors or aliases, no tags other than the core ones, one document only;
 - duplicate keys are errors.
 
-## Command line and CI
+## Exit codes
 
-```
-bicraft-cli sources PATH
-bicraft-cli sources rebase PATH --from C:\Data\Finance --param RootFolder [--to D:\fin] [--dry-run]
-bicraft-cli sources rebase PATH --server dev-sql=prod-sql --host adb-1=adb-2 [--url OLD=NEW] ...
-bicraft-cli env check PATH prod [--env-file envs.yaml]
-bicraft-cli env apply PATH prod [--env-file envs.yaml] [--dry-run]
-```
-
-Output is JSON. `rebase` and `apply` save the file unless `--dry-run`. Exit codes:
-
-- 0: done, or the profile covers the model (`check`);
-- 1: `check` found gaps or errors, or the edit or the save failed;
-- 2: usage error, unreadable file or profile file, unknown profile, invalid profile.
-
-A deployment pipeline can run `bicraft-cli env check` as a gate and then `bicraft-cli env apply` on a copy
-of the project.
+The commands answer in JSON. 0: done, or the profile covers the model. 1: `check` found gaps or errors, or the edit or the save failed. 2: usage error, unreadable file or profile file, unknown profile,
+invalid profile.
 
 ## MCP and server mode
 
@@ -204,8 +149,4 @@ workspace root, and the default file next to the project must be inside the root
 
 ## Limits
 
-- Only literals are rewritten. A path built by a function, such as `Text.Combine` or a custom
-  function, is listed as computed.
 - A step name bound twice in one query (nested `let`s) is not resolved.
-- Mappings change the M text only. A PBIP's cached data (`.pbi/cache.abf`) still holds the old
-  rows until Desktop or `model.refresh` refreshes them.

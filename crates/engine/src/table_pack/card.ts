@@ -8,7 +8,9 @@
 import { Cut, MAX_ROWS, nothing } from "./runtime/cuts";
 import { PAD, dressed, fit, line, lookOfInput, optBool, optColor, optEnum, optNum, optionsOf, outlined, ownFormat, rect, rowsOf, shownOr, text, textIn } from "./kit";
 import { CARD_EDGE, accent, bold, card, cardOf, color, minimal, mix, onColor, textW, widthUnits } from "./runtime/style";
-import { layoutRanking, noCategory } from "./ranking";
+import { widerIn } from "./runtime/identity";
+import { nameSize } from "./runtime/room";
+import { layoutRanking, noCategory, valued } from "./ranking";
 import { BAR, Drawn, anchored, clear, firstOf, heading, namesIn, optsOf, scrollBar, valueText, whole } from "./parts";
 
 /** Most cards and most fields read. */
@@ -73,7 +75,7 @@ export function layoutCard(input: any, w: number, h: number): Drawn {
     if (n === 0 || !(room >= 12)) {
         return out;
     }
-    const ls = lt.set.size;
+    let ls = lt.set.size;
     const own = tl.set.size > 0 ? tl.set.size : 0;
     const titleH = cats ? ct.set.size + (banded ? 8 : 6) : 0;
     const perLine = (cw: number) => Math.min(Math.max(Math.floor((cw - 2 * margin + GAP) / (FIELD_W + GAP)), 1), nf);
@@ -135,11 +137,20 @@ export function layoutCard(input: any, w: number, h: number): Drawn {
     const lineH = (ch - pad * (banded ? 1.5 : 2) - titleH - GAP * (lines - 1)) / lines;
     labels = labels && (!values || lineH >= (own || 10) + ls + 4);
     let vs = own;
-    if (own === 0) {
+    // (the letters of an identity's font are wider than the layouts take one to be)
+    const wv = widerIn(k, "values", tl.set.family);
+    const wn = widerIn(k, "names", lt.set.family);
+    if (own > 0) {
+        // a figure cut short is another figure: it is written smaller than the size asked
+        const long = drawn.reduce((a, d) => d.texts.reduce((b, s, i) => (typeof rows[d.row][1 + d.fields[i]] === "number" ? Math.max(b, widthUnits(s)) : b), a), 1);
+        vs = Math.min(vs, Math.max(fw / (long * 0.55 * wv) - 0.01, 8));
+    } else {
         const long = drawn.reduce((a, d) => d.texts.reduce((b, s) => Math.max(b, widthUnits(s)), a), 1);
         vs = Math.min((lineH - (labels ? ls + 4 : 0)) * (bold(k) ? 0.95 : 0.8), fw * (bold(k) ? 0.36 : 0.3), n === 1 ? (bold(k) ? 84 : 60) : bold(k) ? 44 : 32);
-        vs = Math.max(Math.min(vs, Math.max(fw / (long * 0.55) - 0.01, 9)), 8);
+        vs = Math.max(Math.min(vs, Math.max(fw / (long * 0.55 * wv) - 0.01, 9)), 8);
     }
+    // the labels at one size, smaller before one is cut
+    ls = drawn.reduce((a, d) => d.fields.reduce((b, j) => Math.min(b, nameSize(names[j], ls, fw / wn)), a), ls);
     const one = (values ? vs : 0) + (labels ? ls + (values ? 4 : 0) : 0);
     const block = titleH + lines * one + (lines - 1) * GAP;
     const edge = k.night ? mix(k.surface, "#FFFFFF", 0.08) : CARD_EDGE;
@@ -206,13 +217,13 @@ export function layoutCard(input: any, w: number, h: number): Drawn {
             const x0 = ox + side + (f % per) * (fw + GAP);
             const y0 = y + Math.floor(f / per) * (one + GAP);
             const [x, a] = anchored(align, x0, x0 + fw);
-            const v = values ? fit(d.texts[f], vs, fw) : "";
-            const l = labels ? fit(names[d.fields[f]], ls, fw) : "";
+            const v = values ? fit(d.texts[f], vs, fw / wv) : "";
+            const l = labels ? fit(names[d.fields[f]], ls, fw / wn) : "";
             const yv = y0 + (above && labels ? ls + 4 : 0);
             const yl = y0 + (above || !values ? 0 : vs + 4);
             if (v !== "" && inside(yv, vs)) {
                 more.push(out.prims.length);
-                out.prims.push(dressed(textW(x, yv + vs / 2, v, vs, k.label, a, 0, 700), tl));
+                out.prims.push(valued(input, o, d.row, dressed(textW(x, yv + vs / 2, v, vs, k.label, a, 0, 700), tl)));
             }
             if (l !== "" && inside(yl, ls)) {
                 more.push(out.prims.length);

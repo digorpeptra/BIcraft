@@ -123,6 +123,8 @@ pub struct Script {
     pub close_at_end: bool,
     /// The server's proof in the connect reply.
     pub server_proof: ServerProof,
+    /// Most units of a large object sent at a time.
+    pub piece: usize,
     pub answer: Answer,
 }
 
@@ -148,6 +150,7 @@ impl Script {
             block: 32,
             close_at_end: false,
             server_proof: ServerProof::Right,
+            piece: 100_000,
             answer,
         }
     }
@@ -170,6 +173,8 @@ pub struct Seen {
     pub sessions: Vec<i64>,
     /// `FETCHNEXT` and `CLOSERESULTSET` requests.
     pub fetches: usize,
+    /// `READLOB` requests.
+    pub pieces: usize,
     pub closes: usize,
 }
 
@@ -361,7 +366,8 @@ pub fn encode_value(out: &mut Vec<u8>, col: &Col, value: Option<&str>) -> Result
         (LONGDATE, None) => out.extend_from_slice(&types::LONGDATE_NULL.to_le_bytes()),
         (LONGDATE, Some(t)) => {
             let (days, ms) = stamp(t)?;
-            out.extend_from_slice(&((days * 86_400_000 + ms) * 10_000 + 1).to_le_bytes());
+            let below = i64::from(bicraft_data::connect::ticks_below(t));
+            out.extend_from_slice(&((days * 86_400_000 + ms) * 10_000 + below + 1).to_le_bytes());
         }
         (SECONDDATE, None) => out.extend_from_slice(&types::SECONDDATE_NULL.to_le_bytes()),
         (SECONDDATE, Some(t)) => {
@@ -381,9 +387,67 @@ pub fn encode_value(out: &mut Vec<u8>, col: &Col, value: Option<&str>) -> Result
         ),
         (BOOLEAN, None) => out.push(1),
         (BOOLEAN, Some(t)) => out.push(if t == "true" { 2 } else { 0 }),
+        (CLOB | NCLOB | BLOB | TEXT | BINTEXT, None) => out.extend_from_slice(&[0, 0x01]),
+        (CLOB | NCLOB | BLOB | TEXT | BINTEXT, Some(t)) => return large_value(out, col.code, t),
         (c, _) => return Err(format!("the fake writes no value of type code {c}")),
     }
     Ok(())
+}
+
+/// The bytes of a large object, and its source type.
+fn large_bytes(code: u8, t: &str) -> Result<(u8, Vec<u8>), String> {
+    Ok(match code {
+        code::BLOB => (1, hex(t)?),
+        code::CLOB => (2, t.as_bytes().to_vec()),
+        _ => (3, cesu::encode(t)),
+    })
+}
+
+/// The bytes of a large object from its `at`th unit (from 1), `n` units at most: bytes, or the UTF-16 units of a text.
+fn piece(source: u8, data: &[u8], at: usize, n: usize) -> Vec<u8> {
+    let mut unit = 0;
+    let kept = data.iter().filter(|b| {
+        unit += usize::from(source != 3 || **b & 0xC0 != 0x80);
+        (at..at.saturating_add(n)).contains(&unit)
+    });
+    kept.copied().collect()
+}
+
+/// A large object in a row: its descriptor and its first [`IN_ROW`] units.
+fn large_value(out: &mut Vec<u8>, code: u8, t: &str) -> Result<(), String> {
+    let (source, data) = large_bytes(code, t)?;
+    let units = if source == 3 {
+        t.encode_utf16().count()
+    } else {
+        data.len()
+    };
+    let first = piece(source, &data, 1, IN_ROW);
+    let last = if units <= IN_ROW { 0x04 } else { 0 };
+    out.extend_from_slice(&[source, 0x02 | last, 0, 0]);
+    for n in [units, data.len()] {
+        out.extend_from_slice(&i64::try_from(n).map_err(|e| e.to_string())?.to_le_bytes());
+    }
+    out.extend_from_slice(&locator(source, &data));
+    out.extend_from_slice(
+        &i32::try_from(first.len())
+            .map_err(|e| e.to_string())?
+            .to_le_bytes(),
+    );
+    out.extend(first);
+    Ok(())
+}
+
+/// How many units of a large object its row holds.
+const IN_ROW: usize = 1024;
+
+/// The identifier the fake gives a large object: the same content has the same one.
+fn locator(source: u8, data: &[u8]) -> [u8; 8] {
+    let mut all = vec![source];
+    all.extend_from_slice(data);
+    let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &all);
+    let mut id = [0; 8];
+    id.copy_from_slice(d.as_ref().get(..8).unwrap_or(&[0; 8]));
+    id
 }
 
 fn time_bytes(out: &mut Vec<u8>, ms: i64) -> Result<(), String> {
@@ -567,6 +631,7 @@ fn session<S: Read + Write>(s: &mut S, script: &Script, seen: &Mutex<Seen>) -> i
     };
     let mut session_id = 0i64;
     let mut pending: HashMap<u64, Pending> = HashMap::new();
+    let mut large: HashMap<[u8; 8], (u8, Vec<u8>)> = HashMap::new();
     let mut next_id = 1u64;
     loop {
         let Ok(m) = proto::read(s, 1 << 26) else {
@@ -659,6 +724,16 @@ fn session<S: Read + Write>(s: &mut S, script: &Script, seen: &Mutex<Seen>) -> i
                         let id = next_id;
                         next_id += 1;
                         let meta = metadata_part(&columns);
+                        for (c, t) in rows.iter().flat_map(|r| columns.iter().zip(r)) {
+                            if let (
+                                code::CLOB | code::NCLOB | code::BLOB | code::TEXT | code::BINTEXT,
+                                Some(t),
+                            ) = (c.code, t)
+                            {
+                                let (source, data) = large_bytes(c.code, t).map_err(other)?;
+                                large.insert(locator(source, &data), (source, data));
+                            }
+                        }
                         pending.insert(id, (columns, rows.into()));
                         let first = block(&mut pending, id, script)?;
                         let parts = [
@@ -696,6 +771,35 @@ fn session<S: Read + Write>(s: &mut S, script: &Script, seen: &Mutex<Seen>) -> i
                         "failed routed execution: no result set",
                     )?;
                 }
+            }
+            message::READ_LOB => {
+                note(seen, |n| n.pieces += 1);
+                let p = m
+                    .part(part::READ_LOB_REQUEST)
+                    .ok_or_else(|| other("no request of a large object"))?;
+                let mut r = proto::Rd::new(&p.data);
+                let (id, at) = (r.array().map_err(other)?, r.i64().map_err(other)?);
+                let asked = r.i32().map_err(other)?;
+                let (source, data) = large.get(&id).ok_or_else(|| other("no such large object"))?;
+                let (at, n) = (
+                    usize::try_from(at).map_err(other)?,
+                    usize::try_from(asked).map_err(other)?,
+                );
+                // (a server may send less than it is asked)
+                let b = piece(*source, data, at, n.min(script.piece));
+                let last = piece(*source, data, at + script.piece.min(n), 1).is_empty();
+                let mut out = id.to_vec();
+                out.push(if last { 0x06 } else { 0x02 });
+                out.extend_from_slice(&i32::try_from(b.len()).map_err(other)?.to_le_bytes());
+                out.extend_from_slice(&[0; 3]);
+                out.extend(b);
+                send(
+                    s,
+                    session_id,
+                    packet,
+                    reply(function::READ_LOB),
+                    &[Part::new(part::READ_LOB_REPLY, 1, out)],
+                )?;
             }
             message::CLOSE_RESULT_SET => {
                 note(seen, |n| n.closes += 1);

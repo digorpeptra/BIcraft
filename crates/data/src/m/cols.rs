@@ -42,6 +42,8 @@ pub(crate) mod tag {
     pub const DURATION: u8 = 7;
     /// Any other value: its index among the column's odd values.
     pub const ODD: u8 = 8;
+    /// A date and time of offset 0.
+    pub const UTC: u8 = 9;
     /// `Num::D` of scale `tag - DECIMAL` (at most 28): the signed mantissa.
     pub const DECIMAL: u8 = 32;
 }
@@ -79,6 +81,8 @@ pub(crate) enum Cell<'a> {
     DateTime(i64),
     Time(i64),
     Duration(i64),
+    /// A `datetimezone` whose offset is 0, as files and databases give them.
+    Utc(i64),
 }
 
 impl<'a> Cell<'a> {
@@ -97,6 +101,7 @@ impl<'a> Cell<'a> {
             Value::DateTime(ms) => Cell::DateTime(*ms),
             Value::Time(ms) => Cell::Time(*ms),
             Value::Duration(ms) => Cell::Duration(*ms),
+            Value::DateTimeZone(ms, 0) => Cell::Utc(*ms),
             _ => return None,
         })
     }
@@ -112,6 +117,7 @@ impl<'a> Cell<'a> {
             Cell::DateTime(ms) => Value::DateTime(*ms),
             Cell::Time(ms) => Value::Time(*ms),
             Cell::Duration(ms) => Value::Duration(*ms),
+            Cell::Utc(ms) => Value::DateTimeZone(*ms, 0),
         }
     }
 
@@ -126,6 +132,7 @@ impl<'a> Cell<'a> {
             Cell::DateTime(_) => Kind::DateTime,
             Cell::Time(_) => Kind::Time,
             Cell::Duration(_) => Kind::Duration,
+            Cell::Utc(_) => Kind::DateTimeZone,
         }
     }
 
@@ -148,7 +155,8 @@ impl<'a> Cell<'a> {
             (Cell::Date(x), Cell::Date(y))
             | (Cell::DateTime(x), Cell::DateTime(y))
             | (Cell::Time(x), Cell::Time(y))
-            | (Cell::Duration(x), Cell::Duration(y)) => x == y,
+            | (Cell::Duration(x), Cell::Duration(y))
+            | (Cell::Utc(x), Cell::Utc(y)) => x == y,
             (x, y) => x.double().is_some_and(|x| y.double() == Some(x)),
         }
     }
@@ -170,6 +178,7 @@ impl<'a> Cell<'a> {
             Cell::DateTime(ms) => Cell::DateTime(ms),
             Cell::Time(ms) => Cell::Time(ms),
             Cell::Duration(ms) => Cell::Duration(ms),
+            Cell::Utc(ms) => Cell::Utc(ms),
         }
     }
 }
@@ -258,6 +267,7 @@ fn cell_of(tag: u8, bits: u64, text: &str) -> Option<Cell<'_>> {
         tag::DATETIME => Cell::DateTime(bits as i64),
         tag::TIME => Cell::Time(bits as i64),
         tag::DURATION => Cell::Duration(bits as i64),
+        tag::UTC => Cell::Utc(bits as i64),
         tag::ODD => return None,
         t => Cell::Decimal(bits as i64, t.saturating_sub(tag::DECIMAL)),
     })
@@ -322,8 +332,9 @@ impl Flat {
         &self.text
     }
 
-    /// The bytes it takes beside that buffer.
+    /// The bytes it takes beside that buffer, with the index of its values once there is one.
     pub fn bytes(&self) -> usize {
+        let index = self.looked.index.get().map_or(0, |i| i.bytes());
         let tags = match &self.tags {
             Tags::All(_) => 0,
             Tags::Each(tags) => tags.len(),
@@ -332,6 +343,7 @@ impl Flat {
             .len()
             .saturating_mul(size_of::<u64>())
             .saturating_add(tags)
+            .saturating_add(index)
     }
 
     /// The same cells, their texts alone in a buffer of their own, a text that repeats there once.
@@ -563,6 +575,7 @@ impl Builder {
             Cell::DateTime(ms) => (tag::DATETIME, *ms as u64),
             Cell::Time(ms) => (tag::TIME, *ms as u64),
             Cell::Duration(ms) => (tag::DURATION, *ms as u64),
+            Cell::Utc(ms) => (tag::UTC, *ms as u64),
         };
         self.put(t, bits);
         true

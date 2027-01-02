@@ -11,7 +11,10 @@ import { MAX_FIELDS, layoutCard } from "./card";
 import { TableVisual, roleColumns } from "./host";
 import { Hit } from "./kit";
 import { Drawn } from "./parts";
-import { Card, card, color, dropdown, group, number, textInput, toggle } from "./runtime/formatting";
+import { MAX_ROWS } from "./runtime/cuts";
+import { flagOf } from "./runtime/data";
+import { fillsOfView } from "./runtime/fills";
+import { Card, card, color, colorMeasure, colorRule, dropdown, group, number, textInput, toggle } from "./runtime/formatting";
 import { Look, bold, color as ink } from "./runtime/style";
 import { TextShown } from "./runtime/textsettings";
 import { TooltipItem } from "./runtime/tooltips";
@@ -48,6 +51,7 @@ export class Visual extends TableVisual implements IVisual {
             rows: rowsOf(cols),
             formats: formatsOf(cols),
             own: ownFormatsOf(cols),
+            fills: fillsOfView(dv, MAX_ROWS),
             names: this.fields.map((c) => c.name),
             // the value a ranking compares with, row by row
             previous: this.previous ? rowsOf([this.category, this.previous]).map((r) => r[1]) : undefined,
@@ -56,12 +60,14 @@ export class Visual extends TableVisual implements IVisual {
                 cardColumns: this.value("layout", "columns", 0),
                 cardAlign: this.value("layout", "align", ""),
                 cardFill: this.value("cards", "background", ""),
-                accentShow: this.value("cards", "accentShow", null),
+                valueColor: this.value("cards", "valueColor", ""),
+                accentShow: flagOf(dv, "cards", "accentShow"),
                 accentColor: this.value("cards", "accentColor", ""),
                 cardGap: this.value("cards", "spacing", NaN),
                 cardPadding: this.value("cards", "padding", NaN),
                 rankShow: this.value("ranking", "show", false),
                 rankOrder: this.value("ranking", "first", "highest"),
+                rankGap: this.value("ranking", "gap", true),
                 rankUp: this.value("ranking", "wonColor", ""),
                 rankDown: this.value("ranking", "lostColor", ""),
                 outlineShow: this.value("outline", "show", false),
@@ -120,6 +126,8 @@ export class Visual extends TableVisual implements IVisual {
             card("cards", this.say("Cards"), [
                 group("cards_group", this.say("Cards"), [
                     color("cards", "background", this.say("Background color"), this.value("cards", "background", k.surface)),
+                    // (a rule is evaluated card by card, or once for a single card)
+                    (roleColumn(this.dataView, "category") ? colorRule : colorMeasure)("cards", "valueColor", this.say("Color of the value"), this.value("cards", "valueColor", this.shownText(this.text(), "labels", 32, k.label, true).color)),
                     toggle("cards", "accentShow", this.say("Accent bar"), this.value("cards", "accentShow", false)),
                     color("cards", "accentColor", this.say("Color of the accent bar"), this.value("cards", "accentColor", ink(k, 0))),
                     number("cards", "spacing", this.say("Spacing"), this.value("cards", "spacing", 8), 0, 40),
@@ -130,6 +138,7 @@ export class Visual extends TableVisual implements IVisual {
                 group("ranking_group", this.say("Ranking"), [
                     toggle("ranking", "show", this.say("Show"), this.value("ranking", "show", false)),
                     dropdown("ranking", "first", this.say("First place"), this.value("ranking", "first", "highest"), this.items(FIRST)),
+                    toggle("ranking", "gap", this.say("Gap to the first"), this.value("ranking", "gap", true)),
                     color("ranking", "wonColor", this.say("Color of places won"), this.value("ranking", "wonColor", k.night ? "#6FDCC4" : "#0B6B58")),
                     color("ranking", "lostColor", this.say("Color of places lost"), this.value("ranking", "lostColor", k.night ? "#FFA79B" : "#B0261C")),
                 ]),

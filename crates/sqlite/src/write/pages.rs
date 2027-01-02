@@ -616,7 +616,7 @@ impl<'a> Copier<'a> {
                 return Err(corrupt(format!("b-tree deeper than {MAX_DEPTH} levels")));
             }
             self.visit(src_no)?;
-            let src_page = self.src.page(src_no)?;
+            let src_page = &*self.src.page(src_no)?;
             let mut page = src_page.to_vec();
             page.resize(pager.page_size, 0);
             let kind = *page.first().ok_or_else(|| corrupt("empty page"))?;
@@ -712,7 +712,7 @@ impl<'a> Copier<'a> {
         let (mut src_no, mut dst_no) = (first, new_first);
         loop {
             self.visit(src_no)?;
-            let src = self.src.page(src_no)?;
+            let src = &*self.src.page(src_no)?;
             let take = chunk.min(remaining);
             remaining -= take;
             let next_src = be_u32(src, 0)?;

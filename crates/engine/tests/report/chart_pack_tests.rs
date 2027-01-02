@@ -222,6 +222,11 @@ pub(crate) fn text_hidden() -> Value {
     })
 }
 
+/// One bar in `n` parts of one size.
+fn parts(n: usize) -> Value {
+    (0..n).map(|i| json!(["All", format!("Kind {i}"), 2])).collect()
+}
+
 pub(crate) fn cases() -> Vec<(&'static str, &'static str, Value, f64, f64)> {
     let mut all = base_cases();
     let fr = french_cases(&all);
@@ -1455,6 +1460,14 @@ fn base_cases() -> Vec<(&'static str, &'static str, Value, f64, f64)> {
             360.0,
             240.0,
         ),
+        // a legend in a column, scrolled
+        (
+            "mekko_legend_column",
+            "mekko",
+            json!({"rows": parts(24), "legendFirst": 5, "options": {"legendPosition": "Right", "legendTitleShow": true, "legendTitle": "Kinds"}}),
+            480.0,
+            240.0,
+        ),
         // BIcraft's look on the Sankey: Bold nodes and labels, the report theme's colours
         (
             "look_sankey_bold",
@@ -1567,6 +1580,9 @@ fn base_cases() -> Vec<(&'static str, &'static str, Value, f64, f64)> {
     .into_iter()
     .chain(scatter_cases())
     .chain(crate::scatter_zones_tests::cases())
+    .chain(crate::scatter_scales_tests::cases())
+    .chain(crate::scatter_groups_tests::cases())
+    .chain(crate::axis_units_tests::cases())
     .chain(line_cases())
     .collect()
 }
@@ -3213,7 +3229,13 @@ fn sankey_label_errors(out: &Value, w: f64, h: f64, who: &str, strict: bool) -> 
             Some("end") => (x - wd, x),
             _ => (x - wd / 2.0, x + wd / 2.0),
         };
-        let r = (a, y - size / 2.0, b, y + size / 2.0);
+        // (a middle step's name without the room stands along its node)
+        let along = p["rotate"] == -90.0;
+        let r = if along {
+            (x - size / 2.0, a - x + y, x + size / 2.0, b - x + y)
+        } else {
+            (a, y - size / 2.0, b, y + size / 2.0)
+        };
         if r.0 < -EPS || r.2 > w + EPS || r.1 < -EPS || r.3 > h + EPS {
             errors.push(format!(
                 "{who}: the label `{s}` ({r:?}) is outside 0..{w} × 0..{h}"
@@ -3227,6 +3249,11 @@ fn sankey_label_errors(out: &Value, w: f64, h: f64, who: &str, strict: bool) -> 
         } else {
             (r.0, r.0 + near)
         };
+        let (from, to, up, down) = if along {
+            (r.0, r.2, y - near / 2.0, y + near / 2.0)
+        } else {
+            (from, to, r.1, r.3)
+        };
         let halo = prims[..i]
             .iter()
             .rev()
@@ -3235,8 +3262,8 @@ fn sankey_label_errors(out: &Value, w: f64, h: f64, who: &str, strict: bool) -> 
             .is_some_and(|q| {
                 f(q, "x") <= from + 0.011
                     && f(q, "x") + f(q, "w") >= to - 0.011
-                    && f(q, "y") <= r.1 + 0.011
-                    && f(q, "y") + f(q, "h") >= r.3 - 0.011
+                    && f(q, "y") <= up + 0.011
+                    && f(q, "y") + f(q, "h") >= down - 0.011
             });
         if halo && strict {
             errors.push(format!(
@@ -3435,7 +3462,7 @@ fn the_packaged_visuals_run_under_node() {
     let got: Value = serde_json::from_str(&std::fs::read_to_string(&out_path).unwrap()).unwrap();
     let want = json!({
         "org": {
-            "landing": "BIcraft Org Chart|Add fields to Id and Parent id to draw this visual.",
+            "landing": "BIcraft Org Chart|No data yet. This visual is drawn from fields in Id and Parent id.",
             "missing": "Ajoutez des champs dans Id du parent pour dessiner ce visuel.",
             "rects": 4, "targets": 4, "role": "listbox", "label": "Label: B, Id: b, Parent: a, Value: 2",
             "tip": ["show", 4], "selected": ["b|a|B"], "dimmed": 3, "menu": "b|a|B",
@@ -3454,7 +3481,7 @@ fn the_packaged_visuals_run_under_node() {
             "rtl_drag": 4
         },
         "venn": {
-            "landing": "BIcraft Venn|Add fields to Item and Set to draw this visual.",
+            "landing": "BIcraft Venn|No data yet. This visual is drawn from fields in Item and Set.",
             "missing": "Ajoutez des champs dans Ensemble pour dessiner ce visuel.",
             "rects": 0, "targets": 5, "role": "listbox", "label": "Set: Q, Items: 2",
             "tip": ["show", 2], "selected": ["2|Q", "3|Q"], "dimmed": 4, "menu": "2|Q",
@@ -3462,7 +3489,7 @@ fn the_packaged_visuals_run_under_node() {
             "contrast": "#FFFF00", "cards": ["sets", "idBars", "idFills", "idEdges", "idTitle", "idValues", "idNames", "idGround", "idAccent", "idIcons", "idTitleZone", "idLegendZone", "idChartZone", "idNoticeZone", "labels", "legend", "outline", "style"]
         },
         "mekko": {
-            "landing": "BIcraft Marimekko|Add fields to Category and Value to draw this visual.",
+            "landing": "BIcraft Marimekko|No data yet. This visual is drawn from fields in Category and Value.",
             "missing": "Ajoutez des champs dans Valeur pour dessiner ce visuel.",
             "rects": 5, "targets": 3, "role": "listbox", "label": "Region: N, Kind: y, Amount: 3.0, Share of the category: 75.0%",
             "tooltips": "Region: N, Kind: y, Amount: 3.0, Share of the category: 75.0%, Units: 42",
@@ -3470,24 +3497,24 @@ fn the_packaged_visuals_run_under_node() {
             "contrast": "#FFFF00", "cards": ["colors", "idFills", "idEdges", "idTitle", "idValues", "idNames", "idGround", "idAccent", "idIcons", "idTitleZone", "idLegendZone", "idChartZone", "idAxesZone", "idNoticeZone", "labels", "legend", "columns", "valueAxis", "categoryAxis", "plotArea", "outline", "style"]
         },
         "calendar": {
-            "landing": "BIcraft Calendar Heatmap|Add fields to Date and Value to draw this visual.",
+            "landing": "BIcraft Calendar Heatmap|No data yet. This visual is drawn from fields in Date and Value.",
             "missing": "Ajoutez des champs dans Valeur pour dessiner ce visuel.",
             "rects": 371, "targets": 2, "role": "listbox", "label": "Day: 2024-01-03, Count: 9",
             "tip": ["show", 2], "selected": ["2024-01-03"], "dimmed": 1, "menu": "2024-01-03",
-            "contrast": "#FFFF00", "cards": ["colors", "idFills", "idTitle", "idValues", "idNames", "idGround", "idTitleZone", "idChartZone", "idNoticeZone", "legend", "range", "labels", "categoryAxis", "style"]
+            "contrast": "#FFFF00", "cards": ["colors", "idFills", "idTitle", "idValues", "idNames", "idGround", "idAccent", "idTitleZone", "idLegendZone", "idChartZone", "idNoticeZone", "legend", "range", "labels", "categoryAxis", "style"]
         },
         "sankey": {
-            "landing": "BIcraft Sankey|Add fields to Source, Destination and Weight to draw this visual.",
+            "landing": "BIcraft Sankey|No data yet. This visual is drawn from fields in Source, Destination and Weight.",
             "missing": "Ajoutez des champs dans Destination et Poids pour dessiner ce visuel.",
             "rects": 3, "targets": 6, "role": "listbox", "label": "Node: b, Incoming: 1, Outgoing: 3",
             "tip": ["show", 3], "selected": ["a|b", "b|c"], "dimmed": 3, "menu": "a|b",
             "link": ["From: a, To: b, Flow: 1", 34], "link_selected": ["a|b"],
             "swatches": [["a", "sourceFill", "a|b"], ["b", "destinationFill", "a|b"], ["c", "destinationFill", "a|c"]],
             "one_node": ["Node: A, Outgoing: 5", "Node: Nord, Incoming: 5, Outgoing: 3", "Node: Z, Incoming: 3"], "one_selected": 2,
-            "contrast": "#FFFF00", "cards": ["nodes", "idFills", "idEdges", "idTitle", "idValues", "idNames", "idGround", "idIcons", "idTitleZone", "idChartZone", "idNoticeZone", "colors", "links", "labels", "outline", "style"]
+            "contrast": "#FFFF00", "cards": ["nodes", "idFills", "idEdges", "idTitle", "idValues", "idNames", "idGround", "idAccent", "idIcons", "idTitleZone", "idChartZone", "idNoticeZone", "colors", "links", "labels", "outline", "style"]
         },
         "scatter": {
-            "landing": "BIcraft Scatter+|Add fields to Details, X axis and Y axis to draw this visual.",
+            "landing": "BIcraft Scatter+|No data yet. This visual is drawn from fields in Details, X axis and Y axis.",
             "missing": "Ajoutez des champs dans Axe X et Axe Y pour dessiner ce visuel.",
             "targets": 3, "role": "listbox", "label": "Name: q, Seg: s1, Price: 2, Margin: 1.0",
             "tooltips": "Name: q, Seg: s1, Price: 2, Margin: 1.0, Units: 42",
@@ -3502,7 +3529,7 @@ fn the_packaged_visuals_run_under_node() {
             "zone_pane": ["name1", "color1", "opacity1", "name2", "color2", "opacity2"]
         },
         "linearea": {
-            "landing": "BIcraft Line / Area+|Add fields to Axis and Value to draw this visual.",
+            "landing": "BIcraft Line / Area+|No data yet. This visual is drawn from fields in Axis and Value.",
             "missing": "Ajoutez des champs dans Valeur pour dessiner ce visuel.",
             "targets": 3, "role": "listbox", "label": "Day: 2024-01-02, Sales: 7",
             "tooltips": "Day: 2024-01-02, Sales: 7, Units: 42",
@@ -4349,10 +4376,8 @@ fn sankey_node_colours_saved_with_a_selector_reach_the_snapshot() {
             {"target": "M[Item]=i3", "objects": [{"object": "colors", "property": "sourceFill", "value": {"color": "#FF0000"}}]}
         ]}),
     );
-    assert_eq!(
-        snap_visual(&s, &sankey)["chart_pack"]["options"]["nodeColors"],
-        json!([["Q", "#00AA00"], ["i2", "#0000FF"]])
-    );
+    let named = |s: &Session| snap_visual(s, &sankey)["chart_pack"]["options"]["nodeColors"].clone();
+    assert_eq!(named(&s), json!([["Q", "#00AA00"], ["i2", "#0000FF"]]));
     let r = rendered(&mut s);
     let v = r["pages"][0]["visuals"]
         .as_array()
@@ -4361,6 +4386,125 @@ fn sankey_node_colours_saved_with_a_selector_reach_the_snapshot() {
         .find(|v| v["name"] == sankey)
         .unwrap();
     assert_eq!(v["status"], "drawn", "{v}");
+}
+
+/// Power BI Desktop applies a setting of a visual of several category columns only under the selector of a whole row
+/// (Desktop 2.161.851.0, 2027-01-01): a colour given to one value of a Sankey is written with the first row that has
+/// it, changed and removed there, and an entry of an earlier BIcraft is still read, and brought to its row by
+/// `report.update_visuals`.
+#[test]
+fn a_colour_given_to_one_value_of_a_sankey_is_written_with_its_row() {
+    let mut s = session();
+    let p = page(&s);
+    let sankey = add(
+        &mut s,
+        "sankey",
+        0.0,
+        json!([{"role": "source", "field": "M[Grp]"}, {"role": "destination", "field": "M[Item]"}, {"role": "weight", "field": "[Total]"}]),
+    );
+    let set = |s: &mut Session, target: Value, prop: &str, color: Value| {
+        let value = if color.is_null() {
+            color
+        } else {
+            json!({"color": color})
+        };
+        run(
+            s,
+            "visual.series",
+            json!({"page": p, "visual": sankey, "series": [{"target": target, "objects": [{"object": "colors", "property": prop, "value": value}]}]}),
+        )
+    };
+    let eq = |col: &str, lit: &str| {
+        json!({"Comparison": {"ComparisonKind": 0,
+            "Left": {"Column": {"Expression": {"SourceRef": {"Entity": "M"}}, "Property": col}},
+            "Right": {"Literal": {"Value": lit}}}})
+    };
+    let row = |g: &str, i: &str| json!({"data": [{"scopeId": {"And": {"Left": eq("Grp", g), "Right": eq("Item", i)}}}]});
+    let entries = |s: &Session| {
+        let v = s.report.as_ref().unwrap().pages[0]
+            .visuals
+            .iter()
+            .find(|v| v.name == sankey)
+            .unwrap();
+        v.visual_extra["objects"]
+            .get("colors")
+            .cloned()
+            .unwrap_or(json!([]))
+    };
+    let selectors = |s: &Session| -> Vec<Value> {
+        entries(s)
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["selector"].clone())
+            .collect()
+    };
+    let named = |s: &Session| snap_visual(s, &sankey)["chart_pack"]["options"]["nodeColors"].clone();
+    let out = set(&mut s, json!("M[Grp]=Q"), "sourceFill", json!("#00AA00"));
+    assert_eq!(out["warnings"], json!([]));
+    assert_eq!(
+        out["props"]["series"][0]["target"],
+        json!(["M[Grp]=Q", "M[Item]=i2"])
+    );
+    // two nodes of one row: one entry
+    set(&mut s, json!("M[Item]=i1"), "destinationFill", json!("#0000FF"));
+    set(&mut s, json!("M[Grp]=P"), "sourceFill", json!("#FF0000"));
+    assert_eq!(selectors(&s), [row("'Q'", "'i2'"), row("'P'", "'i1'")]);
+    // changed where it is, and by the row itself
+    set(&mut s, json!("M[Grp]=Q"), "sourceFill", json!("#123456"));
+    set(
+        &mut s,
+        json!(["M[Grp]=P", "M[Item]=i1"]),
+        "sourceFill",
+        json!("#654321"),
+    );
+    assert_eq!(selectors(&s).len(), 2);
+    let want = json!([["Q", "#123456"], ["P", "#654321"], ["i1", "#0000FF"]]);
+    assert_eq!(named(&s), want);
+    // a value no row has is told
+    let out = set(&mut s, json!("M[Grp]=Nowhere"), "sourceFill", json!("#111111"));
+    assert!(out["warnings"][0].as_str().unwrap().contains("Nowhere"), "{out}");
+    set(&mut s, json!("M[Grp]=Nowhere"), "sourceFill", Value::Null);
+    set(&mut s, json!("M[Grp]=P"), "sourceFill", Value::Null);
+    assert_eq!(named(&s), json!([["Q", "#123456"], ["i1", "#0000FF"]]));
+    // an earlier report: one column in the selector
+    let old = json!([{"properties": {"sourceFill": {"solid": {"color": {"expr": {"Literal": {"Value": "'#00AA00'"}}}}}},
+                      "selector": {"data": [{"scopeId": eq("Grp", "'Q'")}]}}]);
+    let v = s.report.as_mut().unwrap().pages[0]
+        .visuals
+        .iter_mut()
+        .find(|v| v.name == sankey)
+        .unwrap();
+    v.visual_extra["objects"]["colors"] = old;
+    assert_eq!(named(&s), json!([["Q", "#00AA00"]]));
+    run(&mut s, "report.update_visuals", json!({}));
+    assert_eq!(selectors(&s), [row("'Q'", "'i2'")]);
+    assert_eq!(named(&s), json!([["Q", "#00AA00"]]));
+}
+
+/// Nodes linked to the same one node alone keep the order of the data, whatever their weights: a rounding of the
+/// barycentre (`c * v / v` is not always `c`) put one before the other in Power BI and after it here.
+#[test]
+fn sankey_nodes_of_one_neighbour_keep_the_order_of_the_data() {
+    let weight = |i: usize| 1000.0 + (i as f64) * 137.311 + 1.0 / (i as f64 + 3.0);
+    let rows: Vec<Value> = (0..14)
+        .map(|i| json!(["Cherries", format!("To {i:02}"), weight(i)]))
+        .collect();
+    for h in [300.0, 436.0, 517.0] {
+        let out = chart_pack::layout("sankey", &json!({"rows": rows}), 880.0, h);
+        let mut nodes: Vec<(f64, String)> = out
+            .hits
+            .iter()
+            .filter(|h| h.get("node").is_some() && h["name"] != "Cherries")
+            .map(|h| {
+                let p = out.prims[h["prim"].as_u64().unwrap() as usize].json();
+                (p["y"].as_f64().unwrap(), h["name"].as_str().unwrap().to_string())
+            })
+            .collect();
+        nodes.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let names: Vec<String> = nodes.into_iter().map(|n| n.1).collect();
+        assert!(names.len() == 14 && names.is_sorted(), "{h}: {names:?}");
+    }
 }
 
 #[test]

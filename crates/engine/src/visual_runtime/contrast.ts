@@ -10,21 +10,23 @@
 /**
  * What tells a mark from another without colour: `hatch` a fill by series (0 is plain), `veil` the
  * same drawn see-through (areas that overlap), `hollow` a ring instead of a dot (the start of a
- * pair), `empty` the full mark behind its highlighted part, `dash` a line by series, `shape` a
+ * pair), `empty` the full mark behind its highlighted part, `dash` a line by series, `ruled` a
+ * stretch of it that colour rule `rule` paints (thicker), `shape` a
  * point by series, `size` a value from 0 to 1 as the size of its mark in its cell, `rise` as the
  * height of its stripe from its foot.
  */
 export interface Ink {
-    kind: "hatch" | "veil" | "hollow" | "empty" | "dash" | "shape" | "size" | "rise";
+    kind: "hatch" | "veil" | "hollow" | "empty" | "dash" | "ruled" | "shape" | "size" | "rise";
     n: number;
+    rule?: number;
 }
 
 /** Where a primitive keeps its ink: a symbol, which copies keep and which is no part of its JSON. */
 const INK = Symbol("ink");
 
 /** Primitive `p`, which stands for `n` of `kind` in high contrast. */
-export function inked<T>(p: T, kind: Ink["kind"], n?: number): T {
-    (p as any)[INK] = { kind, n: n || 0 };
+export function inked<T>(p: T, kind: Ink["kind"], n?: number, rule?: number): T {
+    (p as any)[INK] = rule === undefined ? { kind, n: n || 0 } : { kind, n: n || 0, rule };
     return p;
 }
 
@@ -185,8 +187,9 @@ function inkPrim(q: { [k: string]: any }, ink: Ink, c: Contrast): { [k: string]:
     // a rectangle's centre (a legend swatch, a cell) or a dot's
     const cx = q.t === "circle" ? q.cx : q.x + q.w / 2;
     const cy = q.t === "circle" ? q.cy : q.y + q.h / 2;
-    if (ink.kind === "dash") {
-        const width = (q.t === "rect" ? 2.5 : q.width) * (Math.floor(n / DASHES.length) % 2 === 1 ? 1.6 : 1);
+    if (ink.kind === "dash" || ink.kind === "ruled") {
+        const thick = ink.rule === undefined ? 1 : 2 + 0.8 * Math.min(ink.rule, 2);
+        const width = (q.t === "rect" ? 2.5 : q.width) * thick * (Math.floor(n / DASHES.length) % 2 === 1 ? 1.6 : 1);
         // a legend's swatch becomes a sample of the line
         const points = q.t === "path" ? q.points : q.t === "line" ? [[q.x1, q.y1], [q.x2, q.y2]] : [[q.x - 3, cy], [q.x + q.w + 1, cy]];
         return { t: "path", points, stroke: c.foreground, width, dash: DASHES[n % DASHES.length] };

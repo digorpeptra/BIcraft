@@ -10,7 +10,7 @@ pub(super) const DEF: Def = Def {
     guid: "bicraftBoxPlot2E7B4D9A1F6C3E8B5D0A",
     name: "bicraftBoxPlot",
     display_name: "BIcraft Box Plot",
-    version: "2.4.1.0",
+    version: "2.7.0.0",
     description: "Quartiles, whiskers at 1.5 IQR and outliers of a measure over a column's items (BIcraft, docs/formats/bicraft-visuals.md)",
     roles: &[
         Role {
@@ -40,6 +40,12 @@ pub(super) const DEF: Def = Def {
             property: "shape",
             kind: PropKind::Enum(&bicraft_render::bvis::box_plot::SHAPES),
             display: "Shape",
+        },
+        Prop {
+            object: "box",
+            property: "order",
+            kind: PropKind::Enum(&bicraft_render::bvis::box_plot::ORDERS),
+            display: "Order of the boxes",
         },
         Prop {
             object: "box",

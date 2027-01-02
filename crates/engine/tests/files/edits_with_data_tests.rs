@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use bicraft_engine::Session;
+use bicraft_model::DataType;
 use bicraft_pbix::structural::DataModelEditor;
 use bicraft_vertipaq::CellValue;
 use serde_json::{Value, json};
@@ -968,6 +969,205 @@ fn a_direct_query_table_is_saved_without_rows() {
     assert_eq!(stored(&path)["Loose[N]"].len(), 3);
 }
 
+/// A DirectQuery table of a PBIX stores no rows: its query, a query it reads and the server they name change, and
+/// the save writes them. Where a table of stored rows reads the same, each is still refused.
+#[test]
+fn a_direct_query_table_of_a_pbix_takes_another_source() {
+    let query = |item: &str| {
+        format!(
+            "let\n    Source = Sql.Database(Server, \"shop\"),\n    T = Source{{[Schema=\"dbo\", Item=\"{item}\"]}}[Data]\nin\n    T"
+        )
+    };
+    let dir = TempDir::new("edits-direct-source");
+    let (mut s, path) = session(&dir);
+    run(
+        &mut s,
+        "expression.add",
+        json!({"name": "Server", "expression": "\"dev.example.com\" meta [IsParameterQuery=true, Type=\"Text\"]"}),
+    );
+    let table = |s: &mut Session, name: &str, mode: &str| {
+        let partition = json!({"source_type": "m", "expression": query(name)});
+        run(s, "table.add", json!({"name": name, "partition": partition}));
+        if mode != "import" {
+            run(s, "table.set_storage_mode", json!({"table": name, "mode": mode}));
+        }
+        run(
+            s,
+            "column.add",
+            json!({"table": name, "name": "Id", "data_type": "int64", "source_column": "Id"}),
+        );
+    };
+    table(&mut s, "Live", "directQuery");
+    run(&mut s, "file.save", json!({"backup": false}));
+    let edits = [
+        (
+            "partition.set",
+            json!({"table": "Live", "expression": query("Orders")}),
+        ),
+        (
+            "sources.rebase",
+            json!({"servers": {"dev.example.com": "prod.example.com"}}),
+        ),
+        ("expression.rename", json!({"name": "Server", "new_name": "Host"})),
+        (
+            "expression.set",
+            json!({"name": "Host", "expression": "\"new.example.com\" meta [IsParameterQuery=true, Type=\"Text\"]"}),
+        ),
+    ];
+    for (id, p) in &edits {
+        let out = run(&mut s, id, p.clone());
+        assert!(!out.to_string().contains("reloads the table"), "{id}: {out}");
+    }
+    run(&mut s, "file.save", json!({"backup": false}));
+    let saved = open(&path);
+    let m = saved.model.as_ref().unwrap();
+    let live = m.table("Live").unwrap().partitions[0].expression.clone().unwrap();
+    assert!(
+        live.contains("Orders") && live.contains("Database(Host"),
+        "{live}"
+    );
+    assert!(m.expressions[0].expression.contains("new.example.com"));
+    assert_eq!(editor(&path).row_count("Live").unwrap(), Some(0));
+    // the same source, read by a table that stores rows
+    table(&mut s, "Kept", "import");
+    for (id, p) in [
+        (
+            "partition.set",
+            json!({"table": "Kept", "expression": query("Orders").replace("Server", "Host")}),
+        ),
+        (
+            "partition.set",
+            json!({"table": "Live", "mode": "import", "expression": query("Other").replace("Server", "Host")}),
+        ),
+    ] {
+        let e = s.execute(id, &p).unwrap_err();
+        assert!(e.contains("PBIP"), "{id} {p}: {e}");
+    }
+    run(
+        &mut s,
+        "partition.set",
+        json!({"table": "Kept", "expression": "#table({\"Id\"}, {{Text.Length(Host)}})"}),
+    );
+    for (id, p) in [
+        (
+            "sources.rebase",
+            json!({"servers": {"new.example.com": "prod.example.com"}}),
+        ),
+        ("expression.set", json!({"name": "Host", "expression": "\"x\""})),
+    ] {
+        let e = s.execute(id, &p).unwrap_err();
+        assert!(
+            e.contains("PBIP") || e.contains("nothing was changed"),
+            "{id} {p}: {e}"
+        );
+    }
+}
+
+/// A file whose model takes another language is the file that language would have made: Swedish puts `Ö`
+/// after `Z`, in the texts, in what is sorted by them and in the hierarchies over them, and writes a number in a
+/// text its own way.
+#[test]
+fn another_language_orders_the_stored_texts_again() {
+    let dir = TempDir::new("edits-language");
+    let make = |name: &str, culture: &str| {
+        let mut s = Session::new();
+        run(&mut s, "model.new", json!({"name": "Shop"}));
+        run(&mut s, "model.set", json!({"culture": culture}));
+        run(
+            &mut s,
+            "table.import",
+            json!({"name": "Town", "csv": "Name,Code,Kind,People\nZorn,3,b,1.5\n\u{d6}rebro,1,a,2.5\nAlby,2,b,3.5\n"}),
+        );
+        run(
+            &mut s,
+            "table.import",
+            json!({"name": "Visit", "csv": "Town,N\nAlby,1\n\u{d6}rebro,2\nZorn,3\nAlby,4\n"}),
+        );
+        run(
+            &mut s,
+            "column.set",
+            json!({"table": "Town", "name": "Code", "sort_by_column": "Name"}),
+        );
+        run(
+            &mut s,
+            "column.add",
+            json!({"table": "Town", "name": "Said", "data_type": "string", "expression": "FORMAT(Town[People], \"0.0\")"}),
+        );
+        run(
+            &mut s,
+            "relationship.add",
+            json!({"from": "Visit[Town]", "to": "Town[Name]"}),
+        );
+        run(
+            &mut s,
+            "hierarchy.add",
+            json!({"table": "Town", "name": "Towns", "levels": ["Kind", "Name"]}),
+        );
+        let path = dir.path().join(name);
+        run(&mut s, "file.save_as", json!({"path": path}));
+        path
+    };
+    let (path, want) = (make("en.pbix", "en-US"), make("sv.pbix", "sv-SE"));
+    /// What the backup says of its languages, and the contents of its files but for its metadata, whatever
+    /// their names.
+    fn holds(path: &Path) -> (Vec<Option<u32>>, Vec<Vec<u8>>, String) {
+        let pkg = bicraft_opc::Package::open(path).unwrap();
+        let part = pkg.get(bicraft_pbix::DATA_MODEL).unwrap();
+        let backup = bicraft_xpress9::decompress_datamodel(&part.data, 1 << 30).unwrap();
+        let abf = bicraft_abf::Abf::parse(&backup).unwrap();
+        let document = abf.database_entry().and_then(|f| abf.data(f)).unwrap();
+        let mut said = vec![bicraft_abf::language(document)];
+        let rows = bicraft_metadata::tables_from_sqlitedb_all(abf.metadata_sqlitedb().unwrap()).unwrap();
+        for r in rows.rows("ColumnStorage") {
+            if let Some(bicraft_metadata::MetaValue::Integer(l)) = r.get("Locale") {
+                said.push(u32::try_from(*l).ok().filter(|l| *l != 0));
+            }
+        }
+        said.sort_unstable();
+        said.dedup();
+        let mut files = Vec::new();
+        let mut log = String::new();
+        for f in abf.files() {
+            let name = f.path.to_ascii_lowercase();
+            if [".idf", ".idfmeta", ".dictionary", ".hidx"]
+                .iter()
+                .any(|e| name.ends_with(e))
+            {
+                files.push(abf.read(&f.path).unwrap().to_vec());
+            } else if f.kind == bicraft_abf::FileKind::BackupLog {
+                let text = abf.read(&f.path).unwrap().to_vec();
+                log = text.iter().filter(|b| **b != 0).map(|b| char::from(*b)).collect();
+            }
+        }
+        files.sort();
+        let from = log.find("<Languages>").unwrap();
+        let to = log.find("</Languages>").unwrap();
+        (said, files, log[from..to].to_string())
+    }
+    let mut s = open(&path);
+    run(&mut s, "model.set", json!({"culture": "sv-SE"}));
+    let out = run(&mut s, "file.save", json!({"backup": false}));
+    assert_eq!(warnings(&out), Vec::<&str>::new());
+    let (got, want) = (holds(&path), holds(&want));
+    assert_eq!(got.0, want.0, "the languages");
+    assert_eq!(got.2, want.2, "the backup's own list of them");
+    assert!(
+        got.1 == want.1,
+        "the stored columns, their orders and hierarchies"
+    );
+    assert_eq!(
+        stored(&path)["Town[Said]"],
+        ["1,5", "2,5", "3,5"].map(|t| format!("{:?}", CellValue::Text(t.into())))
+    );
+    // and again by the way back
+    let mut s = open(&path);
+    run(&mut s, "model.set", json!({"culture": "en-US"}));
+    run(&mut s, "file.save", json!({"backup": false}));
+    let (got, want) = (holds(&path), holds(&make("again.pbix", "en-US")));
+    assert_eq!((got.0, got.2), (want.0, want.2));
+    assert!(got.1 == want.1, "the stored columns, as first made");
+}
+
 /// A calculated column that can no longer be computed keeps its values, and the save says so.
 #[test]
 fn what_cannot_be_computed_again_is_named() {
@@ -1224,6 +1424,63 @@ fn a_rename_computes_nothing_again() {
         drawn.expression.as_deref().unwrap().contains("New rate"),
         "{drawn:?}"
     );
+}
+
+/// Nor does it a calculated table: it keeps its rows and its place, and follows whatever else changed in the same
+/// save. One given another expression is computed.
+#[test]
+fn a_calculated_table_that_follows_a_rename_keeps_its_rows_and_its_place() {
+    let dir = TempDir::new("edits-renamed-table");
+    let (mut s, path) = session(&dir);
+    run(
+        &mut s,
+        "table.import",
+        json!({"name": "Draw", "dax": "SELECTCOLUMNS(Kind, \"K\", Kind[Kind], \"R\", RAND() + Kind[Rate])"}),
+    );
+    run(&mut s, "table.import", json!({"name": "Last", "csv": "A\n1\n"}));
+    run(&mut s, "file.save", json!({"backup": false}));
+    let order = |path: &Path| -> Vec<String> {
+        let e = editor(path);
+        e.base().tables.iter().map(|t| t.name.clone()).collect()
+    };
+    let (before, places) = (stored(&path), order(&path));
+    let rename = |s: &mut Session, id: &str, p: Value| run(s, id, p);
+    rename(
+        &mut s,
+        "column.rename",
+        json!({"table": "Kind", "name": "Rate", "new_name": "Share"}),
+    );
+    rename(
+        &mut s,
+        "table.rename",
+        json!({"name": "Kind", "new_name": "Sort"}),
+    );
+    run(&mut s, "file.save", json!({"backup": false}));
+    let after = stored(&path);
+    assert_eq!(before["Draw[R]"], after["Draw[R]"]);
+    let renamed: Vec<String> = places.iter().map(|n| n.replace("Kind", "Sort")).collect();
+    assert_eq!(order(&path), renamed);
+    let e = editor(&path);
+    let text = e.base().table("Draw").unwrap().partitions[0]
+        .expression
+        .clone()
+        .unwrap();
+    assert!(text.contains("Sort[Share]"), "{text}");
+    drop(e);
+    // a rename and new rows in one save: computed
+    rename(
+        &mut s,
+        "column.rename",
+        json!({"table": "Sort", "name": "Share", "new_name": "Part"}),
+    );
+    run(
+        &mut s,
+        "partition.set",
+        json!({"table": "Draw", "expression":
+            "SELECTCOLUMNS(Sort, \"K\", Sort[Kind], \"R\", RAND() + Sort[Part] + 1)"}),
+    );
+    run(&mut s, "file.save", json!({"backup": false}));
+    assert_ne!(after["Draw[R]"], stored(&path)["Draw[R]"]);
 }
 
 /// The hidden date tables of the automatic date hierarchies follow the dates.
@@ -1627,4 +1884,124 @@ fn drawn_over_keys(step: i64, first: i64) {
     let after = stored(&path);
     assert_eq!(drawn["Orders[Client]"], after["Orders[Client]"], "{step}");
     assert_ne!(drawn["Orders[Due]"], after["Orders[Due]"], "{step}");
+}
+
+fn cells(s: &mut Session, query: &str) -> Value {
+    run(s, "dax.evaluate", json!({"query": query}))["results"][0]["rows"].clone()
+}
+
+/// A column of a calculated table whose type is inferred takes the new type of the column it is, through the
+/// tables made from one another, in one step to undo; one declared keeps its own (G479).
+#[test]
+fn a_column_of_a_calculated_table_follows_the_type_of_its_source() {
+    for file in ["types.pbix", "types.pbip"] {
+        let dir = TempDir::new("engine-inferred-types");
+        let path = dir.join(file);
+        let mut s = Session::new();
+        run(&mut s, "model.new", json!({"name": "M"}));
+        run(
+            &mut s,
+            "table.import",
+            json!({"name": "T", "m": "#table(type table [k = text, x = text], {{\"a\", \"1\"}, {\"b\", \"20\"}})"}),
+        );
+        for (name, from) in [("T2", "T"), ("T3", "T2"), ("Kept", "T")] {
+            // (a table is computed over the rows of a file)
+            let made = dir.join("made.pbix");
+            run(&mut s, "file.save_as", json!({"path": made, "overwrite": true}));
+            let dax = format!("SELECTCOLUMNS({from}, \"x\", {from}[x])");
+            run(&mut s, "table.import", json!({"name": name, "dax": dax}));
+        }
+        // a type somebody declared
+        let kept = s
+            .model
+            .as_mut()
+            .unwrap()
+            .tables
+            .iter_mut()
+            .find(|t| t.name == "Kept");
+        let kept = kept.unwrap().columns.iter_mut().find(|c| c.name == "x").unwrap();
+        kept.extra.shift_remove("isDataTypeInferred");
+        run(&mut s, "file.save_as", json!({"path": path}));
+        let mut s = open(&path);
+        let types = |s: &Session| -> Vec<DataType> {
+            let m = s.model.as_ref().unwrap();
+            ["T", "T2", "T3", "Kept"]
+                .iter()
+                .map(|n| m.tables.iter().find(|t| t.name == *n).unwrap())
+                .map(|t| t.columns.iter().find(|c| c.name == "x").unwrap().data_type)
+                .collect()
+        };
+        let (text, whole) = (DataType::String, DataType::Int64);
+        assert_eq!(types(&s), [text; 4], "{file}");
+        run(
+            &mut s,
+            "column.set",
+            json!({"table": "T", "name": "x", "data_type": "int64"}),
+        );
+        assert_eq!(types(&s), [whole, whole, whole, text], "{file}");
+        let sums = "EVALUATE ROW(\"a\", SUM(T2[x]), \"b\", SUM(T3[x]))";
+        assert_eq!(cells(&mut s, sums), json!([{"[a]": 21, "[b]": 21}]), "{file}");
+        run(&mut s, "file.save", json!({"backup": false}));
+        let mut again = open(&path);
+        assert_eq!(types(&again), types(&s), "{file}");
+        assert_eq!(cells(&mut again, sums), json!([{"[a]": 21, "[b]": 21}]), "{file}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(types(&s), [text; 4], "{file}");
+    }
+}
+
+/// A rename of a column keeps the stored rows of the calculated tables over a calculated column that reads it, in
+/// a project over its `cache.abf` as in a PBIX: computed again, one that BIcraft cannot evaluate would show none
+/// (G672). `RAND` tells rows read from rows computed.
+#[test]
+fn a_rename_does_not_compute_calculated_tables_again() {
+    for file in ["drawn.pbix", "drawn.pbip"] {
+        let dir = TempDir::new("engine-rename-drawn");
+        let mut s = Session::new();
+        run(&mut s, "model.new", json!({"name": "M"}));
+        run(
+            &mut s,
+            "table.import",
+            json!({"name": "Sales", "m": "#table(type table [Gross = number], {{10}, {20}})"}),
+        );
+        run(
+            &mut s,
+            "column.add",
+            json!({"table": "Sales", "name": "Net", "data_type": "double", "expression": "Sales[Gross] * 0.5"}),
+        );
+        run(
+            &mut s,
+            "table.import",
+            json!({"name": "Drawn", "dax": "ADDCOLUMNS(VALUES(Sales[Net]), \"r\", RAND())"}),
+        );
+        run(&mut s, "file.save_as", json!({"path": dir.join("drawn.pbix")}));
+        let path = dir.join(file);
+        if file.ends_with("pbip") {
+            run(&mut s, "file.save_as", json!({"path": path}));
+        }
+        let mut s = open(&path);
+        let drawn = "EVALUATE Drawn ORDER BY Drawn[Net]";
+        let was = cells(&mut s, drawn);
+        let renamed = |s: &mut Session| {
+            run(
+                s,
+                "column.rename",
+                json!({"table": "Sales", "name": "Gross", "new_name": "Total"}),
+            );
+            let m = s.model.as_ref().unwrap();
+            let net = m.tables[0].columns.iter().find(|c| c.name == "Net").unwrap();
+            assert!(net.expression.as_ref().unwrap().contains("Total"), "{net:?}");
+        };
+        renamed(&mut s);
+        assert_eq!(cells(&mut s, drawn), was, "{file}");
+        run(&mut s, "file.save", json!({"backup": false}));
+        assert_eq!(cells(&mut open(&path), drawn), was, "{file}, saved");
+        // another formula computes them again
+        run(
+            &mut s,
+            "column.set",
+            json!({"table": "Sales", "name": "Net", "expression": "Sales[Total] * 0.5 + 0"}),
+        );
+        assert_ne!(cells(&mut s, drawn), was, "{file}");
+    }
 }

@@ -1,12 +1,15 @@
 //! The least and the greatest value of a column by group, read from its data ids where these follow the order
-//! of its values (`docs/dev/storage-engine.md`, "The least and the greatest by group"): a value-encoded column
+//! of its values (`docs/dev/engine.md`, "Least and greatest values"): a value-encoded column
 //! needs neither its dictionary's sort ranks nor a look into a table of as many entries as it has values. For
 //! another column the ranks are written by data id first, one table to look into and not two.
 //! Role: group column (fast-path)
 
 use crate::packed::Packed;
+use crate::reals::{Held, RealValues};
 use crate::wide::wide;
-use crate::{DataIds, Key, Ranged, Selection, Sink, by_id, fold, join, scan_groups_in};
+use crate::{
+    Col, DataIds, Key, Ranged, Selection, Sink, by_id, fold, join, scan_groups_in, scan_groups_within,
+};
 
 /// The least and the greatest value of each group, as places in `codes`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -114,6 +117,172 @@ impl Ranged for Places {
     fn append(&mut self, others: Vec<Self>) {
         join(&mut self.ends, &others, |o| &o.ends);
     }
+}
+
+/// The codes of the least and the greatest value of each group, found by comparing the values of its rows with those met so
+/// far: what puts a whole column in order first costs more, once. 0: none, as a blank.
+#[derive(Clone)]
+pub struct Compared<'a> {
+    /// Whether the value of the first code is before that of the second.
+    before: &'a (dyn Fn(u32, u32) -> bool + Sync),
+    pub least: Vec<u32>,
+    pub most: Vec<u32>,
+}
+
+impl<'a> Compared<'a> {
+    pub fn new(groups: usize, before: &'a (dyn Fn(u32, u32) -> bool + Sync)) -> Self {
+        Compared {
+            before,
+            least: vec![0; groups],
+            most: vec![0; groups],
+        }
+    }
+}
+
+impl Sink for Compared<'_> {
+    #[inline]
+    fn add(&mut self, group: usize, value: u32, _row: usize) {
+        let (Some(least), Some(most)) = (self.least.get_mut(group), self.most.get_mut(group)) else {
+            return;
+        };
+        if value == 0 || value == *least || value == *most {
+            return;
+        }
+        if *least == 0 {
+            (*least, *most) = (value, value);
+        } else if (self.before)(value, *least) {
+            *least = value;
+        } else if (self.before)(*most, value) {
+            *most = value;
+        }
+    }
+
+    fn merge(&mut self, others: &[Self]) -> Option<()> {
+        let before = self.before;
+        fold(
+            &mut self.least,
+            others,
+            |o| &o.least,
+            |a, b| {
+                if b != 0 && (*a == 0 || before(b, *a)) {
+                    *a = b;
+                }
+            },
+        )?;
+        fold(
+            &mut self.most,
+            others,
+            |o| &o.most,
+            |a, b| {
+                if b != 0 && (*a == 0 || before(*a, b)) {
+                    *a = b;
+                }
+            },
+        )
+    }
+}
+
+impl Ranged for Compared<'_> {
+    fn append(&mut self, others: Vec<Self>) {
+        join(&mut self.least, &others, |o| &o.least);
+        join(&mut self.most, &others, |o| &o.most);
+    }
+}
+
+/// The least and the greatest number met, each with its row ([`NO_ROW`]: none yet), of the numbers `of` gives the rows.
+struct Reached<F> {
+    of: F,
+    ends: Vec<[(f64, u32); 2]>,
+}
+
+const NO_ROW: u32 = u32::MAX;
+
+impl<F: Fn(usize) -> f64 + Send> Reached<F> {
+    #[inline(always)]
+    fn meet(ends: &mut [(f64, u32); 2], x: f64, row: u32) {
+        let [least, most] = ends;
+        // (of a number met twice, the first row: whoever met it)
+        if x < least.0 || (x == least.0 && row < least.1) {
+            *least = (x, row);
+        }
+        if x > most.0 || (x == most.0 && row < most.1) {
+            *most = (x, row);
+        }
+    }
+}
+
+impl<F: Fn(usize) -> f64 + Send> Sink for Reached<F> {
+    const NEEDS_ROW: bool = true;
+
+    #[inline]
+    fn add(&mut self, group: usize, _value: u32, row: usize) {
+        if let (Some(x), Some(e)) = (RealValues::present((self.of)(row)), self.ends.get_mut(group)) {
+            Self::meet(e, x, row as u32);
+        }
+    }
+
+    fn merge(&mut self, others: &[Self]) -> Option<()> {
+        fold(
+            &mut self.ends,
+            others,
+            |o| &o.ends,
+            |a, b| {
+                // (a worker that met no row of the group has no number of it)
+                let met = b.iter().filter(|(_, row)| *row != NO_ROW);
+                met.for_each(|(x, row)| Self::meet(a, *x, *row));
+            },
+        )
+    }
+}
+
+impl<F: Fn(usize) -> f64 + Send> Ranged for Reached<F> {
+    fn append(&mut self, others: Vec<Self>) {
+        join(&mut self.ends, &others, |o| &o.ends);
+    }
+}
+
+/// Bytes [`row_ends`] holds for a group.
+pub const ROW_END_BYTES: usize = size_of::<[(f64, u32); 2]>();
+
+/// The codes of the least and of the greatest of the numbers of `codes` in each group of `key`, 0 for a group without one:
+/// `numbers` has them one a row, and no value is put in order nor looked for in a table. `max_routed`: as
+/// [`super::scan_groups_within`] takes it. `None`: they are not one a row, more rows than 32 bits tell, or a worker failed.
+pub fn row_ends(
+    sel: &Selection<'_>,
+    key: &Key<'_>,
+    codes: Col<'_>,
+    numbers: &RealValues,
+    max_routed: usize,
+) -> Option<(Vec<u32>, Vec<u32>)> {
+    u32::try_from(sel.rows).ok()?;
+    // (two infinities, which no grid holds)
+    let none = [(f64::INFINITY, NO_ROW), (f64::NEG_INFINITY, NO_ROW)];
+    macro_rules! reached {
+        ($of:expr) => {{
+            let make = |groups| Reached {
+                of: $of,
+                ends: vec![none; groups],
+            };
+            scan_groups_within(sel, key, None, ROW_END_BYTES, max_routed, make)?.ends
+        }};
+    }
+    let ends = match &numbers.held {
+        Held::Rows(of, _) => reached!(|row: usize| of.get(row).copied().unwrap_or(RealValues::NONE)),
+        Held::Parts(of, parts, _) => {
+            reached!(|row: usize| of.get(row).map_or(RealValues::NONE, |x| parts.number(*x)))
+        }
+        Held::Codes(_) => return None,
+    };
+    let mut made = Vec::new();
+    let mut code = |row: u32| match row {
+        NO_ROW => 0,
+        row => codes
+            .block(row as usize, 1, &mut made)
+            .first()
+            .copied()
+            .unwrap_or(0),
+    };
+    Some(ends.iter().map(|[a, b]| (code(a.1), code(b.1))).unzip())
 }
 
 /// The ends of `column` in the groups of `key`, whose data ids from `first` on are values in ascending order,

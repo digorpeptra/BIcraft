@@ -325,7 +325,7 @@ fn is_value_id(s: &str) -> bool {
 }
 
 /// What a file may say without a word of the answer.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Known {
     /// The names of the file's own objects.
     names: HashSet<String>,
@@ -391,6 +391,8 @@ impl Known {
             || is_format(t)
             || is_schema(t)
             || self.made_of_names(t)
+            || crate::redact_plain::is_filler(t)
+            || crate::redact_plain::is_plain_url(t)
     }
 
     /// A reference: names and functions between marks (`Sum(Sales.Amount)`).

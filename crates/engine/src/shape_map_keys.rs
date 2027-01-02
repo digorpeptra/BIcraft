@@ -156,6 +156,11 @@ fn strip_mark(bytes: &[u8]) -> &[u8] {
     bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes)
 }
 
+/// Whether a role is a map's Location: a shape map's, or a BIcraft Map's.
+pub(crate) fn is_location(role: &str) -> bool {
+    role == "Category" || role.eq_ignore_ascii_case("location")
+}
+
 /// The distinct locations of the visual's `data`, each in lower case and as it is; `None` without
 /// data or a Location field.
 pub(crate) fn locations(data: &Value) -> Option<Vec<(String, String)>> {
@@ -163,7 +168,7 @@ pub(crate) fn locations(data: &Value) -> Option<Vec<(String, String)>> {
         .get("columns")?
         .as_array()?
         .iter()
-        .position(|c| c.get("role").and_then(Value::as_str) == Some("Category"))?;
+        .position(|c| c.get("role").and_then(Value::as_str).is_some_and(is_location))?;
     let mut seen = HashSet::new();
     let mut out: Vec<(String, String)> = Vec::new();
     for row in data.get("rows")?.as_array()? {

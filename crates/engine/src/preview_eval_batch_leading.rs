@@ -1,5 +1,6 @@
-//! The first rows of a grouping in the order of its own columns, in the plan by blocks (`docs/dev/batch-evaluation.md`, "The first
-//! rows of many groups"): the cells of the first values of these columns are made alone, then those of more of them while fewer
+//! The first rows of a grouping in the order of its own columns, in the plan by blocks (`docs/dev/engine.md`, "The
+//! first rows of many groups"): the cells of the first values of these columns are made alone, then those of more of
+//! them while fewer
 //! cells than asked have a value. Which values, and how many at a time, is the rule the evaluator has (`preview_eval_leading.rs`).
 //!
 //! What is cut is the list of the cells. The filters that list them are no filters of the cells: a value under `ALL`, or over another
@@ -7,7 +8,9 @@
 //!
 //! Role: group row cell (fast-path)
 
+use super::super::super::leading::near::ByRows;
 use super::super::super::leading::{self, Alone, Cut, Grouping, MOST_ASKED, Maker, blind};
+use super::super::super::storage::cells::CellItem;
 use super::super::super::storage::fewrows::Left;
 use super::super::plan::{Cells, Level};
 use super::super::wants_memory;
@@ -161,7 +164,7 @@ impl Run<'_, '_, '_> {
             match c.groups.get(*i) {
                 Some(g) => by.push((*g, *desc)),
                 None => {
-                    value = desc.then_some(*i);
+                    value = Some((*i, *desc));
                     break;
                 }
             }
@@ -178,12 +181,15 @@ impl Run<'_, '_, '_> {
         if self.eng.most_groups(&groups)? < leading::pages(take) {
             return Ok(None);
         }
+        if !self.eng.can_follow(c.written.iter().map(CellItem::Expr)) {
+            return Ok(None);
+        }
         let env = self.env.clone();
         let (mut direct, mut unmoved) = (true, true);
         for e in &c.written {
             direct = direct && self.eng.direct_agg(e, &env, 0).is_some();
             unmoved = unmoved && self.eng.unmoved(e, &env, &mut Vec::new(), 0);
-            if !unmoved && !self.eng.errs_nowhere(e, &env, &mut Vec::new(), 0)? {
+            if !unmoved && !self.eng.shows_no_error(e, &env, &mut Vec::new(), 0)? {
                 return Ok(None);
             }
         }
@@ -205,7 +211,10 @@ impl Run<'_, '_, '_> {
         let refused = self.eng.mem.refused;
         let before = self.holding();
         let made = match value.filter(|_| g.by.is_empty()) {
-            Some(at) => self.parts_by_value((c, l), base, g, (first, at), f),
+            Some(by) => match self.parts_by_rows((c, l), base, &g, (first, by), f) {
+                Ok(None) if by.1 => self.parts_by_value((c, l), base, g, (first, by.0), f),
+                made => made,
+            },
             None => self.first_parts((c, l), base, g, first, f),
         };
         match made {
@@ -288,8 +297,78 @@ impl Run<'_, '_, '_> {
         })
     }
 
+    /// [`Run::first_parts`] from the least or the largest (`desc`) value of the column at the place `at`, where the rows of the least or
+    /// the largest numbers tell the groups it is in ([`Engine::groups_near`]).
+    fn parts_by_rows(
+        &mut self,
+        (c, l): (&Cells, &Level),
+        base: &FCtx,
+        g: &Grouping<'_>,
+        (first, (at, desc)): (First<'_>, (usize, bool)),
+        f: &Rc<Frame>,
+    ) -> Out<Option<Rel>> {
+        let before = c.groups.len().saturating_add(c.flags.len());
+        let env = self.env.clone();
+        let written = at.checked_sub(before).and_then(|i| c.written.get(i));
+        let (Some(value), true) = (written, env.is_empty()) else {
+            return Ok(None);
+        };
+        let items = g.counted.iter().map(|e| CellItem::Expr(e));
+        let behind = self.eng.rows_behind(items, &env, base, g.groups);
+        let Some([t]) = behind.as_deref() else {
+            return Ok(None);
+        };
+        if !self.eng.all_within(c.written.iter(), &env)? {
+            return Ok(None);
+        }
+        let alone = matches!(g.counted.as_slice(), [one] if std::ptr::eq(*one, value));
+        let all: Vec<CellItem<'_>> = g.items.iter().map(|e| CellItem::Expr(e)).collect();
+        let own = self.eng.of_own_rows(&all)?;
+        let mut near = ByRows::new(first.take, desc, alone);
+        loop {
+            let item = CellItem::Expr(value);
+            let Some(found) = self.eng.groups_near(&mut near, item, *t, g.groups, base)? else {
+                return Ok(None);
+            };
+            let (some, mut under) = (found.columns, base.child());
+            if own {
+                under.filters.extend(some.iter().cloned().chain(found.rows));
+            }
+            let was = std::mem::replace(&mut self.some, some.clone());
+            let of = Of::These(&found.combos, &some);
+            let made = self.level_of(c, l, under, of, Some(first), f);
+            self.some = was;
+            let (mut rel, err) = made?;
+            if err.is_some() {
+                return refuse(FAILS);
+            }
+            if let Some((own, tests)) = first.kept {
+                rel = self.meeting(rel, own, tests, f)?;
+            }
+            let Some((xs, blank)) = rel.cols.get(at).and_then(|c| doubles(c, rel.n)) else {
+                return Ok(None);
+            };
+            let shown = |i: usize| blank.as_ref().is_none_or(|b| b.get(i) != Some(&true));
+            let mut found: Vec<f64> = (0..rel.n)
+                .filter(|i| shown(*i))
+                .filter_map(|i| xs.get(i).copied())
+                .collect();
+            let last = match first.take.checked_sub(1).filter(|last| *last < found.len()) {
+                Some(last) => {
+                    let by = |a: &f64, b: &f64| if desc { b.total_cmp(a) } else { a.total_cmp(b) };
+                    Some(*found.select_nth_unstable_by(last, by).1)
+                }
+                None => None,
+            };
+            if last.is_some_and(|x| near.holds(x)) {
+                return self.in_one(vec![rel]);
+            }
+            near.again(last);
+        }
+    }
+
     /// [`Run::first_parts`] from the largest value of the column at the place `at`. The value of all the rows that have one value of a grouping
-    /// column bounds those of the cells that have it: the cells of the largest ones are made, then those of the others that
+    /// column (the greatest of theirs, for an average) bounds those of the cells that have it: the cells of the largest ones are made, then those of the others that
     /// may still hold one among the first.
     fn parts_by_value(
         &mut self,
@@ -316,7 +395,7 @@ impl Run<'_, '_, '_> {
             codes.iter_mut().for_each(|c| *c = row_number(row));
         });
         self.step(card, card.saturating_mul(16))?;
-        let most = self.of_combos((agg, v), base, &[by.over], &all)?;
+        let most = self.of_combos((leading::bound_of(agg), v), base, &[by.over], &all)?;
         if most.fails() {
             return Ok(None);
         }

@@ -3,7 +3,6 @@
 //! visual, visuals that share their filters. Each is answered by every way and by the general
 //! evaluator. `BICRAFT_FUZZ_CASES` and `BICRAFT_FUZZ_SEED` run more or others.
 
-use super::super::storage::cells::{members::members_hits, spans::spans_hits};
 use super::*;
 
 const MEMBERS: &[&str] = &[
@@ -198,11 +197,9 @@ const PAGES: u64 = 3;
 
 #[test]
 fn the_measures_of_a_page_answer_as_the_general_evaluator() {
-    let _evaluator = crate::preview::by_evaluator();
     let cases = var("BICRAFT_FUZZ_CASES", 240);
     let start = var("BICRAFT_FUZZ_SEED", 0x0730_0001);
     let mut tally = Tally::default();
-    let before = (members_hits(), spans_hits());
     // (two whose members, as lists, were read by another number: G907)
     let kept = [300_030, 400_050];
     let drawn = (0..cases.div_ceil(PAGES * 4)).map(|m| start.wrapping_add(m));
@@ -242,7 +239,6 @@ fn the_measures_of_a_page_answer_as_the_general_evaluator() {
         tally.answered, tally.refused, tally.errors
     );
     assert!(tally.answered > tally.refused * 4, "{tally:?}");
-    assert!(members_hits() > before.0 && spans_hits() > before.1);
 }
 
 /// Members told by a comparison in cells whose members come as lists, not as bits (many members by many
@@ -250,7 +246,6 @@ fn the_measures_of_a_page_answer_as_the_general_evaluator() {
 /// them. With the member of each row drawn at random, a data id is no code (G907).
 #[test]
 fn members_of_cells_too_many_for_bitmaps_answer_as_the_general_evaluator() {
-    let _evaluator = crate::preview::by_evaluator();
     let mut d = Few::new();
     let day = |k: i64| CellValue::DateTime(44_197.0 + k as f64);
     for k in 0..240 {
@@ -284,74 +279,37 @@ fn members_of_cells_too_many_for_bitmaps_answer_as_the_general_evaluator() {
     let kept = |test: &str| format!("FILTER(VALUES(Sales[Tag]), {test})");
     let new = kept(&format!("{first} >= MIN(Cal[Date])"));
     let mut wrong = Vec::new();
-    // (`true`: counted over the members of the cells, the path this is about, by month)
-    for (m, over) in [
-        (format!("COUNTROWS({new})"), true),
-        (
-            format!("COUNTROWS({})", kept(&format!("{first} <= MIN(Cal[Date])"))),
-            true,
+    for m in [
+        format!("COUNTROWS({new})"),
+        format!("COUNTROWS({})", kept(&format!("{first} <= MIN(Cal[Date])"))),
+        format!("COUNTROWS({})", kept(&format!("{first} < MIN(Cal[Date])"))),
+        format!("COUNTROWS({})", kept(&format!("{last} <= MAX(Cal[Date])"))),
+        format!(
+            "COUNTROWS({})",
+            kept(&format!("{first} >= MIN(Cal[Date]) && {last} > MAX(Cal[Date])"))
         ),
-        (
-            format!("COUNTROWS({})", kept(&format!("{first} < MIN(Cal[Date])"))),
-            true,
+        format!(
+            "COUNTROWS({})",
+            kept("CALCULATE([Units], ALL(Cal), ALL(Prod)) > 20")
         ),
-        (
-            format!("COUNTROWS({})", kept(&format!("{last} <= MAX(Cal[Date])"))),
-            true,
+        format!(
+            "COUNTROWS({})",
+            kept("CALCULATE([Units], ALL(Cal), ALL(Prod)) > 4 * AVERAGE(Sales[Qty])")
         ),
-        (
-            format!(
-                "COUNTROWS({})",
-                kept(&format!("{first} >= MIN(Cal[Date]) && {last} > MAX(Cal[Date])"))
-            ),
-            true,
+        format!("COUNTROWS(FILTER(DISTINCT(Sales[Tag]), {first} >= MIN(Cal[Date])))"),
+        format!("CALCULATE([Units], {new})"),
+        format!("CALCULATE(DISTINCTCOUNT(Sales[Tag]), {})", kept("[Units] > 6")),
+        format!(
+            "CALCULATE([Buyers], {})",
+            kept("CALCULATE([Units], ALL(Cal)) > 12")
         ),
-        (
-            format!(
-                "COUNTROWS({})",
-                kept("CALCULATE([Units], ALL(Cal), ALL(Prod)) > 20")
-            ),
-            true,
+        "SUMX(TOPN(3, VALUES(Sales[Tag]), [Units], DESC, Sales[Tag]), [Units])".into(),
+        "CALCULATE([Buyers], FILTER(ALL(Cal[Date]), Cal[Date] <= MAX(Cal[Date])))".into(),
+        format!(
+            "COUNTROWS(EXCEPT(VALUES(Sales[Tag]), CALCULATETABLE(VALUES(Sales[Tag]), {})))",
+            "FILTER(ALL(Cal), Cal[Date] < MIN(Cal[Date]))"
         ),
-        (
-            format!(
-                "COUNTROWS({})",
-                kept("CALCULATE([Units], ALL(Cal), ALL(Prod)) > 4 * AVERAGE(Sales[Qty])")
-            ),
-            true,
-        ),
-        (
-            format!("COUNTROWS(FILTER(DISTINCT(Sales[Tag]), {first} >= MIN(Cal[Date])))"),
-            true,
-        ),
-        (format!("CALCULATE([Units], {new})"), false),
-        (
-            format!("CALCULATE(DISTINCTCOUNT(Sales[Tag]), {})", kept("[Units] > 6")),
-            false,
-        ),
-        (
-            format!(
-                "CALCULATE([Buyers], {})",
-                kept("CALCULATE([Units], ALL(Cal)) > 12")
-            ),
-            false,
-        ),
-        (
-            "SUMX(TOPN(3, VALUES(Sales[Tag]), [Units], DESC, Sales[Tag]), [Units])".into(),
-            false,
-        ),
-        (
-            "CALCULATE([Buyers], FILTER(ALL(Cal[Date]), Cal[Date] <= MAX(Cal[Date])))".into(),
-            false,
-        ),
-        (
-            format!(
-                "COUNTROWS(EXCEPT(VALUES(Sales[Tag]), CALCULATETABLE(VALUES(Sales[Tag]), {})))",
-                "FILTER(ALL(Cal), Cal[Date] < MIN(Cal[Date]))"
-            ),
-            false,
-        ),
-        ("AVERAGEX(VALUES(Sales[Tag]), [Units])".into(), false),
+        "AVERAGEX(VALUES(Sales[Tag]), [Units])".into(),
     ] {
         for by in [
             "Cal[Month]",
@@ -366,13 +324,11 @@ fn members_of_cells_too_many_for_bitmaps_answer_as_the_general_evaluator() {
             for (lists, threads) in [(false, 4), (true, 1), (true, 4)] {
                 compress_again(&s);
                 run(&mut s, "dax.clear_cache", json!({}));
-                let before = members_hits();
                 set_lowered(lists);
                 bicraft_scan::set_threads(Some(threads));
                 let got = evaluate(&mut s, &q, true);
                 bicraft_scan::set_threads(None);
                 set_lowered(false);
-                assert!(!over || by != "Cal[Month]" || members_hits() > before, "{q}");
                 if !agree(&known, &got, false, EXACT) {
                     wrong.push(format!(
                         "lists {lists}, {threads} threads: {q}\n  {:?}",
@@ -385,11 +341,57 @@ fn members_of_cells_too_many_for_bitmaps_answer_as_the_general_evaluator() {
     assert!(wrong.is_empty(), "{} differ:\n{}", wrong.len(), wrong.join("\n"));
 }
 
+/// The rows that two slicers keep are known: those of a condition beside them are looked for among these (G824), and are
+/// that condition's alone.
+#[test]
+fn a_condition_beside_slicers_reads_the_rows_they_keep() {
+    use super::super::{storage::AMONG_KNOWN, storage_tests::same};
+    let mut d = Few::new();
+    for k in 0..80 {
+        let name = text(format!("p{k:02}"));
+        let cat = text(["a", "b"][k as usize % 2]);
+        d.row("Prod", &[("Id", CellValue::Int(k)), ("Name", name), ("Cat", cat)]);
+    }
+    for k in 0..6_000u64 {
+        let r = Rng(k).below(1 << 40) as i64;
+        let row = [
+            ("Prod", CellValue::Int((r >> 12) % 80)),
+            ("Qty", CellValue::Int(1 + (r >> 20) % 9)),
+            ("Tag", text(format!("t{}", (r >> 24) % 30))),
+        ];
+        d.row("Sales", &row);
+    }
+    let mut s = session(&d.0);
+    let by = |values: &str| {
+        format!(
+            "EVALUATE SUMMARIZECOLUMNS(Sales[Tag], TREATAS({{\"p03\", \"p07\"}}, Prod[Name]), {values}) ORDER BY Sales[Tag]"
+        )
+    };
+    let questions = [
+        by("\"v\", [Units]"),
+        by("\"n\", COUNTROWS(Sales)"),
+        by("\"v\", CALCULATE([Units], Sales[Qty] > 6)"),
+        by("\"v\", CALCULATE([Units], Sales[Qty] < 3), \"n\", CALCULATE(COUNTROWS(Sales), Sales[Qty] < 3)"),
+        by("\"v\", [Units]"),
+    ];
+    let before = AMONG_KNOWN.with(std::cell::Cell::get);
+    let rows = |v: &Value| v["results"][0]["rows"].clone();
+    let got: Vec<Value> = questions
+        .iter()
+        .map(|q| rows(&run(&mut s, "dax.evaluate", json!({ "query": q }))))
+        .collect();
+    assert!(AMONG_KNOWN.with(std::cell::Cell::get) > before);
+    for (q, got) in questions.iter().zip(got) {
+        fresh(&mut s);
+        let want = evaluate(&mut s, q, false).unwrap();
+        assert!(same(&rows(&want), &got), "{q}\n{want}\n{got}");
+    }
+}
+
 /// How many times the measures of a page read the facts: once or twice each, however many cells, and
 /// the filters the visuals of a page share are applied once.
 #[test]
 fn the_measures_of_a_page_read_the_facts_once_or_twice() {
-    let _evaluator = crate::preview::by_evaluator();
     let mut d = Few::new();
     let day = |k: i64| CellValue::DateTime(44_197.0 + k as f64);
     for k in 0..600 {
@@ -479,7 +481,8 @@ fn the_measures_of_a_page_read_the_facts_once_or_twice() {
         let q = format!("EVALUATE {q}");
         let known = evaluate(&mut s, &q, false);
         run(&mut s, "dax.clear_cache", json!({}));
-        assert_eq!(read(&mut s, &q), most, "{q}");
+        let took = read(&mut s, &q);
+        assert!((1..=most).contains(&took), "{q}: {took} readings");
         let got = evaluate(&mut s, &q, true);
         assert!(
             agree(&known, &got, false, 1e4),

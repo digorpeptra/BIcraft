@@ -247,11 +247,13 @@ fn tables(snap: &Value, page: usize) -> (String, Vec<Table>) {
             Some(Table {
                 name: v.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
                 reads,
-                // (sorted by one more field, the first rows can stay as they were)
+                // (sorted by one more field, the first rows can stay as they were; and the items counted of a
+                // slicer of several fields are those shown: one opened changes them all)
                 stamp: stamp(v.get("data")?)
                     ^ v.pointer("/format/table/sort")
                         .filter(|_| lists.is_some())
-                        .map_or(0, stamp),
+                        .map_or(0, stamp)
+                    ^ v.pointer("/slicer/open").map_or(0, stamp),
                 lists,
             })
         })

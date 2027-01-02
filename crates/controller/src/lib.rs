@@ -1,5 +1,5 @@
 //! L6: the workspace controller of a Kubernetes deployment of `bicraft-cli serve`
-//! (docs/dev/web-deployment.md, "Workspace controller"; docs/dev/kubernetes.md, "The controller").
+//! (docs/dev/kubernetes.md, "The controller").
 //!
 //! - [`reconcile::Controller`] reconciles `BicraftWorkspace` resources: for each one a
 //!   `Deployment` (one replica when awake, none when idle), a `Service`, a `NetworkPolicy` and a
@@ -29,11 +29,16 @@
 
 pub mod config;
 pub mod gateway;
+#[cfg(test)]
+#[path = "../../../testsupport/idp.rs"]
+mod idp;
 pub mod kube;
 pub mod leader;
+pub mod metrics;
 pub mod reconcile;
 pub mod render;
 mod replicas;
+pub mod signouts;
 pub mod spec;
 mod waiting;
 
@@ -42,3 +47,4 @@ pub use gateway::{Gateway, GatewayConfig, Upstream};
 pub use kube::{FakeKube, HttpKube, Kube, KubeError, Resource};
 pub use leader::Leader;
 pub use reconcile::Controller;
+pub use signouts::SignOuts;

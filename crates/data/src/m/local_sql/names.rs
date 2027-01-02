@@ -5,7 +5,10 @@
 //!
 //! Role: format column sql
 
-use super::ast::{BinOp, Expr, TypeName};
+use super::ast::{
+    BinOp, Cross, Expr, Frame, FrameBound, FrameExclude, FrameUnit, Item, Join, OrderItem, Query, Select,
+    SetOp, TableRef, TypeName, Window,
+};
 
 /// DuckDB v1.5.6's keywords (`duckdb_keywords()`, every category), sorted bytewise: a name that
 /// is one of them is printed in double quotes.
@@ -604,6 +607,42 @@ fn function(name: &str) -> Option<&'static str> {
         "year" => "\"year\"",
         "month" => "\"month\"",
         "day" => "\"day\"",
+        "extract" => "main.date_part",
+        "date_part" => "date_part",
+        "datepart" => "datepart",
+        "date_diff" => "date_diff",
+        "datediff" => "datediff",
+        "decade" => "\"decade\"",
+        "century" => "\"century\"",
+        "millennium" => "\"millennium\"",
+        "quarter" => "\"quarter\"",
+        "week" => "\"week\"",
+        "weekofyear" => "weekofyear",
+        "isoyear" => "isoyear",
+        "yearweek" => "yearweek",
+        "dayofweek" => "dayofweek",
+        "weekday" => "weekday",
+        "isodow" => "isodow",
+        "dayofyear" => "dayofyear",
+        "dayofmonth" => "dayofmonth",
+        "hour" => "\"hour\"",
+        "minute" => "\"minute\"",
+        "second" => "\"second\"",
+        "epoch" => "epoch",
+        "epoch_ms" => "epoch_ms",
+        "dayname" => "dayname",
+        "monthname" => "monthname",
+        "last_day" => "last_day",
+        "make_date" => "make_date",
+        "left" => "\"left\"",
+        "right" => "\"right\"",
+        "split_part" => "split_part",
+        "contains" => "contains",
+        "starts_with" => "starts_with",
+        "prefix" => "prefix",
+        "ends_with" => "ends_with",
+        "suffix" => "suffix",
+        "median" => "median",
         _ => return None,
     })
 }
@@ -659,6 +698,336 @@ fn chain<'e>(op: BinOp, e: &'e Expr, into: &mut Vec<&'e Expr>) {
     }
 }
 
+/// A window function's name as DuckDB prints it, but for the aggregates ([`function`]).
+fn window_function(name: &str) -> Option<&'static str> {
+    [
+        "row_number",
+        "rank",
+        "dense_rank",
+        "ntile",
+        "lag",
+        "lead",
+        "first_value",
+        "last_value",
+    ]
+    .into_iter()
+    .find(|f| *f == name)
+}
+
+/// `ORDER BY …`: a direction and the place of NULLs only when they are written.
+fn ordered(order: &[OrderItem], out: &mut String) -> Result<(), String> {
+    for (i, o) in order.iter().enumerate() {
+        out.push_str(if i == 0 { "ORDER BY " } else { ", " });
+        if o.all {
+            out.push_str("COLUMNS(*)");
+        } else {
+            print(&o.expr, out)?;
+        }
+        out.push_str(match (o.desc, o.asc) {
+            (true, _) => " DESC",
+            (_, true) => " ASC",
+            _ => "",
+        });
+        out.push_str(match o.nulls_first {
+            Some(true) => " NULLS FIRST",
+            Some(false) => " NULLS LAST",
+            None => "",
+        });
+    }
+    Ok(())
+}
+
+/// ` OVER (…)`: the frame only when it is not the default one.
+fn window(w: &Window, out: &mut String) -> Result<(), String> {
+    out.push_str(" OVER (");
+    let mut parts = Vec::new();
+    if !w.partition.is_empty() {
+        let mut by = "PARTITION BY ".to_string();
+        list(&w.partition, &mut by)?;
+        parts.push(by);
+    }
+    if !w.order.is_empty() {
+        let mut by = String::new();
+        ordered(&w.order, &mut by)?;
+        parts.push(by);
+    }
+    parts.extend(w.frame.as_ref().and_then(frame));
+    out.push_str(&parts.join(" "));
+    out.push(')');
+    Ok(())
+}
+
+fn frame(f: &Frame) -> Option<String> {
+    use FrameBound::{CurrentRow, Following, Preceding, UnboundedFollowing, UnboundedPreceding};
+    let bound = |b: FrameBound| match b {
+        UnboundedPreceding => "UNBOUNDED PRECEDING".to_string(),
+        Preceding(n) => format!("{n} PRECEDING"),
+        CurrentRow => "CURRENT ROW".to_string(),
+        Following(n) => format!("{n} FOLLOWING"),
+        UnboundedFollowing => "UNBOUNDED FOLLOWING".to_string(),
+    };
+    let whole = (f.start, f.end) == (UnboundedPreceding, UnboundedFollowing);
+    let usual = f.unit == FrameUnit::Range && (f.start, f.end) == (UnboundedPreceding, CurrentRow);
+    if usual && f.exclude == FrameExclude::NoOthers {
+        return None;
+    }
+    let unit = match f.unit {
+        // every row, whatever is counted
+        _ if whole => "ROWS",
+        FrameUnit::Rows => "ROWS",
+        FrameUnit::Range => "RANGE",
+        FrameUnit::Groups => "GROUPS",
+    };
+    let exclude = match f.exclude {
+        FrameExclude::NoOthers => "",
+        FrameExclude::CurrentRow => " EXCLUDE CURRENT ROW",
+        FrameExclude::Group => " EXCLUDE GROUP",
+        FrameExclude::Ties => " EXCLUDE TIES",
+    };
+    Some(format!(
+        "{unit} BETWEEN {} AND {}{exclude}",
+        bound(f.start),
+        bound(f.end)
+    ))
+}
+
+/// A subquery as DuckDB prints it.
+fn query(q: &Query, out: &mut String) -> Result<(), String> {
+    if q.ctes.iter().any(|c| c.recursive) {
+        return Err("WITH RECURSIVE".into());
+    }
+    for (i, c) in q.ctes.iter().enumerate() {
+        out.push_str(if i == 0 { "WITH " } else { ", " });
+        ident(&c.name, out);
+        if !c.columns.is_empty() {
+            out.push_str(" (");
+            idents(&c.columns, out);
+            out.push(')');
+        }
+        out.push_str(match c.materialized {
+            None => " AS (",
+            Some(true) => " AS MATERIALIZED (",
+            Some(false) => " AS NOT MATERIALIZED (",
+        });
+        query(&c.query, out)?;
+        out.push(')');
+    }
+    let mut parts = Vec::with_capacity(q.parts.len());
+    for part in &q.parts {
+        let mut s = String::new();
+        select(part, &mut s)?;
+        parts.push(s);
+    }
+    // INTERSECT goes before the others, which run from left to right
+    let of = |i: usize| -> Option<String> {
+        let (op, all) = q.ops.get(i)?;
+        let named = q.by_name.get(i).copied().unwrap_or(false);
+        let all = if *all { " ALL" } else { "" };
+        let by = if named { " BY NAME" } else { "" };
+        Some(format!("{}{all}{by}", op.word()))
+    };
+    let joined = |a: String, op: String, b: String| format!("({a}) {op} ({b})");
+    let mut done: Option<(String, String)> = None;
+    let mut term: Option<(String, String)> = None;
+    let mut whole = String::new();
+    for (i, mut part) in parts.into_iter().enumerate() {
+        if let Some((left, op)) = term.take() {
+            part = joined(left, op, part);
+        }
+        let op = of(i);
+        if let (Some(op), Some((SetOp::Intersect, _))) = (&op, q.ops.get(i)) {
+            term = Some((part, op.clone()));
+            continue;
+        }
+        if let Some((left, op)) = done.take() {
+            part = joined(left, op, part);
+        }
+        match op {
+            Some(op) => done = Some((part, op)),
+            None => whole = part,
+        }
+    }
+    out.push_str(&whole);
+    if !q.order.is_empty() {
+        out.push(' ');
+        ordered(&q.order, out)?;
+    }
+    for (word, n) in [(" LIMIT ", &q.limit), (" OFFSET ", &q.offset)] {
+        if let Some(n) = n {
+            out.push_str(word);
+            print(n, out)?;
+        }
+    }
+    Ok(())
+}
+
+fn idents(names: &[String], out: &mut String) {
+    for (i, n) in names.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        ident(n, out);
+    }
+}
+
+fn select(s: &Select, out: &mut String) -> Result<(), String> {
+    out.push_str(if s.distinct { "SELECT DISTINCT " } else { "SELECT " });
+    for (i, item) in s.items.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        match item {
+            Item::Expr { expr, alias, .. } => {
+                print(expr, out)?;
+                if let Some(a) = alias {
+                    out.push_str(" AS ");
+                    ident(a, out);
+                }
+            }
+            Item::Star {
+                table,
+                exclude,
+                replace,
+                rename,
+            } => {
+                if let Some(t) = table {
+                    ident(t, out);
+                    out.push('.');
+                }
+                out.push('*');
+                // (DuckDB prints several in an order of its own)
+                if exclude.len().max(replace.len()).max(rename.len()) > 1 {
+                    return Err("a subquery whose * leaves out or changes several columns".into());
+                }
+                if let Some(x) = exclude.first() {
+                    out.push_str(" EXCLUDE (");
+                    ident(x, out);
+                    out.push(')');
+                }
+                if let Some((e, x)) = replace.first() {
+                    out.push_str(" REPLACE (");
+                    print(e, out)?;
+                    out.push_str(" AS ");
+                    ident(x, out);
+                    out.push(')');
+                }
+                if let Some((x, to)) = rename.first() {
+                    out.push_str(" RENAME (");
+                    ident(x, out);
+                    out.push_str(" AS ");
+                    ident(to, out);
+                    out.push(')');
+                }
+            }
+        }
+    }
+    if let Some(from) = &s.from {
+        out.push_str(" FROM ");
+        table(&from.first, out)?;
+        for j in &from.joins {
+            join(j, out)?;
+        }
+    }
+    if let Some(w) = &s.filter {
+        out.push_str(" WHERE ");
+        print(w, out)?;
+    }
+    if s.group_all {
+        out.push_str(" GROUP BY ALL");
+    } else if !s.group.is_empty() {
+        out.push_str(" GROUP BY ");
+        list(&s.group, out)?;
+    }
+    for (word, e) in [(" HAVING ", &s.having), (" QUALIFY ", &s.qualify)] {
+        if let Some(e) = e {
+            out.push_str(word);
+            print(e, out)?;
+        }
+    }
+    Ok(())
+}
+
+fn table(t: &TableRef, out: &mut String) -> Result<(), String> {
+    match &t.query {
+        Some(q) => {
+            out.push('(');
+            query(q, out)?;
+            out.push(')');
+        }
+        None => {
+            for part in [&t.catalog, &t.schema].into_iter().flatten() {
+                ident(part, out);
+                out.push('.');
+            }
+            ident(&t.name, out);
+        }
+    }
+    if let Some(a) = &t.alias {
+        out.push_str(" AS ");
+        ident(a, out);
+    }
+    Ok(())
+}
+
+fn join(j: &Join, out: &mut String) -> Result<(), String> {
+    match j.cross {
+        Some(Cross::Comma) => out.push_str(" , "),
+        Some(Cross::Join) => out.push_str(" CROSS JOIN "),
+        None => {
+            out.push_str(if j.natural { " NATURAL" } else { "" });
+            out.push_str(match (j.left, j.right) {
+                (true, true) => " FULL JOIN ",
+                (true, false) => " LEFT JOIN ",
+                (false, true) => " RIGHT JOIN ",
+                (false, false) => " INNER JOIN ",
+            });
+        }
+    }
+    table(&j.table, out)?;
+    if j.cross.is_some() || j.natural {
+        return Ok(());
+    }
+    if j.using.is_empty() {
+        out.push_str(" ON (");
+        print(&j.on, out)?;
+        out.push(')');
+    } else {
+        out.push_str(" USING (");
+        idents(&j.using, out);
+        out.push(')');
+    }
+    Ok(())
+}
+
+/// The comparison DuckDB prints for `NOT e`, whatever number of `NOT` is before it: one turned round, `IN (…)` as `NOT IN (…)`.
+fn turned(e: &Expr) -> Option<Expr> {
+    match e {
+        Expr::Binary(op, a, b) => {
+            let op = match op {
+                BinOp::Eq => BinOp::Ne,
+                BinOp::Ne => BinOp::Eq,
+                BinOp::Lt => BinOp::Ge,
+                BinOp::Ge => BinOp::Lt,
+                BinOp::Gt => BinOp::Le,
+                BinOp::Le => BinOp::Gt,
+                _ => return None,
+            };
+            Some(Expr::Binary(op, a.clone(), b.clone()))
+        }
+        Expr::InList {
+            expr,
+            list,
+            not: false,
+        } => Some(Expr::InList {
+            expr: expr.clone(),
+            list: list.clone(),
+            not: true,
+        }),
+        Expr::Not(x) => turned(&turned(x)?),
+        _ => None,
+    }
+}
+
 fn print(e: &Expr, out: &mut String) -> Result<(), String> {
     match e {
         Expr::Null => out.push_str("NULL"),
@@ -696,6 +1065,11 @@ fn print(e: &Expr, out: &mut String) -> Result<(), String> {
             out.push_str("+(");
             print(x, out)?;
             out.push(')');
+        }
+        Expr::Not(x) if turned(x).is_some() => {
+            if let Some(turned) = turned(x) {
+                print(&turned, out)?;
+            }
         }
         Expr::Not(x) => {
             out.push_str("(NOT ");
@@ -757,6 +1131,27 @@ fn print(e: &Expr, out: &mut String) -> Result<(), String> {
             expr,
             pattern,
             insensitive,
+            escape: Some(escape),
+            not,
+        } => {
+            out.push_str(match (not, insensitive) {
+                (false, false) => "main.like_escape(",
+                (true, false) => "main.not_like_escape(",
+                (false, true) => "main.ilike_escape(",
+                (true, true) => "main.not_ilike_escape(",
+            });
+            print(expr, out)?;
+            out.push_str(", ");
+            print(pattern, out)?;
+            out.push_str(", ");
+            print(&Expr::Str(escape.clone()), out)?;
+            out.push(')');
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            insensitive,
+            escape: None,
             not,
         } => {
             out.push('(');
@@ -800,18 +1195,18 @@ fn print(e: &Expr, out: &mut String) -> Result<(), String> {
             type_name(t, out)?;
             out.push(')');
         }
-        Expr::Func { over: Some(_), .. } => return Err("a window function".into()),
         Expr::Func {
             name,
             args,
             star,
             mods,
-            ..
+            over,
         } => {
             if *star && name == "count" {
-                out.push_str("count_star()");
+                out.push_str(if over.is_some() { "count()" } else { "count_star()" });
             } else {
-                let Some(f) = function(name).filter(|_| !star) else {
+                let windowed = || over.as_ref().and_then(|_| window_function(name));
+                let Some(f) = function(name).or_else(windowed).filter(|_| !star) else {
                     return Err(format!("the function {}()", name.to_ascii_uppercase()));
                 };
                 out.push_str(f);
@@ -820,19 +1215,9 @@ fn print(e: &Expr, out: &mut String) -> Result<(), String> {
                     out.push_str("DISTINCT ");
                 }
                 list(args, out)?;
-                for (i, o) in mods.iter().flat_map(|m| &m.order).enumerate() {
-                    out.push_str(if i == 0 { " ORDER BY " } else { ", " });
-                    print(&o.expr, out)?;
-                    out.push_str(match (o.desc, o.asc) {
-                        (true, _) => " DESC",
-                        (_, true) => " ASC",
-                        _ => "",
-                    });
-                    out.push_str(match o.nulls_first {
-                        Some(true) => " NULLS FIRST",
-                        Some(false) => " NULLS LAST",
-                        None => "",
-                    });
+                if let Some(m) = mods.as_ref().filter(|m| !m.order.is_empty()) {
+                    out.push(' ');
+                    ordered(&m.order, out)?;
                 }
                 out.push(')');
             }
@@ -841,9 +1226,28 @@ fn print(e: &Expr, out: &mut String) -> Result<(), String> {
                 print(keep, out)?;
                 out.push(')');
             }
+            if let Some(w) = over {
+                window(w, out)?;
+            }
         }
         Expr::Collate(..) => return Err("COLLATE".into()),
-        Expr::Subquery(_) | Expr::InQuery { .. } | Expr::Exists(_) => return Err("a subquery".into()),
+        Expr::Subquery(q) => {
+            out.push('(');
+            query(q, out)?;
+            out.push(')');
+        }
+        Expr::InQuery { expr, query: q, not } => {
+            out.push_str(if *not { "(NOT (" } else { "(" });
+            print(expr, out)?;
+            out.push_str(" = ANY(");
+            query(q, out)?;
+            out.push_str(if *not { ")))" } else { "))" });
+        }
+        Expr::Exists(q) => {
+            out.push_str("EXISTS(");
+            query(q, out)?;
+            out.push(')');
+        }
         // `INTERVAL n unit` as the function DuckDB makes of it; `INTERVAL 'text'` as a cast
         Expr::Interval { amount, unit: None } => {
             out.push_str("CAST(");

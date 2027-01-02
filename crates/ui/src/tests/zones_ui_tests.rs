@@ -76,6 +76,31 @@ fn a_gesture_gives_the_settings_of_its_side() {
     assert_eq!(get(&e, "beside"), Some(json!(22.0)));
 }
 
+/// A legend's zone on a visual that draws no legend is said to have no effect, beside what had no room.
+#[test]
+fn a_zone_without_a_legend_is_said() {
+    use crate::i18n::Lang;
+    use bicraft_render::zones::{NO_LEGEND, Zones};
+    let of = |lost: Vec<&'static str>| {
+        let z = Zones {
+            lost,
+            ..Zones::default()
+        };
+        crate::zones_ui::lost_text(&z, Lang::En).unwrap_or_default()
+    };
+    assert_eq!(of(vec![]), "");
+    let one = of(vec![NO_LEGEND]);
+    assert!(
+        one.contains("no legend is drawn") && !one.contains("Not enough room"),
+        "{one}"
+    );
+    let two = of(vec!["title", NO_LEGEND]);
+    assert!(
+        two.contains("no legend is drawn") && two.contains("the title"),
+        "{two}"
+    );
+}
+
 fn session() -> Session {
     session_of(
         "bicraftMarimekko",
@@ -323,4 +348,50 @@ fn the_mode_beside_the_pane() {
         .encode_png()
         .unwrap();
     std::fs::write(Path::new(&dir).join("zones-mode.png"), png).unwrap();
+}
+
+/// A report whose Marimekko is of an earlier version, without the direction it is given.
+fn earlier() -> Session {
+    let mut s = session();
+    for f in &mut s.report.as_mut().unwrap().resources {
+        if f.path.ends_with(".pbiviz.json") {
+            let mut v: Value = serde_json::from_slice(&f.bytes).unwrap();
+            v["visual"]["version"] = json!("2.0.0.0");
+            v["capabilities"]["objects"]["style"]["properties"]
+                .as_object_mut()
+                .unwrap()
+                .shift_remove("direction");
+            f.bytes = serde_json::to_vec(&v).unwrap();
+        }
+    }
+    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    let v = s.snapshot()["report"]["pages"][0]["visuals"][0]["name"].clone();
+    s.execute(
+        "visual.format",
+        &json!({"page": page, "visual": v, "objects": [{"object": "style", "property": "direction", "value": "rtl"}]}),
+    )
+    .unwrap();
+    s
+}
+
+/// The Format pane says which setting an earlier version of the visual does not have, and its button brings the
+/// report's visuals to this one, after which it says nothing (G1219).
+#[test]
+fn the_pane_says_a_setting_without_effect_and_mends_it() {
+    let mut h = open_with(earlier);
+    h.state_mut().panes.format.tab = crate::format_pane::Tab::Format;
+    steps(&mut h, 4);
+    let says = |h: &Harness<'_, App>| {
+        h.query_all_by(|n| {
+            n.value()
+                .or(n.label())
+                .is_some_and(|l| l.contains("Without effect") && l.contains("2.0.0.0"))
+        })
+        .count()
+    };
+    assert_eq!(says(&h), 1, "{}", visual(&h)["earlier_version"]);
+    h.get_by_label("Update BIcraft's visuals").click();
+    steps(&mut h, 10);
+    assert!(visual(&h)["earlier_version"].is_null(), "{}", h.state().status);
+    assert_eq!(says(&h), 0);
 }

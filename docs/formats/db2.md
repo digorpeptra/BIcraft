@@ -85,7 +85,7 @@ Limits: 256 MiB per value, 512 MiB per reply, 4096 columns, the row cap of the e
 length and count read from the server is checked against the bytes received before use. A
 statement must finish within `CommandTimeout` however slowly the server sends, the sign-in within
 the connect and command timeouts, and a `CNTQRY` answered by an empty query block without the end
-is refused ([fuzzing.md](../dev/fuzzing.md#servers-that-never-stop-database-clients)).
+is refused ([checks.md](../dev/checks.md#servers-that-never-stop)).
 
 ## Types
 
@@ -96,7 +96,7 @@ is refused ([fuzzing.md](../dev/fuzzing.md#servers-that-never-stop-database-clie
 | `BIGINT` | 8-byte integer | `Int64.Type` |
 | `REAL`, `DOUBLE` | IEEE (or hexadecimal) float | `number` |
 | `DECIMAL`, `NUMERIC` | packed or zoned decimal | `number` (decimal at the source, its digits kept) |
-| `DATE`, `TIME`, `TIMESTAMP` | ISO text `yyyy-mm-dd`, `hh.mm.ss`, `yyyy-mm-dd-hh.mm.ss.ffffff` | `date`, `time`, `datetime` (milliseconds) |
+| `DATE`, `TIME`, `TIMESTAMP` | ISO text `yyyy-mm-dd`, `hh.mm.ss`, `yyyy-mm-dd-hh.mm.ss.ffffff` | `date`, `time`, `datetime` (to 100 ns) |
 | `CHAR`, `VARCHAR`, `LONG VARCHAR` | fixed, varying or mixed characters in the column's CCSID | `text` (`CHAR` keeps its padding) |
 | `GRAPHIC`, `VARGRAPHIC` | UTF-16 characters | `text` |
 | `… FOR BIT DATA`, `BINARY`, `VARBINARY` | bytes | `binary` |
@@ -111,9 +111,16 @@ What the real server showed (2026-12-24, Db2 11.5.8, `QTDSQLX86`), which the spe
   A native query's stay numbers.
 
 CCSIDs read: 1208 (UTF-8), 1200, 13488 and 17584 (UTF-16), 367 (ASCII), 819 (Latin-1), 1252,
-and EBCDIC 37 and 500 for printable ASCII characters. Large objects (`BLOB`, `CLOB`, `DBCLOB`),
+and EBCDIC 37 and 500 for printable ASCII characters.
 `XML` and `DECFLOAT` are refused with an error that advises a `CAST` in the query. A load leaves a
 `BLOB` column out (2026-12-23, [data-sources.md](data-sources.md#binary-columns)).
+
+**Large objects** (`BLOB`, `CLOB`, `DBCLOB`; 2027-01-01). Their descriptor has the types 0xC8, 0xCA, 0xCC and 0xCE and the length 0x8004: the
+high bit says that the 4 bytes in the row are a length, in characters of two bytes for a `DBCLOB`, and that the data follow in an
+object of their own (`EXTDTA`, 0x146C), after the block that ends the row, in the order of the rows and columns. A nullable column's has its
+null indicator first. Seen on Db2 11.5.8: an empty value and a null one send none; the length is big-endian; the answer to `OPNQRY` holds no row.
+Each `CNTQRY` asks for those of every row of its block (`RTNEXTDTA` 0x2148 = 2), else a block holds one row. A row is handed on
+when its last object arrives, so that one row's are held, not a block's, and each is at most the largest value (256 MiB).
 
 ## SQL and folding
 
@@ -153,7 +160,8 @@ Against a real server (2026-12-24, Db2 Community Edition 11.5.8 in the public co
 `ibmcom/db2`, TLS 1.2 on `SSL_SVCENAME`), when `BICRAFT_DB2_TEST_SERVER`, `_USER` and `_PASSWORD` are set: random
 folded queries over difficult tables (`crates/db2/tests/fake_db2/real_server.rs`) and random DirectQuery
 models, queries and visuals (`crates/engine/src/preview_eval_dq_same_tests.rs`) give what they give over
-the rows imported. The tables are written by Db2's own client, or by the command `BICRAFT_DB2_TEST_CLIENT` names.
+the rows imported. Large objects of each type, null, empty and up to 900,000 bytes, are read whole (2027-01-01,
+`large_objects_are_read_whole`). The tables are written by Db2's own client, or by the command `BICRAFT_DB2_TEST_CLIENT` names.
 
 ## IBM Informix (the same DRDA client)
 
@@ -220,7 +228,7 @@ navigation shape and type mapping for Informix.
 
 Db2 for z/OS and for i, and Db2 12 (the newest image was not reachable); connections without
 TLS and the encrypted user id and password mechanisms (`EUSRIDPWD`, which need the
-Diffie-Hellman exchange of DRDA's security volume); Kerberos; a connection pool; large objects,
+Diffie-Hellman exchange of DRDA's security volume); Kerberos; a connection pool;
 `XML` and `DECFLOAT`; EBCDIC characters outside printable ASCII; `HierarchicalNavigation`; text
 folding; the error texts, the navigation shape and the type mapping
 against Desktop's connector.

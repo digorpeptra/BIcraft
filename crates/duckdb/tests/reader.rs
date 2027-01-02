@@ -1754,17 +1754,155 @@ fn time_ns_time_tz_bit_and_bignum_read_as_duckdb_prints_them() {
     let geo = read(&db, "main", "geo", &["k", "g"]).unwrap();
     assert_eq!(geo.len(), 10);
     assert_eq!(geo[3][1], Value::Text("POINT (3 1)".into()));
-    // a table holding a VARIANT column is refused whole, by name
-    let t = db.table("main", "var").unwrap();
-    assert!(
-        t.columns[1]
-            .unsupported
-            .as_deref()
-            .is_some_and(|w| w.contains("VARIANT"))
-    );
-    let Err(Error::Unsupported(_)) = read(&db, "main", "var", &["k"]) else {
-        panic!("a table holding a VARIANT column is refused");
-    };
+    assert_eq!(read(&db, "main", "var", &["k", "v"]).unwrap().len(), 10);
+}
+
+/// A value of the objects of `variant.duckdb` as DuckDB prints it, their days from 2024-01-01 to 2024-01-28.
+fn printed(v: &Value) -> String {
+    let all = |items: Vec<String>| items.join(", ");
+    match v {
+        Value::Null => "NULL".into(),
+        Value::Bool(b) => b.to_string(),
+        Value::Int(i) => i.to_string(),
+        Value::UInt(u) => u.to_string(),
+        Value::Decimal { value, scale } => {
+            let one = 10i128.pow(u32::from(*scale));
+            let width = usize::from(*scale);
+            format!("{}.{:0>width$}", value / one, value % one)
+        }
+        Value::Text(t) => t.clone(),
+        Value::Date(d) => format!("2024-01-{:02}", d - 19722),
+        Value::List(items) => format!("[{}]", all(items.iter().map(printed).collect())),
+        Value::Struct(fields) => {
+            let mut fields: Vec<String> = fields
+                .iter()
+                .map(|(n, v)| format!("'{n}': {}", printed(v)))
+                .collect();
+            fields.sort();
+            format!("{{{}}}", all(fields))
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn variants_read_as_duckdb_reads_them() {
+    let answers = String::from_utf8(gunzip("variant.tsv.gz")).unwrap();
+    for name in ["variant", "variant2"] {
+        let mut db = open(name);
+        db.replay_wal(&gunzip(&format!("{name}.duckdb.wal.gz"))).unwrap();
+        let mut rows = read(&db, "main", "v", &["k", "x", "after"]).unwrap();
+        // (DuckDB writes an update of a VARIANT as a row deleted and one added)
+        rows.sort_by_key(|r| match r[0] {
+            Value::Int(k) => k,
+            _ => i64::MAX,
+        });
+        let mut answers = answers.lines().map(|l| l.split('\t').collect::<Vec<_>>());
+        for row in &read(&db, "main", "n", &["k", "l", "s"]).unwrap() {
+            let want = answers.next().unwrap();
+            let got = format!("{} {}", printed(&row[1]), printed(&row[2]));
+            assert_eq!(
+                (printed(&row[0]).as_str(), got.as_str()),
+                (want[1], want[3]),
+                "{name}"
+            );
+        }
+        let kind = |k: i64| (6144..6190).contains(&k) && k != 6145;
+        for row in rows.iter().filter(|r| !matches!(r[0], Value::Int(k) if kind(k))) {
+            let want = answers.next().unwrap();
+            assert_eq!(
+                (printed(&row[0]), printed(&row[1])),
+                (want[1].into(), want[3].into()),
+                "{name}"
+            );
+            assert_ne!(row[2], Value::Null);
+        }
+        assert_eq!(answers.next(), None);
+        // a value of each kind
+        let dec = |value, scale| Value::Decimal { value, scale };
+        let field = |n: &str, v| Value::Struct(vec![(n.into(), v)]);
+        let day = 19782i64 * 86_400;
+        let want = [
+            Value::Bool(true),
+            int(-7),
+            int(-300),
+            int(-70_000),
+            int(-5_000_000_000),
+            Value::Int128(-i128::MAX),
+            Value::UInt(200),
+            Value::UInt(60_000),
+            Value::UInt(4_000_000_000),
+            Value::UInt(u64::MAX),
+            Value::UInt128(u128::MAX),
+            Value::Float(1.5),
+            Value::Double(-2.25e100),
+            dec(123, 2),
+            dec(-1_234_567, 3),
+            dec(1_234_567_890_123_456, 4),
+            dec(-1_234_567_890_123_456_789_012_345_678_901, 2),
+            text("é, \"texte\""),
+            text(""),
+            text(&"long ".repeat(60)),
+            Value::Blob(vec![0, 0xff]),
+            Value::Uuid(0x0011_2233_4455_6677_8899_aabb_ccdd_eeff),
+            Value::Date(-165),
+            Value::Time(45_296_789_012),
+            Value::TimeNs(3_723_123_456_789),
+            Value::Timestamp((day + 3723) * 1_000_000),
+            Value::Timestamp((day + 3723) * 1_000_000 + 4000),
+            Value::Timestamp(-626_137_076_995_995),
+            Value::TimestampNs((day + 3723) * 1_000_000_000 + 123_456_789),
+            Value::TimeTz {
+                micros: 45_296_000_000,
+                offset: 7200,
+            },
+            Value::TimestampTz((day + 3723) * 1_000_000),
+            Value::Interval {
+                months: 2,
+                days: 3,
+                micros: 4_000_000,
+            },
+            Value::Bit("0101100".into()),
+            text("123456789012345678901234567890123456789012"),
+            text("POINT (1 2)"),
+            list([]),
+            list([list([int(1), Value::Null]), Value::Null, list([])]),
+            list([
+                record(&[("key", text("a")), ("value", int(1))]),
+                record(&[("key", text("b")), ("value", int(2))]),
+            ]),
+            record(&[
+                ("a", field("b", field("c", list([field("d", text("deep"))])))),
+                ("z", int(2)),
+                ("é", Value::Null),
+            ]),
+            field(
+                "from",
+                list([
+                    text("json"),
+                    Value::UInt(1),
+                    Value::Double(2.5),
+                    Value::Null,
+                    Value::Bool(true),
+                    record(&[]),
+                ]),
+            ),
+        ];
+        let got: Vec<Value> = rows
+            .iter()
+            .filter(|r| matches!(r[0], Value::Int(k) if kind(k)))
+            .map(|r| match &r[1] {
+                Value::BigNum { negative, magnitude } => {
+                    text(&bicraft_duckdb::bignum_decimal(*negative, magnitude).unwrap())
+                }
+                v => v.clone(),
+            })
+            .collect();
+        for (i, (got, want)) in got.iter().zip(&want).enumerate() {
+            assert_eq!(got, want, "{name}, value {i}");
+        }
+        assert_eq!(got.len(), want.len());
+    }
 }
 
 #[test]
@@ -1811,4 +1949,44 @@ fn geometries_read_as_the_text_duckdb_gives() {
             assert_eq!((&s[0].1, &l[0], &l[1]), (g, g, &Value::Null), "{file} {k}");
         }
     }
+}
+
+/// A file read from the disk block by block gives the tables it gives held in memory, its errors too.
+#[test]
+fn a_file_on_the_disk_gives_what_it_gives_in_memory() {
+    let dir = bicraft_env::scratch::Scratch::new("duckdb-disk").unwrap();
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let mut rows = 0;
+    for entry in std::fs::read_dir(fixtures).unwrap() {
+        let file = entry.unwrap().file_name().into_string().unwrap();
+        if !file.ends_with(".duckdb.gz") {
+            continue;
+        }
+        let held = gunzip(&file);
+        let path = dir.path().join("file");
+        std::fs::write(&path, &held).unwrap();
+        let disk = Database::open_paged(bicraft_env::paged::Paged::open(&path).unwrap());
+        let (disk, held) = match (disk, Database::open(held)) {
+            (Ok(d), Ok(h)) => (d, h),
+            (d, h) => {
+                assert_eq!(
+                    d.err().unwrap().to_string(),
+                    h.err().unwrap().to_string(),
+                    "{file}"
+                );
+                continue;
+            }
+        };
+        for t in held.tables() {
+            let all: Vec<usize> = (0..t.columns.len()).collect();
+            let of = |db: &Database| match db.rows(t, &all) {
+                Ok(rows) => rows.map(|r| format!("{r:?}")).collect(),
+                Err(e) => vec![e.to_string()],
+            };
+            let got = of(&disk);
+            rows += got.len();
+            assert!(got == of(&held), "{file}: {}", t.name);
+        }
+    }
+    assert!(rows > 10_000, "{rows}");
 }

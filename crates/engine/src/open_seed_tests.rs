@@ -1,6 +1,7 @@
 //! `file.open` hands the backup it decompressed (to read the model) to the first query, which
 //! reads the stored data from it instead of decompressing the `DataModel` part again.
 
+use bicraft_xpress9::{CompressionMode, FramingPlan};
 use std::path::Path;
 
 use bicraft_scan::pool::Once as _;
@@ -122,13 +123,71 @@ fn backing(s: &Session) -> &'static str {
     }
 }
 
+/// A `DataModel` that may be held whole nowhere, as one over 4 GiB, is opened, asked, edited, refreshed and
+/// saved by its blocks, with a memory limit too (G830).
+#[test]
+fn a_part_too_large_to_hold_is_read_and_written_by_blocks() {
+    struct Lowered;
+    impl Drop for Lowered {
+        fn drop(&mut self) {
+            super::set_ranged_min(super::RANGED_FROM);
+            super::HELD_MOST.with(|m| m.set(bicraft_opc::MAX_PART_BYTES));
+        }
+    }
+    let dir = TempDir::new("open-too-large");
+    let path = dir.join("seed.pbix");
+    build(&path, 3_000);
+    let want = {
+        let mut s = Session::new();
+        run(&mut s, "file.open", json!({"path": path}));
+        run(&mut s, "dax.evaluate", json!({"query": QUERY}))["results"].clone()
+    };
+    super::set_ranged_min(0);
+    super::HELD_MOST.with(|m| m.set(0));
+    let _lowered = Lowered;
+    let open = |path: &Path| {
+        let mut s = Session::new();
+        run(&mut s, "file.open", json!({"path": path}));
+        s
+    };
+    for limit in [None, Some(64usize << 20)] {
+        let mut s = Session::new();
+        if let Some(budget) = limit {
+            run(&mut s, "dax.memory", json!({"budget": budget}));
+        }
+        run(&mut s, "file.open", json!({"path": path}));
+        let asked = |s: &mut Session| run(s, "dax.evaluate", json!({"query": QUERY}))["results"].clone();
+        assert_eq!(asked(&mut s), want, "{limit:?}");
+        let name = format!("N{}", limit.unwrap_or(0));
+        run(
+            &mut s,
+            "measure.add",
+            json!({"table": "Sales", "name": name, "expression": "COUNTROWS(Sales)"}),
+        );
+        run(
+            &mut s,
+            "column.add",
+            json!({"table": "Sales", "name": format!("C{name}"), "data_type": "double", "expression": "Sales[Amount] * 2"}),
+        );
+        run(&mut s, "file.save", json!({"backup": false}));
+        run(&mut s, "model.refresh", json!({"backup": false}));
+        assert_eq!(asked(&mut s), want, "{limit:?}, saved");
+        let mut again = open(&path);
+        assert_eq!(asked(&mut again), want, "{limit:?}, opened again");
+        let sum = json!({"query": format!("EVALUATE ROW(\"n\", [{name}], \"d\", SUM(Sales[C{name}]) - 2 * SUM(Sales[Amount]))")});
+        let rows = run(&mut again, "dax.evaluate", sum)["results"][0]["rows"].clone();
+        assert_eq!(rows[0]["[n]"], 3_000, "{rows}");
+        assert!(rows[0]["[d]"].as_f64().unwrap().abs() < 1e-6, "{rows}");
+    }
+}
+
 /// A large file's `DataModel` stays compressed and every column read from it is the one the whole
 /// backup holds; a memory budget set later writes it decompressed to its temporary file.
 #[test]
 fn a_compressed_backup_gives_the_same_columns() {
     let dir = TempDir::new("open-ranged");
     let path = dir.join("seed.pbix");
-    std::fs::write(&path, many_blocks()).unwrap();
+    std::fs::write(&path, many_blocks(CompressionMode::Balanced)).unwrap();
     let all = json!({"query": "EVALUATE Sales ORDER BY Sales[Id]"});
     let mut whole = Session::new();
     run(&mut whole, "file.open", json!({"path": path}));
@@ -167,27 +226,33 @@ fn a_compressed_backup_gives_the_same_columns() {
 }
 
 /// A PBIX whose `DataModel` is in chunks of 64 KiB, the smallest: many blocks, of which opening the
-/// file reads some.
-fn many_blocks() -> Vec<u8> {
-    static FILE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+/// file reads some. `mode`: [`CompressionMode::Fast`] as BIcraft writes them, each on its own and with its checksum, or
+/// [`CompressionMode::Balanced`], which says none.
+fn many_blocks(mode: CompressionMode) -> Vec<u8> {
+    static FILES: [std::sync::OnceLock<Vec<u8>>; 2] = [const { std::sync::OnceLock::new() }; 2];
     let make = || {
         let dir = TempDir::new("open-ranged-file");
         let path = dir.join("first.pbix");
         build(&path, 60_000);
-        in_small_chunks(&path)
+        in_small_chunks(&path, mode)
     };
-    FILE.once(make).clone()
+    FILES[usize::from(mode == CompressionMode::Fast)]
+        .once(make)
+        .clone()
 }
 
 /// The PBIX at `path`, its `DataModel` in chunks of 64 KiB.
-pub(super) fn in_small_chunks(path: &Path) -> Vec<u8> {
+pub(super) fn in_small_chunks(path: &Path, mode: CompressionMode) -> Vec<u8> {
     let mut package = bicraft_opc::Package::open(path).unwrap();
     let part = package.get("DataModel").unwrap().data.clone();
     let abf = bicraft_xpress9::decompress_datamodel(&part, super::MAX_BACKUP_BYTES).unwrap();
     let mut like = bicraft_xpress9::inspect_datamodel(&part).unwrap();
-    like.chunks[0].uncompressed_size = 64 << 10;
+    for chunk in &mut like.chunks {
+        chunk.uncompressed_size = 64 << 10;
+    }
     like.chunks.push(like.chunks[0].clone());
-    let part = bicraft_xpress9::compress_datamodel(&abf, Some(&like)).unwrap();
+    let plan = FramingPlan::new(Some(&like)).with_mode(mode);
+    let part = bicraft_xpress9::datamodel::compress_with_plan(&abf, &plan).unwrap();
     package.put("DataModel", part, true);
     package.to_bytes().unwrap()
 }
@@ -197,7 +262,7 @@ pub(super) fn in_small_chunks(path: &Path) -> Vec<u8> {
 #[test]
 fn a_damaged_part_is_an_error_read_by_ranges() {
     let dir = TempDir::new("open-ranged-bad");
-    let sound = bicraft_opc::Package::read_bytes(&many_blocks()).unwrap();
+    let sound = bicraft_opc::Package::read_bytes(&many_blocks(CompressionMode::Fast)).unwrap();
     let len = sound.get("DataModel").unwrap().data.len();
     let (mut at_open, mut at_query) = (0, 0);
     // the file's bytes differ a little from one build to the next, so where 16 places fall does too:
@@ -247,7 +312,7 @@ fn a_damaged_part_is_an_error_read_by_ranges() {
 #[test]
 fn no_answer_leaves_a_file_damaged_elsewhere() {
     let dir = TempDir::new("open-left-bad");
-    let sound = bicraft_opc::Package::read_bytes(&many_blocks()).unwrap();
+    let sound = bicraft_opc::Package::read_bytes(&many_blocks(CompressionMode::Balanced)).unwrap();
     let part = sound.get("DataModel").unwrap().data.clone();
     let questions = [
         "EVALUATE ROW(\"c\", DISTINCTCOUNT(Sales[Color]))",
@@ -336,7 +401,7 @@ fn a_damaged_file_that_answers_first_gives_no_other_value() {
 fn a_part_left_in_the_file_follows_it_or_fails() {
     let dir = TempDir::new("open-left");
     let path = dir.join("seed.pbix");
-    std::fs::write(&path, many_blocks()).unwrap();
+    std::fs::write(&path, many_blocks(CompressionMode::Balanced)).unwrap();
     let open = |path: &Path| {
         super::set_ranged_min(0);
         let mut s = Session::new();

@@ -39,7 +39,7 @@ pub(super) struct Applied {
     /// Rows became filters with what the arguments do.
     pub(super) turned: bool,
     /// The columns whose filters go.
-    gone: HashSet<ColId>,
+    pub(super) gone: HashSet<ColId>,
     /// What the arguments do that are the same for every row.
     pub(super) effects: Vec<ArgEff>,
     pub(super) filters: Vec<Filter>,
@@ -122,7 +122,193 @@ fn alike<T>(a: &[T], b: &[T], same: impl Fn(&T, &T) -> bool) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same(x, y))
 }
 
+/// Filters that `ALLSELECTED` leaves whole: on columns it names and on others, in the filters there and in those it goes back to
+/// (`preview_eval_apart.rs`).
+#[derive(Default)]
+pub(super) struct Whole {
+    filters: Vec<Filter>,
+    by: Vec<By>,
+    among: Vec<Among>,
+    rowed: Vec<Rowed>,
+}
+
+/// Whether a filter on `of` is on some of the columns of one of `named` and on others.
+fn partly(of: &HashSet<ColId>, named: &[&HashSet<ColId>]) -> bool {
+    named
+        .iter()
+        .any(|cols| !of.is_disjoint(cols) && !of.is_subset(cols))
+}
+
+/// Why filters are read one row at a time.
+const CELL: &str = "a filter of the cell met with another";
+
+/// Whether it says the rows of a cell, or is made of a filter that does.
+fn is_of_cell(a: &Among) -> bool {
+    let of = |p: &super::Part| matches!(p, super::Part::Among(a) if a.of_cell);
+    a.of_cell || a.parts.as_ref().is_some_and(|parts| parts.iter().any(of))
+}
+
+fn same_by(f: &By, g: &By) -> bool {
+    f.col == g.col && Arc::ptr_eq(&f.codes, &g.codes)
+}
+
+fn same_among(f: &Among, g: &Among) -> bool {
+    f.col == g.col && Rc::ptr_eq(&f.lists, &g.lists) && Arc::ptr_eq(&f.of, &g.of)
+}
+
+fn same_rowed(f: &Rowed, g: &Rowed) -> bool {
+    Rc::ptr_eq(&f.lists, &g.lists) && Arc::ptr_eq(&f.of, &g.of)
+}
+
+/// Takes from `all` those that `test` holds.
+fn taken<T>(all: &mut Vec<T>, test: impl Fn(&T) -> bool) -> Vec<T> {
+    all.extract_if(.., |x| test(x)).collect()
+}
+
 impl Run<'_, '_, '_> {
+    /// Takes from the filters being made in `f` those that the `ALLSELECTED` of `selected` leave whole.
+    pub(super) fn whole_in(
+        &mut self,
+        selected: &[Option<HashSet<ColId>>],
+        f: &Rc<Frame>,
+        (base, by, _, among, rowed): Filters<'_>,
+    ) -> Out<Whole> {
+        // (where one goes back to every filter, none is put back in part)
+        let Some(named) = selected.iter().map(Option::as_ref).collect::<Option<Vec<_>>>() else {
+            return Ok(Whole::default());
+        };
+        let cut = |cols: &HashSet<ColId>| partly(cols, &named);
+        let of_cell = among.iter().any(is_of_cell)
+            || rowed.iter().any(|r| r.of_cell)
+            || base.filters.iter().any(|f| self.eng.is_of_cell(f));
+        let some = of_cell
+            || named
+                .iter()
+                .any(|cols| base.filters.iter().any(|f| f.is_partly_on(cols)))
+            || by.iter().any(|b| b.cols.as_deref().is_some_and(cut))
+            || among.iter().any(|a| cut(&a.cols))
+            || rowed.iter().any(|r| cut(&r.cols));
+        if !some {
+            return Ok(Whole::default());
+        }
+        let back = self.back_ctx(f)?;
+        let backs: Vec<_> = (named.iter())
+            .map(|cols| (Some(*cols), back.base.filters.as_slice()))
+            .collect();
+        let filters = self.eng.whole_of_backs(base, &backs);
+        if of_cell {
+            // (what the cell says of a filter goes where that filter is given back)
+            let given = self.eng.given_back(&filters, &backs, (base, &base.filters));
+            if !given.is_empty() {
+                let mut left = Vec::with_capacity(among.len());
+                for a in among.drain(..) {
+                    let made = is_of_cell(&a) && given.made(self.eng.col_table(a.col)?, a.cols.iter());
+                    match made {
+                        true if !a.of_cell => return refuse(CELL),
+                        true => {}
+                        false => left.push(a),
+                    }
+                }
+                *among = left;
+                rowed.retain(|r| !(r.of_cell && given.made(r.table, r.cols.iter())));
+            }
+        }
+        Ok(Whole {
+            filters,
+            by: taken(by, |b| {
+                b.cols.as_deref().is_some_and(cut) && back.by.iter().any(|x| same_by(x, b))
+            }),
+            among: taken(among, |a| {
+                cut(&a.cols) && back.among.iter().any(|x| same_among(x, a))
+            }),
+            rowed: taken(rowed, |r| {
+                cut(&r.cols) && back.rowed.iter().any(|x| same_rowed(x, r))
+            }),
+        })
+    }
+
+    /// Puts `whole` back, without what the arguments beside `ALLSELECTED` take away on the columns it does not name: the filters on
+    /// `gone`, and those of `effects`.
+    pub(super) fn put_whole(
+        &mut self,
+        mut whole: Whole,
+        selected: &[Option<HashSet<ColId>>],
+        (gone, effects): (&HashSet<ColId>, &[ArgEff]),
+        (base, by, _, among, rowed): Filters<'_>,
+    ) -> Out<()> {
+        let none = whole.by.is_empty() && whole.among.is_empty() && whole.rowed.is_empty();
+        if none && whole.filters.is_empty() {
+            return Ok(());
+        }
+        let named: HashSet<ColId> = selected.iter().flatten().flatten().copied().collect();
+        let freed = self.eng.freed_in(effects, base).map(|mut f| {
+            f.extend(gone.iter().copied());
+            f
+        });
+        if !none {
+            let mut cut = match &freed {
+                Some(f) => f.clone(),
+                None => (whole.by.iter().filter_map(|b| b.cols.as_deref()))
+                    .chain(whole.among.iter().map(|a| &*a.cols))
+                    .chain(whole.rowed.iter().map(|r| &*r.cols))
+                    .flatten()
+                    .copied()
+                    .collect(),
+            };
+            cut.retain(|c| !named.contains(c));
+            let parts = (&mut whole.by, &mut Vec::new(), &mut whole.among, &mut whole.rowed);
+            self.without(&cut, parts)?;
+        }
+        base.filters
+            .extend(self.eng.left_whole(whole.filters, freed, &named)?);
+        by.extend(whole.by);
+        among.extend(whole.among);
+        rowed.extend(whole.rowed);
+        Ok(())
+    }
+
+    /// Whether a filter gone back to in `f`, and still there, is on some of the columns `named` and on others: the rows of
+    /// `ALLSELECTED` as a table are then those it leaves under the filters on its others.
+    pub(super) fn is_narrowed(&mut self, named: &HashSet<ColId>, f: &Rc<Frame>) -> Out<bool> {
+        if self.is_all_written(f) {
+            return Ok(false);
+        }
+        let ctx = Rc::clone(&f.ctx);
+        let cut = |cols: &HashSet<ColId>| partly(cols, &[named]);
+        let some = ctx.base.filters.iter().any(|g| g.is_partly_on(named))
+            || ctx.by.iter().any(|b| b.cols.as_deref().is_some_and(cut))
+            || ctx.among.iter().any(|a| cut(&a.cols))
+            || ctx.rowed.iter().any(|r| cut(&r.cols));
+        // (a table given as a filter is one on the tables its rows lead to as well)
+        let own = &ctx.base.filters;
+        let mut led = own
+            .iter()
+            .filter(|g| !self.eng.led_by(g, (&ctx.base, own), named).is_empty())
+            .peekable();
+        if !some && led.peek().is_none() {
+            return Ok(false);
+        }
+        let led: Vec<Filter> = led.cloned().collect();
+        let back = self.back_ctx(f)?;
+        if led.iter().any(|g| back.base.filters.iter().any(|b| b.is_same(g))) {
+            return Ok(true);
+        }
+        let there = |g: &Filter| g.is_partly_on(named) && back.base.filters.iter().any(|b| b.is_same(g));
+        Ok(ctx.base.filters.iter().any(there)
+            || ctx
+                .by
+                .iter()
+                .any(|b| b.cols.as_deref().is_some_and(cut) && back.by.iter().any(|x| same_by(x, b)))
+            || ctx
+                .among
+                .iter()
+                .any(|a| cut(&a.cols) && back.among.iter().any(|x| same_among(x, a)))
+            || ctx
+                .rowed
+                .iter()
+                .any(|r| cut(&r.cols) && back.rowed.iter().any(|x| same_rowed(x, r))))
+    }
+
     /// The filters that `a` sets, added to those being made.
     pub(super) fn put(&mut self, a: Applied, (base, by, tests, among, rowed): Filters<'_>) -> Out<()> {
         base.filters.extend(a.filters);
@@ -290,10 +476,11 @@ impl Run<'_, '_, '_> {
         })
     }
 
-    /// The filters `ALLSELECTED` goes back to in `f`, on `cols` (`None`: all), added to those being made.
+    /// The filters `ALLSELECTED` goes back to in `f`, on `cols` (`None`: all), added to those being made; not those of `whole`.
     pub(super) fn back_to_shown(
         &mut self,
         cols: Option<&HashSet<ColId>>,
+        whole: &Whole,
         f: &Rc<Frame>,
         (base, by, tests, among, rowed): Filters<'_>,
     ) -> Out<()> {
@@ -304,9 +491,12 @@ impl Run<'_, '_, '_> {
         }
         let mut own = ctx.base.child();
         own.filters.extend(ctx.links.iter().cloned());
-        base.filters.extend(self.eng.kept_on(own, cols)?);
+        base.filters.extend(self.eng.kept_on(own, cols, &whole.filters)?);
         let (mut more, mut when) = (ctx.by.clone(), ctx.when.clone());
         let (mut lists, mut rows) = (ctx.among.clone(), ctx.rowed.clone());
+        more.retain(|b| !whole.by.iter().any(|x| same_by(x, b)));
+        lists.retain(|a| !whole.among.iter().any(|x| same_among(x, a)));
+        rows.retain(|r| !whole.rowed.iter().any(|x| same_rowed(x, r)));
         if let Some(cols) = cols {
             let mut on: HashSet<ColId> = when.iter().map(|w| w.col).collect();
             for b in &more {
@@ -328,17 +518,27 @@ impl Run<'_, '_, '_> {
     }
 
     /// The rows of `f` under the filters `ALLSELECTED` goes back to, by the relationships in use where it stands (the twelfth
-    /// question of G942).
-    pub(super) fn shown_frame(&mut self, f: &Rc<Frame>) -> Out<Rc<Frame>> {
+    /// question of G942); of one row, those of `named` under what the filters left whole say there.
+    pub(super) fn shown_frame(&mut self, f: &Rc<Frame>, named: Option<&HashSet<ColId>>) -> Out<Rc<Frame>> {
         let mut base = f.ctx.base.child();
         if f.single {
-            let back = self.back_alone(f)?;
-            base.filters = self.eng.kept_on(back, None)?;
+            let mut back = self.back_alone(f)?;
+            if let Some(named) = named
+                && !self.is_all_written(f)
+            {
+                self.eng.narrow_back(&f.ctx.base.filters, &mut back, named)?;
+            }
+            base.filters = self.eng.kept_on(back, None, &[])?;
             return Ok(self.alone_under(f, base));
         }
         base.filters.clear();
         let (mut by, mut when, mut among, mut rowed) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        self.back_to_shown(None, f, (&mut base, &mut by, &mut when, &mut among, &mut rowed))?;
+        self.back_to_shown(
+            None,
+            &Whole::default(),
+            f,
+            (&mut base, &mut by, &mut when, &mut among, &mut rowed),
+        )?;
         let links = self.links_apart(&mut base);
         let ctx = Ctx {
             base,

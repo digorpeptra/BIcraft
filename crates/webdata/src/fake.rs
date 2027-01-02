@@ -1728,6 +1728,7 @@ pub fn dynamics(r: &Request, base: &str) -> Reply {
         let companies = [
             (BC_CRONUS, "CRONUS USA, Inc."),
             ("22222222-aaaa-bbbb-cccc-000000000002", "My Company"),
+            ("22222222-aaaa-bbbb-cccc-000000000003", "Third Company"),
         ];
         if rest.is_empty() || rest == "/" {
             return service_document(&format!("{api}$metadata"), &["companies", "customers", "items"]);
@@ -1824,7 +1825,7 @@ pub const NAV_METADATA: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 fn nav(r: &Request, base: &str, rest: &str) -> Reply {
     let basic = format!(
         "Basic {}",
-        crate::auth::base64(format!("{NAV_USER}:{NAV_KEY}").as_bytes())
+        bicraft_env::encode::base64(format!("{NAV_USER}:{NAV_KEY}").as_bytes())
     );
     if r.header("Authorization") != Some(basic.as_str()) {
         return odata_error(

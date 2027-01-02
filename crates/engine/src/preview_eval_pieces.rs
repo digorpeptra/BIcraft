@@ -73,6 +73,12 @@ pub(super) fn part(t: Cow<'_, str>, from: usize, to: usize) -> Cow<'_, str> {
     Cow::Owned(from_units(all.get(from.min(to)..to).unwrap_or(&[])))
 }
 
+/// The characters, or the position, that the number `x` asks of `LEFT`, `RIGHT` and `MID`: the nearest whole number, as Power BI
+/// Desktop has it (docs/formats/dax-functions.md, "Every function at its edges"). The other functions of texts cut theirs.
+pub(super) fn nearest(x: f64) -> f64 {
+    x.round()
+}
+
 /// `LEFT(t, n)`.
 pub(super) fn left(t: Cow<'_, str>, n: i64) -> Result<Cow<'_, str>, Fail> {
     match usize::try_from(n) {
@@ -117,7 +123,7 @@ pub(super) fn push_cased(upper: bool, t: &str, out: &mut String) {
 }
 
 /// `UPPER(t)` or `LOWER(t)`.
-pub(super) fn cased(upper: bool, t: &str) -> String {
+pub(crate) fn cased(upper: bool, t: &str) -> String {
     let mut out = String::with_capacity(t.len());
     push_cased(upper, t, &mut out);
     out
@@ -202,18 +208,15 @@ pub(super) fn replaced(t: &str, start: i64, n: i64, new: &str) -> Result<String,
     capped(from_units(&out))
 }
 
-/// `REPT(t, n)`; `None`: a blank.
-pub(super) fn repeated(t: &str, n: i64) -> Result<Option<String>, Fail> {
+/// `REPT(t, n)`: an empty text for no time.
+pub(super) fn repeated(t: &str, n: i64) -> Result<String, Fail> {
     let Ok(n) = usize::try_from(n) else {
         return dax_error("REPT(): the count must not be negative");
     };
-    if n == 0 {
-        return Ok(None);
-    }
     if length(t).saturating_mul(n) > MAX_REPEATED {
         return dax_error(format!("REPT(): a text longer than {MAX_REPEATED} characters"));
     }
-    Ok(Some(t.repeat(n)))
+    Ok(t.repeat(n))
 }
 
 /// A part of a moment or a date, a whole number.
@@ -294,6 +297,16 @@ impl Moment {
             },
         );
         fine.then_some(out)
+    }
+
+    /// [`Moment::from`] of a number that is no date: below 0, the time is its fraction without the sign, so that -0.25 is 06:00 (Power
+    /// BI Desktop 2.161.851.0, 2027-01-01). Of a date before 1899-12-30 nobody asked: it has the time it was made with.
+    #[inline]
+    pub(super) fn of_number(self, x: f64) -> Option<f64> {
+        match self {
+            Moment::Hour | Moment::Minute | Moment::Second => self.from(x.abs()),
+            _ => self.from(x),
+        }
     }
 
     /// That of the serial number `x`; `None`: a day past those there are.

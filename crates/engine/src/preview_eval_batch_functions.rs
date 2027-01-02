@@ -1,5 +1,6 @@
-//! What the plan by blocks makes of the functions that are none of its operators (`docs/dev/batch-evaluation.md`, "Functions of
-//! whole tables"): some are written with the operators there are, the others are asked once for each different table and
+//! What the plan by blocks makes of the functions that are none of its operators (`docs/dev/engine.md`, "Functions
+//! of whole tables"): some are written with the operators there are, the others are asked once for each different
+//! table and
 //! values they are given, by the arithmetic they share with the evaluator.
 //!
 //! Role: evaluate dax-expression table (fast-path)
@@ -11,7 +12,8 @@ use bicraft_scan::pool::Looking as _;
 
 use super::super::super::calendar_ti::{Calendar, cal_reads, cal_value, takes_calendar};
 use super::super::super::finance::{Flow, flows_worth, no_day, no_rate, worth};
-use super::super::super::linest::{constant_flag, fitted_cols, fitted_row, no_intercept, no_value};
+use super::super::super::linest::{Through, blank_is_0, constant_flag, fitted_cols, fitted_row, no_value};
+use super::super::super::math::Closed;
 use super::super::super::pick::{count, sampled};
 use super::super::super::tables::{datatable_items, sort_rows, typed};
 use super::super::super::window::Shared;
@@ -101,6 +103,12 @@ pub(in super::super) struct Flat<'g> {
 /// What a function gives of numbers and of its values: asked on every thread.
 type OfNumbers = dyn Fn(&Flat, &[Result<V, Wrong>]) -> Result<Gives, Wrong> + Send + Sync;
 
+/// What a function gives of its values beside a table it was made for.
+pub(in super::super) type OfValues = dyn Fn(&[Result<V, Wrong>]) -> Result<Gives, Wrong> + Send + Sync;
+
+/// What a function makes of a table, from the numbers of its one expression, blanks left out: once for each table.
+type OfTable = dyn Fn(Vec<f64>) -> Box<OfValues> + Send + Sync;
+
 /// A function of whole tables and of values, asked once for each different set of them.
 pub(in super::super) struct Over {
     pub(in super::super) tables: Vec<Whole>,
@@ -110,6 +118,8 @@ pub(in super::super) struct Over {
     pub(in super::super) of: Rc<Function>,
     /// The same where the expressions of its one table are numbers: its rows are not held value by value.
     pub(in super::super) flat: Option<Box<OfNumbers>>,
+    /// The same where none of its values is a text: many rows have one table.
+    pub(in super::super) each: Option<Box<OfTable>>,
 }
 
 /// A side of a natural join.
@@ -129,6 +139,8 @@ pub(in super::super) struct Joined {
     /// The columns of the second side that it gives, and how many it gives in all.
     pub(in super::super) keep: Vec<usize>,
     pub(in super::super) width: usize,
+    /// Those of them that what reads its rows leaves alone: they are not made (empty: all are).
+    pub(in super::super) unread: Vec<bool>,
     /// A row of the first that has none of the second stays, with blanks.
     pub(in super::super) outer: bool,
 }
@@ -140,6 +152,8 @@ pub(in super::super) enum Only {
     On(ColId),
     /// Those on these columns and no other (`ALLEXCEPT` as a table).
     Within(Rc<HashSet<ColId>>),
+    /// All but those on these columns alone (`ALLSELECTED` of several columns as a table: the others of their table).
+    But(Rc<HashSet<ColId>>),
 }
 
 fn rows_of(eng: &mut Engine<'_, '_>, t: Result<Tab, Fail>) -> Result<Gives, Wrong> {
@@ -192,8 +206,6 @@ impl Planner<'_, '_, '_> {
             fc: &fc,
             rc: &[],
             env: &env,
-            depth: 0,
-            mdepth: 0,
         };
         f(self.eng, &scope)
     }
@@ -233,6 +245,7 @@ impl Planner<'_, '_, '_> {
                 cols,
                 of,
                 flat: None,
+                each: None,
             })),
             shape,
         )
@@ -249,6 +262,7 @@ impl Planner<'_, '_, '_> {
             cols: Vec::new(),
             of: Rc::new(of),
             flat: None,
+            each: None,
         }))
     }
 
@@ -457,8 +471,18 @@ impl Planner<'_, '_, '_> {
         let t = T::Filter(Box::new(all), rows, tests);
         let t = T::Select(Box::new(t), made, false, vec![X::Row(made, own)]);
         let t = Box::new(T::Distinct(Box::new(t)));
+        self.given = None;
         let x = match other {
-            Some(e) => X::Lone(t, Box::new(self.scalar(e)?)),
+            // (of one type: that of the column and of what stands for no row)
+            Some(e) => {
+                let own = self.eng.col_type(c);
+                let e = self.last_of("LOOKUPVALUE", &[of, e], &[own])?;
+                let x = X::Lone(t, Box::new(e));
+                match own.zip(self.given.flatten()) {
+                    Some((own, to)) => self.turned_into(x, own, to),
+                    None => x,
+                }
+            }
             None => X::Sole(t),
         };
         Ok(match held.is_empty() {
@@ -708,7 +732,10 @@ impl Planner<'_, '_, '_> {
                 };
                 let mut tables = Vec::new();
                 if let Some(of) = arg(args, 3) {
-                    let (t, shape) = self.whole(of, &[])?;
+                    let (mut t, shape) = self.whole(of, &[])?;
+                    if shape.cols.len() == 1 {
+                        t.made.push(X::Row(t.rows, 0));
+                    }
                     if shape.cols.len() > 1 {
                         let why = "NETWORKDAYS(): the holidays must be a table of one column";
                         return told(dax_error(why)).map(Some);
@@ -718,7 +745,7 @@ impl Planner<'_, '_, '_> {
                 let mut xs = vec![self.scalar(from)?, self.scalar(to)?];
                 let coded = arg(args, 2).is_some();
                 xs.extend(arg(args, 2).map(|x| self.scalar(x)).transpose()?);
-                Self::value_over(tables, xs, move |eng, g| {
+                let mut x = Self::value_over(tables, xs, move |eng, g| {
                     let code = if coded { g.number(2)? } else { 1.0 };
                     let closed = match g.tables.first() {
                         Some(t) => eng.tab_values(&t.tab)?.to_vec(),
@@ -729,7 +756,21 @@ impl Planner<'_, '_, '_> {
                         code,
                         &closed,
                     )?))
-                })
+                });
+                if let X::Over(o) = &mut x {
+                    o.each = Some(Box::new(move |days| {
+                        let closed = Closed::of(days);
+                        Box::new(move |args| {
+                            let code = match coded {
+                                true => num(read(args, 2)?)?.unwrap_or(0.0),
+                                false => 1.0,
+                            };
+                            let days = [read(args, 0)?, read(args, 1)?];
+                            Ok(Gives::Value(closed.between(days, code)?))
+                        })
+                    }));
+                }
+                x
             }
             "HASONEFILTER" => {
                 let Some(c) = arg(args, 0).and_then(|c| self.model_column(c)) else {
@@ -835,6 +876,7 @@ impl Planner<'_, '_, '_> {
             right,
             keep: by.rkeep,
             width: shape.cols.len(),
+            unread: Vec::new(),
             outer: up == "NATURALLEFTOUTERJOIN",
         };
         Ok((T::Joined(Box::new(joined)), shape))
@@ -843,19 +885,19 @@ impl Planner<'_, '_, '_> {
     fn line(&mut self, up: &str, args: &[Option<Expr>]) -> Out<(T, Shape)> {
         let over = up == "LINESTX";
         let mut exprs: Vec<&Expr> = args.iter().skip(usize::from(over)).flatten().collect();
-        let mut flag = None;
+        let mut through = Through::Anywhere;
         if let Some(last) = exprs.last().copied()
             && exprs.len() > 2
-            && constant_flag(last)
+            && let Some(free) = constant_flag(last)
         {
             exprs.pop();
-            flag = Some(self.scalar(last)?);
+            through = Through::of(free);
         }
         if exprs.len() < 2 {
             let f = Fail::dax(format!("{up}() needs the values of y and of an x"));
             return Self::failing(f, Vec::new());
         }
-        let cols = fitted_cols(exprs.len().saturating_sub(1));
+        let cols = fitted_cols(exprs.len().saturating_sub(1), through);
         let whole = if over {
             let Some(of) = arg(args, 0) else { return missing() };
             self.whole(of, &exprs)?.0
@@ -882,27 +924,21 @@ impl Planner<'_, '_, '_> {
             }
         };
         let up = up.to_string();
-        let args: Vec<X> = flag.into_iter().collect();
-        let through = args.len() == 1;
         let own = up.clone();
-        let (mut t, shape) = Self::over(vec![whole], args, cols, move |eng, g| {
-            if through && !truth(g.arg(0)?)? {
-                no_intercept::<()>(&own)?;
-            }
+        let (mut t, shape) = Self::over(vec![whole], Vec::new(), cols, move |eng, g| {
             let t = g.table(0)?;
-            let made = eng.fitted(&own, &t.made, t.tab.len());
+            let made = eng.fitted(&own, &t.made, t.tab.len(), through);
             rows_of(eng, made)
         });
         if let T::Over(o) = &mut t {
-            o.flat = Some(Box::new(move |t, args| {
-                if through && !truth(read(args, 0)?)? {
-                    no_intercept::<()>(&up)?;
-                }
-                if t.blank.contains(&true) {
+            o.flat = Some(Box::new(move |t, _| {
+                // (an ordinate left blank is 0 in the numbers)
+                let counted = usize::from(blank_is_0(&up));
+                if t.blank.iter().skip(counted).any(|b| *b) {
                     no_value::<()>(&up)?;
                 }
                 let n = t.cols.first().map_or(0, |y| y.len());
-                let row = fitted_row(&up, &t.cols, n)?;
+                let row = fitted_row(&up, &t.cols, n, through)?;
                 Ok(Gives::Rows(vec![row.into_iter().map(V::Num).collect()]))
             }));
         }
@@ -1279,7 +1315,7 @@ impl Planner<'_, '_, '_> {
             "ALLEXCEPT" => {
                 let (t, kept) = self.scope_of(|eng, s| eng.except_cols(args, s.rc))?;
                 (
-                    T::Under(Only::Within(Rc::new(kept)), Box::new(T::Model(t, false))),
+                    T::Under(Only::Within(Rc::new(kept)), Box::new(T::Model(t, true))),
                     self.model_shape(t),
                 )
             }

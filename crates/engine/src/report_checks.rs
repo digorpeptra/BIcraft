@@ -783,9 +783,54 @@ fn walk(v: &Value, scope: &mut Vec<(String, String)>, depth: usize, f: &mut Visi
     }
 }
 
+/// The levels of a date hierarchy that a visual's query takes as plain columns, each `Table[Date].[Level]`.
+fn levels_as_columns(m: &SemanticModel, query: &Value) -> Vec<String> {
+    let mut found = Vec::new();
+    walk(query, &mut Vec::new(), 0, &mut |o, scope| {
+        let Some(c) = o.get("Column") else { return };
+        let Some(pvs) = c.pointer("/Expression/PropertyVariationSource") else {
+            return;
+        };
+        let level = c.get("Property").and_then(Value::as_str);
+        let base = pvs.get("Property").and_then(Value::as_str);
+        let table = pvs
+            .pointer("/Expression/SourceRef")
+            .and_then(|s| source_entity(s, scope));
+        if let (Ok(Some(t)), Some(level), Some(base), Some(table)) =
+            (variation_table(m, pvs, scope), level, base, table)
+            && t.column(level).is_some()
+        {
+            let text = format!("{}.{}", dax_column(table, base), crate::edit::dax_measure(level));
+            if !found.contains(&text) {
+                found.push(text);
+            }
+        }
+    });
+    found
+}
+
 /// Unresolved hierarchies, levels and date variations, anywhere in the report. Errors, except in
 /// bookmarks.
 fn hierarchy_issues(m: &SemanticModel, r: &Report, out: &mut Vec<Issue>) {
+    // (Power BI Desktop 2.160 drew such a visual empty, without a word: docs/formats/pbir.md)
+    for page in &r.pages {
+        for v in &page.visuals {
+            for level in v
+                .visual_extra
+                .get("query")
+                .map_or(Vec::new(), |q| levels_as_columns(m, q))
+            {
+                out.push((
+                    false,
+                    json!({"page": page.display_name, "visual": v.name, "part": "query"}),
+                    format!(
+                        "{level} is bound as a plain column, without its date hierarchy: Power BI Desktop 2.160 \
+                         draws the visual empty; remove the field and bind the level again (visual.bind)"
+                    ),
+                ));
+            }
+        }
+    }
     let mut seen: HashSet<(Loc, String)> = HashSet::new();
     for (loc, doc) in raw_documents_ref(r) {
         let bookmark = loc.part.starts_with("bookmark");

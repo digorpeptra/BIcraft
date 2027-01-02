@@ -1,6 +1,6 @@
 //! Fuzz smoke test (M7.3): mutated PBIR documents must give `Err` or a report (and validation
 //! issues), never a panic, a hang or an unbounded allocation. Mirrors the `pbir_read` cargo-fuzz
-//! target (docs/dev/fuzzing.md).
+//! target (docs/dev/checks.md, "The smoke tests").
 
 use std::path::Path;
 

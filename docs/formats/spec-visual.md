@@ -27,9 +27,9 @@ every `bicraft-cli` binary. The layout exists twice, in `crates/render/src/spec.
 |---|---|
 | guid (visual type) | `bicraftSpecVisual7F3A9C2E5B1D4E6F8A0C2B4D` |
 | display name | BIcraft Spec |
-| version | 2.0.0.0 (plain by default, Bold, legends: [visual-look.md](visual-look.md), G1212, 2026-12-30); before it 1.16.0.0 (1.16.0.0, small multiples without room are counted, "Small multiples" below, G1016, 2026-12-28, and a visual without a value or without room for one says so, G1065, 2026-12-29; 1.15.0.0, how it gives way in a small place, and its marks' values: "Values and small places" below, G1016, 2026-12-28; 1.14.0.0, how the gridlines and the axis line are drawn, the plot area, the marks' border, the legend's title and sides, G151, 2026-12-28; 1.13.0.0, what it leaves out is said under the drawing (G462), 2026-12-24; 1.12.0.0, each value's own dynamic format string (G345), 2026-12-23; 1.11.0.0, G315, a legend that scrolls and says how many entries are out of view; stacked areas and lines, G105, a broken spec explained in the reader's language and wide Japanese and Chinese characters (G311), 2026-12-23; 1.10.0.0, G311 seven languages, G312 marks in high contrast, 2026-12-23; 1.9.0.0 adds the Y axis card's range and gridlines and the legend's position, G151, 2026-12-23; 1.8.0.0 adds the reading direction, `style.direction`, G274, 2026-12-23; raised with every change of its TypeScript, of the runtime it bundles or of its package icon; 1.4.1.0 changed only the icon, G111; 1.5.0.0 adds the text cards, a series for every bound measure and numbers in the report's language, G119; 1.5.1.0, 2026-11-27, only the runtime's scaling commas after the decimals; 1.5.2.0, 2026-12-02, only the runtime it bundles, whose text cards now join a visual's own cards, G119; 1.6.0.0, 2026-12-02, stacked bars and sorted bands, G105; 1.7.0.0, 2026-12-02, small multiples, the right axis, 100 % stacks and sorting by the stack, G105) |
+| version | 2.6.1.0 (a scale of zeros takes its lightest colour, G534, 2027-01-01); 2.6.0.0 (the lit part of an area, one colour for a category in independent panels, G105); 2.0.0.0 (plain by default, Bold, legends: [visual-look.md](visual-look.md), G1212, 2026-12-30); before it 1.16.0.0 (1.16.0.0, small multiples without room are counted, "Small multiples" below, G1016, 2026-12-28, and a visual without a value or without room for one says so, G1065, 2026-12-29; 1.15.0.0, how it gives way in a small place, and its marks' values: "Values and small places" below, G1016, 2026-12-28; 1.14.0.0, how the gridlines and the axis line are drawn, the plot area, the marks' border, the legend's title and sides, G151, 2026-12-28; 1.13.0.0, what it leaves out is said under the drawing (G462), 2026-12-24; 1.12.0.0, each value's own dynamic format string (G345), 2026-12-23; 1.11.0.0, G315, a legend that scrolls and says how many entries are out of view; stacked areas and lines, G105, a broken spec explained in the reader's language and wide Japanese and Chinese characters (G311), 2026-12-23; 1.10.0.0, G311 seven languages, G312 marks in high contrast, 2026-12-23; 1.9.0.0 adds the Y axis card's range and gridlines and the legend's position, G151, 2026-12-23; 1.8.0.0 adds the reading direction, `style.direction`, G274, 2026-12-23; raised with every change of its TypeScript, of the runtime it bundles or of its package icon; 1.4.1.0 changed only the icon, G111; 1.5.0.0 adds the text cards, a series for every bound measure and numbers in the report's language, G119; 1.5.1.0, 2026-11-27, only the runtime's scaling commas after the decimals; 1.5.2.0, 2026-12-02, only the runtime it bundles, whose text cards now join a visual's own cards, G119; 1.6.0.0, 2026-12-02, stacked bars and sorted bands, G105; 1.7.0.0, 2026-12-02, small multiples, the right axis, 100 % stacks and sorting by the stack, G105) |
 | data roles | `category` (Grouping, at most 1), `values` (Measure, at most 16) and, since 1.7.0.0, `facet` (Grouping, at most 1; Small multiples, Petits multiples) |
-| data view | categorical: categories from `category` and `facet` (one `select`, top 1,000 rows; since 1.13.0.0 a line under the drawing says when there are more, [drawing-limits.md](../dev/drawing-limits.md)), values bound to `values`; the visual finds each categories column by its role |
+| data view | categorical: categories from `category` and `facet` (one `select`, top 1,000 rows; since 1.13.0.0 a line under the drawing says when there are more, [render.md](../dev/render.md#limits-of-bicrafts-own-visuals)), values bound to `values`; the visual finds each categories column by its role |
 | format objects | `spec`, property `json` (text): the spec; since 1.5.0.0 the text cards `labels`, `categoryAxis`, `valueAxis`, `legend` ("Text" below); `style` (the look) |
 | sources | `src/visual.ts` (the `IVisual` class: data view in, SVG out), `src/spec.ts` (parsing and layout), `src/runtime/*.ts` (BIcraft's visual runtime, [community-visuals.md](../dev/community-visuals.md) "Runtime"), `style/visual.css` (with the runtime's styles) |
 | capabilities | also `privileges: []`, `tooltips` (default, canvas), `supportsLandingPage`, `supportsEmptyDataView`, `supportsKeyboardFocus`; `supportsHighlight` since 1.4.0.0 |
@@ -94,7 +94,7 @@ A mark:
 | Key | Value | Default |
 |---|---|---|
 | `type` | `bar`, `line`, `point`, `area`, `text`, `rule`, `rect` | |
-| `name` | text (the legend) | |
+| `name` | text (the legend); `{value}` in it is the name of the measure the mark draws (from version 2.6.0.0) | |
 | `x`, `y`, `x2`, `y2` | a field, or `{"field": …}`, or `{"value": number \| text}`; `y` also takes `"axis": "left" \| "right"` | `x`: `category`, `y`: `value` (a rule: none); the left axis |
 | `color` | `#RRGGBB`, `{"field": "category"}` (the palette), `{"field": "value.N", "range": [c0, c1]}` | the palette's colour at the mark's index |
 | `size` | a number (point radius, line or rule width, text size) or `{"field": "value.N", "range": [a, b]}` | point 4, line 2, rule 1, text 11 |
@@ -179,7 +179,7 @@ with the bar's own `y` from 0.35 to 0.65 keeps an 8 px thin bar).
 Since 1.15.0.0 (G1016) the marks' values are written after every mark. One is left out where it would lie over a bar, a
 value written before, the value axis's numbers or the category names; the value of a bar that reaches the visual's top is
 inside the bar, in the ink read on it. In a low place the axis titles go, then the legend's row
-([drawing-limits.md](../dev/drawing-limits.md#in-a-small-place)); small multiples keep theirs.
+([render.md](../dev/render.md#in-a-small-place)); small multiples keep theirs.
 
 ## Stacked bars
 
@@ -216,7 +216,7 @@ Since 1.11.0.0 (2026-12-23, G105) `"stack": true` also stacks area and line mark
 - **Inside the axis.** With a `min` or `max`, a layer's ends are kept inside the axis.
 - **Labels** of an area sit in the middle of its layer and write its own value, those of a line
   above its point. A selection, a highlight and the keyboard take the data points at the layers'
-  ends; a highlighted row's area is not split into parts, only the other rows' points are dimmed.
+  ends; a highlighted area draws its lit part over its dimmed whole, each layer from its own start.
 - **High contrast.** Stacked areas do not overlap, so they take the hatchings of the bars
   (opaque), not the see-through ones of plain areas; lines keep their dashes.
 
@@ -272,7 +272,7 @@ padding apart, and is titled with its value (number in the report's culture, a d
 labels. Data points keep their data row for selection and tooltips; the visual's selection id is
 then the category and the small multiple's value, and the tooltip adds the small multiple's line.
 Without a field in `facet` the spec draws as one chart (a spec's `facet` key is then unused). With
-independent scales a colour by category follows each panel's own rows.
+independent scales a category keeps one colour in every panel, by its place among those of all of them.
 
 Since 1.16.0.0 (G1016) only as many panels are drawn as have the room for a plot (8 x 8 px beside its axes), the
 last ones left out and the line saying so ("28 of 30 small multiples not drawn: at most 2"); a panel comes before that
@@ -390,6 +390,9 @@ Since 1.5.0.0 value labels, y ticks, linear x ticks and number categories are wr
 culture of the host locale (the renderer: the UI language): `416,198.52` in English,
 `416 198,52` in French (a no-break space groups the thousands), as Waterfall+'s axis already did
 and as the runtime's `formatNumber` writes tooltips.
+
+Since 2.7.0.0 a value is written in the format of its column where none is its own, in the labels, on the axes and in the facets' names: a share in `0%` is `24%`, and a year in
+`0` is `2017`, a number used as a name included. The nineteen visuals do the same; a colour given to the name `2,017` before is still found.
 
 **Seen in Desktop** (2.160.1151.0, French UI, 2026-11-25): a PBIX written by BIcraft with a
 scatter chart over two measures switched to the Spec visual (`visual.set_type`) and a Spec visual
@@ -548,8 +551,8 @@ distance. Minimal draws what 1.2.0.0 drew. Not yet seen in Desktop.
 
 Version 1.1.2.0 (2026-11-24) bundles the runtime that keeps the keyboard focus across the redraw
 Desktop makes after a selection; its tooltips, cross-filtering, context menu and keyboard focus
-were seen in Desktop 2.159.1231.0 that day ([community-visuals.md](../dev/community-visuals.md)
-Runtime, "Seen in Desktop"); its landing page and high contrast were not checked there. The same
+were seen in Desktop 2.159.1231.0 that day ([community-visuals.md](../history/community-visuals.md#seen-in-desktop-215912310-2026-11-24)
+"Seen in Desktop"); its landing page and high contrast were not checked there. The same
 run measured the visual's frame under Desktop's classic title at (5, 21), the visual's size less
 10 × 26 px; the renderer now lays the spec out there (it was 4 px lower).
 

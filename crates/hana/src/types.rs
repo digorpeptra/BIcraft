@@ -118,12 +118,8 @@ pub fn refused(code: u8) -> Option<String> {
     let what = match code {
         TINYINT | SMALLINT | INT | BIGINT | DECIMAL | SMALLDECIMAL | REAL | DOUBLE | CHAR | VARCHAR
         | NCHAR | NVARCHAR | STRING | NSTRING | SHORTTEXT | ALPHANUM | BINARY | VARBINARY | BSTRING
-        | DATE | TIME | TIMESTAMP | LONGDATE | SECONDDATE | DAYDATE | SECONDTIME | BOOLEAN => return None,
-        CLOB => "a large object (CLOB)".to_string(),
-        NCLOB => "a large object (NCLOB)".to_string(),
-        BLOB => "a large object (BLOB)".to_string(),
-        TEXT => "a large object (TEXT)".to_string(),
-        BINTEXT => "a large object (BINTEXT)".to_string(),
+        | DATE | TIME | TIMESTAMP | LONGDATE | SECONDDATE | DAYDATE | SECONDTIME | BOOLEAN | CLOB | NCLOB
+        | BLOB | TEXT | BINTEXT => return None,
         BLOCATOR | NLOCATOR => "a large object locator".to_string(),
         ST_GEOMETRY => "a spatial value (ST_GEOMETRY)".to_string(),
         ST_POINT => "a spatial value (ST_POINT)".to_string(),
@@ -133,8 +129,8 @@ pub fn refused(code: u8) -> Option<String> {
 }
 
 /// The M type of a column and whether HANA compares its values as M does (folded filters, sorts
-/// and groups). A column BIcraft does not read ([`refused`]) is `any`, but for the large objects
-/// of bytes and the spatial values, `binary`.
+/// and groups). A column BIcraft does not read ([`refused`]) is `any`, but for the spatial values,
+/// `binary`.
 pub fn remote(code: u8) -> (RemoteType, bool) {
     use code::*;
     match code {
@@ -144,9 +140,8 @@ pub fn remote(code: u8) -> (RemoteType, bool) {
         DECIMAL | SMALLDECIMAL => (RemoteType::Decimal, true),
         REAL => (RemoteType::Single, false),
         DOUBLE => (RemoteType::Double, true),
-        CHAR | VARCHAR | NCHAR | NVARCHAR | STRING | NSTRING | SHORTTEXT | ALPHANUM => {
-            (RemoteType::Text, false)
-        }
+        CHAR | VARCHAR | NCHAR | NVARCHAR | STRING | NSTRING | SHORTTEXT | ALPHANUM | CLOB | NCLOB | TEXT
+        | BINTEXT => (RemoteType::Text, false),
         BINARY | VARBINARY | BSTRING | BLOB | ST_GEOMETRY | ST_POINT => (RemoteType::Binary, false),
         DATE | DAYDATE => (RemoteType::Date, true),
         TIME | SECONDTIME => (RemoteType::Time, false),
@@ -348,7 +343,9 @@ pub fn value(r: &mut Rd<'_>, code: u8, max: usize) -> Result<RemoteValue, String
         }
         LONGDATE => match r.i64()? {
             LONGDATE_NULL => RemoteValue::Null,
-            n if (1..LONGDATE_NULL).contains(&n) => datetime_after((n - 1) / 10_000),
+            n if (1..LONGDATE_NULL).contains(&n) => {
+                datetime_after((n - 1) / 10_000).finer(u16::try_from((n - 1) % 10_000).unwrap_or(0))
+            }
             n => return Err(format!("a LONGDATE {n} out of range")),
         },
         SECONDDATE => match r.i64()? {
@@ -406,12 +403,138 @@ fn time(r: &mut Rd<'_>) -> Result<Option<u32>, String> {
     ))
 }
 
-/// One row of `columns`.
-pub fn row(r: &mut Rd<'_>, columns: &[Meta], max_value: usize) -> Result<Vec<RemoteValue>, String> {
-    columns
+/// What a large object holds, and what its positions count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Holds {
+    Bytes,
+    /// Single-byte text, in bytes.
+    Ascii,
+    /// CESU-8 text, in UTF-16 units.
+    Unicode,
+}
+
+/// The option bits of a large object and of each of its pieces.
+mod lob {
+    pub const NULL: u8 = 0x01;
+    pub const LAST: u8 = 0x04;
+}
+
+/// A large object of a row: what its descriptor holds of it, and where the rest starts
+/// (docs/formats/hana.md, *Large objects*).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Large {
+    /// The place of its value in the row.
+    pub at: usize,
+    pub id: [u8; 8],
+    holds: Holds,
+    /// Its length, in the units of `next`.
+    pub length: i64,
+    /// The position after what was read, the first being 1.
+    pub next: i64,
+    data: Vec<u8>,
+    last: bool,
+}
+
+impl Large {
+    /// A descriptor in a row; `None`: null. The object is read whole, so one longer than `max` bytes is refused here.
+    fn read(r: &mut Rd<'_>, code: u8, at: usize, max: usize) -> Result<Option<Self>, String> {
+        let source = r.u8()?;
+        let options = r.u8()?;
+        if options & lob::NULL != 0 {
+            return Ok(None);
+        }
+        r.skip(2)?;
+        let (chars, bytes) = (r.i64()?, r.i64()?);
+        let id = r.array()?;
+        let holds = match (source, code) {
+            (1, _) | (0, code::BLOB) => Holds::Bytes,
+            (2, _) | (0, code::CLOB) => Holds::Ascii,
+            (3 | 0, _) => Holds::Unicode,
+            (n, _) => return Err(format!("a large object of source type {n}")),
+        };
+        if (holds == Holds::Bytes) != (code == code::BLOB) {
+            return Err("a large object of bytes in a column of text, or the reverse".into());
+        }
+        let length = if holds == Holds::Bytes { bytes } else { chars };
+        if length < 0 || bytes < 0 {
+            return Err("a large object of a negative length".into());
+        }
+        if usize::try_from(length.max(bytes)).is_ok_and(|n| n > max) {
+            return Err(format!("a value longer than {max} bytes"));
+        }
+        let mut large = Self {
+            at,
+            id,
+            holds,
+            length,
+            next: 1,
+            data: Vec::new(),
+            last: false,
+        };
+        let n = usize::try_from(r.i32()?).map_err(|_| "a negative length")?;
+        large.piece(r.bytes(n)?, options, max)?;
+        Ok(Some(large))
+    }
+
+    /// The next piece, with its option bits.
+    pub fn piece(&mut self, b: &[u8], options: u8, max: usize) -> Result<(), String> {
+        if self.data.len().saturating_add(b.len()) > max {
+            return Err(format!("a value longer than {max} bytes"));
+        }
+        let units = match self.holds {
+            Holds::Bytes | Holds::Ascii => b.len(),
+            // (one for each sequence, a pair of surrogates being two; a sequence cut in two counts where it starts)
+            Holds::Unicode => b.iter().filter(|x| **x & 0xC0 != 0x80).count(),
+        };
+        self.data.extend_from_slice(b);
+        self.next = self.next.saturating_add(i64::try_from(units).unwrap_or(i64::MAX));
+        self.last = options & lob::LAST != 0;
+        Ok(())
+    }
+
+    /// Nothing is left to read.
+    pub fn whole(&self) -> bool {
+        self.last || self.next > self.length
+    }
+
+    /// The value, once it is whole.
+    pub fn value(self) -> Result<RemoteValue, String> {
+        match self.holds {
+            Holds::Bytes if self.next.checked_sub(1) != Some(self.length) => Err(format!(
+                "a large object of {} bytes where its row says {}",
+                self.data.len(),
+                self.length
+            )),
+            Holds::Bytes => Ok(RemoteValue::Binary(self.data)),
+            Holds::Ascii | Holds::Unicode => cesu::decode(&self.data).map(RemoteValue::Text),
+        }
+    }
+}
+
+/// One row of `columns`, and its large objects: null in the row until they are read whole.
+pub fn row(
+    r: &mut Rd<'_>,
+    columns: &[Meta],
+    max_value: usize,
+) -> Result<(Vec<RemoteValue>, Vec<Large>), String> {
+    let mut large = Vec::new();
+    let values = columns
         .iter()
-        .map(|c| value(r, c.code, max_value).map_err(|e| format!("column `{}`: {e}", c.name)))
-        .collect()
+        .enumerate()
+        .map(|(at, c)| {
+            let v = match c.code {
+                code::CLOB | code::NCLOB | code::BLOB | code::TEXT | code::BINTEXT => {
+                    Large::read(r, c.code, at, max_value).map(|l| {
+                        large.extend(l);
+                        RemoteValue::Null
+                    })
+                }
+                code => value(r, code, max_value),
+            };
+            v.map_err(|e| format!("column `{}`: {e}", c.name))
+        })
+        .collect::<Result<_, _>>()?;
+    Ok((values, large))
 }
 
 #[cfg(test)]
@@ -468,7 +591,7 @@ mod tests {
         assert!(days_of(9999, 12, 31).is_some_and(|d| d + 1 < i64::from(DAYDATE_NULL)));
         assert_eq!(days_of(10_000, 1, 1), None);
         assert_eq!(days_of(2026, 2, 29), None);
-        assert!(refused(code::NCLOB).is_some_and(|w| w.contains("NCLOB")));
+        assert!(refused(code::ST_POINT).is_some_and(|w| w.contains("ST_POINT")));
         assert!(refused(code::NVARCHAR).is_none());
     }
 }

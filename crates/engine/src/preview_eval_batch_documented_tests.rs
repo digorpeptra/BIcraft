@@ -55,6 +55,9 @@ fn apart(q: &Value, got: &Answer) -> Option<String> {
         }
     }
     let mut left = rows(got);
+    if let Some(n) = q["count"].as_u64() {
+        return (left.len() as u64 != n).then(|| format!("{} rows, not {n}", left.len()));
+    }
     let want = q["rows"].as_array().unwrap();
     for w in want {
         let w = w.as_array().unwrap();
@@ -76,8 +79,21 @@ fn ask(file: &str) {
     let mut wrong = Vec::new();
     for (model, questions) in doc["models"].as_object().unwrap() {
         let mut s = Session::new();
-        let path = format!("{}/tests/documented/{model}.bim", env!("CARGO_MANIFEST_DIR"));
+        // (the same model with a setting of its value filters: independent, as in those BIcraft makes)
+        let told = ["independent", "coalesced"]
+            .iter()
+            .find_map(|set| Some((model.strip_suffix(set)?.strip_suffix('-')?, *set)));
+        let path = format!(
+            "{}/tests/documented/{}.bim",
+            env!("CARGO_MANIFEST_DIR"),
+            told.map_or(model.as_str(), |(file, _)| file)
+        );
         s.execute("file.open", &json!({"path": path})).unwrap();
+        if let Some((_, set)) = told {
+            let m = s.model.as_mut().unwrap();
+            m.extra.insert("valueFilterBehavior".into(), json!(set));
+        }
+        let own = s.model.as_ref().and_then(|m| m.culture.clone());
         let mut role = &Value::Null;
         for q in questions.as_array().unwrap() {
             let id = q["id"].as_str().unwrap();
@@ -89,6 +105,12 @@ fn ask(file: &str) {
                 let roles = role.as_str().map(|r| vec![r]);
                 s.execute("view.interact", &json!({"action": "view_as", "roles": roles}))
                     .unwrap();
+            }
+            // (of a reader of another language: Desktop reads some texts in that of Windows, BIcraft in the model's)
+            let culture = q["culture"].as_str().map(String::from);
+            let culture = culture.or_else(|| own.clone());
+            if s.model.as_ref().and_then(|m| m.culture.clone()) != culture {
+                s.execute("model.set", &json!({"culture": culture})).unwrap();
             }
             let query = q["query"].as_str().unwrap();
             assert!(
@@ -105,6 +127,17 @@ fn ask(file: &str) {
             // (what the engine as it is gives otherwise is told: it leaves with the evaluator)
             let known = q["only_by_blocks"].as_str().is_some();
             for (way, got) in ways.iter().take(if known { 1 } else { 3 }) {
+                // (so many rows, each with the days until its own, are past the work of the general evaluator)
+                if *way == "general" && q["count"].is_u64() && gave_up(got) {
+                    continue;
+                }
+                // (an answer not given yet, with its gap: the day it is, it becomes a case as the others)
+                if let Some(gap) = q["open"].as_str() {
+                    if apart(q, got).is_none() {
+                        wrong.push(format!("{model} {id} ({way}) is answered now: {gap}"));
+                    }
+                    continue;
+                }
                 if let Some(why) = apart(q, got) {
                     wrong.push(format!("{model} {id} ({way}): {query}\n  {why}"));
                 }
@@ -508,7 +541,7 @@ fn what_allselected_goes_back_to_is_alike_by_the_engine_as_it_is() {
     alike_as_it_is(gone_back_asked);
 }
 
-fn alike_as_it_is(asked: fn(&mut Draw) -> String) {
+pub(super) fn alike_as_it_is(asked: fn(&mut Draw) -> String) {
     const PER_MODEL: u64 = 24;
     let start = var("BICRAFT_FUZZ_SEED", 0x0986_0001);
     let mut wrong = Vec::new();
@@ -583,4 +616,306 @@ fn rows_of_several_tables_are_not_asked_one_by_one_for_another_column() {
         differ(&want, &got, EXACT)
     );
     assert!(why.is_none() && alone.is_empty(), "{why:?} {alone:?}");
+}
+
+/// A filter on several columns at once: pairs and triples of columns of one table or of several, listed or kept by a measure.
+fn together(r: &mut Draw) -> String {
+    let (g, k) = two_groups(r);
+    let n = r.below(2);
+    match r.below(8) {
+        0 | 1 => format!(
+            "FILTER(CROSSJOIN(VALUES({g}), VALUES({k})), MOD(LEN({g} & \"\") + LEN({k} & \"\"), 2) = {n})"
+        ),
+        2 => format!("TOPN(4, SUMMARIZE(Sales, {g}, {k}), [Units], DESC, {g}, ASC, {k}, ASC)"),
+        3 => "TREATAS({(1, 2021), (2, 2020), (3, 2021), (2, 2021)}, Prod[Id], Cal[Year])".into(),
+        4 => "TREATAS({(1, 2021, 1), (2, 2021, 2), (1, 2020, 12), (3, 2020, 4), (2, 2020, 12)}, Prod[Id], Cal[Year], Cal[Month])".into(),
+        5 => "TREATAS({(2021, 1), (2021, 2), (2020, 12), (2020, 3)}, Cal[Year], Cal[Month])".into(),
+        6 => "FILTER(SUMMARIZE(Sales, Prod[Cat], Cal[Year], Cal[Month]), [Units] > 2)".into(),
+        _ => format!("FILTER(SUMMARIZE(Sales, {g}, {k}), [Units] > {})", n + 1),
+    }
+}
+
+/// What `ALLSELECTED` of a table or of columns gives where such a filter is around (G1487), by the columns of the filter and by others.
+fn gone_back_under_pairs(r: &mut Draw) -> String {
+    let pairs = together(r);
+    gone_back_under(pairs, r)
+}
+
+/// The same under a table given as a filter, which filters the tables that its rows lead to (G1489).
+fn gone_back_under_rows(r: &mut Draw) -> String {
+    let n = r.below(3);
+    let rows = match r.below(5) {
+        0 => format!("FILTER(Sales, Sales[Tag] = {n})"),
+        1 => format!("FILTER(Sales, [Units] > {n})"),
+        2 => format!("FILTER(Prod, Prod[Id] > {n})"),
+        _ => format!("FILTER(Sales, Sales[Qty] > {n})"),
+    };
+    gone_back_under(rows, r)
+}
+
+fn gone_back_under(pairs: String, r: &mut Draw) -> String {
+    let v = value(r);
+    let named: Vec<&str> = ["Prod[Id]", "Prod[Cat]", "Cal[Year]", "Cal[Month]", "Sales[Tag]"]
+        .into_iter()
+        .filter(|c| pairs.contains(c))
+        .collect();
+    let (g, k) = match named.as_slice() {
+        [a, b, ..] if r.chance(70) => (*a, *b),
+        _ => two_groups(r),
+    };
+    let of = match r.chance(60) {
+        true => r.pick::<&str>(&["Cal", "Prod", "Cal", "Sales"]).to_string(),
+        false => r
+            .pick::<&str>(&[g, k, "Cal[Year], Cal[Month]", "Cal[Date]", "Prod[Id]"])
+            .to_string(),
+    };
+    let x = match r.below(9) {
+        0 => format!("COUNTROWS(ALLSELECTED({of}))"),
+        1 | 2 => format!(
+            "CALCULATE({v}, FILTER(ALLSELECTED(Cal), Cal[Date] <= {}))",
+            r.pick::<&str>(&["MAX(Cal[Date])", "MAX(Sales[Date])"])
+        ),
+        3 => format!("SUMX(ALLSELECTED({of}), CALCULATE({v}))"),
+        4 => {
+            let with = r
+                .pick::<&str>(&[
+                    "ALL(Prod)",
+                    "REMOVEFILTERS(Cal[Month])",
+                    "Cal[Year] = 2021",
+                    "ALLSELECTED(Prod)",
+                    "ALL(Cal)",
+                    "Prod[Id] = 2",
+                    "ALL()",
+                    "KEEPFILTERS(Prod[Id] < 3)",
+                    "USERELATIONSHIP(Sales[Ship], Cal[Date])",
+                ])
+                .to_string();
+            format!("CALCULATE({v}, ALLSELECTED({of}), {with})")
+        }
+        5 => format!("DIVIDE({v}, CALCULATE({v}, ALLSELECTED({of})))"),
+        6 => format!("SUMX(VALUES({k}), CALCULATE({v}, ALLSELECTED({of})))"),
+        _ => format!("CALCULATE({v}, ALLSELECTED({of}))"),
+    };
+    let (define, x) = match r.chance(40) {
+        true => (format!("DEFINE MEASURE Sales[Gone] = {x} "), "[Gone]".to_string()),
+        false => (String::new(), x),
+    };
+    let slicer = match r.chance(20) {
+        true => ", TREATAS({1, 2}, Prod[Id])",
+        false => "",
+    };
+    let asked = match r.below(8) {
+        0 | 1 => format!("SUMMARIZECOLUMNS({g}, {pairs}{slicer}, \"a\", {x})"),
+        2 => format!("SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL({g}, \"s\"), {k}, {pairs}, \"a\", {x})"),
+        3 => format!("CALCULATETABLE(ADDCOLUMNS(VALUES({g}), \"a\", {x}), {pairs})"),
+        4 => format!("CALCULATETABLE(ROW(\"a\", {x}), {pairs}{slicer})"),
+        5 => format!("CALCULATETABLE(SUMMARIZECOLUMNS({g}, \"a\", {x}), {pairs})"),
+        _ => format!("SUMMARIZECOLUMNS({g}, {k}, {pairs}{slicer}, \"a\", {x})"),
+    };
+    format!("{define}EVALUATE {asked}")
+}
+
+const UNDER_PAIRS: &[Family] = &[("ALLSELECTED under pairs", gone_back_under_pairs)];
+
+#[test]
+fn what_allselected_leaves_of_pairs_is_as_the_general_evaluator() {
+    compared(|r| several(r, false), UNDER_PAIRS);
+}
+
+#[test]
+fn what_allselected_leaves_of_pairs_held_to_roles_is_as_the_general_evaluator() {
+    compared(|r| several(r, true), UNDER_PAIRS);
+}
+
+#[test]
+fn what_allselected_leaves_of_pairs_is_alike_by_the_engine_as_it_is() {
+    alike_as_it_is(gone_back_under_pairs);
+}
+
+const UNDER_ROWS: &[Family] = &[("ALLSELECTED under a table", gone_back_under_rows)];
+
+#[test]
+fn what_allselected_leaves_of_a_table_is_as_the_general_evaluator() {
+    compared(|r| several(r, false), UNDER_ROWS);
+}
+
+#[test]
+fn what_allselected_leaves_of_a_table_held_to_roles_is_as_the_general_evaluator() {
+    compared(|r| several(r, true), UNDER_ROWS);
+}
+
+#[test]
+fn what_allselected_leaves_of_a_table_is_alike_by_the_engine_as_it_is() {
+    alike_as_it_is(gone_back_under_rows);
+}
+
+/// What is taken away of filters given to a query: several on one table, pairs, a table (G1501, G1489), by any way to take a filter away.
+fn taken_from_filters(r: &mut Draw) -> String {
+    let (g, k) = two_groups(r);
+    let mut given: Vec<String> = Vec::new();
+    match r.below(6) {
+        0..=2 => {
+            let of = [
+                "TREATAS({2021}, Cal[Year])",
+                "TREATAS({1, 2, 12}, Cal[Month])",
+                "TREATAS({2020, 2021}, Cal[Year])",
+                "FILTER(VALUES(Cal[Month]), Cal[Month] > 2)",
+                "TREATAS({(2021, 1), (2021, 2), (2020, 12)}, Cal[Year], Cal[Month])",
+            ];
+            given.push(r.pick::<&str>(&of[..2]).to_string());
+            given.push(r.pick::<&str>(&of[2..]).to_string());
+        }
+        3 => given.extend(
+            [
+                "TREATAS({1, 2}, Sales[Tag])",
+                "FILTER(VALUES(Sales[Qty]), Sales[Qty] > 1)",
+            ]
+            .map(String::from),
+        ),
+        4 => given.push(together(r)),
+        _ => given.push(
+            r.pick::<&str>(&["FILTER(Sales, Sales[Qty] > 1)", "FILTER(Cal, Cal[Month] > 2)"])
+                .to_string(),
+        ),
+    }
+    if r.chance(40) {
+        given.push("TREATAS({1, 2, 3}, Prod[Id])".into());
+    }
+    let v = value(r);
+    let of = r
+        .pick::<&str>(&[
+            g,
+            k,
+            "Cal[Year]",
+            "Cal[Month]",
+            "Cal",
+            "Prod",
+            "Sales[Tag]",
+            "Sales",
+            "Prod[Cat]",
+        ])
+        .to_string();
+    let x = match r.below(8) {
+        0 => format!("CALCULATE({v}, ALLEXCEPT(Cal, Cal[Year]))"),
+        1 => format!("CALCULATE({v}, Cal[Year] = 2020)"),
+        2 => format!("SUMX(VALUES({k}), CALCULATE({v}, ALL({of})))"),
+        3 => format!("COUNTROWS(CALCULATETABLE(VALUES({k}), ALL({of})))"),
+        4 => format!("DIVIDE({v}, CALCULATE({v}, REMOVEFILTERS({of})))"),
+        5 => format!("SUMX(ALL({k}), CALCULATE({v}))"),
+        6 => format!("CALCULATE({v}, ALLSELECTED({of}))"),
+        _ => format!("CALCULATE({v}, ALL({of}))"),
+    };
+    let given = given.join(", ");
+    let asked = match r.below(6) {
+        0 | 1 => format!("SUMMARIZECOLUMNS({g}, {given}, \"v\", {v}, \"a\", {x})"),
+        2 => format!("SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL({g}, \"s\"), {k}, {given}, \"a\", {x})"),
+        3 => format!("SUMMARIZECOLUMNS({given}, \"a\", {x})"),
+        4 => format!("TOPN(3, SUMMARIZECOLUMNS({g}, {given}, \"a\", {x}), [a], DESC, {g}, ASC)"),
+        _ => format!("SUMMARIZECOLUMNS({g}, {k}, {given}, \"v\", {v}, \"a\", {x})"),
+    };
+    format!("EVALUATE {asked}")
+}
+
+const TAKEN: &[Family] = &[("taken from filters given", taken_from_filters)];
+
+#[test]
+fn what_is_taken_from_filters_given_is_as_the_general_evaluator() {
+    compared(|r| several(r, false), TAKEN);
+}
+
+#[test]
+fn what_is_taken_from_filters_given_held_to_roles_is_as_the_general_evaluator() {
+    compared(|r| several(r, true), TAKEN);
+}
+
+#[test]
+fn what_is_taken_from_filters_given_is_alike_by_the_engine_as_it_is() {
+    alike_as_it_is(taken_from_filters);
+}
+
+/// G1489: under sales kept by a filter on their table, the days selected in a cell are those of the sales kept of its land, and the
+/// cells are the lands and years of these sales: the same counts written over the sales themselves, which name no day.
+#[test]
+fn the_days_selected_under_sales_are_those_of_the_sales_of_the_row() {
+    let mut s = Session::new();
+    let path = format!("{}/tests/documented/shop.bim", env!("CARGO_MANIFEST_DIR"));
+    s.execute("file.open", &json!({"path": path})).unwrap();
+    for holds in [
+        "Sales[Qty] > 1",
+        "Sales[Qty] = 1",
+        "Sales[Amt] > 50",
+        "MOD(Sales[SK], 2) = 1",
+        "MOD(Sales[SK], 3) = 1",
+        "Sales[IK] < 4",
+    ] {
+        let kept =
+            |more: &str| format!("FILTER(ALL(Sales), {holds} && NOT ISBLANK(RELATED(Town[Land])){more})");
+        let land = kept(" && RELATED(Town[Land]) = MAX(Town[Land])");
+        let q = format!(
+            "EVALUATE FILTER(SUMMARIZECOLUMNS(Town[Land], Cal[Year], FILTER(Sales, {holds}), \
+             \"n\", COUNTROWS(ALLSELECTED(Cal)), \"k\", COUNTROWS(SUMMARIZE({land}, Sales[Day]))), NOT ISBLANK(Town[Land]))"
+        );
+        let there = format!(
+            "EVALUATE ROW(\"n\", COUNTROWS(SUMMARIZE({}, Town[Land], Cal[Year])))",
+            kept("")
+        );
+        for ask in [
+            (|s: &mut Session, q: &str| by_blocks(s, q).0) as fn(&mut Session, &str) -> Answer,
+            |s, q| evaluate(s, q, true),
+            |s, q| reference(s, q),
+        ] {
+            let got = rows(&ask(&mut s, &q).unwrap());
+            assert!(got.iter().all(|row| alike(&row[2], &row[3])), "{q}\n  {got:?}");
+            let cells = rows(&ask(&mut s, &there).unwrap());
+            assert!(alike(&cells[0][0], &json!(got.len())), "{q}\n  {got:?} {cells:?}");
+        }
+    }
+}
+
+/// G1487: the same sums written otherwise, the pairs as a condition on the rows of the sales: what `ALLSELECTED` of the dates, or of
+/// the towns, leaves of pairs of a land and a year are the pairs of the land, or of the year, and no row of another.
+#[test]
+fn pairs_left_whole_give_the_sum_of_their_own_rows() {
+    let mut s = Session::new();
+    let path = format!("{}/tests/documented/shop.bim", env!("CARGO_MANIFEST_DIR"));
+    s.execute("file.open", &json!({"path": path})).unwrap();
+    let all: Vec<(&str, i64)> = ["FR", "DE", "NO"]
+        .iter()
+        .flat_map(|l| [2007, 2008, 2009].map(|y| (*l, y)))
+        .collect();
+    let mut r = Rng(0x1487);
+    for _ in 0..24 {
+        let kept: Vec<String> = (all.iter())
+            .filter(|_| r.chance(50))
+            .map(|(l, y)| format!("(\"{l}\", {y})"))
+            .collect();
+        if kept.is_empty() {
+            continue;
+        }
+        let pairs = format!("{{{}}}", kept.join(", "));
+        let of = |own: &str| {
+            format!(
+                "SUMX(FILTER(ALL(Sales), {own} && (RELATED(Town[Land]), RELATED(Cal[Year])) IN {pairs}), Sales[Amt])"
+            )
+        };
+        let (land, year, until) = (
+            of("RELATED(Town[Land]) = MAX(Town[Land])"),
+            of("RELATED(Cal[Year]) = MAX(Cal[Year])"),
+            of("RELATED(Town[Land]) = MAX(Town[Land]) && Sales[Day] <= MAX(Cal[Date])"),
+        );
+        let q = format!(
+            "EVALUATE SUMMARIZECOLUMNS(Town[Land], Cal[Year], TREATAS({pairs}, Town[Land], Cal[Year]), \"t\", [Total], \
+             \"c\", CALCULATE([Total], ALLSELECTED(Cal)), \"l\", CALCULATE([Total], ALLSELECTED(Town)), \"u\", CALCULATE([Total], FILTER(ALLSELECTED(Cal), Cal[Date] <= MAX(Cal[Date]))), \
+             \"rc\", {land}, \"rl\", {year}, \"ru\", {until})"
+        );
+        for got in [
+            by_blocks(&mut s, &q).0,
+            evaluate(&mut s, &q, true),
+            reference(&mut s, &q),
+        ] {
+            for row in rows(&got.unwrap()).iter().filter(|row| !row[2].is_null()) {
+                assert!((3..6).all(|i| alike(&row[i], &row[i + 3])), "{q}\n  {row:?}");
+            }
+        }
+    }
 }

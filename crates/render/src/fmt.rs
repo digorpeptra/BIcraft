@@ -196,6 +196,27 @@ fn round_digits(x: f64, d: usize) -> String {
     s
 }
 
+/// Where the currency sign of the section `raw` of a number format string starts, and the sign: one of
+/// the cultures' alone before or after the digits (`\"kr\"`), else a sign no word holds, wherever it is.
+fn currency_sign(raw: &str) -> Option<(usize, &str)> {
+    let signs = bicraft_locale::Locale::currency_signs();
+    let (before, after) = literal_ends(raw);
+    let alone = signs.iter().find(|s| **s == before || **s == after);
+    let anywhere = || {
+        let at = ["€", "$", "£", "¥", "₹", "CHF"].into_iter();
+        let at = at.filter_map(|c| raw.find(c).map(|i| (i, c.len())));
+        // (the block of the currency signs)
+        let others = raw
+            .char_indices()
+            .filter(|(_, c)| matches!(c, '\u{20a0}'..='\u{20cf}' | '฿'));
+        at.chain(others.map(|(i, c)| (i, c.len_utf8()))).min()
+    };
+    let (i, len) = alone
+        .and_then(|s| Some((raw.find(s)?, s.len())))
+        .or_else(anywhere)?;
+    Some((i, raw.get(i..)?.get(..len)?))
+}
+
 /// What a format string says about display.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct FmtParts {
@@ -239,11 +260,7 @@ pub fn fmt_parts(f: &str) -> FmtParts {
             .collect();
         (!tail.is_empty()).then_some(tail)
     });
-    const CURS: [&str; 6] = ["€", "$", "£", "¥", "₹", "CHF"];
-    let cm = CURS
-        .iter()
-        .filter_map(|c| raw.find(c).map(|i| (i, *c)))
-        .min_by_key(|(i, _)| *i);
+    let cm = currency_sign(raw);
     let fi = raw.find(['0', '#']);
     let group = sec.is_empty() || {
         let b: Vec<char> = sec.chars().collect();
@@ -623,7 +640,7 @@ pub fn fmt_label(
 /// [`fmt_label`] for one of a visual's labels whose auto display unit is chosen once, from the
 /// visual's largest value `most`: a smaller value is written in that unit too. Power BI Desktop
 /// 2.161.851.0 wrote a pie's labels 2 001, 200 and 10 as `2K`, `0,2K` and `0,01K` (docs/dev/render.md
-/// "Highlights in ribbon charts, combo lines and pies").
+/// "Highlights and selections").
 pub fn fmt_label_in(
     n: f64,
     col: Option<&ColFmt>,
@@ -945,6 +962,9 @@ pub(crate) fn iso_serial(s: &str) -> Option<f64> {
             .unwrap_or(0.0)
     };
     let secs = if matches!(b.get(10), Some(b'T' | b' ')) {
+        if let Some(day) = s.get(11..).and_then(bicraft_locale::calendar::day_part) {
+            return Some(days + 25_569.0 + day);
+        }
         part(11) * 3600.0 + part(14) * 60.0 + part(17)
     } else {
         0.0
@@ -964,7 +984,7 @@ pub fn iso_days(s: &str) -> Option<f64> {
 }
 
 /// A data cell's value without its formatting, for a table's or matrix's Copy value (G190,
-/// docs/dev/desktop.md "Right-click menus"): a number as its shortest decimal with the culture's
+/// docs/dev/interface.md "Right-click menus"): a number as its shortest decimal with the culture's
 /// decimal separator and no grouping, units, currency or percent sign; a date or date/time as
 /// ISO 8601 (`2024-01-31`, with ` 13:45:00` when it has a time of day); text as it is; True or
 /// False; a blank as nothing.
@@ -985,10 +1005,12 @@ pub fn plain_cell(x: &Value, loc: &Locale) -> String {
         Value::Bool(b) => if *b { "True" } else { "False" }.into(),
         Value::String(s) if is_iso_date(s) => {
             let day = s.get(0..10).unwrap_or(s);
-            match s
-                .get(11..19)
-                .filter(|t| matches!(s.as_bytes().get(10), Some(b'T' | b' ')) && *t != "00:00:00")
-            {
+            // (with the fraction of a second it has)
+            let time = s
+                .get(11..)
+                .map(|t| t.trim_end_matches('Z'))
+                .filter(|t| t.len() >= 8);
+            match time.filter(|t| matches!(s.as_bytes().get(10), Some(b'T' | b' ')) && *t != "00:00:00") {
                 Some(t) => format!("{day} {t}"),
                 None => day.to_string(),
             }
@@ -1243,6 +1265,215 @@ pub(crate) fn has_time(f: &str) -> bool {
     ) || (!l.ends_with(" date") && (l.contains('h') || l.contains(':')))
 }
 
+/// What a measure's format string says of a number that one of BIcraft's own visuals writes short or on an axis:
+/// its currency or its short unit, before or after it, and whether it is a percentage or a number of thousands.
+/// The twin of `FormatUnit` in `crates/engine/src/spec_visual/spec.ts`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct FormatUnit {
+    before: String,
+    after: String,
+    percent: bool,
+    thousands: i32,
+}
+
+/// Most letters of a unit written at each tick of an axis: a longer text stays with the whole figures.
+const UNIT: usize = 4;
+
+/// The unit in `s`, a text of a format string, without the signs of a growth (`+0%;-0%`); `None` when it is none.
+fn unit_in(s: &str) -> Option<String> {
+    let s: String = s.chars().filter(|c| !matches!(c, '+' | '-')).collect();
+    let known = |c: char| {
+        c.is_alphabetic()
+            || c.is_whitespace()
+            || "%°./²³'’$¢£¤¥฿".contains(c)
+            || ('\u{20a0}'..='\u{20cf}').contains(&c)
+    };
+    (s.trim().chars().count() <= UNIT && s.chars().all(known)).then_some(s)
+}
+
+impl FormatUnit {
+    /// What format string `f` says in the culture of `lang`.
+    pub fn of(f: &str, lang: &str) -> FormatUnit {
+        let f: String = f.chars().take(200).collect();
+        let shape = match f.trim().to_ascii_lowercase().as_str() {
+            "" | "g" | "general" | "general number" | "scientific" => None,
+            "currency" => {
+                let c = &crate::visual_words::culture_of(lang).currency.positive;
+                Some(bicraft_locale::vb::Shape {
+                    before: c.prefix.to_string(),
+                    after: c.suffix.to_string(),
+                    ..Default::default()
+                })
+            }
+            "percent" | "p" => bicraft_locale::vb::shape("0%"),
+            _ => bicraft_locale::vb::shape(&crate::chart_pack::gauge::scale_commas(&mended(f.trim()))),
+        };
+        let Some(shape) = shape else {
+            return FormatUnit::default();
+        };
+        let (before, after) = (unit_in(&shape.before), unit_in(&shape.after));
+        // (a number of thousands whose unit is left out would be another number)
+        if shape.thousands > 0 && (before.is_none() || after.is_none()) {
+            return FormatUnit::default();
+        }
+        FormatUnit {
+            before: before.unwrap_or_default(),
+            after: after.unwrap_or_default(),
+            percent: shape.percent,
+            thousands: i32::try_from(shape.thousands).unwrap_or(0).min(5),
+        }
+    }
+
+    /// One that writes `after` after each number.
+    pub fn after(after: String) -> FormatUnit {
+        FormatUnit {
+            after,
+            ..FormatUnit::default()
+        }
+    }
+
+    /// Whether the format counts otherwise than the number: in percent, in thousands. Display units do not go with it.
+    pub fn counts(&self) -> bool {
+        self.percent || self.thousands > 0
+    }
+
+    /// Whether its unit is a word (`GWh`).
+    pub fn worded(&self) -> bool {
+        let letters = |u: &str| u.chars().any(char::is_alphabetic);
+        letters(&self.before) || letters(&self.after)
+    }
+
+    /// `v` as the format counts it: in percent, in thousands.
+    pub fn count(&self, v: f64) -> f64 {
+        let v = if self.percent { v * 100.0 } else { v };
+        v / 1000f64.powi(self.thousands)
+    }
+
+    /// `s`, a number, with its unit; the sign of a negative one comes first.
+    pub fn wrap(&self, s: &str) -> String {
+        match s.strip_prefix('-') {
+            Some(rest) => format!("-{}{rest}{}", self.before, self.after),
+            None => format!("{}{s}{}", self.before, self.after),
+        }
+    }
+
+    /// `v` written short, as the labels of a line are: a percentage or a number of thousands with its format `f`.
+    pub fn short(&self, v: f64, f: &str, lang: &str) -> String {
+        if self.percent || self.thousands > 0 {
+            return number_label(v, f, lang);
+        }
+        self.wrap(&crate::chart_pack::compact(v, None, lang))
+    }
+
+    /// `v` in the display units and decimals of `t` when they are set, else `whole`, as its format writes it.
+    pub fn label(&self, t: &crate::spec::TextOpts, v: f64, most: f64, lang: &str, whole: String) -> String {
+        use crate::spec::{fmt_fixed, local_num, unit_text};
+        if t.units.is_none() && t.decimals.is_none() {
+            return whole;
+        }
+        if self.percent || (self.thousands > 0 && t.units.is_none()) {
+            // (a share of a million is no share)
+            return match t.decimals {
+                Some(d) => self.wrap(&local_num(&fmt_fixed(self.count(v), d), lang)),
+                None => whole,
+            };
+        }
+        let s = unit_text(t, v, most, lang, String::new());
+        // (without display units the number is alone but for its currency: that is how one drops `GWh`)
+        let alone = t.units == Some(1.0) && self.worded();
+        if alone || self.thousands > 0 {
+            s
+        } else {
+            self.wrap(&s)
+        }
+    }
+
+    /// Tick `v` of an axis whose ticks are `step` apart, in the units and decimals of `t`; `short`: in
+    /// thousands or millions when it is large.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tick(
+        &self,
+        t: &crate::spec::TextOpts,
+        v: f64,
+        step: f64,
+        most: f64,
+        lang: &str,
+        short: bool,
+    ) -> String {
+        use crate::spec::{fmt_fixed, local_num, tick_decimals};
+        let (x, d) = (self.count(v), tick_decimals(self.count(step)));
+        let s = if short && self.thousands == 0 {
+            crate::chart_pack::compact(x, Some(d), lang)
+        } else {
+            local_num(&fmt_fixed(x, d), lang)
+        };
+        self.label(t, v, most, lang, self.wrap(&s))
+    }
+}
+
+/// A number as BIcraft's own visuals write it under format string `format` (scaling commas, quoted and
+/// escaped text, sections, names: [`crate::chart_pack::gauge::full_format`]) in the culture of `lang`. The twin of the
+/// runtime's `formatNumber` (`crates/engine/src/visual_runtime/format.ts`), held equal by the engine's tests.
+pub fn number_label(v: f64, format: &str, lang: &str) -> String {
+    let loc = Locale::new(crate::visual_words::culture_of(lang).name);
+    let f: String = format.chars().take(200).collect();
+    let f = match f.trim().to_ascii_lowercase().as_str() {
+        "" | "g" | "general" => "General Number".to_string(),
+        "f" => "0.00".to_string(),
+        "n" => "#,0.00".to_string(),
+        "p" => "0.00%".to_string(),
+        _ => mended(f.trim()),
+    };
+    use crate::chart_pack::gauge::{scale_commas, written};
+    if bicraft_locale::vb::writes_moment(&f) {
+        // (a number that is no date is written as a number)
+        let moment = written(v, &f, &loc);
+        return moment.or_else(|| written(v, "", &loc)).unwrap_or_default();
+    }
+    let text = written(v, &scale_commas(&f), &loc).unwrap_or_default();
+    bicraft_locale::cellformat::without_bare_point(text, &f, loc.culture.decimal)
+}
+
+/// Format string `f` without what `FORMAT` refuses: a quote is closed, a last `\` left out, an
+/// exponent without digits is text, and what comes after the third section is left out.
+fn mended(f: &str) -> String {
+    let (mut out, mut quoted, mut digit, mut parts) = (String::new(), false, false, 1);
+    let mut chars = f.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => quoted = !quoted,
+            _ if quoted => {}
+            '\\' => {
+                if let Some(next) = chars.next() {
+                    out.extend([c, next]);
+                }
+                continue;
+            }
+            ';' => {
+                parts += 1;
+                digit = false;
+                if parts > 3 {
+                    break;
+                }
+            }
+            '0' | '#' | '.' => digit = true,
+            'E' | 'e'
+                if digit
+                    && matches!(chars.peek(), Some('+' | '-'))
+                    && !matches!(chars.clone().nth(1), Some('0' | '#')) =>
+            {
+                out.push('\\');
+            }
+            _ => {}
+        }
+        out.push(c);
+    }
+    if quoted {
+        out.push('"');
+    }
+    out
+}
+
 /// A date label of BIcraft's custom visuals: milliseconds since 1970-01-01 (the value's own
 /// clock) written with its column's format string in the culture of the visuals' language, a named
 /// format as the report's visuals draw it, else a date/time format string by the DAX `FORMAT`
@@ -1294,6 +1525,33 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// An amount keeps the sign of its currency under display units, whichever the culture writes: a word
+    /// (`kr`, `zł`), several characters (`R$`) or a sign of another script.
+    #[test]
+    fn an_amount_keeps_its_sign_under_display_units() {
+        for l in bicraft_locale::Locale::all() {
+            let loc = Locale::new(l.name);
+            let sign = l.currency.symbol;
+            let c = col(&plain_format("Currency".into(), &loc));
+            for n in [1_234_567.0, -1_234_567.0] {
+                let units = Some(1000.0);
+                for s in [
+                    fmt_val(n, Some(&c), &loc, true),
+                    fmt_label(n, Some(&c), &loc, units, None),
+                    fmt_label(n, Some(&c), &loc, units, Some(1)),
+                    fmt_kpi(n, Some(&c), &loc, units, None),
+                    axis_fmt(0.0, n, n / 4.0, Some(&c), &loc)(n),
+                ] {
+                    assert_eq!(s.matches(sign).count(), 1, "{} {sign}: {s}", l.name);
+                    assert!(s.contains('K') || s.contains('M'), "{} {s}", l.name);
+                }
+            }
+        }
+        // a word that is no currency is still left out
+        let en = Locale::new("en-US");
+        assert_eq!(fmt_val(1500.0, Some(&col("0 \"units\"")), &en, true), "2K");
     }
 
     #[test]

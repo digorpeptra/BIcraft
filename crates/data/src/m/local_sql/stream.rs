@@ -133,7 +133,15 @@ pub(crate) fn streamed(
     let mut items: Vec<B> = Vec::with_capacity(cols.len());
     for i in &s.items {
         match i {
-            Item::Star { exclude, .. } => {
+            Item::Star {
+                exclude,
+                replace,
+                rename,
+                ..
+            } => {
+                if !(replace.is_empty() && rename.is_empty()) {
+                    return None;
+                }
                 let named = |c: &ColMeta| exclude.iter().any(|x| x.eq_ignore_ascii_case(&c.name));
                 let kept = source.cols.iter().enumerate().filter(|(_, c)| !named(c));
                 items.extend(kept.map(|(i, _)| B::Col(i)));
@@ -146,14 +154,16 @@ pub(crate) fn streamed(
     if items.len() != cols.len() || cols.iter().zip(&items).any(scaled) {
         return None;
     }
+    let computed = items.iter().filter(|b| !matches!(b, B::Col(_))).count() as u64;
     let mut out: Vec<(Joined, Inferred)> = items.iter().map(|_| Default::default()).collect();
     let (mut read, mut kept) = (0usize, 0usize);
     for row in cat.rows(&key)? {
         let row = row.ok()?;
         read += 1;
         cx.check_rows(read).ok()?;
-        // the steps of the row read, looked at, made and put in the table
-        cx.tick(width.max(1) as u64).ok()?;
+        // a step for the row, one for its filter and one for each value computed; the cells are bounded by the file, and go
+        // to packed columns, as those of a table loaded whole (`fastdb`)
+        cx.tick(1 + width as u64 / 64).ok()?;
         if let Some(w) = &filter {
             cx.tick(1).ok()?;
             if cx.truth(&cx.eval(w, &row, None).ok()?).ok()? != Some(true) {
@@ -161,7 +171,7 @@ pub(crate) fn streamed(
             }
         }
         kept += 1;
-        cx.tick(1 + items.len().max(1) as u64).ok()?;
+        cx.tick(computed).ok()?;
         for ((b, c), (col, inferred)) in items.iter().zip(&cols).zip(&mut out) {
             let made;
             let v = match b {

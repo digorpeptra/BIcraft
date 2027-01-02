@@ -27,10 +27,10 @@ use super::carried::Errand;
 use super::stream::{Base as CsvFile, Region, Regions};
 use super::{Env, Frame, Interp, Slot, lib};
 use crate::Error;
-use crate::m::ast::Expr;
+use crate::m::ast::{Expr, Param};
 use crate::m::cols::{Rows, own, stack};
 use crate::m::remote;
-use crate::m::value::{Bin, Column, Flow, MError, Res, Table, Value};
+use crate::m::value::{Bin, Column, Flow, Func, MError, Res, Table, Value};
 use plan::{Planner, plan, prune};
 
 /// Bytes of a CSV file read at a time (tiny in tests, so small files have many pieces).
@@ -39,6 +39,8 @@ const REGION: usize = if cfg!(test) { 401 } else { 16 << 20 };
 const PIECE_ROWS: usize = if cfg!(test) { 30 } else { 1 << 20 };
 /// Files smaller than this together are read as fast by the evaluator, which holds them.
 const MIN_BYTES: u64 = if cfg!(test) { 1 } else { 32 << 20 };
+/// Parquet files smaller than this are read whole by the evaluator, whatever the steps need of them.
+const NARROW_BYTES: u64 = if cfg!(test) { 1 } else { 4 << 20 };
 /// Most rows of a table read a row at a time, as files.
 const MAX_FILES: usize = 20_000;
 /// Rows of a connector's table given on at a time.
@@ -79,6 +81,8 @@ enum Carry {
     Skip(usize),
     /// `Table.FillDown`: the last row given.
     Fill(Option<Rc<Table>>),
+    /// `Table.PromoteHeaders`: the columns the first row names.
+    Named(Option<Vec<Column>>),
 }
 
 enum Node {
@@ -96,6 +100,15 @@ enum Node {
         names: Vec<Rc<str>>,
         keep: Option<Vec<usize>>,
     },
+    /// `DeltaLake.Table`, the columns and the data files read of it when not all are.
+    Delta {
+        stage: usize,
+        f: Value,
+        args: Vec<Value>,
+        table: Rc<lib::delta::Opened>,
+        keep: Option<Vec<usize>>,
+        files: Option<Vec<usize>>,
+    },
     /// A connector's table and the steps its source takes: read as the source gives its rows.
     Remote {
         stage: usize,
@@ -106,6 +119,8 @@ enum Node {
         stage: usize,
         e: Expr,
         env: Env,
+        /// The step it is part of, for the privacy firewall.
+        of: Option<usize>,
         made: Option<Rc<Table>>,
     },
     /// A step that two others read: evaluated once, for the first of them.
@@ -211,15 +226,20 @@ impl Joining {
 struct Cx<'i> {
     interp: &'i mut Interp,
     /// The first error in the evaluator's order: its step, what it is, and the file being read.
-    failed: Option<(usize, Rc<MError>, Option<Rc<str>>)>,
+    failed: Option<(usize, Halt)>,
     /// The file being read, of several.
     file: Option<Rc<str>>,
+}
+
+/// Whether the privacy firewall refused a source beside another.
+fn refused_beside(e: &Error) -> bool {
+    matches!(e, Error::Evaluation { reason, .. } if reason == "Formula.Firewall")
 }
 
 impl Cx<'_> {
     /// Whether the step `stage` still matters: an error before it is the query's.
     fn runs(&self, stage: usize) -> bool {
-        self.failed.as_ref().is_none_or(|(at, ..)| stage < *at)
+        self.failed.as_ref().is_none_or(|(at, _)| stage < *at)
     }
 
     /// `f` as the step `stage`; `None` when it raises, or one before it did.
@@ -230,14 +250,18 @@ impl Cx<'_> {
         match self.interp.check_stop().and_then(|()| f(self.interp)) {
             Ok(v) => Ok(Some(v)),
             Err(Flow::Err(e)) => {
-                self.failed = Some((stage, e, self.file.clone()));
+                self.failed = Some((stage, Halt::Raised(e, self.file.clone())));
                 Ok(None)
             }
             // a source refused beside another is refused by the evaluator, which names its step
-            Err(Flow::Fatal(_)) if self.interp.is_split() => Err(Halt::Back),
-            // what is not supported ends the query, but a step before it may raise an error on a row to come
-            Err(Flow::Fatal(Error::UnsupportedSource(_))) => Err(Halt::Back),
-            Err(Flow::Fatal(e)) => Err(Halt::Fail(e)),
+            Err(Flow::Fatal(e)) if refused_beside(&e) || self.interp.is_split() => Err(Halt::Back),
+            // (what ends the evaluation itself)
+            Err(Flow::Fatal(e @ Error::LimitExceeded(_))) => Err(Halt::Fail(e)),
+            // what is refused has its place among the errors, as a step before may raise one at a later row
+            Err(Flow::Fatal(e)) => {
+                self.failed = Some((stage, Halt::Fail(e)));
+                Ok(None)
+            }
         }
     }
 
@@ -326,6 +350,16 @@ impl Step {
                 *n -= skipped;
                 return Ok(Some(part(&t, skipped..t.rows.len())));
             }
+            Carry::Named(Some(named)) if named.len() == t.columns.len() => {
+                return Ok(Some(Rc::new(Table {
+                    columns: named.clone(),
+                    ..lib::table::with_rows(&t, t.rows.clone())
+                })));
+            }
+            // the first row may be in the next piece
+            Carry::Named(None) if t.rows.is_empty() => return Err(Halt::Back),
+            Carry::Named(None) => {}
+            Carry::Named(Some(_)) => return Err(Halt::Back),
             Carry::Fill(last) => {
                 if let Some(last) = last {
                     let width = t.columns.len();
@@ -341,6 +375,9 @@ impl Step {
         let Some(mut out) = cx.call(self.stage, &self.f, vals)? else {
             return Ok(None);
         };
+        if let Carry::Named(named) = &mut self.carry {
+            *named = Some(out.columns.clone());
+        }
         if let Carry::Fill(last) = &mut self.carry {
             let n = out.rows.len();
             if n > 0 {
@@ -394,6 +431,7 @@ impl Node {
                 file: Value::Binary(b),
                 ..
             } => Some(b.file_path()?.metadata().ok()?.len().saturating_mul(3)),
+            Node::Delta { table, .. } => Some(table.bytes().saturating_mul(3)),
             Node::Step(_, of) | Node::Whole(_, of) => of.size(),
             Node::Combine { of, .. } => of.iter().map(Node::size).sum(),
             Node::Shared(of) => match &*of.borrow() {
@@ -412,17 +450,28 @@ impl Node {
             Node::Combine { of, .. } => of.iter().any(Node::joins),
             Node::Files { base, .. } => base.joins(),
             Node::Shared(of) => matches!(&*of.borrow(), Shared::Of(node) if node.joins()),
-            Node::Csv { .. } | Node::Parquet { .. } | Node::Remote { .. } | Node::Base { .. } => false,
+            Node::Csv { .. }
+            | Node::Parquet { .. }
+            | Node::Delta { .. }
+            | Node::Remote { .. }
+            | Node::Base { .. } => false,
         }
     }
 
     /// The value of a base.
     fn made(&mut self, cx: &mut Cx<'_>) -> Run<Option<Rc<Table>>> {
-        let Node::Base { stage, e, env, made } = self else {
+        let Node::Base {
+            stage,
+            e,
+            env,
+            of,
+            made,
+        } = self
+        else {
             return Err(Halt::Back);
         };
         if made.is_none() {
-            *made = match cx.at(*stage, |i| i.eval(e, env))? {
+            *made = match cx.at(*stage, |i| i.for_step(*of, |i| i.eval(e, env)))? {
                 Some(v) => Some(table(v)?),
                 None => None,
             };
@@ -491,6 +540,38 @@ impl Node {
                     }
                 }
                 Ok(())
+            }
+            Node::Delta {
+                stage,
+                table,
+                keep,
+                files,
+                ..
+            } => {
+                if !cx.runs(*stage) {
+                    return Ok(());
+                }
+                // what stops the steps stops the read too, and is told in its place
+                let mut halted = None;
+                let failed = &mut cx.failed;
+                let file = cx.file.clone();
+                let read = table.pieces(cx.interp, keep.as_deref(), files.as_deref(), &mut |interp, v| {
+                    let mut cx = Cx {
+                        interp,
+                        failed: failed.take(),
+                        file: file.clone(),
+                    };
+                    let done = self::table(v).and_then(|t| {
+                        cx.interp.read_rows(t.rows.len());
+                        out(&mut cx, t)
+                    });
+                    *failed = cx.failed.take();
+                    Ok(done.map_err(|h| halted = Some(h)).is_ok())
+                });
+                match (halted, read) {
+                    (Some(h), _) => Err(h),
+                    (None, read) => cx.at(*stage, |_| read).map(|_| ()),
+                }
             }
             Node::Shared(of) => {
                 Shared::made(of, cx)?;
@@ -622,6 +703,12 @@ impl Node {
                 cx.interp.row_hint = None;
                 t
             }
+            Node::Delta { stage, f, args, .. } => {
+                cx.interp.row_hint = Some(FEW);
+                let t = cx.call(*stage, f, args.clone());
+                cx.interp.row_hint = None;
+                t
+            }
             Node::Shared(of) => {
                 if let Shared::Of(node) = &mut *of.borrow_mut() {
                     return node.head(cx);
@@ -637,6 +724,17 @@ impl Node {
             Node::Files { base, steps, first } => {
                 if first.is_none() {
                     let Some(t) = base.made(cx)? else { return Ok(None) };
+                    if too_large(cx, &t, 0) {
+                        let mut head = None;
+                        let read = large_file(cx, steps, listed(&t, 0), &mut |_, t| {
+                            head = Some(t);
+                            Err(Halt::Enough)
+                        });
+                        return match read {
+                            Ok(()) | Err(Halt::Enough) => Ok(head),
+                            Err(e) => Err(e),
+                        };
+                    }
                     *first = through(cx, steps, part(&t, 0..1))?;
                 }
                 Ok(first.clone())
@@ -685,6 +783,107 @@ fn through(cx: &mut Cx<'_>, steps: &mut [Step], t: Rc<Table>) -> Run<Option<Rc<T
     Ok(Some(t))
 }
 
+/// The steps between the one that reads a listed file and the one that expands its table that do not look into it.
+const BESIDE: &[&str] = &[
+    "Table.RemoveColumns",
+    "Table.RenameColumns",
+    "Table.ReorderColumns",
+    "Table.SelectColumns",
+];
+
+/// Whether the row `row` of `t` lists a file the evaluator may not hold.
+fn too_large(cx: &Cx<'_>, t: &Table, row: usize) -> bool {
+    row < t.rows.len() && t.rows.row(row).iter().any(|v| too_large_file(cx.interp, v))
+}
+
+/// Whether `v` is a file the evaluator may not hold.
+fn too_large_file(interp: &Interp, v: &Value) -> bool {
+    let Value::Binary(b) = v.plain() else { return false };
+    let meta = b.file_path().and_then(|p| p.metadata().ok());
+    meta.is_some_and(|m| m.is_file() && m.len() > interp.limits.max_bytes as u64)
+}
+
+/// A few rows of what `node` gives; `None` when they are not had without the others, or raise.
+fn head_of(interp: &mut Interp, mut node: Node) -> Option<Rc<Table>> {
+    let mut cx = Cx {
+        interp,
+        failed: None,
+        file: None,
+    };
+    let t = node.head(&mut cx).ok()?;
+    t.filter(|_| cx.failed.is_none())
+}
+
+/// The one row of `t`, which lists such a file, through `steps`: the table its function gives is read in pieces, and
+/// each goes through the steps after in its place. Whatever is not of that form, or raises, is the evaluator's, which
+/// says how large the file is.
+fn large_file(cx: &mut Cx<'_>, steps: &mut [Step], t: Rc<Table>, out: Out<'_>) -> Run<()> {
+    let of = |s: &Step, name: &str, column: &str| {
+        s.name == name && matches!(s.args.first(), Some(Value::Text(c)) if **c == *column)
+    };
+    let expand = steps.iter().position(|s| s.name == "Table.ExpandTableColumn");
+    let (Some(expand), None) = (expand, &cx.failed) else {
+        return Err(Halt::Back);
+    };
+    let Some(Value::Text(column)) = steps.get(expand).and_then(|s| s.args.first()).cloned() else {
+        return Err(Halt::Back);
+    };
+    let (before, _) = steps.split_at(expand);
+    let reads = before.iter().rposition(|s| of(s, "Table.AddColumn", &column));
+    let reads = reads.ok_or(Halt::Back)?;
+    let between = before.iter().skip(reads.saturating_add(1));
+    if !between.map(|s| s.name).all(|n| BESIDE.contains(&n)) {
+        return Err(Halt::Back);
+    }
+    let (before, rest) = steps.split_at_mut(reads);
+    let Some((read, after)) = rest.split_first_mut() else {
+        return Err(Halt::Back);
+    };
+    let t = through(cx, before, t)?
+        .filter(|t| t.rows.len() == 1)
+        .ok_or(Halt::Back)?;
+    let f = read.args.get(1).cloned().unwrap_or(Value::Null);
+    let row = super::row_record(&t, &t.rows.row(0));
+    let (mut node, planner) = plan::of_call(cx.interp, &f, vec![row]).ok_or(Halt::Back)?;
+    prune(&mut node, cx.interp);
+    node.run(cx, &mut |cx, piece| {
+        let parameter = Param {
+            name: Rc::from("_"),
+            optional: false,
+            ty: None,
+        };
+        let given = Func::Closure {
+            params: Rc::new(vec![parameter]),
+            body: Rc::new(Expr::Const(Value::Table(piece))),
+            env: None,
+        };
+        let mut vals = vec![Value::Table(Rc::clone(&t))];
+        vals.extend(read.args.iter().cloned());
+        if let Some(f) = vals.get_mut(2) {
+            *f = Value::Function(Rc::new(given));
+        }
+        let Some(made) = cx.call(read.stage, &read.f, vals)? else {
+            return Err(Halt::Back);
+        };
+        let made = through(cx, after, made)?.ok_or(Halt::Back)?;
+        cx.interp.read_rows(made.rows.len());
+        out(cx, made)
+    })?;
+    // (a function of the steps may have read a binding of the tree too)
+    match cx.failed.is_some() || read_apart(&planner.slots) {
+        true => Err(Halt::Back),
+        false => Ok(()),
+    }
+}
+
+/// Whether one of the bindings of a tree was evaluated apart from it: it is read twice.
+fn read_apart(slots: &[(Rc<Frame>, usize)]) -> bool {
+    slots.iter().any(|(f, i)| {
+        let slot = f.slots.get(*i).and_then(|s| s.try_borrow().ok());
+        !matches!(slot.as_deref(), Some(Slot::Pending(_)))
+    })
+}
+
 /// The files the table `t` lists, one a row, each through `steps`, in its order; several are read at a time.
 fn files(
     cx: &mut Cx<'_>,
@@ -707,18 +906,29 @@ fn files(
     }
     // the first one here: it gives the columns, and evaluates what the functions name
     cx.file = name(0);
-    let first = match first {
-        Some(t) => Some(t),
-        None if n > 0 => through(cx, steps, listed(t, 0))?,
-        None => through(cx, steps, part(t, 0..0))?,
-    };
-    let columns = first.as_ref().map(|t| part(t, 0..0));
-    if let Some(t) = first {
-        cx.interp.read_rows(t.rows.len());
-        out(cx, t)?;
+    let mut columns = None;
+    if too_large(cx, t, 0) {
+        large_file(cx, steps, listed(t, 0), &mut |cx, t| {
+            columns.get_or_insert_with(|| part(&t, 0..0));
+            out(cx, t)
+        })?;
+    } else {
+        let first = match first {
+            Some(t) => Some(t),
+            None if n > 0 => through(cx, steps, listed(t, 0))?,
+            None => through(cx, steps, part(t, 0..0))?,
+        };
+        columns = first.as_ref().map(|t| part(t, 0..0));
+        if let Some(t) = first {
+            cx.interp.read_rows(t.rows.len());
+            out(cx, t)?;
+        }
     }
     let mut one = |cx: &mut Cx<'_>, row: usize, made: Option<Rc<Table>>, steps: &mut [Step]| {
         cx.file = name(row);
+        if cx.failed.is_none() && too_large(cx, t, row) {
+            return large_file(cx, steps, listed(t, row), out);
+        }
         // what a thread could not read, or another kind of table, is read here
         let same = |m: &Rc<Table>| {
             columns
@@ -753,9 +963,30 @@ fn files(
 }
 
 impl Interp {
-    /// Whether the privacy firewall has more to say of the files read than that they are one source's.
+    /// Whether the privacy firewall might refuse what the evaluator reads, in its order, where the pieces read it.
     fn is_split(&self) -> bool {
-        self.firewall.as_ref().is_some_and(|f| !f.one_place())
+        self.firewall.as_ref().is_some_and(|f| !f.agreed())
+    }
+
+    /// `f`, done for the step `n` of the privacy firewall ([`crate::m::firewall::Firewall::enter_apart`]).
+    fn for_step<T>(&mut self, n: Option<usize>, f: impl FnOnce(&mut Self) -> T) -> T {
+        let n = n.filter(|n| self.firewall.as_mut().is_some_and(|fw| fw.resume(*n)));
+        let out = f(self);
+        if let (Some(n), Some(fw)) = (n, self.firewall.as_mut()) {
+            fw.pause(n);
+        }
+        out
+    }
+
+    /// `f`, steps being read in pieces by it: what the privacy firewall refuses meanwhile is the evaluator's to refuse,
+    /// which starts again from where the firewall was when `f` gives nothing.
+    fn tried<T>(&mut self, f: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
+        let before = self.firewall.as_mut().map(|fw| fw.try_apart());
+        let out = f(self);
+        if let (Some(before), Some(fw)) = (before, self.firewall.as_mut()) {
+            fw.tried(before, out.is_some());
+        }
+        out
     }
 }
 
@@ -772,20 +1003,16 @@ fn run(
     if node.joins() {
         interp.indexed = Some(std::cell::RefCell::default());
     }
-    // a binding of the tree that a function evaluated whole after all is read twice
-    let twice = |slots: &[(Rc<Frame>, usize)]| {
-        slots.iter().any(|(f, i)| {
-            let slot = f.slots.get(*i).and_then(|s| s.try_borrow().ok());
-            !matches!(slot.as_deref(), Some(Slot::Pending(_)))
-        })
-    };
     let mut cx = Cx {
         interp,
         failed: None,
         file: None,
     };
     let done = node.run(&mut cx, &mut |cx, t| {
-        if (cx.interp.describes && planner.asks_metadata) || cx.interp.is_split() || twice(&planner.slots) {
+        if (cx.interp.describes && planner.asks_metadata)
+            || cx.interp.is_split()
+            || read_apart(&planner.slots)
+        {
             return Err(Halt::Back);
         }
         match cx.failed {
@@ -804,12 +1031,12 @@ fn run(
     let failed = cx.failed.take();
     interp.indexed = None;
     done?;
-    if (interp.describes && planner.asks_metadata) || interp.is_split() || twice(&planner.slots) {
+    if (interp.describes && planner.asks_metadata) || interp.is_split() || read_apart(&planner.slots) {
         return Err(Halt::Back);
     }
     match failed {
         None => Ok(()),
-        Some((_, e, file)) => Err(Halt::Raised(e, file)),
+        Some((_, halt)) => Err(halt),
     }
 }
 
@@ -825,6 +1052,14 @@ pub(in crate::m) enum Connected {
 /// The rows of `main`, a query of a connector, handed to `out` piece after piece as the source gives them; `None` when
 /// the evaluator is to evaluate it: no request was sent, or the pieces given before are void.
 pub(in crate::m) fn of_connector(
+    main: &Expr,
+    interp: &mut Interp,
+    out: &mut dyn FnMut(&mut Interp, Rc<Table>) -> Run<()>,
+) -> Option<Connected> {
+    interp.tried(|interp| connected(main, interp, out))
+}
+
+fn connected(
     main: &Expr,
     interp: &mut Interp,
     out: &mut dyn FnMut(&mut Interp, Rc<Table>) -> Run<()>,
@@ -849,8 +1084,16 @@ pub(in crate::m) fn stream(
     interp: &mut Interp,
     out: &mut dyn FnMut(&mut Interp, Rc<Table>) -> Run<()>,
 ) -> Option<Result<(), Error>> {
-    let planned = plan(main, &None, interp, MIN_BYTES)?;
-    ended(run(planned, interp, out))
+    interp.tried(|interp| {
+        let planned = plan(main, &None, interp, MIN_BYTES, NARROW_BYTES)?;
+        ended(run(planned, interp, out))
+    })
+}
+
+/// Whether `main` is read in pieces when files are large from `min` bytes on.
+#[cfg(test)]
+pub(in crate::m) fn worth_it(main: &Expr, interp: &mut Interp, min: u64) -> bool {
+    plan(main, &None, interp, min, NARROW_BYTES).is_some()
 }
 
 /// What a run gives its caller; `None`: the evaluator is to evaluate the query.
@@ -861,7 +1104,7 @@ fn ended(done: Run<()>) -> Option<Result<(), Error>> {
         Err(Halt::Fail(e)) => Some(Err(e)),
         Err(Halt::Raised(e, file)) => {
             let mut message = e.told();
-            if let Some(file) = file {
+            if let Some(file) = file.filter(|_| e.file.is_none()) {
                 message.push_str(&format!(" (file: {file})"));
             }
             let reason = e.reason.clone();
@@ -880,12 +1123,23 @@ impl Interp {
         n: usize,
         sorted: Option<&Value>,
     ) -> Res<Option<(Value, bool)>> {
+        self.tried(|i| i.first_of(e, env, n, sorted).transpose())
+            .transpose()
+    }
+
+    fn first_of(
+        &mut self,
+        e: &Expr,
+        env: &Env,
+        n: usize,
+        sorted: Option<&Value>,
+    ) -> Res<Option<(Value, bool)>> {
         // (tables small enough to be kept for the next steps are read whole)
         let min = self.kept_bytes().map_or(MIN_BYTES, |b| b.max(MIN_BYTES));
         if self.row_hint.is_some() {
             return Ok(None);
         }
-        let Some(planned) = plan(e, env, self, min) else {
+        let Some(planned) = plan(e, env, self, min, min) else {
             return Ok(None);
         };
         let buffered = planned.1.buffered;

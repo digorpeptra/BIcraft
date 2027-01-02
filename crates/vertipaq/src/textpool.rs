@@ -347,6 +347,18 @@ impl TextPool {
         Some(Arc::new(pool))
     }
 
+    /// The texts at `places`, in that order, copied next to one another; `None`: one is not there, or they are too long.
+    pub(crate) fn some(&self, places: impl ExactSizeIterator<Item = usize>) -> Option<TextPool> {
+        let mut out = TextPool::default();
+        let mut texts = places.map(|place| self.get(place));
+        while texts.len() > 0 {
+            let some: Vec<&str> = texts.by_ref().take(BLOCK.get()).collect::<Option<_>>()?;
+            out.push(Taken::all(TextRows::of_distinct(some.into_iter())?));
+        }
+        out.apart = self.apart;
+        Some(out)
+    }
+
     /// The [`text_tag`] of each text.
     pub(crate) fn tags(&self, run: Runner<'_>) -> Result<Vec<Vec<u32>>, Error> {
         gather(self.len.div_ceil(BLOCK.get()), run, |b| {

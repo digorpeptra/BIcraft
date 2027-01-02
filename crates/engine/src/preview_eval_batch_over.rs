@@ -1,10 +1,10 @@
-//! Functions of whole tables in the plan by blocks (`docs/dev/batch-evaluation.md`, "Functions of whole tables"): the tables are the
+//! Functions of whole tables in the plan by blocks (`docs/dev/engine.md`, "Functions of whole tables"): the tables
+//! are the
 //! plan's, made once for all the rows of a frame, and the function is asked for each different one, bounded in memory and stopped
 //! when asked to; and the tables seen where some of the filters around them alone are left.
 //!
 //! Role: evaluate dax-expression table
 
-use super::super::super::more::blank_of_the_others;
 use super::super::super::storage::blocks::stops;
 use super::super::super::{FKind, TCol, Tab};
 use super::super::plan::{Flat, Given, Gives, Only, Over, Rowful, Whole};
@@ -38,7 +38,7 @@ impl Run<'_, '_, '_> {
             let needs = self.outer(w.rows, |r, n| {
                 w.made.iter().for_each(|x| r.needs_x(x, &HashSet::new(), n));
             });
-            let (inner, t) = self.opened(t, w.rows, f, &needs)?;
+            let (inner, t) = self.opened_alike(t, w.rows, f, &needs)?;
             let (mut made, mut failing) = (Vec::with_capacity(w.made.len()), None);
             for x in &w.made {
                 let (c, own) = self.scalar(x, &inner)?.split();
@@ -122,6 +122,9 @@ impl Run<'_, '_, '_> {
             .map(|x| self.scalar(x, f))
             .collect::<Out<Vec<_>>>()?;
         if let Some(made) = self.of_numbers(o, &tables, &args, f.n)? {
+            return Ok(made);
+        }
+        if let Some(made) = self.of_each_table(o, &tables, &args, f.n)? {
             return Ok(made);
         }
         for t in &mut tables {
@@ -243,6 +246,60 @@ impl Run<'_, '_, '_> {
         Ok(Some(out))
     }
 
+    /// What `o` gives in each of `n` rows from what it makes once of each table, on every thread; `None`: it makes nothing of
+    /// them, or reads texts.
+    fn of_each_table(
+        &mut self,
+        o: &Over,
+        tables: &[Read],
+        args: &[Column],
+        n: usize,
+    ) -> Out<Option<Vec<Result<Gives, Wrong>>>> {
+        let (Some(of), [r]) = (&o.each, tables) else {
+            return Ok(None);
+        };
+        let [c] = r.made.as_slice() else { return Ok(None) };
+        if args.iter().any(|a| a.holds_texts(n)) {
+            return Ok(None);
+        }
+        let rows = r.tables.rel.n;
+        self.step(rows, rows.saturating_mul(24))?;
+        let Some((days, blank)) = doubles(c, rows) else {
+            return Ok(None);
+        };
+        let there = |r: &u32| {
+            let at = *r as usize;
+            let none = blank.as_ref().is_some_and(|b| b.get(at) == Some(&true));
+            days.get(at).copied().filter(|_| !none)
+        };
+        let (count, which) = (r.tables.count, &r.tables.of);
+        let (of_table, err) = (&r.rows, r.err.as_ref());
+        let made = |k: usize| of(list(of_table, k).iter().filter_map(there).collect());
+        let made = pool::map(count, made).unwrap_or_else(|| (0..count).map(made).collect());
+        self.step(n, n.saturating_mul(HELD))?;
+        let one = |i: usize| -> Result<Gives, Wrong> {
+            if let Some(e) = err.and_then(|e| e.get(i)) {
+                return Err(Arc::clone(e));
+            }
+            let k = if count == 1 { 0 } else { place(which, i) };
+            let Some(of) = made.get(k) else {
+                return Ok(Gives::Value(V::Blank));
+            };
+            let args: Vec<Result<V, Wrong>> = (args.iter())
+                .map(|c| c.read(i).map(std::borrow::Cow::into_owned))
+                .collect();
+            of(&args)
+        };
+        const TASK: usize = 1 << 12;
+        let task = |k: usize| -> Vec<Result<Gives, Wrong>> {
+            let from = k.saturating_mul(TASK);
+            (from..from.saturating_add(TASK).min(n)).map(one).collect()
+        };
+        let tasks = n.div_ceil(TASK);
+        let parts = pool::map(tasks, task).unwrap_or_else(|| (0..tasks).map(task).collect());
+        Ok(Some(parts.into_iter().flatten().collect()))
+    }
+
     /// The value of a function of whole tables in each row of `f`.
     pub(super) fn value_over(&mut self, o: &Over, f: &Rc<Frame>) -> Out<Column> {
         let made = self.over_each(o, f)?;
@@ -339,11 +396,7 @@ impl Run<'_, '_, '_> {
         };
         match only {
             Only::On(c) => {
-                base.filters.retain(|x| x.cols.contains(c));
-                left.base = FCtx {
-                    filters: base.filters,
-                    ..FCtx::default()
-                };
+                left.base = ctx.base.of_filters(|x| x.cols.contains(c));
                 left.by.extend(ctx.by.iter().filter(|b| b.on(*c)).cloned());
                 left.when.extend(ctx.when.iter().filter(|w| w.col == *c).cloned());
                 left.among
@@ -351,6 +404,23 @@ impl Run<'_, '_, '_> {
                 let home = self.eng.col_table(*c)?;
                 left.rowed
                     .extend(ctx.rowed.iter().filter(|r| r.table == home).cloned());
+            }
+            Only::But(gone) => {
+                base.filters.retain(|x| !x.cols.iter().all(|c| gone.contains(c)));
+                left.base = base;
+                let all = |cols: &HashSet<ColId>| cols.is_subset(gone);
+                let by = ctx.by.iter().filter(|b| match &b.cols {
+                    None => !gone.contains(&b.col),
+                    Some(cols) => !all(cols),
+                });
+                left.by.extend(by.cloned());
+                let when = ctx.when.iter().filter(|w| !gone.contains(&w.col));
+                left.when.extend(when.cloned());
+                left.among
+                    .extend(ctx.among.iter().filter(|a| !all(&a.cols)).cloned());
+                left.rowed
+                    .extend(ctx.rowed.iter().filter(|r| !all(&r.cols)).cloned());
+                left.links.extend(ctx.links.iter().cloned());
             }
             Only::Within(kept) => {
                 let gone: HashSet<ColId> = base.filters.iter().flat_map(|x| x.cols.iter().copied()).collect();
@@ -383,19 +453,6 @@ impl Run<'_, '_, '_> {
             }
         }
         let inner = Frame::new(f.n, Some((Rc::clone(f), None)), Rc::new(left));
-        let made = self.table(t, &inner)?;
-        let (Only::Within(_), T::Model(home, _)) = (only, t) else {
-            return Ok(made);
-        };
-        if !self.eng.has_blank_row(*home)? {
-            return Ok(made);
-        }
-        let seen = self.sees_blank(&inner, *home)?;
-        let blank: Result<(), Fail> = blank_of_the_others();
-        let Err(why) = blank else { return Ok(made) };
-        let mut listing = super::super::cols::Listing::default();
-        let k = listing.number(&carried(why)?);
-        let of = seen.iter().map(|s| if *s { k } else { 0 }).collect();
-        Ok(made.after(listing.errors(of), f.n))
+        self.table(t, &inner)
     }
 }

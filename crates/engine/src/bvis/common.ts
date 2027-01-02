@@ -3,14 +3,14 @@
 // browser, so BIcraft's golden tests run the layouts under Node.
 "use strict";
 
-import { Domain, GRID_STYLES, Prim, TextOpts, dateText, domain, dressed, est, fmtAuto, fmtFixed, localNum, parseIso, r2, rect, shownOr, styledLine, text, textOpts, tickDecimals, line, unitText } from "./spec";
+import { Domain, FormatUnit, fmtFixed, tickDecimals, GRID_STYLES, Prim, TextOpts, dateText, domain, dressed, est, fmtAuto, localNum, parseIso, r2, rect, shownOr, styledLine, text, textOpts, line } from "./spec";
 import { mirror, turned } from "./runtime/direction";
-import { dateLabel, formatNumber, isDateFormat } from "./runtime/format";
+import { dateLabel, numberText } from "./runtime/format";
 import { } from "./runtime/contrast";
 import { legendFirst, LegendView, legendRowOf, mirrorLegend, pushKey, reach, settleRow } from "./runtime/legend";
 import { Described, Drawing, Pass, Zones, arrange, insideOf, mirrorZones, noticeOf } from "./runtime/zones";
 import { mayNotAdd, rowFormat } from "./runtime/data";
-import { Cut, MAX_ROWS, laidOver, sayCuts, sayEmpty, unitCut, unplaced, unread, unreadOf, whyEmpty, withRows } from "./runtime/cuts";
+import { Cut, MAX_ROWS, laidOver, sayCuts, sayEmpty, unitCut, unplaced, unread, unreadOf, whyEmpty, withImages, withMarks, withRows, leaveMarks } from "./runtime/cuts";
 import { everyTick, titled } from "./runtime/room";
 import { langOf, word } from "./runtime/strings";
 import { Bar, mirrorBar } from "./runtime/scroll";
@@ -91,6 +91,8 @@ export interface Out {
     scroll?: Bar | null;
     /** What the layout leaves out past its limits. */
     cuts?: Cut[];
+    /** How many things it draws, when they are not its rows (a box is of many values). */
+    things?: number;
     /** The plot area (x, y, w, h), its legend, for a layout run for it, and where its zones stand, when one is set (./runtime/zones). */
     chart?: number[];
     key?: Described;
@@ -136,7 +138,7 @@ export function layoutSaid(lay: Layout, d: Data, o: any, w: number, h: number, o
         return withUnit(x);
     };
     const zone = noticeOf(k, w, h);
-    const over = (of: Data) => laidOver(one(of), h, (x) => withRows(x.u.cuts, d.unread), (x) => x.prims, zone);
+    const over = (of: Data) => laidOver(one(of), h, (x) => withMarks(withImages(withRows(x.u.cuts, d.unread), k), x.prims, o && o.$most), (x) => x.prims, zone);
     let l = over(d);
     if (icons) {
         const tags = tagsOf(icons);
@@ -144,6 +146,7 @@ export function layoutSaid(lay: Layout, d: Data, o: any, w: number, h: number, o
         // a name goes before its icon does
         l = keepsNames(icons, x.out.prims, l.out.prims) ? x : l;
     }
+    leaveMarks(l.out.prims, o && o.$most);
     let rows: Row[] = [];
     if (k.id || icons) {
         const { units, hits } = l.out.u;
@@ -173,7 +176,8 @@ export function layoutSaid(lay: Layout, d: Data, o: any, w: number, h: number, o
         l.out.u.legend = untagged(l.out.u.legend);
     }
     const why = whyEmpty(l.out.u.cuts);
-    const items = d.cols.reduce((n, c) => Math.max(n, c.cells.length), 0);
+    const things = l.out.u.things;
+    const items = things !== undefined ? things : d.cols.reduce((n, c) => Math.max(n, c.cells.length), 0);
     const none = unplaced(l.out.u.cuts, l.out.u.hits.length > 0, items, w, h);
     if (why !== null || none) {
         l.out.prims = [];
@@ -376,11 +380,7 @@ export function fade(d: Data, out: Out): void {
 /** Row `i`'s number `v` written with its own format string (as `Column::own_text` in bvis.rs), null without one. */
 export function ownText(c: Column | null, i: number, v: number, lang: string): string | null {
     const f = c && c.own ? c.own[i] : null;
-    if (typeof f !== "string" || f.trim() === "" || isDateFormat(f)) {
-        return null;
-    }
-    const s = formatNumber(v, f, lang);
-    return s !== "" ? s : null;
+    return typeof f === "string" ? numberText(v, f, lang) : null;
 }
 
 /** Row `i` as text (numbers as fmtAuto writes them, blanks empty). */
@@ -395,7 +395,7 @@ export function textOf(c: Column | null, i: number): string {
     return typeof v === "string" ? v : "";
 }
 
-/** Row `i` as a label: a date written with the column's format string (`dateLabel`, as `Column::label` in bvis.rs), a number with the culture's marks, else as textOf writes it. */
+/** Row `i` as a label: a date or a number written with the column's format string (`dateLabel`, as `Column::label` in bvis.rs), a number without one with the culture's marks, else as textOf writes it. */
 export function labelOf(c: Column | null, i: number): string {
     const v = c && i >= 0 && i < c.cells.length ? c.cells[i] : null;
     if (c && typeof v === "string") {
@@ -404,7 +404,8 @@ export function labelOf(c: Column | null, i: number): string {
         return l !== null ? l : tagged(c.tags, v, v);
     }
     if (c && typeof v === "number") {
-        return localNum(textOf(c, i), c.lang);
+        const s = numberText(v, c.format, c.lang);
+        return s !== null ? s : localNum(textOf(c, i), c.lang);
     }
     if (c && v === null && i >= 0 && i < c.cells.length) {
         return word(c.lang, "(Blank)");
@@ -629,10 +630,9 @@ export function namesOf(d: Data, roles: string[]): string {
 export function valueText(d: Data, roles: string[], v: number, lang: string): string {
     for (const role of roles) {
         const c = col(d, role, 0);
-        const f = c ? c.format : "";
-        if (f && f.trim() !== "" && !isDateFormat(f)) {
-            const s = formatNumber(v, f, lang);
-            if (s !== "") return s;
+        const s = c ? numberText(v, c.format, lang) : null;
+        if (s !== null) {
+            return s;
         }
     }
     return localNum(fmtAuto(v), lang);
@@ -719,12 +719,18 @@ function most(d: Domain): number {
 }
 
 /** A tick's label: in the display units and decimals of `t` when set, else with the step's decimals. */
-export function tickText(t: TextOpts, d: Domain, v: number, lang: string, sfx?: string): string {
-    return unitText(t, v, most(d), lang, localNum(fmtFixed(v, tickDecimals(d.step)), lang)) + (sfx || "");
+export function tickText(t: TextOpts, d: Domain, v: number, unit: FormatUnit): string {
+    return unit.tick(t, v, d.step, most(d), false);
+}
+
+/** The unit of the values of the first of `roles` with a format string, for their axis. */
+export function unitOfRoles(d: Data, roles: string[], lang: string): FormatUnit {
+    const f = roles.map((r) => (col(d, r, 0) || { format: "" }).format || "").filter((f) => f.trim() !== "")[0];
+    return new FormatUnit(f || "", lang);
 }
 
 /** How much wider than at the look's size the widest tick label of `d` is in the text of `t` (0 when not shown or not wider). */
-export function gutterExtra(k: Look, t: TextOpts, d: Domain, lang: string, sfx?: string): number {
+export function gutterExtra(k: Look, t: TextOpts, d: Domain, unit: FormatUnit): number {
     if (!shownOr(t, true)) {
         return 0;
     }
@@ -732,7 +738,7 @@ export function gutterExtra(k: Look, t: TextOpts, d: Domain, lang: string, sfx?:
     let a = 0;
     let b = 0;
     for (const v of d.ticks) {
-        a = Math.max(a, est(tickText(t, d, v, lang, sfx), t.set.size));
+        a = Math.max(a, est(tickText(t, d, v, unit), t.set.size));
         b = Math.max(b, est(fmtFixed(v, tickDecimals(d.step)), k.tick));
     }
     return Math.max(a - b, a - 32, 0);
@@ -743,13 +749,13 @@ export function roomFor(along: number, least: number): number {
     return Math.min(Math.max(Math.floor(along / least), 1), 1e6);
 }
 
-export function yLabels(out: Prim[], k: Look, d: Domain, x: number, top: number, bottom: number, t: TextOpts, lang: string, sfx?: string): void {
+export function yLabels(out: Prim[], k: Look, d: Domain, x: number, top: number, bottom: number, t: TextOpts, unit: FormatUnit): void {
     if (!shownOr(t, true)) {
         return;
     }
     const every = everyTick(d, bottom - top, t.set.size);
     for (const v of d.ticks.filter((_, i) => i % every === 0)) {
-        out.push(dressed(text(x, scale(d, bottom, top, v), tickText(t, d, v, lang, sfx), t.set.size, k.text, "end", 0), t));
+        out.push(dressed(text(x, scale(d, bottom, top, v), tickText(t, d, v, unit), t.set.size, k.text, "end", 0), t));
     }
 }
 
@@ -769,7 +775,7 @@ export function xGrid(out: Prim[], l: Lines, d: Domain, left: number, right: num
     }
 }
 
-export function xAxis(out: Prim[], k: Look, ink: string, d: Domain, left: number, right: number, bottom: number, w: number, t: TextOpts, lang: string, sfx?: string): void {
+export function xAxis(out: Prim[], k: Look, ink: string, d: Domain, left: number, right: number, bottom: number, w: number, t: TextOpts, unit: FormatUnit, said?: (v: number) => string): void {
     out.push(line(left, bottom, right, bottom, ink, 1));
     if (!shownOr(t, true)) {
         return;
@@ -777,7 +783,7 @@ export function xAxis(out: Prim[], k: Look, ink: string, d: Domain, left: number
     const size = t.set.size;
     let end = -Infinity;
     for (const v of d.ticks) {
-        const s = tickText(t, d, v, lang, sfx);
+        const s = said ? said(v) : tickText(t, d, v, unit);
         const half = est(s, size) / 2;
         const x = tickInside(scale(d, left, right, v), s, size, w);
         if (x - half < end + 4) {
@@ -820,8 +826,13 @@ export function legend(out: Prim[], k: Look, title: string, items: string[][], t
         x += est(s, size) + 14;
     }
     const height = legendRow(k, t) - LEGEND_GAP;
-    const at = { x0: x, right: w - PAD, top, height, bar: top + height - 4, gap: 12, size, key: reach("disc") };
+    const at = { x0: x, right: w - PAD, top, height, bar: top + height - 1, gap: 12, size, key: reach("disc") };
     const row = legendRowOf(items.map((i) => i[0]), (s) => clipTo(s, 30), at, first, k.text);
+    if (row.squeezed && !k.earlier && title !== "") {
+        // the title left too little room for the entries: the entries alone
+        out.length = from;
+        return legend(out, k, "", items, top, w, t, hollow, first);
+    }
     for (const e of row.entries) {
         pushKey(out, k, "disc", e.x, cy, items[e.i][1], e.i === hollow ? "hollow" : "", 0);
         out.push(dressed(text(e.x + at.key, cy, e.name, size, k.text, "start", 0), t));

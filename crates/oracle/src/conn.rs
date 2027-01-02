@@ -21,8 +21,8 @@ use rustls::{ClientConfig, ClientConnection, StreamOwned};
 
 use crate::auth;
 use crate::proto::{
-    self, ERR_INVALID_SERVICE_NAME, ERR_INVALID_SID, ERR_NO_DATA_FOUND, Fault, PRODUCT, Ttc, Wr, bad, ccap,
-    exec, func, io_error, msg, packet, protocol, unsupported,
+    self, ERR_INVALID_SERVICE_NAME, ERR_INVALID_SID, ERR_NO_DATA_FOUND, Fault, MAX_LONG, PRODUCT, Ttc, Wr,
+    bad, ccap, exec, func, io_error, msg, packet, protocol, unsupported,
 };
 use crate::server::{self, Server};
 use crate::types::{self, Column};
@@ -229,7 +229,7 @@ fn connect(t: &Target<'_>) -> Result<(Inner, proto::Accept), ConnectError> {
             }
         }
     }
-    Err(protocol("too many redirects"))
+    Err(crate::proto::stopped("too many redirects"))
 }
 
 /// A server error of an answer.
@@ -641,7 +641,8 @@ impl Conn {
         }
         let mut w = Wr::new();
         self.function(&mut w, func::AUTH_PHASE_ONE);
-        let user_len = u32::try_from(user.len()).map_err(|_| protocol("a user name too long"))?;
+        let user_len =
+            u32::try_from(user.len()).map_err(|_| crate::proto::stopped("a user name too long"))?;
         w.u8(1)
             .ub4(user_len)
             .ub4(1)
@@ -704,6 +705,73 @@ impl Conn {
         Ok(())
     }
 
+    /// Sends an execution of `sql`, which gives its first rows; or, of the open `cursor`, the types its columns are to
+    /// be read in (`defined`), which its rows then come in.
+    fn execute(&mut self, cursor: u32, sql: &str, defined: &[Column]) -> Result<(), ConnectError> {
+        let parse = cursor == 0;
+        let sql_len = u32::try_from(sql.len()).map_err(|_| crate::proto::stopped("a statement too long"))?;
+        let columns = u32::try_from(defined.len()).map_err(|_| crate::proto::stopped("too many columns"))?;
+        let mut w = Wr::new();
+        self.function(&mut w, func::EXECUTE);
+        w.ub4(if parse {
+            exec::PARSE | exec::EXECUTE | exec::FETCH | exec::NOT_PLSQL
+        } else {
+            exec::DEFINE | exec::NOT_PLSQL
+        })
+        .ub4(cursor)
+        .u8(u8::from(parse))
+        .ub4(sql_len)
+        .u8(1)
+        .ub4(13)
+        .u8(0)
+        .u8(0)
+        .ub4(0)
+        .ub4(FETCH_ROWS)
+        .ub4(MAX_LONG)
+        .u8(0)
+        .ub4(0) // binds
+        .u8(0)
+        .u8(0)
+        .u8(0)
+        .u8(0)
+        .u8(0)
+        .u8(u8::from(!defined.is_empty()))
+        .ub4(columns)
+        .ub4(0) // registration id (low)
+        .u8(0)
+        .u8(1)
+        .u8(0)
+        .ub4(0)
+        .u8(0)
+        .ub4(0)
+        .ub4(0) // registration id (high)
+        .u8(0)
+        .ub4(0)
+        .u8(0);
+        if self.fv >= ccap::FIELD_VERSION_12_2 {
+            w.u8(0).ub4(0).u8(0).ub4(0).u8(0);
+            if self.fv >= ccap::FIELD_VERSION_12_2_EXT1 {
+                w.u8(0).ub4(0);
+            }
+        }
+        if parse {
+            w.bytes(sql.as_bytes());
+        }
+        // al8i4: parse, execution count, …, is a query, …, execute flags
+        let (count, flags) = if parse {
+            (0, exec::FLAG_IMPLICIT_RESULTSET)
+        } else {
+            (FETCH_ROWS, 0)
+        };
+        for v in [u32::from(parse), count, 0, 0, 0, 0, 0, 1, 0, flags, 0, 0, 0] {
+            w.ub4(v);
+        }
+        for c in defined {
+            types::define(&mut w, c, self.fv);
+        }
+        self.send(&w.0)
+    }
+
     /// Runs `sql` (a statement that returns no rows, e.g. `SELECT * FROM t WHERE 1 = 0`): its
     /// columns, those of a type BIcraft does not read too: a query that leaves them out runs.
     pub fn describe(&mut self, sql: &str) -> Result<Vec<RemoteColumn>, ConnectError> {
@@ -728,52 +796,7 @@ impl Conn {
         sink: RowSink<'_>,
     ) -> Result<Vec<RemoteColumn>, ConnectError> {
         self.io.get_mut().timed().start(self.command_timeout);
-        let sql_len = u32::try_from(sql.len()).map_err(|_| protocol("a statement too long"))?;
-        let mut w = Wr::new();
-        self.function(&mut w, func::EXECUTE);
-        w.ub4(exec::PARSE | exec::EXECUTE | exec::FETCH | exec::NOT_PLSQL)
-            .ub4(0) // cursor id
-            .u8(1)
-            .ub4(sql_len)
-            .u8(1)
-            .ub4(13)
-            .u8(0)
-            .u8(0)
-            .ub4(0)
-            .ub4(FETCH_ROWS)
-            .ub4(0x7fff_ffff)
-            .u8(0)
-            .ub4(0) // binds
-            .u8(0)
-            .u8(0)
-            .u8(0)
-            .u8(0)
-            .u8(0)
-            .u8(0)
-            .ub4(0) // defines
-            .ub4(0) // registration id (low)
-            .u8(0)
-            .u8(1)
-            .u8(0)
-            .ub4(0)
-            .u8(0)
-            .ub4(0)
-            .ub4(0) // registration id (high)
-            .u8(0)
-            .ub4(0)
-            .u8(0);
-        if self.fv >= ccap::FIELD_VERSION_12_2 {
-            w.u8(0).ub4(0).u8(0).ub4(0).u8(0);
-            if self.fv >= ccap::FIELD_VERSION_12_2_EXT1 {
-                w.u8(0).ub4(0);
-            }
-        }
-        w.bytes(sql.as_bytes());
-        // al8i4: parse, execution count, …, is a query, …, execute flags
-        for v in [1, 0, 0, 0, 0, 0, 0, 1, 0, exec::FLAG_IMPLICIT_RESULTSET, 0, 0, 0] {
-            w.ub4(v);
-        }
-        self.send(&w.0)?;
+        self.execute(0, sql, &[])?;
         let mut q = Query::new(max_rows);
         let mut cursor = 0u32;
         let mut first = true;
@@ -811,6 +834,24 @@ impl Conn {
             }
             if cursor == 0 {
                 return Err(protocol("an open query without its cursor"));
+            }
+            if first && q.columns.iter().any(Column::is_large) {
+                // its large objects are asked for in their rows, before the first of them
+                q.columns = std::mem::take(&mut q.columns)
+                    .into_iter()
+                    .map(Column::defined)
+                    .collect();
+                self.execute(cursor, "", &q.columns)?;
+                let e = self.answer(|c, t| q.message(c, t, fv, ncharset, max_value, sink))?;
+                match e {
+                    None => {}
+                    Some(e) if e.number == 0 => {}
+                    Some(e) if e.number == ERR_NO_DATA_FOUND => break,
+                    Some(e) => {
+                        self.to_close.push(cursor);
+                        return Err(sql_error(&e));
+                    }
+                }
             }
             first = false;
         }
@@ -1157,6 +1198,9 @@ impl Query {
             msg::ROW_DATA => {
                 if !self.described {
                     return Err(bad("a row before its columns"));
+                }
+                if self.columns.iter().any(Column::is_large) {
+                    return Err(bad("a row with a large object before its type was asked for"));
                 }
                 let bits = self.bits.take();
                 let mut row = Vec::with_capacity(self.columns.len());

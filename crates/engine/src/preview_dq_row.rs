@@ -10,7 +10,8 @@
 //! own comparison keeps ([`Binder::texts_kept`]), only where the source compares that column
 //! exactly; a `RELATED` one is listed on the dimension's joined column. Two such text columns
 //! compared with each other are a comparison of their ranks, each built from those lists
-//! ([`Binder::texts_compared`]).
+//! ([`Binder::texts_compared`]). A column of dates without a time, of `t` or a `RELATED` one, is compared
+//! with a date (`dt"…"`, `DATE(…)` of constants), or looked for in a list of them ([`Binder::date_cond`]).
 //!
 //! Role: convert dax-expression m-expression (direct-query)
 //!
@@ -39,16 +40,18 @@
 //! half away from zero (`Currency.From(Number.RoundAwayFromZero(Double.From(a * 10000) / b) /
 //! 10000)`); a number divided by a Currency, two Currency values divided or multiplied are
 //! doubles, each Currency as the double of its ten-thousandths over 10 000 (`Double.From(a *
-//! 10000) / 10000`). `IF` / `SWITCH` branches and `DIVIDE` alternates that mix a Currency with
-//! another kind, where they are the row's value, are bound twice: as every row's double (the
-//! Currency branches as the double of their ten-thousandths over 10 000) and as the Currency
-//! rows' value alone (the other branches blank, [`Bound::cur`]); the evaluator's iterator is a
-//! Currency over a group whose values are all Currency and a double of every value otherwise, so
-//! the grouped query's counts of both say which aggregate is DAX's. A mix within a part of the
-//! value (`IF(…) + 1`), a Currency added to a double (the evaluator types it by the double's
-//! values: one holding a whole number adds to a Currency exactly), a Currency rounding within
-//! another one, a constant that is not whole in a condition, other text and anything else keep
-//! the rows.
+//! 10000) / 10000`). A Currency and a double added are a double, the Currency's nearest one. An `IF` or a
+//! `SWITCH` has one type, told by all its branches (docs/formats/dax-functions.md, "One type for an
+//! expression"): a Currency where they are Currency and whole numbers, a double where one of them is; each
+//! branch is written so. So is a `DIVIDE` of a Currency with a whole alternate; one that mixes a Currency
+//! with a double keeps each row's own type, and is, where it is the row's value, bound twice: as every
+//! row's double (the Currency rows as the double of their ten-thousandths over 10 000) and as the Currency
+//! rows' value alone (the others blank, [`Bound::cur`]); the evaluator's iterator is a Currency over a
+//! group whose values are all Currency and a double of every value otherwise, so the grouped query's
+//! counts of both say which aggregate is DAX's. Such a mix within a part of the value (`DIVIDE(…) + 1`), a
+//! number written with decimals that is whole (`1.0`) as a branch beside a Currency, a Currency rounding
+//! within another one, a constant that is not whole in a condition, other text and anything else keep the
+//! rows.
 //!
 //! The guards ([`Bound::guards`]) are the M of row expressions, each 1 for a row whose value the
 //! source would not compute as DAX does and null otherwise (one each, so each stays within the
@@ -59,7 +62,8 @@
 //! `SWITCH`'s arm, a `DIVIDE`'s alternate), so `IF(b <> 0, a / b)` has no row to count. The
 //! grouped query counts them by group, and a visual with any takes the rows.
 
-use std::collections::{BTreeMap, HashMap};
+use bicraft_model::NameCase;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use bicraft_dax::ast::Expr;
@@ -74,8 +78,8 @@ use super::{data_column, m_text, model_table};
 /// Most nodes of a row expression, the cap the source's fold applies too.
 const MAX_NODES: usize = bicraft_data::connect::MAX_ROW_NODES;
 
-/// Most constants of an `IN` list.
-const MAX_LISTED: usize = 1000;
+/// Most values its lists hold in all, the cap the source's fold applies too.
+const MAX_LISTED: usize = bicraft_data::connect::MAX_ROW_CONSTANTS;
 
 /// The largest Currency whose ten-thousandths a guard lets the source turn into a double: below
 /// 2^53 ten-thousandths, so the double is exact.
@@ -123,7 +127,7 @@ impl Kind {
         }
     }
 
-    /// `a + b`: a Currency with a double is a double in DAX, not exact at the source.
+    /// `a + b` as they are; a Currency with a double is a double, once it is written as one.
     fn plus(a: Kind, b: Kind) -> Option<Kind> {
         match (a, b) {
             (Kind::Whole, k) | (k, Kind::Whole) => Some(k),
@@ -142,10 +146,8 @@ impl Kind {
         }
     }
 
-    /// The values of `IF` / `SWITCH` branches of kinds `a` and `b`: one kind, or whole numbers
-    /// with doubles. A Currency beside another kind is none: `AVERAGEX` of Currency and
-    /// double values is a double, of Currency values only a
-    /// Currency rounded to 4 places, so no one column of the source gives it ([`Binder::join`]).
+    /// The values of `IF` / `SWITCH` branches of kinds `a` and `b` as they are: one kind, or whole numbers
+    /// with doubles. A Currency beside another kind is written as the kind of both ([`Binder::join`]).
     fn either(a: Kind, b: Kind) -> Option<Kind> {
         match (a, b) {
             _ if a == b => Some(a),
@@ -168,14 +170,6 @@ pub(super) struct Bound<'m> {
     pub guards: Vec<String>,
     /// The divisions by a blank or 0 the source counts instead ([`Resolved`]), one per division.
     pub resolved: Vec<Resolved>,
-    /// For a value whose rows mix a Currency with whole numbers, or with the double of a `DIVIDE` (`m` then holds every
-    /// row's double): the M of the Currency rows' value, null on the others' rows. A group whose
-    /// values are all Currency (as many values of `cur` as of `m`) gets the Currency aggregate
-    /// of `cur`, any other the double one of `m`, as the evaluator's iterators.
-    pub cur: Option<String>,
-    /// With `cur`: the other rows' values are whole numbers, so that the expression is a Currency by its type and so is the
-    /// aggregate of every group (`is_amount` in `preview_eval_tables.rs`).
-    pub amounts: bool,
 }
 
 /// An `IF` / `SWITCH` branch or a `DIVIDE`'s alternate or quotient: its M, kind, and the
@@ -184,6 +178,8 @@ struct Branch {
     m: String,
     kind: Kind,
     path: Vec<String>,
+    /// Whether it is a whole number by its value alone ([`type_is_open`]).
+    open: bool,
 }
 
 /// `if c then a else b`, a branch `None` blank: `None` when both are.
@@ -206,20 +202,35 @@ pub(super) struct Resolved {
     pub nan: String,
 }
 
-struct Binder<'a, 'm> {
-    model: &'m SemanticModel,
-    fact: &'m Table,
-    reads: Vec<&'m Column>,
-    nodes: usize,
-    /// In a condition: constants must be whole numbers.
-    in_cond: bool,
+/// What a row expression asks of the grouped query and of the source.
+pub(super) struct Asked<'a, 'm> {
     /// The grouped query's column holding `RELATED(table[column])`, `None` when that table is
     /// not joined.
-    related: &'a mut dyn FnMut(&'m Table, &'m Column) -> Option<String>,
+    pub related: &'a mut dyn FnMut(&'m Table, &'m Column) -> Option<String>,
     /// The distinct values of a text column of the fact, or of a table it reaches with
     /// `RELATED`, as its source holds them, `None` when the source does not compare them exactly
     /// (`preview_dq.rs`, `texts`).
-    texts: &'a mut dyn FnMut(&'m Table, &'m Column) -> Option<Arc<Vec<String>>>,
+    pub texts: &'a mut dyn FnMut(&'m Table, &'m Column) -> Option<Arc<Vec<String>>>,
+    /// Whether the source holds a column as dates without a time.
+    pub dates: &'a dyn Fn(&'m Table, &'m Column) -> bool,
+    /// Whether the source holds a column of whole numbers of the model as another type of number, which it tells
+    /// to be whole ([`bicraft_data::connect::Source::whole_decimals`]).
+    pub wide: &'a dyn Fn(&'m Table, &'m Column) -> bool,
+    /// Whether the source orders the texts it compares exactly
+    /// ([`bicraft_data::connect::Source::folds_text_order`]).
+    pub ordered: bool,
+}
+
+struct Binder<'b, 'a, 'm> {
+    model: &'m SemanticModel,
+    fact: &'m Table,
+    asked: &'b mut Asked<'a, 'm>,
+    reads: Vec<&'m Column>,
+    nodes: usize,
+    /// How many values the lists written so far hold.
+    listed: usize,
+    /// In a condition: constants must be whole numbers.
+    in_cond: bool,
     /// The M conditions that hold where the expression being bound is evaluated.
     path: Vec<String>,
     /// The M tests of the rows the source would not compute as DAX does, each with its path.
@@ -232,13 +243,6 @@ struct Binder<'a, 'm> {
     tail: Option<bool>,
     /// The tests of the divisions whose infinities are counted ([`Resolved`]), with their path.
     resolved: Vec<[String; 3]>,
-    /// The second binding of a mixed value: the Currency rows' value, the other branches blank
-    /// ([`Binder::join`]).
-    currency: bool,
-    /// Whether branches mixing a Currency with another kind were bound as doubles.
-    mixed: bool,
-    /// In the second binding, whether a branch mixed with a Currency is a double.
-    real: bool,
 }
 
 /// What one binding of a row expression gives (see [`bind`]).
@@ -248,37 +252,29 @@ struct Pass<'m> {
     reads: Vec<&'m Column>,
     guards: Vec<String>,
     resolved: Vec<[String; 3]>,
-    mixed: bool,
-    real: bool,
 }
 
-/// `value` (kept by `filter`) bound once: as every row's value, or with `currency` as the
-/// Currency rows' value of a mixed one.
+/// `value` (kept by `filter`) bound as every row's value.
 fn pass<'m>(
     model: &'m SemanticModel,
     fact: &'m Table,
     value: &Expr,
     filter: Option<&Expr>,
-    related: &mut dyn FnMut(&'m Table, &'m Column) -> Option<String>,
-    texts: &mut dyn FnMut(&'m Table, &'m Column) -> Option<Arc<Vec<String>>>,
-    currency: bool,
+    asked: &mut Asked<'_, 'm>,
 ) -> Option<Pass<'m>> {
     let mut b = Binder {
         model,
         fact,
         reads: Vec::new(),
         nodes: 0,
+        listed: 0,
         in_cond: false,
-        related,
-        texts,
+        asked,
         path: Vec::new(),
         guards: Vec::new(),
         rounds: 0,
         tail: None,
         resolved: Vec::new(),
-        currency,
-        mixed: false,
-        real: false,
     };
     let (m, kind) = b.value_at(value, Some(false))?;
     let mut guards = std::mem::take(&mut b.guards);
@@ -301,8 +297,6 @@ fn pass<'m>(
         reads: b.reads,
         guards,
         resolved,
-        mixed: b.mixed,
-        real: b.real,
     })
 }
 
@@ -330,12 +324,6 @@ fn alternates(e: &Expr, depth: usize) -> usize {
     }
 }
 
-/// Whether an argument of the function `e` is an `IF` or a `SWITCH`.
-fn chooses_within(e: &Expr) -> bool {
-    let choice = |x: &Expr| matches!(x, Expr::Call { name, .. } if ["IF", "IF.EAGER", "SWITCH"].iter().any(|f| name.eq_ignore_ascii_case(f)));
-    matches!(e, Expr::Call { args, .. } if args.iter().flatten().any(choice))
-}
-
 /// Whether what `e` holds leaves open here if a mix of a Currency and whole numbers is a Currency by its type: a `DIVIDE`, a
 /// number written with decimals, which is whole by its value.
 fn type_is_open(e: &Expr, depth: usize) -> bool {
@@ -355,48 +343,15 @@ fn type_is_open(e: &Expr, depth: usize) -> bool {
 
 /// The value `value` of the fact `fact`'s rows, kept by `filter` (a `FILTER` condition), as the
 /// M of a `Table.TransformRows` body; `None` when it is not a row expression the source computes
-/// as DAX does. `related` names the grouped query's column of a `RELATED` column; `texts` gives
-/// the source's distinct values of a text column of the fact or of a table `RELATED` reads (for
-/// its conditions).
+/// as DAX does.
 pub(super) fn bind<'m>(
     model: &'m SemanticModel,
     fact: &'m Table,
     value: &Expr,
     filter: Option<&Expr>,
-    related: &mut dyn FnMut(&'m Table, &'m Column) -> Option<String>,
-    texts: &mut dyn FnMut(&'m Table, &'m Column) -> Option<Arc<Vec<String>>>,
+    asked: &mut Asked<'_, 'm>,
 ) -> Option<Bound<'m>> {
-    let first = pass(model, fact, value, filter, &mut *related, &mut *texts, false)?;
-    // a mixed value: its Currency rows' value too (its guards are among the first binding's,
-    // which converts the Currency branches to doubles)
-    let (cur, amounts) = if first.mixed {
-        let second = pass(model, fact, value, filter, related, texts, true)?;
-        if second.kind != Kind::Currency {
-            return None;
-        }
-        // (the alternate of a `DIVIDE` that is no whole number keeps its own type beside the quotient's: each group's rows tell the
-        // aggregate's; in another choice, or with one in it, that is left to the rows)
-        let alternate = is_divide(value);
-        if alternates(value, 0) > usize::from(alternate) || (alternate && chooses_within(value)) {
-            return None;
-        }
-        // (a whole number in place of a quotient that is an amount is one)
-        let whole = !second.real;
-        let open = match value {
-            Expr::Call { args, .. } if alternate => args.iter().flatten().any(|x| type_is_open(x, 0)),
-            _ => type_is_open(value, 0),
-        };
-        if whole && open {
-            return None;
-        }
-        match alternate || whole {
-            true => (Some(second.m), whole),
-            // (an amount beside a decimal number is one, in every group: `given_type` in `preview_eval_tables.rs`)
-            false => (None, false),
-        }
-    } else {
-        (None, false)
-    };
+    let first = pass(model, fact, value, filter, asked)?;
     let counted = |g: &String| format!("if {g} then 1 else null");
     let guards = first.guards.iter().map(counted).collect();
     let resolved = first
@@ -414,8 +369,6 @@ pub(super) fn bind<'m>(
         reads: first.reads,
         guards,
         resolved,
-        cur,
-        amounts,
     })
 }
 
@@ -487,40 +440,22 @@ fn ordered_ranks(lang: TextOrder, reps: &[V], sides: &[[bool; 2]]) -> Option<Vec
     Some(rank)
 }
 
-/// The M of a text column's rank (`field`: the column's M, `groups`: its values' M by rank,
-/// `blank`: a blank's rank) and its count of nodes: `if List.Contains({…}, field) then r else …`
-/// ending with the blank's rank, the values of that rank left out; or, when that is smaller,
-/// `if field <> null then <the same chain over every rank, the one of most values its else>
-/// else blank`.
-fn ranked(field: &str, mut groups: BTreeMap<usize, Vec<String>>, blank: usize) -> (String, usize) {
-    let chain = |groups: &[(&usize, &Vec<String>)], last: usize| {
-        let mut m = last.to_string();
-        let mut nodes = 1usize;
-        for (r, values) in groups.iter().rev() {
-            m = format!(
-                "if List.Contains({{{}}}, {field}) then {r} else ({m})",
-                values.join(", ")
-            );
-            nodes = nodes.saturating_add(4).saturating_add(values.len());
-        }
-        (m, nodes)
-    };
-    let all: Vec<(&usize, &Vec<String>)> = groups.iter().collect();
-    let tested = all.iter().max_by_key(|(_, v)| v.len()).map(|(most, _)| {
-        let others: Vec<(&usize, &Vec<String>)> = all.iter().copied().filter(|(r, _)| r != most).collect();
-        let (m, nodes) = chain(&others, **most);
-        (
-            format!("if {field} <> null then ({m}) else {blank}"),
-            nodes.saturating_add(4),
-        )
-    });
-    groups.remove(&blank);
-    let listed: Vec<(&usize, &Vec<String>)> = groups.iter().collect();
-    let plain = chain(&listed, blank);
-    match tested {
-        Some(t) if t.1 < plain.1 => t,
-        _ => plain,
+/// The M of a text column's rank (`field`: the column's M, `of`: its values, each with its rank, `blank`: a
+/// blank's rank), and how many values it lists: those of the blank's rank are left out.
+fn ranked(field: &str, of: &[(&str, usize)], blank: usize) -> (String, usize) {
+    let listed: Vec<String> = of
+        .iter()
+        .filter(|(_, rank)| *rank != blank)
+        .map(|(v, rank)| format!("#{} = {rank}", m_text(v)))
+        .collect();
+    if listed.is_empty() {
+        return (blank.to_string(), 0);
     }
+    let m = format!(
+        "Record.FieldOrDefault([{}], {field} ?? \"\", {blank})",
+        listed.join(", ")
+    );
+    (m, listed.len())
 }
 
 /// `e` when it is a text constant.
@@ -528,6 +463,38 @@ fn text_constant(e: &Expr) -> Option<String> {
     match e {
         Expr::Str { value, .. } => Some(value.clone()),
         _ => None,
+    }
+}
+
+/// The day `e` names (days since 1899-12-30) when it is a date constant without a time: `dt"2024-02-29"`, or
+/// `DATE(2024, 2, 29)` of a day that is.
+fn date_constant(e: &Expr) -> Option<i64> {
+    match e {
+        Expr::Date { serial, .. } => {
+            let day = bicraft_locale::calendar::civil_from_serial(*serial as i64);
+            let day = bicraft_locale::calendar::serial_of_valid(day.0, day.1, day.2)?;
+            (day as f64 == *serial).then_some(day)
+        }
+        Expr::Call { name, args, .. } if name.eq_ignore_ascii_case("DATE") => {
+            let [Some(y), Some(m), Some(d)] = args.as_slice() else {
+                return None;
+            };
+            // (`DATE` reads a year before 1900 as so many after it)
+            let y = whole_constant(y).filter(|y| (1900..=9999).contains(y))?;
+            bicraft_locale::calendar::serial_of_valid(y, whole_constant(m)?, whole_constant(d)?)
+        }
+        _ => None,
+    }
+}
+
+/// `op` with its sides exchanged.
+fn mirrored(op: &str) -> &str {
+    match op {
+        "<" => ">",
+        "<=" => ">=",
+        ">" => "<",
+        ">=" => "<=",
+        op => op,
     }
 }
 
@@ -558,10 +525,16 @@ fn plus_zero(e: &Expr) -> bool {
 
 /// The M condition on the text field `f` (`[#"c"]`) that is true for each of `values` (the
 /// distinct values the source holds) whose `kept` flag is set and false for the others, and
-/// `blank` for a null, with its nodes (at most `room`): the fewest nodes of the forms of
-/// [`Binder::texts_kept`]. Lists are counted as before runs existed (a list's values and one,
-/// one more with `not`), runs by their row condition's nodes.
-fn text_set(f: &str, values: &[String], kept: &[bool], blank: bool, room: usize) -> Option<(String, usize)> {
+/// `blank` for a null, with its nodes and the values it lists (at most `room` and `lists`): the shortest of the
+/// forms of [`Binder::texts_kept`].
+fn text_set(
+    f: &str,
+    values: &[String],
+    kept: &[bool],
+    blank: bool,
+    (room, lists): (usize, usize),
+    ordered: bool,
+) -> Option<(String, usize, usize)> {
     let side = |want: bool| -> Vec<String> {
         values
             .iter()
@@ -571,50 +544,37 @@ fn text_set(f: &str, values: &[String], kept: &[bool], blank: bool, room: usize)
             .collect()
     };
     let (yes, no) = (side(true), side(false));
-    let mut forms: Vec<(usize, String)> = Vec::new();
-    let form = |forms: &mut Vec<(usize, String)>, nodes: usize, m: String| {
-        if nodes <= room {
-            forms.push((nodes, m));
+    let mut forms: Vec<(usize, usize, String)> = Vec::new();
+    let form = |forms: &mut Vec<(usize, usize, String)>, nodes: usize, listed: usize, m: String| {
+        if nodes <= room && listed <= lists {
+            forms.push((nodes, listed, m));
         }
     };
     // a list of the values where the condition holds, or of those where it does not
+    let list = |of: &[String]| format!("List.Contains({{{}}}, {f})", of.join(", "));
     if !blank {
-        if !yes.is_empty() && yes.len() <= MAX_LISTED {
-            form(
-                &mut forms,
-                yes.len() + 1,
-                format!("List.Contains({{{}}}, {f})", yes.join(", ")),
-            );
+        if !yes.is_empty() {
+            form(&mut forms, 2, yes.len(), list(&yes));
         }
         if no.is_empty() {
-            form(&mut forms, 2, format!("{f} <> null"));
-        } else if no.len() <= MAX_LISTED {
-            form(
-                &mut forms,
-                no.len() + 6,
-                format!("{f} <> null and not List.Contains({{{}}}, {f})", no.join(", ")),
-            );
+            form(&mut forms, 2, 0, format!("{f} <> null"));
+        } else {
+            let m = format!("{f} <> null and not {}", list(&no));
+            form(&mut forms, 6, no.len(), m);
         }
     } else {
-        if !no.is_empty() && no.len() <= MAX_LISTED {
-            form(
-                &mut forms,
-                no.len() + 2,
-                format!("not (List.Contains({{{}}}, {f}))", no.join(", ")),
-            );
+        if !no.is_empty() {
+            form(&mut forms, 3, no.len(), format!("not ({})", list(&no)));
         }
         if yes.is_empty() {
-            form(&mut forms, 3, format!("not ({f} <> null)"));
-        } else if yes.len() <= MAX_LISTED {
-            form(
-                &mut forms,
-                yes.len() + 6,
-                format!("List.Contains({{{}}}, {f}) or not ({f} <> null)", yes.join(", ")),
-            );
+            form(&mut forms, 3, 0, format!("not ({f} <> null)"));
+        } else {
+            let m = format!("{} or not ({f} <> null)", list(&yes));
+            form(&mut forms, 6, yes.len(), m);
         }
     }
-    // when no list fits: the runs of either side, behind `f <> null`
-    if forms.is_empty() {
+    // when no list is short: the runs of either side, behind `f <> null`
+    if ordered && forms.iter().all(|(_, listed, _)| *listed > MAX_NODES) {
         let negated: Vec<bool> = kept.iter().map(|k| !k).collect();
         let most = room / 2;
         for (mask, of_kept) in [(kept, true), (negated.as_slice(), false)] {
@@ -628,10 +588,51 @@ fn text_set(f: &str, values: &[String], kept: &[bool], blank: bool, room: usize)
                 (true, true) => (5, format!("not ({f} <> null and not {e})")),
                 (true, false) => (4, format!("not ({f} <> null and {e})")),
             };
-            form(&mut forms, n.saturating_add(extra), m);
+            form(&mut forms, n.saturating_add(extra), 0, m);
         }
     }
-    forms.into_iter().min_by_key(|(n, _)| *n).map(|(n, m)| (m, n))
+    let shortest = |(nodes, listed, _): &(usize, usize, String)| nodes.saturating_add(*listed);
+    let best = forms.into_iter().min_by_key(shortest);
+    best.map(|(nodes, listed, m)| (m, nodes, listed))
+}
+
+/// Whether two texts of `a` and `b` (the distinct values of two columns) are equal for DAX (`lang`, as `storage` holds
+/// them) exactly where the source finds them equal: no value is spelt in two ways, nor held otherwise than it
+/// is sent.
+fn alike_only_when_same(a: &[String], b: &[String], lang: TextOrder, storage: &TextStorage) -> Option<bool> {
+    let mut all: Vec<&str> = a.iter().chain(b).map(String::as_str).collect();
+    all.sort_unstable();
+    all.dedup();
+    if all.iter().any(|v| storage.stored(v) != *v) {
+        return Some(false);
+    }
+    // (in the order of the language, equal ones are side by side)
+    let mut of: Vec<V> = all.iter().map(|v| V::Text((*v).to_string())).collect();
+    let mut failed = false;
+    of.sort_by(|x, y| {
+        let mut less = |a: &V, b: &V| {
+            compares(lang, "<", a, b).unwrap_or_else(|| {
+                failed = true;
+                false
+            })
+        };
+        match (less(x, y), less(y, x)) {
+            (true, _) => std::cmp::Ordering::Less,
+            (_, true) => std::cmp::Ordering::Greater,
+            _ => std::cmp::Ordering::Equal,
+        }
+    });
+    if failed {
+        return None;
+    }
+    for pair in of.windows(2) {
+        if let [x, y] = pair
+            && compares(lang, "=", x, y)?
+        {
+            return Some(false);
+        }
+    }
+    Some(true)
 }
 
 /// `e` when it is a whole-number constant (`2`, `-2`).
@@ -662,10 +663,25 @@ pub(super) fn uncounted(value: &Expr, b: &Bound<'_>) -> Option<String> {
         .then(|| format!("if {} then 1 else null", past_currency(&b.m)))
 }
 
-impl<'m> Binder<'_, 'm> {
+impl<'m> Binder<'_, '_, 'm> {
     fn tick(&mut self) -> Option<()> {
         self.nodes += 1;
         (self.nodes <= MAX_NODES).then_some(())
+    }
+
+    /// The M of the number in column `c` of `t`, which the grouped query names `field`.
+    fn number_of(&self, t: &'m Table, c: &'m Column, field: &str) -> String {
+        let field = format!("[#{}]", m_text(field));
+        match c.data_type == DataType::Int64 && (self.asked.wide)(t, c) {
+            true => format!("Int64.From({field})"),
+            false => field,
+        }
+    }
+
+    /// Counts `n` more values of a list.
+    fn list(&mut self, n: usize) -> Option<()> {
+        self.listed = self.listed.checked_add(n)?;
+        (self.listed <= MAX_LISTED).then_some(())
     }
 
     /// `f` bound where the M condition `c` holds too.
@@ -720,43 +736,51 @@ impl<'m> Binder<'_, 'm> {
             m,
             kind,
             path: self.path.clone(),
+            open: kind == Kind::Whole && type_is_open(e, 0),
         })
     }
 
-    /// The branches' M (`None`: blank) and their kind: one kind, or whole numbers with doubles
-    /// ([`Kind::either`]). Branches that mix a Currency with another kind, where they are the
-    /// row's value (un-negated: the evaluator's `-` of a Currency 0 is +0), are bound as doubles,
-    /// the Currency ones as the double of their ten-thousandths over 10 000 (their range guarded
-    /// where they are bound, unless a rounding's guards bound it), and the binding is marked
-    /// mixed; in the Currency binding the other
-    /// kinds' branches are blank.
-    fn join(&mut self, branches: &[Branch], tail: Option<bool>) -> Option<(Vec<Option<String>>, Kind)> {
+    /// The Currency `m`, bound under the current path, as a double.
+    fn as_double(&mut self, m: &str) -> String {
+        if m.starts_with(ROUNDED) {
+            // a rounding is within the exact range already: its product or quotient is guarded below 2^52
+            // ten-thousandths, or within its operand's guarded range
+            format!("Double.From(({m}) * 10000) / 10000")
+        } else {
+            self.double(m)
+        }
+    }
+
+    /// The branches' M (`None`: blank) and their kind. They have one type, told by all of them: a Currency where
+    /// they are Currency and whole numbers (each exact, one past its range guarded), a double where one is a double. (A
+    /// `DIVIDE` is of the type of its quotient, which the caller sees to.)
+    fn join(&mut self, branches: &[Branch]) -> Option<(Vec<Option<String>>, Kind)> {
         let (first, rest) = branches.split_first()?;
         let joined = rest.iter().try_fold(first.kind, |k, b| Kind::either(k, b.kind));
         if let Some(kind) = joined {
             return Some((branches.iter().map(|b| Some(b.m.clone())).collect(), kind));
         }
-        if tail != Some(false) {
-            return None;
-        }
-        if self.currency {
-            self.real |= branches.iter().any(|b| b.kind == Kind::Double);
-            let ms = branches
-                .iter()
-                .map(|b| (b.kind == Kind::Currency).then(|| b.m.clone()))
-                .collect();
+        let double = branches.iter().any(|b| b.kind == Kind::Double);
+        if !double {
+            if branches.iter().any(|b| b.open) {
+                return None;
+            }
+            for b in branches.iter().filter(|b| b.kind == Kind::Whole) {
+                if b.m.parse::<i64>().is_ok_and(|n| n.abs() < CURRENCY_MAX) {
+                    continue;
+                }
+                let at = std::mem::replace(&mut self.path, b.path.clone());
+                self.guard(past_currency(&b.m));
+                self.path = at;
+            }
+            let ms = branches.iter().map(|b| Some(b.m.clone())).collect();
             return Some((ms, Kind::Currency));
         }
-        self.mixed = true;
-        let mut ms = Vec::new();
+        let mut ms = Vec::with_capacity(branches.len());
         for b in branches {
-            ms.push(Some(if b.m.starts_with(ROUNDED) {
-                // a rounding is within the exact range already: its product or quotient is
-                // guarded below 2^52 ten-thousandths, or within its operand's guarded range
-                format!("Double.From(({}) * 10000) / 10000", b.m)
-            } else if b.kind == Kind::Currency {
+            ms.push(Some(if b.kind == Kind::Currency {
                 let at = std::mem::replace(&mut self.path, b.path.clone());
-                let m = self.double(&b.m);
+                let m = self.as_double(&b.m);
                 self.path = at;
                 m
             } else {
@@ -876,10 +900,31 @@ impl<'m> Binder<'_, 'm> {
                 let mut terms = Vec::new();
                 self.terms(e, false, &mut terms)?;
                 let mut kind = Kind::Whole;
-                for (_, k) in &terms {
-                    kind = Kind::plus(kind, *k)?;
+                let mut list: Vec<String> = Vec::with_capacity(terms.len());
+                for (m, k) in terms {
+                    if let Some(both) = Kind::plus(kind, k) {
+                        kind = both;
+                        list.push(m);
+                        continue;
+                    }
+                    // a Currency and a double: a double, of the Currency's nearest one; a `DIVIDE` with an
+                    // alternate is left to the rows
+                    if alternates(e, 0) > 0 {
+                        return None;
+                    }
+                    self.tick()?;
+                    if kind == Kind::Currency {
+                        let so_far = match list.as_slice() {
+                            [one] => one.clone(),
+                            all => format!("List.Sum({{{}}})", all.join(", ")),
+                        };
+                        list = vec![self.as_double(&so_far), m];
+                    } else {
+                        let m = self.as_double(&m);
+                        list.push(m);
+                    }
+                    kind = Kind::Double;
                 }
-                let list: Vec<&str> = terms.iter().map(|(m, _)| m.as_str()).collect();
                 Some((format!("List.Sum({{{}}})", list.join(", ")), kind))
             }
             Expr::Column {
@@ -896,7 +941,7 @@ impl<'m> Binder<'_, 'm> {
                         .tables
                         .iter()
                         .flat_map(|t| t.measures.iter())
-                        .any(|m| m.name.eq_ignore_ascii_case(name)) =>
+                        .any(|m| m.name.same_name(name)) =>
                     {
                         return None;
                     }
@@ -908,7 +953,7 @@ impl<'m> Binder<'_, 'm> {
                     self.reads.push(c);
                 }
                 let source = c.source_column.as_deref().unwrap_or(&c.name);
-                Some((format!("[#{}]", m_text(source)), kind))
+                Some((self.number_of(self.fact, c, source), kind))
             }
             // DAX divides a value by a blank or 0 into an infinity (NaN for 0), which no source
             // gives the same: where the quotient is the row's value, the rows are counted by sign
@@ -954,8 +999,13 @@ impl<'m> Binder<'_, 'm> {
                             m: quotient,
                             kind,
                             path: self.path.clone(),
+                            open: false,
                         };
-                        let (ms, kind) = self.join(&[o, q], tail)?;
+                        // (of the type of the quotient: a decimal number would be rounded to an amount, which is left to the rows)
+                        if kind == Kind::Currency && o.kind == Kind::Double {
+                            return None;
+                        }
+                        let (ms, kind) = self.join(&[o, q])?;
                         let [o, q] = ms.as_slice() else {
                             return None;
                         };
@@ -977,7 +1027,7 @@ impl<'m> Binder<'_, 'm> {
                     None => Some((format!("if {c} then ({}) else null", a.m), a.kind)),
                     Some(b) => {
                         let b = self.under(format!("not ({c})"), |x| x.branch(b, tail))?;
-                        let (ms, kind) = self.join(&[a, b], tail)?;
+                        let (ms, kind) = self.join(&[a, b])?;
                         let [a, b] = ms.as_slice() else {
                             return None;
                         };
@@ -1004,8 +1054,8 @@ impl<'m> Binder<'_, 'm> {
                 }
                 let c = data_column(d, name)?;
                 let kind = Kind::of(c.data_type)?;
-                let alias = (self.related)(d, c)?;
-                Some((format!("[#{}]", m_text(&alias)), kind))
+                let alias = (self.asked.related)(d, c)?;
+                Some((self.number_of(d, c, &alias), kind))
             }
             _ => None,
         }
@@ -1085,7 +1135,7 @@ impl<'m> Binder<'_, 'm> {
         let last = last?;
         let has_else = last.is_some();
         branches.extend(last);
-        let (ms, kind) = self.join(&branches, tail)?;
+        let (ms, kind) = self.join(&branches)?;
         let (values, last) = if has_else {
             let (last, values) = ms.split_last()?;
             (values, last.as_ref().map(|o| format!("({o})")))
@@ -1142,6 +1192,19 @@ impl<'m> Binder<'_, 'm> {
             Expr::Unary { op, operand, .. } if op.eq_ignore_ascii_case("NOT") => {
                 Some(format!("not ({})", self.cond(operand)?))
             }
+            // a column of dates of the fact, or a `RELATED` one, compared with a date
+            Expr::Binary { op, lhs, rhs, .. }
+                if matches!(op.as_str(), "=" | "==" | "<>" | "<" | "<=" | ">" | ">=")
+                    && (self.date_column(lhs).is_some() || self.date_column(rhs).is_some()) =>
+            {
+                match self.date_column(lhs) {
+                    Some(c) => self.date_cond(c, op, &[date_constant(rhs)?]),
+                    None => {
+                        let c = self.date_column(rhs)?;
+                        self.date_cond(c, mirrored(op), &[date_constant(lhs)?])
+                    }
+                }
+            }
             // a text column of the fact, or a `RELATED` one, compared with a text constant
             Expr::Binary { op, lhs, rhs, .. }
                 if matches!(op.as_str(), "=" | "==" | "<>" | "<" | "<=" | ">" | ">=")
@@ -1193,10 +1256,15 @@ impl<'m> Binder<'_, 'm> {
                         Some(kept)
                     });
                 }
+                if let Some(c) = self.date_column(lhs) {
+                    let days: Vec<i64> = rows.iter().map(date_constant).collect::<Option<_>>()?;
+                    return self.date_cond(c, "==", &days);
+                }
                 let values: Vec<String> = rows
                     .iter()
                     .map(|r| whole_constant(r).map(|n| n.to_string()))
                     .collect::<Option<_>>()?;
+                self.list(values.len())?;
                 let (x, _) = self.value(lhs)?;
                 Some(format!("List.Contains({{{}}}, {x})", values.join(", ")))
             }
@@ -1204,9 +1272,71 @@ impl<'m> Binder<'_, 'm> {
         }
     }
 
-    /// `e` when it is a text column of the fact (`t[c]`, or `[c]` naming no measure) or
-    /// `RELATED(d[c])` of a text column of another table: the column and its table.
+    /// The column `c` of dates compared by `op` with one of `days` (more than one: `==`, of a list), as M
+    /// says it: a blank is 1899-12-30 for every comparison but `==`, where M's null compares with nothing.
+    fn date_cond(&mut self, (t, c): (&'m Table, &'m Column), op: &str, days: &[i64]) -> Option<String> {
+        let own = std::ptr::eq(t, self.fact);
+        let field = if own {
+            c.source_column.clone().unwrap_or_else(|| c.name.clone())
+        } else {
+            (self.asked.related)(t, c)?
+        };
+        let lang = self.text_order();
+        let mut blank = false;
+        for d in days {
+            blank |= compares(lang, op, &V::Blank, &V::Date(*d as f64))?;
+        }
+        let f = format!("[#{}]", m_text(&field));
+        // a blank that passes: the rows of the contrary, left out
+        let op = match (op, blank) {
+            ("=" | "==", false) | ("<>", true) => "=",
+            ("<>", false) | ("=" | "==", true) => "<>",
+            (op, false) => op,
+            ("<", true) => ">=",
+            ("<=", true) => ">",
+            (">", true) => "<=",
+            _ => "<",
+        };
+        let each: Vec<String> = days
+            .iter()
+            .map(|day| {
+                let (y, m, d) = bicraft_locale::calendar::civil_from_serial(*day);
+                (1..=9999)
+                    .contains(&y)
+                    .then(|| format!("{f} {op} #date({y}, {m}, {d})"))
+            })
+            .collect::<Option<_>>()?;
+        // (each comparison, the test of the null, what joins them and the `not`)
+        self.nodes = self
+            .nodes
+            .checked_add(each.len().checked_mul(2)?.checked_add(5)?)?;
+        if self.nodes > MAX_NODES {
+            return None;
+        }
+        if own && !self.reads.iter().any(|x| std::ptr::eq(*x, c)) {
+            self.reads.push(c);
+        }
+        let any = each.join(" or ");
+        Some(match blank {
+            true => format!("not ({f} <> null and ({any}))"),
+            false => format!("({f} <> null and ({any}))"),
+        })
+    }
+
+    /// `e` when it is a column the source holds as dates, of the fact or `RELATED`: the column and its table.
+    fn date_column(&self, e: &Expr) -> Option<(&'m Table, &'m Column)> {
+        self.column_of(e, DataType::DateTime)
+            .filter(|(t, c)| (self.asked.dates)(t, c))
+    }
+
+    /// `e` when it is a text column of the fact, or `RELATED` of one of another table.
     fn text_column(&self, e: &Expr) -> Option<(&'m Table, &'m Column)> {
+        self.column_of(e, DataType::String)
+    }
+
+    /// `e` when it is a column of the type `ty` of the fact (`t[c]`, or `[c]` naming no measure) or
+    /// `RELATED(d[c])` of one of another table: the column and its table.
+    fn column_of(&self, e: &Expr, ty: DataType) -> Option<(&'m Table, &'m Column)> {
         if let Expr::Call { name, args, .. } = e
             && name.eq_ignore_ascii_case("RELATED")
         {
@@ -1225,9 +1355,7 @@ impl<'m> Binder<'_, 'm> {
             if std::ptr::eq(d, self.fact) {
                 return None;
             }
-            return data_column(d, name)
-                .filter(|c| c.data_type == DataType::String)
-                .map(|c| (d, c));
+            return data_column(d, name).filter(|c| c.data_type == ty).map(|c| (d, c));
         }
         let Expr::Column {
             table,
@@ -1245,14 +1373,14 @@ impl<'m> Binder<'_, 'm> {
                 .tables
                 .iter()
                 .flat_map(|t| t.measures.iter())
-                .any(|m| m.name.eq_ignore_ascii_case(name)) =>
+                .any(|m| m.name.same_name(name)) =>
             {
                 return None;
             }
             _ => {}
         }
         data_column(self.fact, name)
-            .filter(|c| c.data_type == DataType::String)
+            .filter(|c| c.data_type == ty)
             .map(|c| (self.fact, c))
     }
 
@@ -1264,12 +1392,11 @@ impl<'m> Binder<'_, 'm> {
     /// too), so each value listed picks the rows holding it. Each value is taken as the model
     /// stores it (trailing spaces and control characters removed, then the first of the values
     /// it stores as one), so a group of values the model stores as one must agree, and a value
-    /// stored empty must give a blank's answer; otherwise `None`. When that list does not fit the
-    /// row expression's nodes, the other side is listed (`[c] <> null and not List.Contains` of
-    /// the values where it is false, or `List.Contains … or not ([c] <> null)`), and when
-    /// neither fits, either side as its runs in the source's order ([`runs::runs`]: ranges
+    /// stored empty must give a blank's answer; otherwise `None`. The other side is listed where it is
+    /// shorter (`[c] <> null and not List.Contains` of the values where it is false, or `List.Contains … or not
+    /// ([c] <> null)`), and when neither is short, where the source orders them, either side as its runs in the source's order ([`runs::runs`]: ranges
     /// `[c] >= "first" and [c] <= "last"` the source compares under its binary collation, behind
-    /// `[c] <> null`), whichever has the fewest nodes; `None` when none fits. A column of a table
+    /// `[c] <> null`), whichever is the shortest; `None` when none fits. A column of a table
     /// `RELATED` reads (`t` not the fact) is listed on its joined column (`related`) with the
     /// values its own source holds: a fact row without a dimension row reads a NULL there, as DAX
     /// reads a blank.
@@ -1297,9 +1424,20 @@ impl<'m> Binder<'_, 'm> {
             .iter()
             .map(|v| classes.get(&storage.equivalence_key(v)) == Some(&true))
             .collect();
-        let room = MAX_NODES.checked_sub(self.nodes)?;
-        let (m, nodes) = text_set(&format!("[#{}]", m_text(&field)), &values, &kept, blank, room)?;
+        let room = (
+            MAX_NODES.checked_sub(self.nodes)?,
+            MAX_LISTED.checked_sub(self.listed)?,
+        );
+        let (m, nodes, listed) = text_set(
+            &format!("[#{}]", m_text(&field)),
+            &values,
+            &kept,
+            blank,
+            room,
+            self.asked.ordered,
+        )?;
         self.nodes = self.nodes.checked_add(nodes)?;
+        self.list(listed)?;
         Some(m)
     }
 
@@ -1317,9 +1455,9 @@ impl<'m> Binder<'_, 'm> {
         let field = if own {
             c.source_column.clone().unwrap_or_else(|| c.name.clone())
         } else {
-            (self.related)(t, c)?
+            (self.asked.related)(t, c)?
         };
-        let values = (self.texts)(t, c)?;
+        let values = (self.asked.texts)(t, c)?;
         if own && !self.reads.iter().any(|x| std::ptr::eq(*x, c)) {
             self.reads.push(c);
         }
@@ -1338,8 +1476,9 @@ impl<'m> Binder<'_, 'm> {
     /// answer for every pair of values of the two columns, the blank on each side included, so the
     /// source answers as DAX whatever the case of the values. As in [`Binder::texts_kept`], a group
     /// of values the model stores as one must fall in one class and a value stored empty in the
-    /// blank's. `None` when either column's values cannot be read or compared, or past the cap of
-    /// nodes.
+    /// blank's. Past [`MAX_LISTED`] values in all, `=`, `==` and `<>` are the source's own comparison of the two
+    /// columns, where no value is spelt in two ways ([`alike_only_when_same`]). `None` when either column's values cannot be read
+    /// or compared, and for more values otherwise.
     fn texts_compared(
         &mut self,
         a: (&'m Table, &'m Column),
@@ -1348,13 +1487,27 @@ impl<'m> Binder<'_, 'm> {
     ) -> Option<String> {
         let (field_a, values_a) = self.text_field(a)?;
         let (field_b, values_b) = self.text_field(b)?;
-        // each value listed takes a node at least
-        if values_a.len().checked_add(values_b.len())? > MAX_NODES {
-            return None;
-        }
         let culture = self.model.culture.as_deref().unwrap_or("en-US");
         let storage = TextStorage::for_culture(culture, true);
         let lang = self.text_order();
+        if values_a.len().checked_add(values_b.len())? > MAX_LISTED.checked_sub(self.listed)? {
+            let not = match op {
+                "=" | "==" => "",
+                "<>" => "not ",
+                _ => return None,
+            };
+            // (a blank is no empty text for `==`, and the source is asked as if it were)
+            let empty = |v: &String| storage.stored(v).is_empty();
+            if op == "==" && values_a.iter().chain(values_b.iter()).any(empty) {
+                return None;
+            }
+            if !alike_only_when_same(&values_a, &values_b, lang, &storage)? {
+                return None;
+            }
+            self.nodes = self.nodes.checked_add(3)?;
+            let text = |f: &String| format!("([#{}] ?? \"\")", m_text(f));
+            return Some(format!("{not}({} = {})", text(&field_a), text(&field_b)));
+        }
         let equal = if op == "==" { "==" } else { "=" };
         // each class's representative (the blank's first) and the columns holding it
         let mut reps = vec![V::Blank];
@@ -1424,16 +1577,14 @@ impl<'m> Binder<'_, 'm> {
         }
         let mut sql = Vec::with_capacity(2);
         for (values, field) in [(left, &field_a), (right, &field_b)] {
-            let mut groups: BTreeMap<usize, Vec<String>> = BTreeMap::new();
-            for (v, _, class) in values {
-                groups.entry(*rank.get(*class)?).or_default().push(m_text(v));
-            }
-            let (m, nodes) = ranked(&format!("[#{}]", m_text(field)), groups, blank);
-            self.nodes = self.nodes.checked_add(nodes)?;
+            let of: Vec<(&str, usize)> = values
+                .iter()
+                .map(|(v, _, class)| rank.get(*class).map(|rank| (*v, *rank)))
+                .collect::<Option<_>>()?;
+            let (m, listed) = ranked(&format!("[#{}]", m_text(field)), &of, blank);
+            self.tick()?;
+            self.list(listed)?;
             sql.push(m);
-        }
-        if self.nodes > MAX_NODES {
-            return None;
         }
         let [x, y] = sql.as_slice() else {
             return None;
@@ -1476,9 +1627,11 @@ mod tests {
                     columns: vec![
                         col("Qty", DataType::Int64),
                         col("Price", DataType::Double),
+                        col("Wide", DataType::Int64),
                         col("Amount", DataType::Decimal),
                         col("Fee", DataType::Decimal),
                         col("Name", DataType::String),
+                        col("Day", DataType::DateTime),
                     ],
                     measures: vec![Measure {
                         name: "Total".into(),
@@ -1489,11 +1642,28 @@ mod tests {
                 },
                 Table {
                     name: "Product".into(),
-                    columns: vec![col("List", DataType::Decimal)],
+                    columns: vec![
+                        col("List", DataType::Decimal),
+                        col("Label", DataType::String),
+                        col("Since", DataType::DateTime),
+                    ],
                     ..Table::default()
                 },
             ],
             ..SemanticModel::default()
+        }
+    }
+
+    fn asked<'a, 'm>(
+        related: &'a mut dyn FnMut(&'m Table, &'m Column) -> Option<String>,
+        texts: &'a mut dyn FnMut(&'m Table, &'m Column) -> Option<Arc<Vec<String>>>,
+    ) -> Asked<'a, 'm> {
+        Asked {
+            related,
+            texts,
+            dates: &|_, _| true,
+            wide: &|_, c| c.name == "Wide",
+            ordered: true,
         }
     }
 
@@ -1507,20 +1677,14 @@ mod tests {
         };
         let f = filter.map(|f| bicraft_dax::parse_expression(f).0.unwrap());
         let mut rel = |_: &Table, c: &Column| Some(format!("rel_{}", c.name));
-        bind(&model, fact, &v, f.as_ref(), &mut rel, &mut |_, _| None).map(|b| (b.m, b.kind, b.guards))
-    }
-
-    /// The M of every row's double and of the Currency rows' value of `value` (optionally under
-    /// `filter`), whose rows mix a Currency with another kind.
-    fn mixed(value: &str, filter: Option<&str>) -> Option<(String, String)> {
-        let model = model();
-        let fact = model.tables.first().unwrap();
-        let v = bicraft_dax::parse_expression(value).0.unwrap();
-        let f = filter.map(|f| bicraft_dax::parse_expression(f).0.unwrap());
-        let mut rel = |_: &Table, c: &Column| Some(format!("rel_{}", c.name));
-        let b = bind(&model, fact, &v, f.as_ref(), &mut rel, &mut |_, _| None)?;
-        assert_eq!(b.kind, Kind::Double, "{value}");
-        Some((b.m, b.cur?))
+        bind(
+            &model,
+            fact,
+            &v,
+            f.as_ref(),
+            &mut asked(&mut rel, &mut |_, _| None),
+        )
+        .map(|b| (b.m, b.kind, b.guards))
     }
 
     /// The guards of `value` (optionally under `filter`).
@@ -1549,6 +1713,11 @@ mod tests {
         assert_eq!(
             m("Sales[Qty] * RELATED(Product[List])", None),
             Some(("([#\"QTY\"]) * ([#\"rel_List\"])".into(), Kind::Currency))
+        );
+        // whole numbers the source holds as decimals
+        assert_eq!(
+            m("Sales[Wide] * Sales[Price]", None),
+            Some(("(Int64.From([#\"WIDE\"])) * ([#\"PRICE\"])".into(), Kind::Double))
         );
         assert_eq!(
             m("Sales[Amount] + Sales[Fee]", None).map(|x| x.1),
@@ -1624,12 +1793,11 @@ mod tests {
             ("Sales[Qty] / 0", None),
             ("Sales[Qty] / -0.0", None),
             ("DIVIDE(Sales[Qty])", None),
-            // branches mixing a Currency with another kind within a part of the value, or
-            // negated; a condition that is not a comparison, text
-            ("IF(Sales[Qty] > 0, Sales[Amount], Sales[Price]) + 1", None),
-            ("Sales[Qty] * IF(Sales[Qty] > 0, Sales[Amount], 0)", None),
-            ("-IF(Sales[Qty] > 0, Sales[Amount], 0)", None),
-            ("DIVIDE(IF(Sales[Qty] > 0, Sales[Amount], 0), 2)", None),
+            // an amount and an alternate that would be rounded to one; an alternate beside an amount; a whole number
+            // that is a decimal one by its type; a condition that is not a comparison, text
+            ("DIVIDE(Sales[Amount], Sales[Qty], Sales[Price]) + 1", None),
+            ("Sales[Amount] + DIVIDE(Sales[Qty], Sales[Price], 0)", None),
+            ("IF(Sales[Qty] > 0, Sales[Amount], 1.0)", None),
             ("IF(Sales[Qty], 1, 0)", None),
             // the bench's `dq.pg.rows` measure, which must read the rows
             ("IF(NOT ISBLANK(Sales[Qty]), Sales[Amount])", None),
@@ -1642,8 +1810,7 @@ mod tests {
             ("SWITCH(TRUE(), Sales[Qty], 1)", None),
             ("Sales[Qty]", Some("NOT(Sales[Name] = \"a\")")),
             ("Sales[Qty]", Some("Sales[Qty] > 1 || Sales[Price] > 0.5")),
-            // a Currency with a double (typed by the double's values), a rounding within another
-            ("Sales[Amount] + Sales[Price]", None),
+            // a rounding within another
             ("Sales[Amount] / 2 * Sales[Price]", None),
             ("(Sales[Amount] * 1.5) / Sales[Qty]", None),
             ("Sales[Name]", None),
@@ -1668,11 +1835,52 @@ mod tests {
     fn branches_mixing_a_currency_are_bound_as_doubles_and_as_the_currency_rows() {
         let amount = r#"Double.From(([#"AMOUNT"]) * 10000) / 10000"#;
         let qty = r#"(([#"QTY"]) ?? 0) > (0)"#;
+        // a Currency and whole numbers: a Currency, wherever the choice is
         assert_eq!(
-            mixed("IF(Sales[Qty] > 0, Sales[Amount], Sales[Qty])", None),
+            bound("IF(Sales[Qty] > 0, Sales[Amount], Sales[Qty])", None),
             Some((
-                format!(r#"if {qty} then ({amount}) else ([#"QTY"])"#),
-                format!(r#"if {qty} then ([#"AMOUNT"]) else null"#),
+                format!(r#"if {qty} then ([#"AMOUNT"]) else ([#"QTY"])"#),
+                Kind::Currency,
+                vec![format!(
+                    r#"if (not ({qty})) and (((([#"QTY"]) ?? 0) > 922337203685477) or ((([#"QTY"]) ?? 0) < -922337203685477)) then 1 else null"#
+                )]
+            ))
+        );
+        for (value, kind) in [
+            ("IF(Sales[Qty] > 0, Sales[Amount], 0) + 1", Kind::Currency),
+            (
+                "Sales[Qty] * IF(Sales[Qty] > 0, Sales[Amount], 0)",
+                Kind::Currency,
+            ),
+            ("-IF(Sales[Qty] > 0, Sales[Amount], 0)", Kind::Currency),
+            ("DIVIDE(IF(Sales[Qty] > 0, Sales[Amount], 0), 2)", Kind::Currency),
+            ("DIVIDE(Sales[Amount], Sales[Qty], 0) + 1", Kind::Currency),
+            (
+                "SWITCH(Sales[Qty], 1, Sales[Amount], 2, 1, Sales[Fee])",
+                Kind::Currency,
+            ),
+            (
+                "IF(Sales[Qty] > 0, Sales[Amount], Sales[Price]) + 1",
+                Kind::Double,
+            ),
+            ("-IF(Sales[Qty] > 0, Sales[Price], Sales[Amount])", Kind::Double),
+        ] {
+            assert_eq!(m(value, None).map(|x| x.1), Some(kind), "{value}");
+        }
+        // a Currency and a double added: a double, the amounts before it added as amounts
+        assert_eq!(
+            m("Sales[Price] + Sales[Amount]", None),
+            Some((format!(r#"List.Sum({{[#"PRICE"], {amount}}})"#), Kind::Double))
+        );
+        assert_eq!(
+            m("Sales[Amount] - Sales[Fee] + Sales[Price]", None),
+            Some((
+                concat!(
+                    r#"List.Sum({Double.From((List.Sum({[#"AMOUNT"], -([#"FEE"])})) * 10000) / 10000, "#,
+                    r#"[#"PRICE"]})"#
+                )
+                .into(),
+                Kind::Double
             ))
         );
         // beside a decimal number an amount is one, in every group (G656)
@@ -1683,18 +1891,26 @@ mod tests {
                 Kind::Double
             ))
         );
-        assert_eq!(
-            mixed("IF(Sales[Qty] > 0, Sales[Amount], Sales[Price])", None),
-            None
-        );
-        // the alternate of a division keeps its own type: in a choice, the rows tell
-        assert_eq!(
-            m(
-                "IF(Sales[Qty] > 0, DIVIDE(Sales[Qty], Sales[Price], Sales[Amount]), Sales[Price])",
-                None
+        // a division is of the type of its quotient: an amount in its place is a double, and a double in the place of an amount,
+        // which would be rounded, is left to the rows
+        for (value, kind) in [
+            (
+                "DIVIDE(Sales[Qty], Sales[Price], Sales[Amount])",
+                Some(Kind::Double),
             ),
-            None
-        );
+            (
+                "-DIVIDE(Sales[Qty], Sales[Price], Sales[Amount]) + 1",
+                Some(Kind::Double),
+            ),
+            (
+                "IF(Sales[Qty] > 0, DIVIDE(Sales[Qty], Sales[Price], Sales[Amount]), Sales[Price])",
+                Some(Kind::Double),
+            ),
+            ("DIVIDE(Sales[Amount], Sales[Qty], Sales[Price])", None),
+            ("DIVIDE(Sales[Amount], Sales[Qty], 1)", Some(Kind::Currency)),
+        ] {
+            assert_eq!(m(value, None).map(|x| x.1), kind, "{value}");
+        }
         // the Currency's range is guarded where its branch is taken
         assert_eq!(
             guards("IF(Sales[Qty] > 0, Sales[Price], Sales[Amount])", None),
@@ -1702,66 +1918,85 @@ mod tests {
                 r#"if (not ({qty})) and (((([#"AMOUNT"]) ?? 0) > 900719925474) or ((([#"AMOUNT"]) ?? 0) < -900719925474)) then 1 else null"#
             )]
         );
-        assert_eq!(
-            mixed("IF(Sales[Qty] > 0, Sales[Qty], Sales[Amount])", None).map(|x| x.1),
-            Some(format!(r#"if not ({qty}) then ([#"AMOUNT"]) else null"#))
-        );
-        assert_eq!(
-            mixed("SWITCH(Sales[Qty], 1, Sales[Amount], 2, 1, Sales[Fee])", None).map(|x| x.1),
-            Some(
-                concat!(
-                    r#"if List.Contains({1}, [#"QTY"]) then ([#"AMOUNT"]) else "#,
-                    r#"if not (List.Contains({2}, [#"QTY"])) then (([#"FEE"])) else null"#
-                )
-                .into()
-            )
-        );
-        assert_eq!(
-            mixed("DIVIDE(Sales[Qty], Sales[Price], Sales[Amount])", None).map(|x| x.1),
-            Some(r#"if (([#"PRICE"]) ?? 0) = 0 then ([#"AMOUNT"]) else null"#.into())
-        );
-        // a Currency quotient beside a whole alternate, nested and filtered
-        assert_eq!(
-            mixed("DIVIDE(Sales[Amount], Sales[Qty], 0)", None).map(|x| x.1),
-            Some(
-                concat!(
-                    r#"if not ((([#"QTY"]) ?? 0) = 0) then (Currency.From(Number.RoundAwayFromZero("#,
-                    r#"Double.From(([#"AMOUNT"]) * 10000) / (if ([#"QTY"]) = 0 then null else "#,
-                    r#"([#"QTY"]))) / 10000)) else null"#
-                )
-                .into()
-            )
-        );
-        assert_eq!(
-            mixed(
-                "IF(Sales[Qty] > 0, IF(Sales[Qty] > 5, Sales[Amount], Sales[Qty]), Sales[Fee] * 2)",
-                Some("Sales[Qty] <> 1")
-            )
-            .map(|x| x.1),
-            Some(
-                concat!(
-                    r#"if (([#"QTY"]) ?? 0) <> (1) then if (([#"QTY"]) ?? 0) > (0) then "#,
-                    r#"(if (([#"QTY"]) ?? 0) > (5) then ([#"AMOUNT"]) else null) else "#,
-                    r#"(([#"FEE"]) * (2)) else null"#
-                )
-                .into()
-            )
-        );
-        // one kind, or whole numbers with doubles: no Currency binding
-        let model = model();
-        let fact = model.tables.first().unwrap();
-        let mut rel = |_: &Table, c: &Column| Some(format!("rel_{}", c.name));
-        for v in [
-            "IF(Sales[Qty] > 0, Sales[Amount], Sales[Fee])",
-            "IF(Sales[Qty] > 0, 1, Sales[Price])",
+    }
+
+    /// A date is compared as a filter would compare it, a blank being 1899-12-30.
+    #[test]
+    fn dates_are_compared_as_dax_compares_them() {
+        let cond = |c: &str| m("Sales[Qty]", Some(c)).map(|x| x.0);
+        let kept = |c: &str| Some(format!(r#"if {c} then [#"QTY"] else null"#));
+        let day = r#"[#"DAY"]"#;
+        for (c, want) in [
+            (
+                "Sales[Day] >= dt\"2024-02-29\"",
+                format!("({day} <> null and ({day} >= #date(2024, 2, 29)))"),
+            ),
+            (
+                "DATE(2024, 2, 29) > Sales[Day]",
+                format!("not ({day} <> null and ({day} >= #date(2024, 2, 29)))"),
+            ),
+            (
+                "Sales[Day] <> DATE(2024, 2, 29)",
+                format!("not ({day} <> null and ({day} = #date(2024, 2, 29)))"),
+            ),
+            (
+                "Sales[Day] == dt\"2024-02-29\"",
+                format!("({day} <> null and ({day} = #date(2024, 2, 29)))"),
+            ),
+            (
+                "RELATED(Product[Since]) IN {DATE(2024, 1, 1), DATE(2024, 1, 2)}",
+                r#"([#"rel_Since"] <> null and ([#"rel_Since"] = #date(2024, 1, 1) or [#"rel_Since"] = #date(2024, 1, 2)))"#
+                    .to_string(),
+            ),
         ] {
-            let e = bicraft_dax::parse_expression(v).0.unwrap();
-            assert_eq!(
-                bind(&model, fact, &e, None, &mut rel, &mut |_, _| None).map(|b| b.cur),
-                Some(None),
-                "{v}"
-            );
+            assert_eq!(cond(c), kept(&want), "{c}");
         }
+        for c in [
+            // a time, a day that is none, a number, two columns
+            "Sales[Day] >= dt\"2024-02-29T06:00:00\"",
+            "Sales[Day] >= DATE(2024, 2, 30)",
+            "Sales[Day] >= 45000",
+            "Sales[Day] >= RELATED(Product[Since])",
+        ] {
+            assert_eq!(cond(c), None, "{c}");
+        }
+    }
+
+    /// Two columns of many texts are compared by the source, where no text is spelt in two ways.
+    #[test]
+    fn columns_of_many_texts_are_compared_by_the_source() {
+        let bound = |c: &str, more: &[&str]| {
+            let model = model();
+            let fact = model.tables.first().unwrap();
+            let v = bicraft_dax::parse_expression("Sales[Qty]").0.unwrap();
+            let f = bicraft_dax::parse_expression(c).0.unwrap();
+            let mut rel = |_: &Table, c: &Column| Some(format!("rel_{}", c.name));
+            let mut texts = |t: &Table, _: &Column| {
+                let from = if t.name == "Sales" { 0 } else { 400 };
+                let of = (from..from + 700).map(|i| format!("city {i}"));
+                Some(Arc::new(
+                    of.chain(more.iter().map(|x| x.to_string())).collect::<Vec<_>>(),
+                ))
+            };
+            bind(&model, fact, &v, Some(&f), &mut asked(&mut rel, &mut texts)).map(|b| b.m)
+        };
+        let same = r#"([#"NAME"] ?? "") = ([#"rel_Label"] ?? "")"#;
+        assert_eq!(
+            bound("Sales[Name] = RELATED(Product[Label])", &[]),
+            Some(format!(r#"if ({same}) then [#"QTY"] else null"#))
+        );
+        assert_eq!(
+            bound("Sales[Name] <> RELATED(Product[Label])", &[]),
+            Some(format!(r#"if not ({same}) then [#"QTY"] else null"#))
+        );
+        // an order, a text in two cases, one with a space the model drops
+        assert_eq!(bound("Sales[Name] < RELATED(Product[Label])", &[]), None);
+        assert_eq!(bound("Sales[Name] = RELATED(Product[Label])", &["City 3"]), None);
+        assert_eq!(bound("Sales[Name] = RELATED(Product[Label])", &["Lyon "]), None);
+        // a blank is no empty text for `==`
+        assert_eq!(bound("Sales[Name] == RELATED(Product[Label])", &[""]), None);
+        assert!(bound("Sales[Name] == RELATED(Product[Label])", &[]).is_some());
+        assert!(bound("Sales[Name] = RELATED(Product[Label])", &[""]).is_some());
     }
 
     #[test]

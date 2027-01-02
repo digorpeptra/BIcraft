@@ -186,8 +186,12 @@ fn low_of(m: usize) -> String {
     format!("[M{m}] - INT([M{m}] / 1000000) * 1000000")
 }
 
+/// What is written of an amount: past a Currency, one that is a whole number is written as such (G1389).
 fn number(units: i128) -> f64 {
-    units as f64 / 10_000.0
+    match is_past(units) && units % 10_000 == 0 {
+        true => (units / 10_000) as f64,
+        false => units as f64 / 10_000.0,
+    }
 }
 
 fn is_past(units: i128) -> bool {

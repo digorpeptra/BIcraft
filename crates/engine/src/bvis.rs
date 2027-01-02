@@ -229,6 +229,19 @@ const SHAPE_ITEMS: &[(&str, &str)] = &[
     ("values", "Each value"),
 ];
 const CENTER_ITEMS: &[(&str, &str)] = &[("median", "Median"), ("mean", "Mean")];
+/// The order of its boxes, and what the values of a histogram count when they are durations.
+const ORDER_ITEMS: &[(&str, &str)] = &[
+    ("data", "As in the data"),
+    ("highest", "Highest value"),
+    ("lowest", "Lowest value"),
+];
+const TIME_ITEMS: &[(&str, &str)] = &[
+    ("none", "None"),
+    ("days", "Days"),
+    ("hours", "Hours"),
+    ("minutes", "Minutes"),
+    ("seconds", "Seconds"),
+];
 
 /// The display name of a value of a drop-down list.
 fn enum_display(v: &str) -> &'static str {
@@ -240,6 +253,8 @@ fn enum_display(v: &str) -> &'static str {
         .chain(PLACE_ITEMS)
         .chain(SHAPE_ITEMS)
         .chain(CENTER_ITEMS)
+        .chain(ORDER_ITEMS)
+        .chain(TIME_ITEMS)
         .chain(ALIGN_ITEMS)
         .find(|(value, _)| *value == v)
         .map_or("", |(_, name)| *name)
@@ -602,12 +617,19 @@ pub const ROW_COLORS: &[(&str, &str, &str)] = &[
     ("gauge", "colors", "value"),
     ("gauge", "colors", "good"),
     ("gauge", "colors", "bad"),
+    ("ring", "colors", "default"),
+    ("card", "cards", "valueColor"),
     // what stands out in a visual identity, by a measure's rule (`identity::RULED`)
     ("bullet", "idAccent", "color"),
     ("dumbbell", "idAccent", "color"),
     ("waterfall", "idAccent", "color"),
     ("mekko", "idAccent", "color"),
     ("scatter", "idAccent", "color"),
+    ("ring", "idAccent", "color"),
+    ("map", "idAccent", "color"),
+    ("org", "idAccent", "color"),
+    ("sankey", "idAccent", "color"),
+    ("calendar", "idAccent", "color"),
 ];
 
 /// The colour properties a measure may set for the whole visual, evaluated once without its
@@ -619,6 +641,7 @@ const WHOLE_COLORS: &[(&str, &str, &str)] = &[
     ("gauge", "colors", "value"),
     ("gauge", "colors", "good"),
     ("gauge", "colors", "bad"),
+    ("card", "cards", "valueColor"),
 ];
 
 /// Whether a measure may set colour `object.property` of a visual of kind `kind` as a whole.

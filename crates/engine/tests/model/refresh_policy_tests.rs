@@ -334,3 +334,51 @@ fn a_policy_is_added_to_and_removed_from_an_opened_pbix() {
     run(&mut again, "file.open", json!({"path": path}));
     assert!(table_snap(&again, "Orders").get("refresh_policy").is_none());
 }
+
+/// The rows at the first moment of a period are in one partition: a query with an equal sign on both bounds, or on neither, is
+/// refused, whatever the side the parameter is on (G10).
+#[test]
+fn the_bounds_of_a_policy_have_one_equal_sign() {
+    let periods = json!({"n": 1, "unit": "month"});
+    let of = |filter: &str| {
+        let mut s = model(true);
+        let m = s.model.as_mut().unwrap();
+        let t = m.tables.iter_mut().find(|t| t.name == "Orders").unwrap();
+        let q = FILTERED.replace("[OrderDate] >= RangeStart and [OrderDate] < RangeEnd", filter);
+        assert!(q.contains(filter));
+        t.partitions[0].expression = Some(q);
+        s.execute(
+            "table.set_refresh_policy",
+            &json!({"table": "Orders", "store": periods, "refresh": periods}),
+        )
+    };
+    for (filter, says) in [
+        (
+            "[OrderDate] >= RangeStart and [OrderDate] <= RangeEnd",
+            "would be loaded twice",
+        ),
+        (
+            "RangeStart <= [OrderDate] and RangeEnd >= [OrderDate]",
+            "would be loaded twice",
+        ),
+        (
+            "[OrderKey] >= ToKey(RangeStart) and [OrderKey] <= ToKey(RangeEnd)",
+            "would be loaded twice",
+        ),
+        (
+            "[OrderDate] > RangeStart and [OrderDate] < RangeEnd",
+            "would be in no partition",
+        ),
+    ] {
+        let e = of(filter).unwrap_err();
+        assert!(e.contains(says) && e.contains("Write "), "{filter}: {e}");
+    }
+    for filter in [
+        "[OrderDate] > RangeStart and [OrderDate] <= RangeEnd",
+        "RangeStart <= [OrderDate] and not ([OrderDate] >= RangeEnd)",
+        // (the last moment before it is no equal sign on the bound)
+        "[OrderDate] >= RangeStart and [OrderDate] <= RangeEnd - #duration(0, 0, 0, 1)",
+    ] {
+        assert!(of(filter).is_ok(), "{filter}");
+    }
+}

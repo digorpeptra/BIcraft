@@ -1,4 +1,4 @@
-//! The scalar functions of the plan by blocks (`docs/dev/batch-evaluation.md`): each a function of values that
+//! The scalar functions of the plan by blocks (`docs/dev/engine.md`, "Add a function"): each a function of values that
 //! any thread may call, made of the evaluator's own. One not listed here is asked of the evaluator itself,
 //! once for each different value ([`bridged`]).
 //!
@@ -17,6 +17,7 @@ use bicraft_vertipaq::system::TextStorage;
 use super::super::currency::Kind;
 use super::super::storage::{pure_function, word_argument};
 use super::super::tables::{as_type, in_a_column, turns};
+use super::super::values::{date_number, date_of_numbers};
 use super::super::{
     CONVERT_LOCALE, Fail, INTERVALS, V, abs_int_sign, arith, compare_vals, date_diff, date_of, dax_error,
     equal_vals, holds, keyword, least_or_greatest, math, negate, num, round, same_value, shift_month,
@@ -38,6 +39,8 @@ pub(super) struct Known {
     pub(super) convert: &'static Locale,
     /// `INT`, the same wherever a question has it ([`Known::is_int`]).
     pub(super) int: Kernel,
+    /// [`as_currency`], the same wherever a question has it ([`Known::is_amount`]).
+    pub(super) amount: Kernel,
     pub(super) keys: Arc<TextStorage>,
 }
 
@@ -172,8 +175,19 @@ pub(super) fn division() -> Kernel {
     Arc::clone(ONE.once(one))
 }
 
+/// `ROUND`, the same wherever a question has it ([`is_rounding`]).
+fn rounding() -> Kernel {
+    static ONE: std::sync::OnceLock<Kernel> = std::sync::OnceLock::new();
+    Arc::clone(ONE.once(|| Arc::new(|v| told(round(v.get(0)?, v.get(1)?)))))
+}
+
+/// Whether `k` is `ROUND`.
+pub(super) fn is_rounding(k: &Kernel) -> bool {
+    is_one(k, &rounding())
+}
+
 /// Whether two are one, not only alike.
-fn is_one(a: &Kernel, b: &Kernel) -> bool {
+pub(super) fn is_one(a: &Kernel, b: &Kernel) -> bool {
     std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b))
 }
 
@@ -194,6 +208,11 @@ impl Known {
     /// Whether `k` is `INT`.
     pub(super) fn is_int(&self, k: &Kernel) -> bool {
         is_one(k, &self.int)
+    }
+
+    /// Whether `k` is [`as_currency`].
+    pub(super) fn is_amount(&self, k: &Kernel) -> bool {
+        is_one(k, &self.amount)
     }
 }
 
@@ -287,6 +306,15 @@ pub(super) fn count(v: &V) -> Result<i64, Wrong> {
     Ok(x.trunc() as i64)
 }
 
+/// [`count`] of `LEFT`, `RIGHT` and `MID` ([`pieces::nearest`]).
+pub(super) fn nearest(v: &V) -> Result<i64, Wrong> {
+    let x = num(v)?.unwrap_or(0.0);
+    if !x.is_finite() || x.abs() > 1.0e9 {
+        return wrong("a number out of range");
+    }
+    Ok(super::super::pieces::nearest(x) as i64)
+}
+
 /// The function `up` of values, called on any thread; `with`: its arguments that are constants; `of`: the types of
 /// the first two by their expressions, where they are known. `None`: it is asked of the evaluator ([`bridged`]).
 pub(super) fn kernel(
@@ -339,7 +367,15 @@ pub(super) fn kernel(
             })
         }
         ("POWER", 2) => Arc::new(|v| told(text::power(v.get(0)?, v.get(1)?))),
-        ("ROUND", 2) => Arc::new(|v| told(round(v.get(0)?, v.get(1)?))),
+        ("ROUND", 2) => return Some(rounding()),
+        // (each argument is judged before the next is read)
+        ("DATE", 3) => Arc::new(|v| {
+            let mut part = [0i64; 3];
+            for (i, slot) in part.iter_mut().enumerate() {
+                *slot = date_number(v.get(i)?).map_err(Wrong::from)?;
+            }
+            told(date_of_numbers(part))
+        }),
         ("EDATE" | "EOMONTH", 2) => {
             let up = ["EDATE", "EOMONTH"].into_iter().find(|f| *f == up)?;
             Arc::new(move |v| {

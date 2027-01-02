@@ -329,3 +329,147 @@ fn folding_indicators_and_native_queries_of_sql_server_steps() {
     );
     assert_eq!(n["native"], "SELECT 1 AS x", "{n}");
 }
+
+/// The orders of a second server: other rows under the same names.
+fn answer_of_the_real_one(q: &str) -> Option<Vec<u8>> {
+    match q {
+        "SELECT [id], [qty] FROM [dbo].[Orders]" => Some(orders(&[(7, 40), (8, 50), (9, 60)])),
+        _ => answer(q),
+    }
+}
+
+/// A PBIX that holds its rows is given another server (G50): it keeps them, says they are older until a refresh,
+/// in the session, in the file, in a project made from it, and reads the new server then.
+#[test]
+fn a_pbix_with_rows_moves_to_another_server() {
+    let (test, real) = (
+        fake_server(),
+        fake::start(Script::new(USER, PASSWORD, Arc::new(answer_of_the_real_one))).unwrap(),
+    );
+    let trusting = |path: &std::path::Path| {
+        let mut s = session();
+        run(&mut s, "file.open", json!({"path": path}));
+        credentials(&mut s, &test);
+        credentials(&mut s, &real);
+        s
+    };
+    let m = |server: &str| {
+        format!(
+            "let Source = Sql.Database({server}, \"Sales\"), T = Source{{[Schema=\"dbo\",Item=\"Orders\"]}}[Data] in T"
+        )
+    };
+    let sum = |s: &mut Session| {
+        let v = run(
+            s,
+            "dax.evaluate",
+            json!({"query": "EVALUATE ROW(\"q\", SUM(Orders[qty]))"}),
+        );
+        (
+            v["results"][0]["rows"][0]["[q]"].clone(),
+            v["older_rows"].is_array(),
+        )
+    };
+    let older = |qty: i64| (json!(qty), true);
+    let fresh = |qty: i64| (json!(qty), false);
+    // the server in the query of the table, or in a parameter it reads
+    for by_parameter in [false, true] {
+        let dir = TempDir::new("engine-sqlserver-moved");
+        let path = dir.join("shop.pbix");
+        let mut s = session();
+        credentials(&mut s, &test);
+        let (query, moves) = match by_parameter {
+            false => (
+                m(&format!("\"{}\"", test.server())),
+                json!({"servers": {test.server(): real.server()}}),
+            ),
+            true => {
+                let parameter = format!(
+                    "\"{}\" meta [IsParameterQuery=true, Type=\"Text\"]",
+                    test.server()
+                );
+                run(
+                    &mut s,
+                    "expression.add",
+                    json!({"name": "Host", "expression": parameter}),
+                );
+                let yaml = format!(
+                    "profiles:\n  real:\n    parameters:\n      Host: '{}'\n",
+                    real.server()
+                );
+                std::fs::write(dir.join("bicraft.env.yaml"), yaml).unwrap();
+                (
+                    m("Host"),
+                    json!({"profile": "real", "env_file": dir.join("bicraft.env.yaml")}),
+                )
+            }
+        };
+        run(
+            &mut s,
+            "source.load",
+            json!({"tables": [{"name": "Orders", "m": query}], "allow_connectors": ["sqlserver"]}),
+        );
+        // (a save reads no database: the rows come by a refresh of a project)
+        run(
+            &mut s,
+            "file.save_as",
+            json!({"path": dir.join("first").join("shop.pbip")}),
+        );
+        run(
+            &mut s,
+            "model.refresh",
+            json!({"allow_connectors": ["sqlserver"]}),
+        );
+        run(&mut s, "file.save_as", json!({"path": path}));
+        let mut s = trusting(&path);
+        assert_eq!(sum(&mut s), fresh(8));
+
+        let id = if by_parameter {
+            "env.apply"
+        } else {
+            "sources.rebase"
+        };
+        let v = run(&mut s, id, moves.clone());
+        assert_eq!(v["rows_kept"], json!(["Orders"]), "{v}");
+        assert_eq!(sum(&mut s), older(8), "moved");
+        run(&mut s, "file.save", json!({}));
+        assert_eq!(sum(&mut s), older(8), "saved");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(sum(&mut s), fresh(8), "undone past the save");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(sum(&mut s), older(8), "redone");
+
+        let mut s = trusting(&path);
+        assert_eq!(sum(&mut s), older(8), "opened again");
+        let project = dir.join("project").join("shop.pbip");
+        run(&mut trusting(&path), "file.save_as", json!({"path": project}));
+        assert_eq!(sum(&mut trusting(&project)), older(8), "as a project");
+
+        // back to the first server, the rows are its own; a name is changed meanwhile
+        run(
+            &mut s,
+            "table.rename",
+            json!({"name": "Orders", "new_name": "Sold"}),
+        );
+        run(
+            &mut s,
+            "table.rename",
+            json!({"name": "Sold", "new_name": "Orders"}),
+        );
+        if !by_parameter {
+            let back = json!({"servers": {real.server(): test.server()}});
+            run(&mut s, "sources.rebase", back);
+            assert_eq!(sum(&mut s), fresh(8), "moved back");
+            run(&mut s, "file.save", json!({}));
+            assert_eq!(sum(&mut trusting(&path)), fresh(8), "moved back and saved");
+            run(&mut s, "sources.rebase", moves);
+        }
+        run(&mut s, "file.save", json!({}));
+        run(
+            &mut s,
+            "model.refresh",
+            json!({"allow_connectors": ["sqlserver"]}),
+        );
+        assert_eq!(sum(&mut s), fresh(150), "refreshed");
+        assert_eq!(sum(&mut trusting(&path)), fresh(150), "refreshed, in the file");
+    }
+}

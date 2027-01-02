@@ -8,6 +8,7 @@ use bicraft_model::{Role, TablePermission};
 use super::super::batch::by_plan;
 use super::super::same_tests::{Few, random, session, text};
 use super::super::storage_fuzz::Rng;
+use super::super::{Env, RowB, Scope};
 use super::*;
 use crate::Session;
 use crate::preview::rls::keep_rows;
@@ -36,8 +37,6 @@ pub(super) fn kept_rows(eng: &mut Engine<'_, '_>, t: TabId, expr: &Expr) -> Resu
                 fc: &fc,
                 rc: &rc,
                 env: &env,
-                depth: 0,
-                mdepth: 0,
             };
             let v = eng.scalar(expr, &scope).map_err(fail_text)?;
             truth(&v).map_err(fail_text)
@@ -108,6 +107,12 @@ pub(super) fn cross(
                 }
             }
         }
+        // (the blank row of the many side has a blank key, which the other side may not have)
+        let without = map.first().is_none_or(|t| *t == NONE);
+        unmatched |= !blanks.by_value
+            && without
+            && blanks.reach(r.from_t)
+            && eng.has_blank_row(r.from_t).map_err(fail_text)?;
         let n = to.codes.len();
         if r.one_to_one {
             // the to rows without a partner go with the from side's blank row
@@ -218,6 +223,7 @@ fn secured(s: &Session, roles: &[&Role], by_row: bool) -> Result<Secured, String
             limits: &limits,
         },
         roles,
+        &HashMap::new(),
         &HashMap::new(),
     );
     ROW_BY_ROW.with(|b| b.set(false));

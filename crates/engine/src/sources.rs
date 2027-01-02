@@ -11,6 +11,7 @@
 //! regard to case and with `\` and `/` alike, POSIX paths exactly; a root matches whole folder
 //! names only (`C:\data` is not a prefix of `C:\database`).
 
+use bicraft_model::NameCase;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -19,7 +20,8 @@ use bicraft_data::m::sources::{
     Form, ParamInfo, ParamValue, Part, Role, SourceCall, TextLit, parameter_info, source_calls, text_literal,
 };
 use bicraft_data::m::{analyze_all, identifier};
-use bicraft_model::{NamedExpression, SemanticModel};
+use bicraft_model::{NamedExpression, SemanticModel, Table, rows_kept};
+use bicraft_pbix::structural;
 use serde_json::{Value, json};
 
 use crate::Session;
@@ -949,55 +951,100 @@ pub(crate) fn text_parameter_m(value: &str) -> String {
     )
 }
 
-/// Refuses rewrites on a PBIX whose DataModel holds the rows: its stored data would no longer
-/// match the queries.
-pub(crate) fn refuse_pbix_with_data(s: &Session) -> Result<(), String> {
-    if crate::partition::pbix_with_data(s) {
-        return Err(
-            "this PBIX stores the rows its queries loaded; rewriting their sources would leave data \
-             that no longer matches the queries. Save it as a PBIP project (file.save_as {path: \
-             \"out/Name.pbip\"}), rewrite the sources there and refresh it in Power BI Desktop (or \
-             pass dry_run: true to preview)"
-                .into(),
-        );
-    }
-    Ok(())
+/// The tables of stored rows that read a query `to` has with another text than `now`, as positions.
+/// DirectQuery tables have no rows.
+fn tables_moved(now: &SemanticModel, to: &SemanticModel) -> Vec<usize> {
+    let shared: Vec<&str> = to
+        .expressions
+        .iter()
+        .zip(&now.expressions)
+        .filter(|(e, was)| e.expression != was.expression)
+        .map(|(e, _)| e.name.as_str())
+        .collect();
+    let moved = |(t, was): (&Table, &Table)| {
+        let text = |p: &bicraft_model::Partition| p.expression.clone().unwrap_or_default();
+        let mut texts = t.partitions.iter().map(text);
+        t.partitions != was.partitions
+            || texts.any(|m| shared.iter().any(|q| crate::partition::reaches(to, &m, q)))
+    };
+    let tables = to.tables.iter().zip(&now.tables).enumerate();
+    tables
+        .filter(|(_, (t, _))| {
+            !crate::storage_mode::is_direct_query(to, t) && !crate::preview::is_calculated(t)
+        })
+        .filter(|(_, pair)| moved(*pair))
+        .map(|(i, _)| i)
+        .collect()
 }
 
-/// Commits `plan` on a PBIX whose `DataModel` holds the rows: the tables it touches are loaded from their files where
-/// they are now, as Close & Apply loads a query changed (`query.apply`), so no row is kept from another place. Only for
-/// tables that read files, all found: a save reads no database. The tables loaded, with their rows.
-fn reload_pbix(s: &mut Session, plan: &Plan) -> Result<Value, String> {
-    let mut to = crate::commands::model(s)?.clone();
-    plan.apply_to(&mut to)?;
+/// What `plan` does to a PBIX whose `DataModel` holds the rows of tables it gives another place.
+enum Moved {
+    /// Nothing: no table of rows reads what it changes.
+    None,
+    /// The queries to load again, `{name, expression}`: every table moved reads files, which are read where they
+    /// are now, as Close & Apply loads a query changed (`query.apply`), so no row is kept from another place.
+    Load(Vec<Value>),
+    /// The model with the plan, and the tables that keep the rows they have: an edit reads no database, so those
+    /// are older than the model until a refresh.
+    Keep(Box<SemanticModel>, Vec<String>),
+}
+
+fn moved(s: &Session, plan: &Plan) -> Result<Moved, String> {
     let now = crate::commands::model(s)?;
-    let mut queries: Vec<(&str, &str)> = Vec::new();
-    for (e, was) in to.expressions.iter().zip(&now.expressions) {
-        if e.expression != was.expression {
-            queries.push((&e.name, &e.expression));
-        }
+    let mut to = now.clone();
+    plan.apply_to(&mut to)?;
+    let tables = tables_moved(now, &to);
+    if tables.is_empty() {
+        return Ok(Moved::None);
     }
-    for (t, was) in to.tables.iter().zip(&now.tables) {
-        let changed = t
-            .partitions
+    let of = |i: &usize| Some((to.tables.get(*i)?, now.tables.get(*i)?));
+    let database = tables.iter().filter_map(of).any(|(t, _)| {
+        let mut texts = t.partitions.iter().filter_map(|p| p.expression.as_deref());
+        t.partitions.len() > 1 || texts.any(|m| !crate::partition::connectors(&to, m).is_empty())
+    });
+    if plan.new_param.is_none() && !database {
+        let shared = to.expressions.iter().zip(&now.expressions);
+        let shared = shared
+            .filter(|(e, was)| e.expression != was.expression)
+            .map(|(e, _)| json!({"name": e.name, "expression": e.expression}));
+        let own = tables
             .iter()
-            .zip(&was.partitions)
-            .filter(|(p, w)| p.expression != w.expression);
-        for (i, (p, _)) in changed.enumerate() {
-            if i > 0 || t.partitions.len() > 1 {
-                return refuse_pbix_with_data(s).map(|()| Value::Null);
-            }
-            queries.push((&t.name, p.expression.as_deref().unwrap_or_default()));
-        }
+            .filter_map(of)
+            .filter(|(t, was)| t.partitions != was.partitions)
+            .filter_map(|(t, _)| {
+                Some(json!({"name": t.name, "expression": t.partitions.first()?.expression}))
+            });
+        return Ok(Moved::Load(shared.chain(own).collect()));
     }
-    let database = |m: &str| !crate::partition::connectors(&to, m).is_empty();
-    if plan.new_param.is_some() || queries.is_empty() || queries.iter().any(|(_, m)| database(m)) {
-        return refuse_pbix_with_data(s).map(|()| Value::Null);
-    }
-    let queries: Vec<Value> = queries
+    // rows that the file does not have yet are read at the save, by the query they came with
+    let saved = crate::history::saved_model(s);
+    let held = saved.as_ref().map_or(now, |h| h.get());
+    let missing = crate::preview::loaded_not_held(held, now);
+    let names: Vec<String> = tables
         .iter()
-        .map(|(name, m)| json!({"name": name, "expression": m}))
+        .filter_map(of)
+        .map(|(t, _)| t.name.clone())
         .collect();
+    if let Some(t) = names.iter().find(|t| missing.contains(t)) {
+        return Err(format!(
+            "the rows of table `{t}` are not in the file yet: save it (file.save), then give its source another \
+             place (or pass dry_run: true to preview)"
+        ));
+    }
+    let info = crate::refresh_info::load(s);
+    for i in &tables {
+        let (Some(t), Some(was)) = (to.tables.get_mut(*i), now.tables.get(*i)) else {
+            continue;
+        };
+        let stored = structural::stored_table(held, now, &was.name).map_or(&was.name, |h| &h.name);
+        let read = info.as_ref().and_then(|x| x.table(stored)?.last_refresh());
+        rows_kept::keep_rows(was, t, read);
+    }
+    Ok(Moved::Keep(Box::new(to), names))
+}
+
+/// Loads `queries` from the files where `plan` has them now. The tables loaded, with their rows.
+fn reload(s: &mut Session, plan: &Plan, queries: &[Value]) -> Result<Value, String> {
     let mut call = json!({"queries": queries});
     // the folder named is the one the files are read in; a server has its own rule on folders
     if s.server.is_none()
@@ -1039,17 +1086,47 @@ pub(crate) fn commit(
     if dry_run || plan.is_empty() {
         return Ok(result);
     }
-    if crate::partition::pbix_with_data(s) {
-        let v = reload_pbix(s, &plan)?;
-        if let Some(o) = result.as_object_mut() {
-            o.insert("reloaded".into(), v);
+    let moved = match crate::partition::pbix_with_data(s) {
+        true => moved(s, &plan)?,
+        false => Moved::None,
+    };
+    // (an edit's own warnings take the place of those of its result)
+    let warnings = plan.warnings.clone();
+    match moved {
+        Moved::Load(queries) => {
+            let v = reload(s, &plan, &queries)?;
+            if let Some(o) = result.as_object_mut() {
+                o.insert("reloaded".into(), v);
+            }
+            Ok(result)
         }
-        return Ok(result);
+        Moved::Keep(to, tables) => {
+            let named: Vec<&str> = tables.iter().map(String::as_str).collect();
+            let told = format!(
+                "{} the rows read from the former source: refresh the data (model.refresh) to read the new one",
+                match named.len() {
+                    1 => format!("{} keeps", crate::kept_rows::named(&named)),
+                    _ => format!("{} keep", crate::kept_rows::named(&named)),
+                }
+            );
+            if let Some(o) = result.as_object_mut() {
+                o.insert("rows_kept".into(), json!(tables));
+            }
+            apply(s, &strip(p), |m| {
+                *m = *to;
+                let mut e = Edit::new(result);
+                e.notes = warnings;
+                e.notes.push(told);
+                Ok(e)
+            })
+        }
+        Moved::None => apply(s, &strip(p), |m| {
+            plan.apply_to(m)?;
+            let mut e = Edit::new(result);
+            e.notes = warnings;
+            Ok(e)
+        }),
     }
-    apply(s, &strip(p), |m| {
-        plan.apply_to(m)?;
-        Ok(Edit::new(result))
-    })
 }
 
 /// The parameters without the keys `edit::apply` reads itself (`force`, `update_report`).
@@ -1106,7 +1183,7 @@ fn check_param_target(m: &SemanticModel, sc: &Scan, name: &str) -> Result<bool, 
             "`{name}` is a query of the model, not a parameter (IsParameterQuery): choose another name"
         ));
     }
-    if m.tables.iter().any(|t| t.name.eq_ignore_ascii_case(name)) {
+    if m.tables.iter().any(|t| t.name.same_name(name)) {
         return Err(format!(
             "`{name}` is a table of the model: choose another parameter name"
         ));

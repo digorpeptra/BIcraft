@@ -1,5 +1,5 @@
 //! `cargo xtask schema-watch [--json] [--no-diff]`: tells when Microsoft publishes newer versions
-//! of the formats bicraft writes or reads (docs/dev/schema-watch.md).
+//! of the formats bicraft writes or reads (docs/dev/checks.md, "Format version watch").
 //!
 //! Ours: the table in `bicraft-versions` (what the writers use), the PBIR schemas vendored under
 //! `crates/pbir/schemas/` (what the validator knows) and the vendored report theme schema.
@@ -620,7 +620,7 @@ pub fn to_text(report: &Report, code: u8) -> String {
     line(String::new());
     line(match code {
         EXIT_OK => "Result: nothing needs action (exit 0).".into(),
-        _ => "Result: ACTION NEEDED (exit 1), see docs/dev/schema-watch.md.".into(),
+        _ => "Result: ACTION NEEDED (exit 1), see docs/dev/checks.md.".into(),
     });
     s
 }
@@ -934,7 +934,7 @@ mod tests {
                 "fabric/item/report/localSettings/1.1.0/schema.json",
             ],
             None,
-            &["2.157", "2.158"],
+            &["2.159", "2.160"],
         );
         let p = row(&r, "gitIntegration/platformProperties");
         assert_eq!((p.status, p.action), (Status::NewerMinor, false));
@@ -947,7 +947,7 @@ mod tests {
         assert_eq!(exit_code(&r), EXIT_OK);
         let n = newer(&r);
         assert!(n.contains(&("gitIntegration/platformProperties".into(), v("2.0.0"), v("2.1.0"))));
-        assert!(n.iter().any(|(k, _, to)| k == THEME_KEY && *to == v("2.158")));
+        assert!(n.iter().any(|(k, _, to)| k == THEME_KEY && *to == v("2.160")));
     }
 
     #[test]

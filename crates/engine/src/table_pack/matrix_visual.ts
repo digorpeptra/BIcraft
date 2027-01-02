@@ -13,7 +13,7 @@ import { Point, cellOf } from "./base";
 import { TableVisual } from "./host";
 import { Hit } from "./kit";
 import { MAX_ROWS } from "./runtime/cuts";
-import { MAX_COLS, MAX_LEVELS, MAX_VALUES, NEGATIVE, TOTAL, layoutMatrix } from "./matrix";
+import { MAX_COLS, MAX_LEVELS, MAX_VALUES, NEGATIVE, RULED, TOTAL, layoutMatrix } from "./matrix";
 import { Drawn, lineOf, valueText } from "./parts";
 import { Contrast } from "./runtime/contrast";
 import { Card, card, color, dropdown, group, number, textInput, toggle } from "./runtime/formatting";
@@ -29,6 +29,8 @@ interface Line {
     nodes: any[];
     texts: string[];
     drawn: any;
+    /** With the values on rows, the value this row is of (undefined: a member's own row). */
+    v?: number;
 }
 
 function childrenOf(node: any): any[] {
@@ -51,6 +53,8 @@ function valueNames(values: any[], written: string): { value: string; displayNam
 }
 
 const ALIGN = [["auto", "Automatic"], ["start", "Start"], ["center", "Center"], ["end", "End"]];
+/** What the rule of the cells colours. */
+const PAINT = [["ground", "Background"], ["text", "Text"], ["icon", "An icon"]];
 
 export class Visual extends TableVisual implements IVisual {
     private rows: Line[] = [];
@@ -58,6 +62,8 @@ export class Visual extends TableVisual implements IVisual {
     /** The columns past MAX_COLS, and whether rows are left past MAX_ROWS. */
     private colsLeft = 0;
     private more = false;
+    /** The values stand on rows, one under the other, in the place of columns. */
+    private onRows = false;
     private values: any[] = [];
     private rowSources: any[] = [];
     private columnSources: any[] = [];
@@ -113,6 +119,50 @@ export class Visual extends TableVisual implements IVisual {
         this.columnSources = at.slice(0, Math.max(deep, 0)).map((l: any, i: number) => sourcesOf(at, i)[0] || {});
         this.cols = this.columnsOf(m.columns ? m.columns.root : null, at, Math.max(deep, 0));
         this.rows = this.rowsOf(m.rows ? m.rows.root : null, levels);
+        this.onRows = this.values.length > 1 && this.value("labels", "onRows", false);
+        if (this.onRows) {
+            this.turnValues();
+        }
+    }
+
+    /** The values on rows: each member's row, then one for each value under it, and one column for each column member. */
+    private turnValues(): void {
+        const groups: { first: Line; at: number[] }[] = [];
+        const ix = new Map<string, number>();
+        this.cols.forEach((c, i) => {
+            const key = c.drawn.ids.join() + "|" + c.drawn.path.length;
+            let g = ix.get(key);
+            if (g === undefined) {
+                g = groups.length;
+                ix.set(key, g);
+                groups.push({ first: c, at: [] });
+            }
+            groups[g].at[c.drawn.v] = i;
+        });
+        const out: Line[] = [];
+        for (const r of this.rows) {
+            const d = r.drawn;
+            const lead = d.label !== "" || d.state !== "";
+            if (out.length + this.values.length + 1 > MAX_ROWS) {
+                this.more = true;
+                break;
+            }
+            if (lead) {
+                out.push({ nodes: r.nodes, texts: r.texts, drawn: Object.assign({}, d, { cells: [], formats: [] }) });
+            }
+            this.values.forEach((s, v) => {
+                const own = groups.map((g) => (g.at[v] === undefined ? null : d.formats[g.at[v]]) || (typeof s.format === "string" ? s.format : ""));
+                const cells = groups.map((g) => (g.at[v] === undefined ? null : d.cells[g.at[v]]));
+                out.push({ nodes: r.nodes, texts: r.texts, v, drawn: { depth: d.depth + (lead ? 1 : 0), label: s.displayName, state: "", total: d.total, cells, formats: own } });
+            });
+        }
+        this.rows = out;
+        this.cols = groups.map((g) => ({ nodes: g.first.nodes, texts: g.first.texts, drawn: Object.assign({}, g.first.drawn, { v: 0 }) }));
+    }
+
+    /** The value a cell is of. */
+    private valueOf(r: Line, c: Line): any {
+        return this.values[r.v !== undefined ? r.v : c.drawn.v] || {};
     }
 
     /** The columns, in the order of the rows' values: the leaves of the column members' tree. */
@@ -205,18 +255,29 @@ export class Visual extends TableVisual implements IVisual {
             body: this.rows.map((r) => r.drawn),
             cols: this.cols.map((c) => c.drawn),
             colsLeft: this.colsLeft,
+            sort: this.sorts() ? this.sorted() : undefined,
             unread: this.more ? { all: null } : undefined,
-            names: this.values.map((s) => s.displayName),
+            // (on rows, the values' names are the rows')
+            names: this.onRows ? [""] : this.values.map((s) => s.displayName),
             formats: this.values.map((s) => (typeof s.format === "string" ? s.format : "")),
             rowName: this.rowSources.length > 0 ? this.rowSources[0].displayName : "",
             options: {
                 rowHeadWidth: this.widths.rowHead || this.value("widths", "rowHead", 0),
                 columnWidth: this.widths.column || this.value("widths", "column", 0),
                 fillWidth: this.value("widths", "fill", true),
-                barsShow: this.value("bars", "show", false),
+                columnWidths: this.value("widths", "byValue", ""),
+                barsShow: !this.onRows && this.value("bars", "show", false),
                 barsValue: this.value("bars", "value", ""),
                 barsColor: this.value("bars", "color", ""),
                 barsNegative: this.value("bars", "negative", ""),
+                rulesShow: !this.onRows && this.value("rules", "show", false),
+                rulesValue: this.value("rules", "value", ""),
+                rulesPaint: this.value("rules", "paint", "ground"),
+                rulesLimit1: this.value("rules", "limit1", null),
+                rulesLimit2: this.value("rules", "limit2", null),
+                rulesLow: this.value("rules", "low", ""),
+                rulesMiddle: this.value("rules", "middle", ""),
+                rulesHigh: this.value("rules", "high", ""),
                 lineShow: this.value("rowLine", "show", false),
                 lineColor: this.value("rowLine", "color", ""),
                 rowPadding: this.value("grid", "rowPadding", NaN),
@@ -283,7 +344,8 @@ export class Visual extends TableVisual implements IVisual {
 
     protected keyOf(hit: Hit): string {
         const r = this.rows[hit.r];
-        return [hit.part, hit.c, hit.part === "col" ? hit.level : r && !r.drawn.total ? r.texts.join("\u001f") : "=" + (r ? "total" : "")].join("|");
+        const of = r && r.v !== undefined ? [r.v] : [];
+        return [hit.part, hit.c, ...of, hit.part === "col" ? hit.level : r && !r.drawn.total ? r.texts.join("\u001f") : "=" + (r ? "total" : "")].join("|");
     }
 
     protected point(hit: Hit): Point {
@@ -303,7 +365,7 @@ export class Visual extends TableVisual implements IVisual {
         }
         if (hit.part === "line" && r && c) {
             // a line's cell: its first and its last value, each under its date
-            const s = this.values[c.drawn.v] || {};
+            const s = this.valueOf(r, c);
             const f = typeof s.format === "string" ? s.format : "";
             tip.push({ displayName: "", value: typeof s.displayName === "string" ? s.displayName : "" });
             for (const at of hit.from === hit.to ? [hit.to] : [hit.from, hit.to]) {
@@ -311,16 +373,56 @@ export class Visual extends TableVisual implements IVisual {
                 line(texts[texts.length - 1], formatValue(r.drawn.cells[at], r.drawn.formats[at] || f, this.locale));
             }
         } else if (hit.part === "cell" && r && c) {
-            const s = this.values[c.drawn.v] || {};
+            const s = this.valueOf(r, c);
             line(s.displayName, formatValue(r.drawn.cells[hit.c], r.drawn.formats[hit.c] || (typeof s.format === "string" ? s.format : ""), this.locale));
-        } else if (hit.part === "col" && c && tip.length === 0) {
+        } else if ((hit.part === "corner" || (hit.part === "col" && c)) && tip.length === 0) {
             line("", String(hit.label));
         }
-        return { id: hit.part === "toggle" ? undefined : this.id(hit), tip: hit.part === "toggle" ? [] : tip };
+        return { id: hit.part === "toggle" || typeof hit.sort === "number" ? undefined : this.id(hit), tip: hit.part === "toggle" ? [] : tip };
     }
 
-    /** A row's button: the host expands or collapses it and updates the visual. */
+    /** Whether the host sorts by what a header asks (Learn's "Sorting options for Power BI visuals", `applyCustomSort`). */
+    private sorts(): boolean {
+        return !!this.host && typeof this.host.applyCustomSort === "function";
+    }
+
+    /** The field a header sorts by: a value, or the rows' first field (-1). */
+    private sortSource(v: number): any {
+        return (v < 0 ? this.rowSources[0] : this.values[v]) || {};
+    }
+
+    /** The header that has the arrow, as the layout reads it: the data view says what the rows are sorted by. */
+    private sorted(): any {
+        for (let v = -1; v < this.values.length; v++) {
+            const d = this.sortSource(v).sort;
+            if (d === 1 || d === 2) {
+                return { v, desc: d === 2 };
+            }
+        }
+        return {};
+    }
+
+    /** Sorts by a header: a value first from its highest, a field from its first, the other way round when it is sorted so. */
+    private sortBy(v: number): void {
+        const src = this.sortSource(v);
+        if (typeof src.queryName !== "string") {
+            return;
+        }
+        const now = this.sorted();
+        const desc = now.v === v ? !now.desc : v >= 0;
+        try {
+            this.host.applyCustomSort({ sortDescriptors: [{ queryName: src.queryName, sortDirection: desc ? 2 : 1 }] });
+        } catch (e) {
+            // the host refused: the rows stay as they are
+        }
+    }
+
+    /** A header that sorts, or a row's button: the host expands or collapses it and updates the visual. */
     protected act(hit: Hit, multi: boolean): boolean {
+        if (typeof hit.sort === "number") {
+            this.sortBy(hit.sort);
+            return true;
+        }
         if (hit.part !== "toggle") {
             return false;
         }
@@ -341,7 +443,7 @@ export class Visual extends TableVisual implements IVisual {
     /** The arrows go from cell to cell, scrolling to one out of view; on a row's name they expand and collapse it first. */
     protected moved(hit: Hit, e: KeyboardEvent): boolean {
         const m = /^(?:Arrow)?(Left|Right|Up|Down)$/.exec(e.key);
-        if (!m || hit.part === "col") {
+        if (!m || hit.part === "col" || hit.part === "corner") {
             return false;
         }
         const ahead = (m[1] === "Right") !== this.turned();
@@ -496,6 +598,7 @@ export class Visual extends TableVisual implements IVisual {
         const soft = mix(k.surface, k.label, 0.06);
         const g = (p: string) => this.value("grid", p, true);
         const barred = String(this.value("bars", "value", ""));
+        const ruled = String(this.value("rules", "value", ""));
         return [
             this.textCard("heading", this.say("Title"), true, true, k.name + 2, k.label, [textInput("heading", "text", this.say("Text"), this.value("heading", "text", ""))]),
             this.textCard("columnHeaders", this.say("Column headers"), null, true, k.name, k.label, [color("columnHeaders", "background", this.say("Background color"), this.value("columnHeaders", "background", bold(k) ? colorOf(k, 0) : soft)), dropdown("columnHeaders", "align", this.say("Alignment"), this.value("columnHeaders", "align", "auto"), this.items(ALIGN))]),
@@ -508,6 +611,7 @@ export class Visual extends TableVisual implements IVisual {
                 group("labels_cells", this.say("Values"), [
                     color("labels", "background", this.say("Background color"), this.value("labels", "background", k.surface)),
                     dropdown("labels", "align", this.say("Alignment"), this.value("labels", "align", "auto"), this.items(ALIGN)),
+                    toggle("labels", "onRows", this.say("Values on rows"), this.value("labels", "onRows", false)),
                 ]),
             ]),
             card("subTotals", this.say("Subtotals and totals"), [
@@ -524,6 +628,7 @@ export class Visual extends TableVisual implements IVisual {
                     toggle("widths", "fill", this.say("Fill the width"), this.value("widths", "fill", true)),
                     number("widths", "rowHead", this.say("Row headers (0: automatic)"), this.value("widths", "rowHead", 0), 0, 2000),
                     number("widths", "column", this.say("Value columns (0: automatic)"), this.value("widths", "column", 0), 0, 2000),
+                    textInput("widths", "byValue", this.say("Width of the columns of a value"), this.value("widths", "byValue", ""), "Sales = 120; Margin = 80"),
                 ]),
             ]),
             card("bars", this.say("Bars in the cells"), [
@@ -532,6 +637,18 @@ export class Visual extends TableVisual implements IVisual {
                     dropdown("bars", "value", this.say("Value"), barred, valueNames(this.values, barred)),
                     color("bars", "color", this.say("Color"), this.value("bars", "color", colorOf(k, 0))),
                     color("bars", "negative", this.say("Color under zero"), this.value("bars", "negative", NEGATIVE)),
+                ]),
+            ]),
+            card("rules", this.say("Colors and icons by rule"), [
+                group("rules_group", this.say("Colors and icons by rule"), [
+                    toggle("rules", "show", this.say("Show"), this.value("rules", "show", false)),
+                    dropdown("rules", "value", this.say("Value"), ruled, valueNames(this.values, ruled)),
+                    dropdown("rules", "paint", this.say("What is colored"), this.value("rules", "paint", "ground"), this.items(PAINT)),
+                    number("rules", "limit1", this.say("First limit"), this.value("rules", "limit1", null) as any),
+                    number("rules", "limit2", this.say("Second limit"), this.value("rules", "limit2", null) as any),
+                    color("rules", "low", this.say("Lowest color"), this.value("rules", "low", RULED[0])),
+                    color("rules", "middle", this.say("Middle color"), this.value("rules", "middle", RULED[1])),
+                    color("rules", "high", this.say("Highest color"), this.value("rules", "high", RULED[2])),
                 ]),
             ]),
             card("rowLine", this.say("Line for each row"), [

@@ -1,6 +1,7 @@
 //! BIcraft Ring (docs/formats/chart-pack.md "Ring"): each category's share of a total as a part of
 //! a ring, or of a pie when the ring has no hole. The largest part first, from the top and
-//! clockwise; the smallest past a number of parts are added up under Other.
+//! clockwise; the smallest past a number of parts are added up under Other. A second field splits
+//! each part in a ring around; a third gives a ring for each of its values.
 //! The Rust twin of `crates/engine/src/chart_pack/ring.ts`.
 //!
 //! Role: render visual
@@ -9,6 +10,7 @@ use std::f64::consts::PI;
 
 use serde_json::{Value, json};
 
+use super::multiples::{Cells, GAP, groups, put};
 use super::waterfall::fmt_num;
 use super::{
     Out, PAD, cell_label, cell_num, cell_text, compact, est, fill_at, highlighted, hl_num, lang_of, legend,
@@ -20,9 +22,10 @@ use crate::direction::Kept;
 use crate::identity::{self, Mark};
 use crate::inks::Ink;
 use crate::legends::Key;
-use crate::look::{Look, text_w};
+use crate::look::{Look, mix, text_w};
+use crate::named::Named;
 use crate::side_legend;
-use crate::spec::{Prim, TextOpts, dressed, unit_text};
+use crate::spec::{Prim, TextOpts, dressed};
 use crate::visual_words::word;
 use crate::zones::Pass;
 
@@ -39,6 +42,12 @@ const MIDDLES: &[&str] = &["total", "largest"];
 const HOLE: f64 = 62.0;
 /// The least radius of a ring.
 const LEAST: f64 = 9.0;
+/// The input cells of the field that splits each part in a ring around, and of the small multiples.
+const AROUND: usize = 2;
+const MULTIPLES: usize = 3;
+/// The hole without the setting when there is a ring around, and how much of the band the inner ring takes.
+const HOLE_OF_TWO: f64 = 40.0;
+const INNER: f64 = 0.56;
 /// What a line from a part to its name takes beside the ring.
 const LEAD: f64 = 18.0;
 
@@ -131,6 +140,18 @@ impl Sector {
         r.max(0.0)
     }
 
+    /// The part drawn in `fill`; the whole ring is an outline and its hole's, with no edge between them.
+    fn prim(&self, fill: &str) -> Prim {
+        let mut p = poly(&self.points(), fill, 1.0);
+        if self.whole()
+            && self.r0 > 0.0
+            && let Prim::Poly { points, deco, .. } = &mut p
+        {
+            deco.hole = points.len() / 2;
+        }
+        p
+    }
+
     fn points(&self) -> Vec<Pt> {
         let q = self.rounding();
         let mut out: Vec<Pt> = Vec::new();
@@ -199,38 +220,43 @@ const CORNER: usize = 6;
 
 /// A part: its name, its value, its first row (`None`: Other), how many categories it stands for and
 /// its highlighted part.
+#[derive(Clone)]
 struct Part {
+    /// The text that tells it from the others.
+    key: String,
     name: String,
     value: f64,
     row: Option<usize>,
+    /// Every row it adds up; Other's from the largest of its categories.
+    rows: Vec<usize>,
     lit: Option<f64>,
 }
 
-/// Lays out `{rows: [[category, value]], options}` in a `w`×`h` visual.
-pub fn layout(input: &Value, w: f64, h: f64) -> Out {
-    let o = options_of(input);
-    let lang = lang_of(input);
-    let k = look_of(input);
-    let mut out = Out::default();
-    let rows = rows_of(input, MAX_ROWS);
-    let shown = highlighted(input);
-    // the values of each category
-    let (at, _) = places_of(rows.iter().map(|r| cell_text(r.first())), usize::MAX);
+/// The parts that the rows `of` give by the texts of their cell `cell`, in the order first seen, those without a
+/// value above zero left out; how many values below zero there are, and whether there is a number at all.
+fn grouped(input: &Value, rows: &[&[Value]], of: &[usize], cell: usize) -> (Vec<Part>, usize, bool) {
+    let seen = of.iter().filter_map(|i| rows.get(*i));
+    let (at, _) = places_of(seen.map(|r| cell_text(r.get(cell))), usize::MAX);
     let mut parts: Vec<Part> = Vec::new();
     let (mut negative, mut any) = (0, false);
-    for (i, r) in rows.iter().enumerate() {
-        let Some(&n) = at.get(&cell_text(r.first())) else {
+    for &i in of {
+        let Some(r) = rows.get(i) else { continue };
+        let key = cell_text(r.get(cell));
+        let Some(&n) = at.get(&key) else {
             continue;
         };
         if n == parts.len() {
             parts.push(Part {
-                name: cell_label(input, 0, r.first()),
+                key,
+                name: cell_label(input, cell, r.get(cell)),
                 value: 0.0,
                 row: Some(i),
+                rows: Vec::new(),
                 lit: None,
             });
         }
         let Some(p) = parts.get_mut(n) else { continue };
+        p.rows.push(i);
         if let Some(v) = cell_num(r.get(1)) {
             any = true;
             if v > 0.0 {
@@ -243,30 +269,40 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             p.lit = Some(p.lit.unwrap_or(0.0) + v);
         }
     }
-    out.cuts.add("Negative values not drawn: {0}", negative);
-    out.cuts.sums(input, rows.len() > 1);
     parts.retain(|p| p.value > 0.0 && p.value.is_finite());
-    let total = parts.iter().fold(0.0, |a, p| a + p.value);
-    if parts.is_empty() || !total.is_finite() {
-        out.cuts.nothing(any);
-        return out;
-    }
-    // the largest first; those past the number of parts are one, Other
+    (parts, negative, any)
+}
+
+/// `parts` as they are drawn: the largest first or in the data's order, those past the number of parts one, Other,
+/// the last. `like`: the order and the parts of another drawing, whose Other takes those it does not name.
+fn arranged(input: &Value, mut parts: Vec<Part>, like: Option<&[String]>) -> Vec<Part> {
+    let (o, lang) = (options_of(input), lang_of(input));
+    let place = |p: &Part| like.and_then(|l| l.iter().position(|k| *k == p.key));
     let most = opt_num(o, "maxParts", 2.0, MAX_PARTS as f64, PARTS as f64).floor() as usize;
     let mut by_value: Vec<usize> = (0..parts.len()).collect();
     let of = |parts: &[Part], i: usize| parts.get(i).map_or(0.0, |p| p.value);
     by_value.sort_by(|a, b| of(&parts, *b).total_cmp(&of(&parts, *a)).then(a.cmp(b)));
-    let mut other = false;
-    if parts.len() > most {
-        let rest: Vec<usize> = by_value.iter().skip(most - 1).copied().collect();
+    let rest: Vec<usize> = match like {
+        Some(_) => by_value
+            .into_iter()
+            .filter(|i| parts.get(*i).is_some_and(|p| place(p).is_none()))
+            .collect(),
+        None if parts.len() > most => by_value.into_iter().skip(most - 1).collect(),
+        None => Vec::new(),
+    };
+    let other = !rest.is_empty();
+    if other {
         let mut sum = Part {
+            key: String::new(),
             name: format!("{} ({})", word(lang, "Other"), rest.len()),
             value: 0.0,
             row: None,
+            rows: Vec::new(),
             lit: None,
         };
         for p in rest.iter().filter_map(|i| parts.get(*i)) {
             sum.value += p.value;
+            sum.rows.extend(&p.rows);
             if let Some(v) = p.lit {
                 sum.lit = Some(sum.lit.unwrap_or(0.0) + v);
             }
@@ -281,21 +317,150 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         let mut each = gone.into_iter();
         parts.retain(|_| !each.next().unwrap_or(false));
         parts.push(sum);
-        other = true;
     }
-    if opt_enum(o, "sort", &["largest", "data"], "largest") == "largest" {
-        let last = parts.len() - usize::from(other);
-        if let Some(l) = parts.get_mut(..last) {
-            // (a stable sort: ties stay in the data's order)
+    let last = parts.len() - usize::from(other);
+    if let Some(l) = parts.get_mut(..last) {
+        // (a stable sort: ties stay in the data's order)
+        if like.is_some() {
+            l.sort_by_key(|p| place(p));
+        } else if opt_enum(o, "sort", &["largest", "data"], "largest") == "largest" {
             l.sort_by(|a, b| b.value.total_cmp(&a.value));
         }
     }
-    let k = k.led_by(parts.iter().map(|p| p.name.as_str()));
+    parts
+}
+
+/// The parts of every small multiple: one order and one colour for a category in all of them.
+struct Common {
+    keys: Vec<String>,
+    names: Vec<String>,
+    /// A colour for each, then Other's.
+    colors: Vec<String>,
+}
+
+/// What is laid out: the whole visual, what its small multiples share, or one of these.
+enum Whose<'a> {
+    Visual,
+    /// The ground and the legend.
+    Shared,
+    Multiple(&'a Common, &'a [usize]),
+}
+
+/// Lays out `{rows: [[category, value, around, multiples]], options}` in a `w`×`h` visual: a ring, or a grid of
+/// them with a field in `multiples`.
+pub fn layout(input: &Value, w: f64, h: f64) -> Out {
+    let rows = rows_of(input, MAX_ROWS);
+    let Some(groups) = groups(input, &rows, MULTIPLES) else {
+        return one(input, (w, h), &Whose::Visual).0;
+    };
+    let (mut out, [ax, ay, aw, ah], common) = one(input, (w, h), &Whose::Shared);
+    let Some(common) = common else { return out };
+    let k = look_of(input);
+    let band = k.name + 6.0;
+    let cells = Cells::of(input, groups.len(), (aw, ah), band + 2.0 * (LEAST + PAD));
+    cells.view.count_in(
+        &mut out.cuts,
+        "Small multiples not drawn: {0}",
+        "Small multiples {0}–{1} of {2}",
+    );
+    for (j, (name, keep)) in groups.iter().skip(cells.view.first).take(cells.shown).enumerate() {
+        let (x, y) = cells.at(j);
+        let (x, y) = (ax + x, ay + y);
+        let s = crate::room::name(name, k.name, cells.wide - 2.0 * PAD);
+        if !s.is_empty() && cells.high >= band {
+            out.prims.push(text_w(
+                x + cells.wide / 2.0,
+                y + 3.0 + k.name / 2.0,
+                s,
+                k.name,
+                &k.label,
+                "middle",
+                0.0,
+                600,
+            ));
+        }
+        let (ring, ..) = one(
+            input,
+            (cells.wide, cells.high - band),
+            &Whose::Multiple(&common, keep),
+        );
+        put(&mut out, ring, x, y + band);
+    }
+    let bar = cells.view.down(
+        &mut out.prims,
+        &k,
+        "multiples",
+        cells.high + GAP,
+        [ax + aw, ay, ay + ah],
+        [ax, ay, aw, ah],
+    );
+    out.scroll.extend(bar);
+    // (what is drawn stays off the edges of the cells, but for a scroll bar)
+    let right = if cells.view.bar { 0.0 } else { PAD };
+    out.chart = Some([ax + PAD, ay, aw - PAD - right, ah]);
+    out
+}
+
+/// One ring, or the ground and the legend of the small multiples, and what these leave of the visual.
+fn one(input: &Value, (w, h): (f64, f64), whose: &Whose<'_>) -> (Out, [f64; 4], Option<Common>) {
+    let o = options_of(input);
+    let lang = lang_of(input);
+    let k = look_of(input);
+    let mut out = Out::default();
+    let rows = rows_of(input, MAX_ROWS);
+    let shown = highlighted(input);
+    let all: Vec<usize> = (0..rows.len()).collect();
+    let (of, like) = match whose {
+        Whose::Multiple(c, keep) => (*keep, Some(c.keys.as_slice())),
+        _ => (all.as_slice(), None),
+    };
+    let (parts, negative, any) = grouped(input, &rows, of, 0);
+    let area = [0.0, 0.0, w, h];
+    if like.is_none() {
+        out.cuts.add("Negative values not drawn: {0}", negative);
+        out.cuts.sums(input, rows.len() > 1);
+    }
+    let total = parts.iter().fold(0.0, |a, p| a + p.value);
+    if parts.is_empty() || !total.is_finite() {
+        if like.is_none() {
+            out.cuts.nothing(any);
+        }
+        return (out, area, None);
+    }
+    let parts = arranged(input, parts, like);
+    // each part split by the second field, in a ring around
+    let two = rows.iter().any(|r| r.get(AROUND).is_some_and(|v| !v.is_null()));
+    let around: Vec<Vec<Part>> = if two {
+        let split = |p: &Part| arranged(input, grouped(input, &rows, &p.rows, AROUND).0, None);
+        parts.iter().map(split).collect()
+    } else {
+        Vec::new()
+    };
+    let names: Vec<&str> = match whose {
+        Whose::Multiple(c, _) => c.names.iter().map(String::as_str).collect(),
+        _ => parts.iter().map(|p| p.name.as_str()).collect(),
+    };
+    let k = k.led_by(names);
+    // the place of a part among those of every multiple, which its colour and its hatching follow
+    let places: Vec<usize> = parts
+        .iter()
+        .enumerate()
+        .map(|(i, p)| match (like, p.row) {
+            (Some(l), Some(_)) => l.iter().position(|k| *k == p.key).unwrap_or(l.len()),
+            (Some(l), None) => l.len(),
+            _ => i,
+        })
+        .collect();
+    let by_name = Named::of(&k);
     let base = opt_color(o, "partFill", "");
     let colors: Vec<String> = parts
         .iter()
         .enumerate()
         .map(|(i, p)| {
+            if let Whose::Multiple(c, _) = whose {
+                let own = places.get(i).and_then(|n| c.colors.get(*n));
+                return own.cloned().unwrap_or_else(|| other_ink(&k));
+            }
             let Some(row) = p.row else { return other_ink(&k) };
             let own = if base.is_empty() { k.color(i) } else { base.clone() };
             let own = if i < COLORS {
@@ -303,10 +468,12 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             } else {
                 own
             };
-            fill_at(input, "colors.default", row as i64).unwrap_or(own)
+            fill_at(input, "colors.default", row as i64).unwrap_or_else(|| by_name.ink(&p.name, own))
         })
         .collect();
-    k.push_card(&mut out.prims, w, h);
+    if like.is_none() {
+        k.push_card(&mut out.prims, w, h);
+    }
     let tl = text_in(
         input,
         "labels",
@@ -331,7 +498,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         if tl.units.is_none() {
             plain
         } else {
-            unit_text(&tl, v, most, lang, plain)
+            super::unit_of(input, format, lang).label(&tl, v, most, lang, plain)
         }
     };
     let share = |v: f64| {
@@ -357,39 +524,52 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         .iter()
         .map(|p| (if named { p.name.clone() } else { String::new() }, figure(p)))
         .collect();
-    let widest = |of: &dyn Fn(&(String, String)) -> f64| lines.iter().fold(0.0f64, |a, l| a.max(of(l)));
+    // the parts named beside the ring are those of the outer one
+    let beside: Vec<(String, String)> = if two {
+        let named_of = |p: &Part| (if named { p.name.clone() } else { String::new() }, figure(p));
+        around.iter().flatten().map(named_of).collect()
+    } else {
+        lines.clone()
+    };
+    let widest = |of: &dyn Fn(&(String, String)) -> f64| beside.iter().fold(0.0f64, |a, l| a.max(of(l)));
     let widest = widest(&|l| est(&l.0, ns) * wn) + widest(&|l| figure_wide(&l.1, vs) * wv) + 6.0;
     let room = widest.min(w * 0.3) + LEAD;
     if k.pass == Pass::Chart && place == "outside" {
         // (its names are in a legend, in its own zone)
         place = "legend";
     }
+    if !matches!(whose, Whose::Visual) {
+        // (one legend names the parts of every multiple)
+        place = "inside";
+    }
     if on && place == "outside" {
         let r = ((w - 2.0 * PAD) / 2.0 - room).min((h - 2.0 * PAD) / 2.0 - high / 2.0);
         // half of what the ring would have alone, and a line for each part at a side
-        if r < 0.5 * ((w.min(h) - 2.0 * PAD) / 2.0) || (parts.len() as f64 / 2.0).ceil() * high > h - PAD {
+        if r < 0.5 * ((w.min(h) - 2.0 * PAD) / 2.0) || (beside.len() as f64 / 2.0).ceil() * high > h - PAD {
             place = "legend";
         }
     }
     let (mut ax, mut ay, mut aw, mut ah) = (0.0, 0.0, w, h);
-    if tg.shown(true) && on && place != "outside" {
+    if tg.shown(true) && on && (place != "outside" || two) && like.is_none() {
         let def = legend_side(w, h);
         let at = legend_place(input, def, w, h);
+        // (a figure beside each name: where it is not in the ring)
+        let told = place == "legend" || (place == "outside" && two);
         // a name is cut before its figure is
         let written = |room: f64| -> Vec<String> {
             let size = tg.set.size;
             parts
                 .iter()
                 .zip(&lines)
-                .map(|(p, l)| match (place, l.0.is_empty(), l.1.is_empty()) {
-                    ("legend", false, false) => {
+                .map(|(p, l)| match (told, l.0.is_empty(), l.1.is_empty()) {
+                    (true, false, false) => {
                         let after = format!("  {}", l.1);
                         match crate::room::name(&l.0, size, room - est(&after, size)) {
                             n if n.is_empty() => l.1.clone(),
                             n => n + &after,
                         }
                     }
-                    ("legend", true, false) => l.1.clone(),
+                    (true, true, false) => l.1.clone(),
                     _ => p.name.clone(),
                 })
                 .collect()
@@ -398,7 +578,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             let title = legend_title(input, 0);
             if k.pass == Pass::Key {
                 let full = written(f64::INFINITY);
-                let figures = |l: &(String, String)| place == "legend" && !l.1.is_empty();
+                let figures = |l: &(String, String)| told && !l.1.is_empty();
                 let of = |(l, all): (&(String, String), String)| {
                     if figures(l) { l.0.clone() } else { all }
                 };
@@ -425,7 +605,14 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 side_legend::width(&k, &title, names, Key::Bar, tg.set.size, w)
             };
             let side = if side_legend::aside(at) {
-                wide(w).max(wide(1e4).min((w - h).floor()))
+                // (half of a visual no wider than high too, where the names are whole in it)
+                let whole = wide(1e4);
+                let most = if whole < side_legend::most(&k) {
+                    (w - h).max(w / 2.0)
+                } else {
+                    w - h
+                };
+                wide(w).max(whole.min(most.floor()))
             } else {
                 0.0
             };
@@ -436,13 +623,14 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                     title: &title,
                     ink: &k.label,
                     key: Key::Bar,
+                    first: super::table::whole(input.get("legendFirst"), 1_000_000, 0),
                 };
                 let names = written(side_legend::room(&k, side, Key::Bar.reach(&k)));
                 let items = names
                     .iter()
                     .map(String::as_str)
                     .zip(colors.iter().map(String::as_str));
-                side_legend::draw(
+                out.legend = side_legend::draw(
                     &mut out.prims,
                     &side_look,
                     &column,
@@ -484,6 +672,20 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             }
         }
     }
+    if let Whose::Shared = whose {
+        let common = Common {
+            keys: parts
+                .iter()
+                .filter(|p| p.row.is_some())
+                .map(|p| p.key.clone())
+                .collect(),
+            names: parts.iter().map(|p| p.name.clone()).collect(),
+            colors,
+        };
+        return (out, [ax, ay, aw, ah], Some(common));
+    }
+    // what the names beside the ring have
+    let bounds = [ax, ay, ax + aw, ay + ah];
     if place == "outside" && on {
         ax += room;
         aw -= 2.0 * room;
@@ -492,12 +694,12 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     }
     let r1 = (aw.min(ah) - 2.0 * PAD) / 2.0;
     if r1.is_nan() || r1 < LEAST {
-        return out;
+        return (out, area, None);
     }
     let c = (ax + aw / 2.0, ay + ah / 2.0);
     let from = out.prims.len();
     // an outline is drawn over the part's edge: the part is smaller by half of it
-    let hole = opt_num(o, "innerRadius", 0.0, 95.0, HOLE) / 100.0;
+    let hole = opt_num(o, "innerRadius", 0.0, 95.0, if two { HOLE_OF_TWO } else { HOLE }) / 100.0;
     let r0 = if r1 * hole < 3.0 { 0.0 } else { r1 * hole };
     let edge = identity::outline_of(&k).min((r1 - r0) / 3.0) / 2.0;
     let gap = if parts.len() > 1 {
@@ -506,6 +708,14 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         0.0
     };
     let start = opt_num(o, "startAngle", 0.0, 360.0, 0.0) / 180.0 * PI;
+    // the ring around takes the rest of the band, a gap after the inner one
+    let outer = r1;
+    let (r1, r2) = if two {
+        let r = r0 + (r1 - r0) * INNER;
+        (r - gap / 2.0, r + gap / 2.0)
+    } else {
+        (r1, r1)
+    };
     let thick = r1 - r0;
     let round = match o
         .get("corner")
@@ -535,21 +745,55 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             }
         })
         .collect();
-    // the shadows lie under every part, not on the one before
-    if identity::casts(&k) {
-        for (s, c) in sectors.iter().zip(&colors) {
-            out.prims.push(poly(&s.points(), c, 1.0).marked(Mark::Under));
+    let (mut subs, mut tints): (Vec<Sector>, Vec<String>) = Default::default();
+    for ((l, s), color) in around.iter().zip(&sectors).zip(&colors) {
+        let sum = l.iter().fold(0.0, |a, p| a + p.value);
+        let mut before = 0.0;
+        for (j, p) in l.iter().enumerate() {
+            let a0 = s.a0 + (s.a1 - s.a0) * (before / sum);
+            before += p.value;
+            subs.push(Sector {
+                a0,
+                a1: s.a0 + (s.a1 - s.a0) * (before / sum),
+                r0: r2 + edge,
+                r1: outer - edge,
+                round: round.min((outer - r2) / 2.0),
+                ..*s
+            });
+            tints.push(mix(color, &k.surface, tint(j, l.len())));
         }
     }
-    for (i, (p, s)) in parts.iter().zip(&sectors).enumerate() {
-        let color = colors.get(i).map_or("", String::as_str);
+    // the shadows lie under every part, not on the one before
+    if identity::casts(&k) {
+        for (s, c) in sectors.iter().zip(&colors).chain(subs.iter().zip(&tints)) {
+            out.prims.push(s.prim(c).marked(Mark::Under));
+        }
+    }
+    let inner = parts.iter().zip(&sectors).zip(&colors).zip(&places);
+    let inner = inner.map(|(((p, s), c), n)| (p, s, c, *n, None));
+    let owners = parts
+        .iter()
+        .zip(&places)
+        .zip(&around)
+        .flat_map(|((p, n), l)| l.iter().map(move |q| (q, p, *n)));
+    let outer_ones = owners.zip(&subs).zip(&tints);
+    let outer_ones = outer_ones.map(|(((q, p, n), s), c)| (q, s, c, n, Some(p)));
+    for (p, s, color, i, of) in inner.chain(outer_ones) {
         let mut extra = json!({"part": i, "share": p.value / total, "value": p.value});
+        if two {
+            extra["rows"] = json!(p.rows);
+        }
+        if let Some(of) = of {
+            extra["of"] = json!(of.name);
+            extra["around"] = json!(p.name);
+        }
         if p.row.is_none() {
             extra["other"] = json!(p.name);
+            extra["rows"] = json!(p.rows);
         }
         let row = p.row.map_or(-1, |r| r as i64);
         out.hit(row, extra.clone());
-        let drawn = poly(&s.points(), color, 1.0).marked(Mark::Tile);
+        let drawn = s.prim(color).marked(Mark::Tile);
         if !shown {
             out.prims.push(drawn.inked(Ink::Hatch(i)));
             continue;
@@ -562,18 +806,32 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 ..*s
             };
             out.hit(row, extra);
-            out.prims.push(
-                poly(&lit.points(), color, 1.0)
-                    .marked(Mark::Tile)
-                    .inked(Ink::Hatch(i)),
-            );
+            out.prims
+                .push(lit.prim(color).marked(Mark::Tile).inked(Ink::Hatch(i)));
         }
     }
-    middle(&mut out, input, &k, &tl, &parts, (c, r0), shown, total, &write);
+    let alone = like.is_none();
+    middle(
+        &mut out,
+        input,
+        &k,
+        &tl,
+        &parts,
+        (c, r0),
+        (shown, alone),
+        total,
+        &write,
+    );
     if on && place == "outside" {
-        outside(&mut out, &k, &tl, &lines, &sectors, (w, h), (r1, high));
-    } else if on && place == "inside" {
-        for ((l, s), color) in lines.iter().zip(&sectors).zip(&colors) {
+        let named = if two { &subs } else { &sectors };
+        outside(&mut out, &k, &tl, &beside, named, bounds, (outer, high));
+    }
+    if on && (place == "inside" || two) {
+        // (the outer parts are named beside the ring, or as the inner ones)
+        let all = lines.iter().zip(&sectors).zip(&colors);
+        let more = beside.iter().zip(&subs).zip(&tints);
+        let more = more.take(if place == "outside" { 0 } else { subs.len() });
+        for ((l, s), color) in all.chain(more) {
             // the figure where the part is wide enough for it
             let t = if l.1.is_empty() { &l.0 } else { &l.1 };
             let wide = figure_wide(t, vs) * wv;
@@ -597,7 +855,12 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         to: out.prims.len(),
         cx: c.0,
     });
-    out
+    (out, area, None)
+}
+
+/// How far part `j` of `n` around goes from its category's colour to the ground.
+fn tint(j: usize, n: usize) -> f64 {
+    0.25 + 0.4 * j as f64 / (n.max(2) - 1) as f64
 }
 
 /// Where the legend stands without the setting: beside the ring where its names are read there.
@@ -646,7 +909,7 @@ fn middle(
     tl: &TextOpts,
     parts: &[Part],
     (c, r0): (Pt, f64),
-    shown: bool,
+    (shown, alone): (bool, bool),
     total: f64,
     write: &dyn Fn(f64, f64) -> String,
 ) {
@@ -681,7 +944,13 @@ fn middle(
             } else {
                 total
             };
-            (write(v, total), names_of(input, &[1]))
+            // (each small multiple has its own name already)
+            let name = if alone {
+                names_of(input, &[1])
+            } else {
+                String::new()
+            };
+            (write(v, total), name)
         }
     };
     let name = if own.is_empty() { name } else { own.to_string() };
@@ -695,8 +964,10 @@ fn middle(
     if size < 9.0 {
         return;
     }
-    let ns = k.name.min(size);
-    let below = crate::room::name(&name, ns, 2.0 * r0 * 0.66 / wn);
+    // (the word is written smaller before it is cut)
+    let room = 2.0 * r0 * 0.66 / wn;
+    let ns = crate::room::name_size(&name, k.name.min(size), room);
+    let below = crate::room::name(&name, ns, room);
     let two = !below.is_empty() && size / 2.0 + ns * 1.5 <= r0 * 0.7;
     let up = if two { ns * 0.62 } else { 0.0 };
     let ink = &tl.set.color;
@@ -717,7 +988,7 @@ fn outside(
     tl: &TextOpts,
     lines: &[(String, String)],
     sectors: &[Sector],
-    (w, h): (f64, f64),
+    [x0, y0, x1, y1]: [f64; 4],
     (r1, high): (f64, f64),
 ) {
     let (ns, vs) = name_and_value(k, tl);
@@ -734,7 +1005,7 @@ fn outside(
                 ((p.0 >= s.c.0) == right).then(|| (i, p, s.at(r1 + 10.0, m).1))
             })
             .collect();
-        let most = ((h - 2.0) / high).floor().max(0.0) as usize;
+        let most = ((y1 - y0 - 2.0) / high).floor().max(0.0) as usize;
         while l.len() > most {
             let small = l
                 .iter()
@@ -749,12 +1020,12 @@ fn outside(
         }
         l.sort_by(|a, b| a.2.total_cmp(&b.2).then(a.0.cmp(&b.0)));
         // each at least a line under the one before, then up from the foot
-        let mut top = 1.0 + high / 2.0;
+        let mut top = y0 + 1.0 + high / 2.0;
         for x in &mut l {
             x.2 = x.2.max(top);
             top = x.2 + high;
         }
-        let mut foot = h - 1.0 - high / 2.0;
+        let mut foot = y1 - 1.0 - high / 2.0;
         for x in l.iter_mut().rev() {
             x.2 = x.2.min(foot);
             foot = x.2 - high;
@@ -771,7 +1042,7 @@ fn outside(
             };
             let elbow = s.c.0 + way * (r1 + LEAD - 8.0);
             let x = elbow + way * 6.0;
-            let room = if right { w - 2.0 - x } else { x - 2.0 };
+            let room = if right { x1 - 2.0 - x } else { x - x0 - 2.0 };
             let figure = &line_.1;
             let after = if column > 0.0 { column + 6.0 } else { 0.0 };
             let name = crate::room::name(&line_.0, ns, (room - after).max(0.0) / wn);
@@ -823,6 +1094,9 @@ pub(super) fn rows_of_parts(out: &Out, rows: &mut [identity::Row]) {
     }
 }
 
+/// The categories of Other its tooltip names, the largest first.
+const NAMED: usize = 5;
+
 /// What each part selects and says, as ring_visual.ts `point` does.
 pub(super) fn targets(
     out: &Out,
@@ -832,6 +1106,7 @@ pub(super) fn targets(
     use crate::own_hits::{Target, num_text, role_col, tip_line, word};
     let whole = |v: &Value| v.as_u64().and_then(|n| usize::try_from(n).ok());
     let (category, value) = (role_col(ds, "category"), role_col(ds, "value"));
+    let (around, multiple) = (role_col(ds, "around"), role_col(ds, "multiples"));
     let name = |c: Option<usize>, en: &'static str| {
         c.and_then(|c| ds.cols.get(c))
             .map(|c| c.name.clone())
@@ -848,20 +1123,40 @@ pub(super) fn targets(
         .filter_map(|h| {
             let prim = h.get("prim").and_then(whole)?;
             let row = h.get("row").and_then(whole);
+            // (Other stands for the rows of each category it adds up)
+            let of_other = h.get("rows").and_then(Value::as_array).into_iter().flatten();
+            let of_other: Vec<usize> = of_other.filter_map(whole).collect();
+            let text = |k: &str| h.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+            let sum = || {
+                let v = h.get("value").and_then(Value::as_f64).unwrap_or(f64::NAN);
+                (name(value, "Value"), num_text(ds, value, v, ctx))
+            };
             let mut tip = match (row, h.get("other").and_then(Value::as_str)) {
+                _ if h.get("around").is_some() => vec![
+                    (name(category, "Category"), text("of")),
+                    (name(around, "Around"), text("around")),
+                    sum(),
+                ],
+                // (a part split around, or repeated in a multiple, stands for several rows)
+                (Some(r), _) if around.is_some() => {
+                    let mut t = tip_line(ds, category, r, ctx);
+                    t.push(sum());
+                    t
+                }
                 (Some(r), _) => {
                     let mut t = tip_line(ds, category, r, ctx);
                     t.extend(tip_line(ds, value, r, ctx));
                     t
                 }
-                (None, other) => {
-                    let v = h.get("value").and_then(Value::as_f64).unwrap_or(f64::NAN);
-                    vec![
-                        (name(category, "Category"), other.unwrap_or_default().to_string()),
-                        (name(value, "Value"), num_text(ds, value, v, ctx)),
-                    ]
-                }
+                (None, other) => vec![
+                    (name(category, "Category"), other.unwrap_or_default().to_string()),
+                    sum(),
+                ],
             };
+            let first = row.or_else(|| of_other.first().copied());
+            if let (Some(c), Some(r)) = (multiple, first) {
+                tip.splice(0..0, tip_line(ds, Some(c), r, ctx));
+            }
             if let Some(s) = h.get("share").filter(|s| s.is_number()) {
                 let s = crate::fmt::fmt_cell(s, Some(&pct), &ctx.loc, false);
                 tip.push((word(ctx, "Share of the total"), s));
@@ -869,8 +1164,17 @@ pub(super) fn targets(
             if let Some(r) = row {
                 tip.extend(super::tooltip_lines(ds, r, ctx));
             }
+            let named = if h.get("other").is_some() { NAMED } else { 0 };
+            for r in of_other.iter().take(named) {
+                let cell = |c: Option<usize>| crate::own_hits::cell_text(ds, c?, *r, ctx);
+                tip.extend(cell(category).zip(cell(value)));
+            }
             Some(Target {
-                rows: row.into_iter().collect(),
+                rows: if of_other.is_empty() {
+                    row.into_iter().collect()
+                } else {
+                    of_other
+                },
                 prims: vec![prim],
                 tip,
                 ..Target::default()

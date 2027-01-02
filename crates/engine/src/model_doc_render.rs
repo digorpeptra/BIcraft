@@ -10,7 +10,7 @@
 use std::borrow::Cow;
 use std::fmt::Write as _;
 
-use crate::export_data::{col_letters, workbook, xml_escape};
+use crate::export_data::{col_letters, places, workbook, xml_escape};
 use crate::model_doc::{Doc, MAX_TEXT, MAX_USAGES, TableDoc, XLSX_CELL};
 
 /// Most rows of one sheet (the format's 1,048,576 less the header).
@@ -990,11 +990,29 @@ fn cell_text(s: &str) -> String {
     cut(s, whole.count())
 }
 
+/// The `cols` of a sheet: each as wide as its longest line, within bounds.
+fn widths(head: &[&str], rows: &[Vec<String>]) -> String {
+    let mut out = String::from("<cols>");
+    for (i, h) in head.iter().enumerate() {
+        let texts = rows.iter().take(SHEET_ROWS).filter_map(|r| r.get(i));
+        let n = texts.map(|t| places(t)).max().unwrap_or(0).max(places(h));
+        let (at, width) = (i.saturating_add(1), n.clamp(8, 60).saturating_add(2));
+        let _ = write!(
+            out,
+            "<col min=\"{at}\" max=\"{at}\" width=\"{width}\" customWidth=\"1\"/>"
+        );
+    }
+    out.push_str("</cols>");
+    if head.is_empty() { String::new() } else { out }
+}
+
 /// A worksheet: a bold, frozen header row, then the rows as inline strings.
 fn sheet(head: &[&str], rows: &[Vec<String>]) -> String {
     let mut s = String::from(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetViews><sheetView workbookViewId=\"0\"><pane ySplit=\"1\" topLeftCell=\"A2\" activePane=\"bottomLeft\" state=\"frozen\"/></sheetView></sheetViews><sheetData>",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetViews><sheetView workbookViewId=\"0\"><pane ySplit=\"1\" topLeftCell=\"A2\" activePane=\"bottomLeft\" state=\"frozen\"/></sheetView></sheetViews>",
     );
+    s.push_str(&widths(head, rows));
+    s.push_str("<sheetData>");
     let put = |s: &mut String, at: &str, text: &str, style: &str| {
         if !text.is_empty() {
             let _ = write!(

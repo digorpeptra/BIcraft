@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use serde_json::{Value, json};
 
-use super::{SCALED, Scale, faint, months_of, names_in, shade, year_label, year_start};
+use super::{SCALED, Scale, faint, months_of, names_in, scale_key, shade, year_label, year_start};
 use crate::chart_pack::{Out, PAD, est, opt_color, text, title_before};
 use crate::inks::Ink;
 use crate::look::{Look, dim, mix, part, text_w};
@@ -31,6 +31,7 @@ const HIGH: f64 = 10.0;
 
 /// What the stripes are drawn from.
 pub(super) struct Stripes<'a> {
+    pub input: &'a Value,
     pub o: &'a Value,
     pub lk: &'a Look,
     /// The text cards' settings.
@@ -71,7 +72,7 @@ pub(super) fn layout(out: &mut Out, s: &Stripes<'_>, days: &HashMap<i64, (f64, u
     let missing = opt_color(s.o, "empty", &lk.text);
     let tx = text_opts(s.text, "x", lk.tick, &lk.text);
     let tg = text_opts(s.text, "legend", lk.tick, &lk.text);
-    let scale = Scale::new(s.title, s.vmin, s.vmax, &low, &high, s.lang);
+    let scale = Scale::new(s.title, (s.vmin, s.vmax), (&low, &high), s.input, s.lang);
     let full = w;
     let side = if s.show_legend {
         scale.width(lk, s.place, &tg, 15.0, (w, h))
@@ -91,6 +92,10 @@ pub(super) fn layout(out: &mut Out, s: &Stripes<'_>, days: &HashMap<i64, (f64, u
     let gaps = years
         .iter()
         .any(|(_, _, z0, z1)| (*z0..=*z1).any(|z| !days.contains_key(&z)));
+    if s.show_legend {
+        let dash = gaps.then_some(missing.as_str());
+        scale_key(out, lk, &scale, s.place, s.lang, &tg, dash);
+    }
     let rowed = s.show_legend && h >= SCALED && (side == 0.0 || gaps);
     let row = if rowed { tg.set.size + 13.0 } else { 0.0 };
     let above = rowed && side == 0.0 && s.place != "Bottom";
@@ -149,7 +154,10 @@ pub(super) fn layout(out: &mut Out, s: &Stripes<'_>, days: &HashMap<i64, (f64, u
                 } else {
                     0.0
                 };
-            let stroke = |y: f64, high: f64| lk.tile(x(z), y, wide, high, &c, 0.0, false);
+            let stroke = |y: f64, high: f64| {
+                lk.tile(x(z), y, wide, high, &c, 0.0, false)
+                    .marked(crate::identity::Mark::Flow)
+            };
             out.hit(r as i64, json!({"day": z, "value": v}));
             let Some(parts) = s.parts else {
                 out.prims.push(stroke(t, high_band).inked(Ink::Rise(at)));
@@ -188,7 +196,7 @@ pub(super) fn layout(out: &mut Out, s: &Stripes<'_>, days: &HashMap<i64, (f64, u
         };
         key(
             out,
-            &scale,
+            scale,
             &tg,
             s,
             gaps.then_some(&missing),
@@ -202,7 +210,7 @@ pub(super) fn layout(out: &mut Out, s: &Stripes<'_>, days: &HashMap<i64, (f64, u
 /// at its left what the dash of a day without data (`missing`: its colour) stands for.
 fn key(
     out: &mut Out,
-    scale: &Scale<'_>,
+    scale: Scale<'_>,
     tg: &crate::spec::TextOpts,
     s: &Stripes<'_>,
     missing: Option<&String>,
@@ -219,12 +227,15 @@ fn key(
     let (mut from, mut end) = (left, right);
     if side == 0.0 {
         let steps = if scale.flat { 1 } else { STEPS };
-        let xs = right - est(&scale.hi, size) - 6.0 - STEP * STEPS as f64;
         let lo = if scale.flat {
             0.0
         } else {
             6.0 + est(&scale.lo, size)
         };
+        let wide = lo + est(&scale.hi, size) + 6.0 + STEP * STEPS as f64;
+        let scale = scale.in_row(size, wide, right - PAD);
+        let more = scale.before(f64::INFINITY, size);
+        let xs = right - est(&scale.hi, size) - 6.0 - STEP * STEPS as f64 - more;
         let start = out.prims.len();
         let drawn = xs - lo >= PAD;
         end = if drawn { xs - lo - 14.0 } else { right };
@@ -234,6 +245,7 @@ fn key(
             if !scale.flat {
                 put(out, xs - 6.0, &scale.lo, "end");
             }
+            let mut at = Vec::new();
             for k in 0..steps {
                 let t = if scale.flat {
                     1.0
@@ -242,10 +254,12 @@ fn key(
                 };
                 let wide = STEP * STEPS as f64 / steps as f64;
                 let c = shade(lk, scale.low, scale.high, t);
-                let x = xs + wide * k as f64;
+                let x = xs + wide * k as f64 + scale.before(t, size);
+                at.push((t, x));
                 let p = lk.tile(x, y - HIGH / 2.0, wide, HIGH, &c, 0.0, false);
                 out.prims.push(p.inked(Ink::Rise(t)));
             }
+            scale.mark_limits(out, lk, tg, &at, (y, HIGH + 6.0));
             put(out, right, &scale.hi, "end");
             if let Some(at) = lk.align.filter(|a| *a < 1.0) {
                 let by = (xs - lo - head).max(0.0) * (1.0 - at);

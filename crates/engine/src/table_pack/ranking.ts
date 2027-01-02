@@ -4,9 +4,11 @@
 // crates/render/src/chart_pack/ranking.rs.
 "use strict";
 
-import { PAD, Prim, cellNum, dressed, est, langOf, optColor, optEnum, optNum, outlined, ownFormat, poly, rect } from "./kit";
+import { rowColorIn } from "./runtime/fills";
+import { PAD, Prim, cellNum, dressed, est, langOf, optBool, optColor, optEnum, optNum, outlined, ownFormat, poly, rect } from "./kit";
 import { TextOpts } from "./spec";
 import { wrapped } from "./runtime/clear";
+import { widerIn } from "./runtime/identity";
 import { nameIn } from "./runtime/room";
 import { word } from "./runtime/strings";
 import { Look, color, mix, onColor, radius, textW } from "./runtime/style";
@@ -47,6 +49,12 @@ function say(out: Drawn, k: Look, s: string, w: number, h: number): number {
 /** Says that a ranking without a category is none; the height it takes at the foot. */
 export function noCategory(out: Drawn, k: Look, input: any, w: number, h: number): number {
     return say(out, k, word(langOf(input), "A ranking needs a category: one row for each of its values."), w, h);
+}
+
+/** The value's text `p` of row `row` in the colour a measure gives that row, or the one set for the values (`valueColor`), over its text's own. */
+export function valued(input: any, o: any, row: number, p: Prim): Prim {
+    p.fill = rowColorIn(input ? input.fills : undefined, "cards.valueColor", row) || optColor(o, "valueColor", p.fill);
+    return p;
 }
 
 /** The texts of the card the rows take: its values', its names' and its labels'. */
@@ -139,16 +147,21 @@ export function layoutRanking(out: Drawn, k: Look, input: any, o: any, rows: any
     // gives way first, then the places
     let vs = own > 0 ? own : Math.min(Math.max(rh * 0.42, 12), 22);
     const small = Math.min(k.name, vs);
+    // (the letters of an identity's font are wider than the layouts take one to be)
+    const fv = widerIn(k, "values", t.values.set.family);
+    const fl = widerIn(k, "names", t.labels.set.family);
+    const fnm = widerIn(k, "names", t.names.set.family);
+    const fk = widerIn(k, "names", "");
     const widest = (f: (r: Row) => string, size: number) => list.reduce((a, r) => Math.max(a, est(f(r), size)), 0);
-    const chip = Math.max(widest((r) => r.rank, k.name) + 12, Math.min(ROW, rh));
-    const named = (s: string) => (head > 0 ? Math.min(est(s, ls), 110) : 0);
+    const chip = Math.max(widest((r) => r.rank, k.name) * fk + 12, Math.min(ROW, rh));
+    const named = (s: string) => (head > 0 ? Math.min(est(s, ls) * fl, 110) : 0);
     const places = word(lang, "Places");
     const toFirst = word(lang, "Gap to the first");
-    let wv = Math.max(widest((r) => r.value, vs), named(field));
-    let wg = Math.max(widest((r) => r.gap, small), named(toFirst));
-    const moves = widest((r) => r.moved, small);
+    let wv = Math.max(widest((r) => r.value, vs) * fv, named(field));
+    let wg = optBool(o, "rankGap", true) ? Math.max(widest((r) => r.gap, small) * fk, named(toFirst)) : 0;
+    const moves = widest((r) => r.moved, small) * fk;
     let wm = moves > 0 ? Math.max(moves + MARK + 4, named(places)) : 0;
-    const leastName = Math.min(widest((r) => r.name, ns), ns * 0.55 * 8);
+    const leastName = Math.min(widest((r) => r.name, ns), ns * 0.55 * 8) * fnm;
     const left = rw - chip - 2 * 10;
     const takes = (c: number) => (c > 0 ? c + COL : 0);
     if (leastName + takes(wm) + takes(wv) + takes(wg) > left) {
@@ -159,13 +172,13 @@ export function layoutRanking(out: Drawn, k: Look, input: any, o: any, rows: any
     }
     // its title is written whole where the names leave it the room
     if (wg > 0 && head > 0) {
-        wg = Math.max(wg, Math.min(est(toFirst, ls), left - leastName - takes(wm) - takes(wv) - COL));
+        wg = Math.max(wg, Math.min(est(toFirst, ls) * fl, left - leastName - takes(wm) - takes(wv) - COL));
     }
-    wv = Math.max(Math.min(wv, Math.max(left - ns * 0.55 * 4 - COL, left * 0.4)), 0);
+    // (figures of a size set larger than their column leave the names as much as the others do)
+    const kept = own > 0 ? leastName : ns * 0.55 * 4 * fnm;
+    wv = Math.max(Math.min(wv, Math.max(left - kept - COL, left * 0.4)), 0);
     // a value too wide for its column is written smaller, before it is cut
-    if (own === 0) {
-        vs = Math.min(vs, Math.max(wv / Math.max(widest((r) => r.value, 1), 0.55) - 0.01, 8));
-    }
+    vs = Math.min(vs, Math.max(wv / (Math.max(widest((r) => r.value, 1), 0.55) * fv) - 0.01, 8));
     const end = rw - 10;
     const xValue = end - takes(wg);
     const xMoves = xValue - wv - takes(wm);
@@ -174,7 +187,7 @@ export function layoutRanking(out: Drawn, k: Look, input: any, o: any, rows: any
     if (head > 0) {
         const y = top + ls / 2 + 1;
         const title = (x: number, s: string, wide: number, a: string) => {
-            const l = nameIn(s, ls, wide);
+            const l = nameIn(s, ls, wide / fl);
             if (l !== "") {
                 out.prims.push(dressed(textW(x, y, l, ls, k.text, a, 0, 400), t.labels));
             }
@@ -209,7 +222,7 @@ export function layoutRanking(out: Drawn, k: Look, input: any, o: any, rows: any
         under.role = "pill";
         out.prims.push(under);
         out.prims.push(textW(chip / 2, y, r.rank, k.name, onColor(k, fill, fill), "middle", 0, 700));
-        const name = nameIn(r.name, ns, wn);
+        const name = nameIn(r.name, ns, wn / fnm);
         if (name !== "") {
             out.prims.push(dressed(textW(xName, y, name, ns, k.label, "start", 0, 600), t.names));
         }
@@ -221,9 +234,9 @@ export function layoutRanking(out: Drawn, k: Look, input: any, o: any, rows: any
             }
             out.prims.push(textW(xMoves + MARK + 4, y, r.moved, small, ink, "start", 0, 600));
         }
-        const value = nameIn(r.value, vs, wv);
+        const value = nameIn(r.value, vs, wv / fv);
         if (value !== "") {
-            out.prims.push(dressed(textW(xValue, y, value, vs, k.label, "end", 0, 700), t.values));
+            out.prims.push(valued(input, o, r.row, dressed(textW(xValue, y, value, vs, k.label, "end", 0, 700), t.values)));
         }
         if (wg > 0 && r.gap !== "") {
             out.prims.push(textW(end, y, r.gap, small, k.text, "end", 0, 400));

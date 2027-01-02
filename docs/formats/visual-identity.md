@@ -34,7 +34,7 @@ a format object of the visual: `fills` is `idFills`, `values` is `idValues`.
 
 | Section | Settings |
 |---|---|
-| `fills` | `kind` (`plain`, `gradient`, `hatched`, `dotted`, `lines`, `bricks`, `image`), `color1` to `color4` (the first colours of the palette), `to` and `turn` (the gradient's other colour and direction), `ink`, `paper`, `scale` (50 to 400 %); `image1` to `image4` and the settings of [an image of one's own](#an-image-of-ones-own) |
+| `fills` | `kind` (`plain`, `gradient`, `hatched`, `dotted`, `lines`, `bricks`, `image`), `color1` to `color8` (the first colours of the palette), `to` and `turn` (the gradient's other colour and direction), `ink`, `paper`, `scale` (50 to 400 %); `named`: [a colour for each name](#a-colour-for-each-name); `image1` to `image4` and the settings of [an image of one's own](#an-image-of-ones-own) |
 | `edges` | `color`, `width` (0 to 10 px), `shadow` (`none`, `soft`, `hard`), `shadowColor`, `shadowX`, `shadowY`, `shadowBlur` |
 | `bars` | `round` (0 to 100 % of half the bar's width, 100 a half circle), `ends` (`value`, `both`), `slant` (0 to 60 px); an earlier form, `shape` and `size` in px, is still read |
 | `title` | `show`, `text`, `family`, `weight`, `size` (8 to 96), `spacing`, `capitals`, `color` |
@@ -51,7 +51,9 @@ whose colour is their value, nor on cards, slicer items and tree nodes, which ho
 where there are bars (of them the ring has the rounding, for its parts); gridlines and axes only where there are some; what stands out only where rows have marks;
 no shadow on a map.
 A measure's rule for the colour that stands out is offered by the bullet, the dumbbell, the Waterfall+, the
-Marimekko, the Scatter+ and the ring, which receive a colour for each row.
+Marimekko, the Scatter+, the ring, the map, the org chart, the Sankey and the calendar (`RULED`), whose marks are of a row.
+A bin of a histogram, a box, a Venn set and a point of a curve are of several rows, so no row's rule is theirs. The gauge, the card, the slicer and the matrix have
+no item that stands out: one figure, the reader's choice, or cells with rules of their own.
 
 What a visual sets itself wins: its own gridlines, outline, fonts and colours stay.
 
@@ -61,7 +63,7 @@ A layout runs as always, with the identity's sizes and colours in its look (`wea
 texts. It says of each mark what it is (`Mark`: bar, block, tile, area, swatch, plate, dot, value), and one pass then
 dresses them (`dress`), in both drawers.
 
-- **Fills.** `color1` to `color4` replace the palette's first colours. A pattern is drawn in the mark's own colour on the
+- **Fills.** `color1` to `color8` replace the palette's first colours. A pattern is drawn in the mark's own colour on the
   ground's, so several series stay apart; `ink`, `paper` and `to` are those of the first series. A translucent
   shape (a Venn set, an area, a box) has its pattern see-through. The patterns are those of high contrast, in one code
   (`paint.ts` `pattern`, `inks.rs` `weave`), with bricks and the paper's grain added.
@@ -70,7 +72,7 @@ dresses them (`dress`), in both drawers.
 - **Outline.** Drawn inside the mark, at most a third of it, so that the mark ends where its value is. A pattern
   without an outline has a 1 px one in its ink.
 - **Shadow.** Under bars, blocks, tiles and cards, for at most 400 marks: past them there is none. It reaches out by at
-  most half the mark's smaller side, so the shadow of a thin bar is no second bar.
+  most half the mark's smaller side, so the shadow of a thin bar is no second bar. A hard one does not fall past the value at the end of its bar.
 - **Bar ends.** The value is read at the end of a straight bar, at the top of a rounded one, and **at the furthest corner of a
   slanted end**, which leans back from it (until 2026-12-30 its middle was at the value, and nobody could tell). It leans by half
   the bar's length or width at most, so that a small bar stays a bar; the inside of a stack stays square.
@@ -79,15 +81,18 @@ dresses them (`dress`), in both drawers.
   axis) goes to the other side of its bar, or is written smaller. Over a pattern a text stands on a plate of the ground's colour.
 - **Texts.** Letter spacing and capitals make names and values smaller, never wider: they stay in the room the layout
   kept. A text is measured with the width of its own font: the layouts take a letter to be 0.55 of its size, a monospaced
-  font's is 0.61, a black one's 0.67. Texts of one line that would touch for it are written smaller together, and none is cut at the
+  font's is 0.61, as a few wide ones (Lucida, Century Gothic, Rockwell), a black one's 0.67, an extended one's 0.75, by their names (`em_of`). Texts of one line that would touch for it are written smaller together, and none is cut at the
   visual's edge. Values one over the other that would touch are written smaller together. A title has its real size, reduced until it
   fits (12 px at least), measured with the width of its own font.
 - **What stands out** takes its colour and stays plain among patterned marks. The largest and the smallest are told by the
-  marks' size, or by the median of a box, the end of a pair, the height of a point. A total is never chosen,
+  marks' size, or by the median of a box, the end of a pair, the height of a point, the value of a day. In a Sankey they are flows, which their two ends name; a node stands out by its own name. A total is never chosen,
   and when two are the largest none stands out.
 - **A card of its own.** With rounded corners, an outline or a shadow, the ground is a card drawn by the visual itself, inside its
   size (the shadow has its room there), over the page; the container then has no background. `page`, the colour of the pages behind the cards, is
   no setting of a visual: the report's theme holds it.
+- **The tiles of a page.** An identity with a ground put on a whole report gives its corners, its outline and its shadow to the containers, in the
+  theme, the same for our visuals and Power BI's own, so that the tiles of a page line up; ours then draws its ground inside the outline, without a card of its own.
+  A visual given an identity of its own draws its card itself, and its container is hidden until the next identity.
 - **A curve** alone and without markers shows the point that stands out.
 - **Around the drawing** (`frameOf`, `within`): the ground, its grain, the rule and the visual's own title; the drawing takes what
   is left. The title is the one set, else the automatic one ("Sales by City"). A visual with less than 60 px left
@@ -100,6 +105,19 @@ identity is drawn in it.
 Old style and lining figures are the font's own (`onum`, `lnum`); a font without them keeps its figures. A font this machine
 lacks is told by `identity.apply` and `report.render` (`fonts_missing: [{font, drawn_with}]`); Power BI falls
 back along the same CSS list without telling.
+
+## A colour for each name
+
+`fills.named` (`idFills.named`, "Colors by name", from version 2.6.0.0): a text of pairs, `North = #D9820B; South = #117568`, up to 30,000 bytes and 1,000 names. A name ends at the last
+`=` that a colour follows, so it may hold `=`, `;` and `#`. The case and the spaces around a name are not told apart; the first of two alike wins. Code: `crates/render/src/named.rs` and its
+twin `visual_runtime/named.ts`.
+
+- **Which visuals** (`identity::NAMED`): those whose colours tell values apart. The Spec visual (a series by its name or its measure's, a category), Line / Area+, Marimekko and Scatter+ (their
+  series and groups), Waterfall+ (a step, however the others are coloured; its legend keeps the colours of its kinds), Venn, map, Sankey, ring, and the org chart (a branch by the
+  name of its head, the root by its own).
+- **What wins**: a measure's rule row by row, then the colour by name, then the one by place (`colors.series1`, a node's own of the Sankey comes before the name), then the palette. *Other*, which stands for several values, has none.
+- It is text that is drawn: a date or a number is named as the visual writes it. In high contrast there are two inks, and no colour by name.
+- `visual.format {colors: {"Product[Name]=Bikes": "#D9820B"}}` and `visual.series` write it for these visuals, for a text, a whole number or a measure.
 
 ## An image of one's own
 
@@ -153,6 +171,36 @@ that one picture of the page, at most twice its size; a page made larger afterwa
 (`background`: `show`, `color`, `transparency`) has no image in the published theme schema; the plot area of fifteen of them (`plotArea.image`) takes one, which BIcraft neither writes nor draws yet (G1356).
 Over a mosaic of the page, their background can be made transparent.
 
+## A small motif on a colour
+
+Since 2.5.0.0 (G1367) a mark keeps its plain colour and a small motif is repeated over it in one ink: an icon of the Lucide set, or a logo of one's own
+(`crates/render/src/motif.rs` and its twin `motifs.ts`). It is laid as an image is, from an icon's paths in place of pixels.
+
+![A ring whose parts have a wind turbine, a sun, a drop and a flame, columns with a logo and a Marimekko with a cup, a leaf and a slice of cake](../images/visuals/motifs.png)
+
+The same on a [dark ground](../images/visuals/motifs-dark.png) and [360 px wide](../images/visuals/motifs-360.png) (`examples/visual-motifs.json`).
+
+`fills.kind` is `motif`, and `fills.motifs` says which; `ground.motifs` lays one over the ground. The other settings have the same names in both sections:
+
+| Setting | What it says | Without it |
+|---|---|---|
+| `motifs` | an icon's name, `{"image": name}` for one of [the report's images](#an-image-of-ones-own), a list of up to four (one for each colour in order, coming round again), or `{marks, of: {value: icon}}` | none |
+| `motifSize`, `motifGap` | the side of a motif and what is left between two, in pixels | 14 and 14 |
+| `motifRows` | `bricks` (each row moved by half) or `straight` | `bricks` |
+| `motifTurn` | -180 to 180 degrees, the rows with the motifs | 0 |
+| `motifInk` | `auto`, `white`, `dark`, `lighter` or `darker` than the colour under it, `own` (`motifColor`) | `auto`: white or dark, the one with the greater contrast |
+| `motifStrength` | 0 to 100 % | just enough to be seen: a contrast of 1.5 with the mark's colour, 1.14 with the ground's, so that it is as strong on a pale colour as on a deep one |
+| `motifWhere` (ground) | `visual`, or `chart`: what the title leaves | `visual` |
+
+- **By value.** `of` gives a value its own motif, found by its name as an icon beside a value is; a value that is sorted or filtered keeps it. The others take that of their colour. A swatch of a legend takes the one all the marks of its colour have.
+- **Room.** The space between two gives way so that a bar holds a whole number of motifs from side to side, and a tile in both directions (the rows moved by half are cut at both edges); with fewer than three across, the rows are straight. A bar thinner than 23 px has smaller ones, one thinner than 10 px none. A small bubble has one, in its middle.
+  The parts of a ring, the areas and the countries share one mosaic, which goes on from one to the next.
+- **The colour stays the value.** A country keeps its shade under the motif, a translucent shape stays see-through, and what stands out stays plain. A motif adds no outline.
+- **Texts** over a motif stand on a plate of the mark's own colour, so that the motif stops around the letters. Over a ground the faint motif goes on under them: a plate comes only where the ink has not 4.5:1 with the ground and with the motif too.
+- **Kept** as one text, `{marks, of, art, licence}`, with the drawings in use and no other, 30,000 characters at most. Commands take the short forms above. High contrast puts motifs away; a report that holds an older package shows its marks plain until a command brings it up to date.
+
+`page.format` with `background_motif` (`icon`, or the image given with it; `size`, `gap`, `rows`, `turn`, `ink`, `color`, `strength`) covers a page, in one picture as `background_mosaic` does: 28 px and 56 px apart without a size.
+
 ## On a map
 
 BIcraft Map takes the title, the values and the names of its places (each with its font, size and colour), the ground, the outline, the colours, and:
@@ -179,6 +227,8 @@ An icon that goes with a value: a wind turbine beside Wind, a sun beside Solar, 
 The same [on a dark ground](../images/visuals/icons-ring-dark.png), [360 px wide](../images/visuals/icons-ring-360.png) and [in six identities](../images/visuals/icons-identities.png), drawn from
 `examples/visual-icons.json`.
 
+A row of icons has straight bars whatever the identity says of their ends, and an icon inside a slanted bar stays under its slope.
+
 **The icon belongs to the value, not to its rank.** `list` is a JSON text: `of`, the icon of each value by its name (without its case or the spaces around it, as DAX compares);
 `others`, that of the values without one of their own (a date never takes it); `rules`; and `art`, the drawings of the icons in use and no other. A value that is sorted, filtered or refreshed
 keeps its icon; one renamed in the data is a new value.
@@ -203,7 +253,7 @@ An identity that is applied leaves the icons, which are of the visual's data; sa
 
 ## In a report
 
-Switching the drawing's title on in the pane hides the container's and takes its text; switching it off brings it back.
+Switching the drawing's title on in the pane hides the container's and takes its text; switching it off brings it back, as Plain and an identity without a title do.
 
 `identity.apply` writes an identity in the report's theme, under `visualStyles.<visual type>.*` for each of ours, so
 a visual added later has it by itself. It clears the settings of an identity the visuals hold themselves,
@@ -212,8 +262,8 @@ writes stays in the container) and, unless `others` is false, gives the other vi
 background, border and shadow of the container, page colour, fonts and colours of the texts, titles, subtitles and legends, and
 a thicker ring for the donut (BIcraft Ring takes the whole identity). They cannot have the patterns, the outline and the shadow of the marks, the bar ends nor the item that stands out. Nothing more is promised for them.
 
-The report's annotation `BIcraft_Identity` keeps `{current, saved, before, created, titles}`: the identities saved under a
-name, and what the theme and the titles were, so that Plain, or another identity, starts from them.
+The report's annotation `BIcraft_Identity` keeps `{current, font, tiles, saved, before, created, titles, framed, said}`: the identities saved under a
+name, the families of the names (the texts of Power BI's own visuals take the whole list, the theme's own entry having the first alone), whether the containers are shared, and what the theme, the titles and the containers were, so that Plain, or another identity, starts from them.
 
 A file is `{"bicraft_identity": 1, "name": …, "settings": {section: {key: value}}}`, at most 64 KB. It names its fonts and does not carry them: many font licences forbid it. What is no setting
 is left out and listed (`ignored`).
@@ -221,7 +271,22 @@ is left out and listed (`ignored`).
 Ready ones, in `crates/visuals/identities/`: Press, Poster, Soft, Comic and Night, made of these settings only;
 Plain, the sixth, has none and is the default.
 
+## Over the base theme
+
+Power BI Desktop (2.161.851.0, seen on 2027-01-01 in reports of ours) gives a custom visual every style of the report's theme as if the report had set it, those of the
+`*` type too, those of the base theme included: for each object and property that the visual's capabilities declare. Our older properties have the
+names of Power BI's own (`legend.position`, `valueAxis.labelColor`, `valueAxis.gridlineColor`), and what is set by them comes before an identity. So the base theme put
+the legend at the bottom, its grey on the labels of a dark ground and its gridlines where the identity has none.
+
+What the author chose wins. `identity.apply` therefore says the identity by those properties too: the colour of the legend and of the axis labels, the
+colour and the kind of the gridlines, whether there are any, and the legend where the visual puts it by itself. For the report they are in the theme, under each visual's
+type, which wins over `*`; for one visual they are in the visual, where it sets nothing itself. The ring places its legend by the room it has: that is `Auto`,
+a value none of its choices has, written in the visual in both cases, for Desktop gives such a value from a visual and leaves it aside in a theme. They go with the identity: the annotation's `said` keeps what was written in which
+visual, and what was changed since stays. A report that had its identity before 0.16.3 has them once the identity is applied again.
+
+Not said: the sizes of the base theme's axis texts (`"10.5"`, a text, which our visuals leave aside), a visual without an identity (the base theme serves it), and the visuals of a BIcraft Spec,
+whose definition places the legend. `render` and the app do not give the visuals the base theme's styles yet (G1490).
+
 ## Not seen in Power BI Desktop
 
-Written from the public documents and never opened there (G1265): that Desktop applies a theme's `visualStyles` to a
-custom visual's objects at once, those of the `*` style too, keeps the annotation, and accepts the theme file under its own schema check, with texts of 120,000 characters.
+The annotation is kept by a save made there (2.161.851.0). Not seen: whether it is after a change of theme made there, and whether its own import of a theme file accepts texts of 120,000 characters (G1265).

@@ -122,8 +122,14 @@ refused). Get data writes `Oracle.Database(server)`, or `Oracle.Database(server,
 | TIMESTAMP WITH TIME ZONE (181) | DateTimeZone | the UTC time as above, then the offset hours+20 and minutes+60; a region name (bit 0x80) is refused |
 | BOOLEAN (252) | Logical | 23ai: `01` true, `00` false |
 
-Refused with the column's name ("Oracle: column `DOC` is a large object (CLOB or NCLOB), which
-BIcraft does not read yet"): CLOB/NCLOB, BLOB, BFILE, JSON, VECTOR, object types and XMLTYPE,
+**Large objects** (CLOB and NCLOB, 112; BLOB, 113; 2027-01-01) are read as LONG and LONG RAW values, whole in their rows. The
+first execution only describes the columns: no row comes with it. A second one of the same cursor, with the define option (0x10) and no text, gives
+the type each column is to be sent in (type, flag 1, size 0x7FFFFFFF for these, character set, form); the rows then come by fetches.
+An empty one is null, as an empty text is in Oracle. Facts from python-oracledb 26.2.0 (`impl/thin/messages/base.pyx` and `execute.pyx`), what it does for
+`fetch_lobs = False`; **not seen on a real server**: `crates/oracle/tests/fake_oracle/real_server.rs` has the question, for G1307.
+
+Refused with the column's name ("Oracle: column `DOC` is a file locator (BFILE), which
+BIcraft does not read yet"): BFILE, JSON, VECTOR, object types and XMLTYPE,
 cursors, ROWID and UROWID, INTERVAL YEAR TO MONTH and INTERVAL DAY TO SECOND, and any other type
 number. Numbers, `BINARY_DOUBLE` and dates compare as M does (folded filters and sorts); text
 does not (the session's linguistic sort is unknown to BIcraft), nor `BINARY_FLOAT`.
@@ -133,7 +139,8 @@ does not (the session's linguistic sort is unknown to BIcraft), nor `BINARY_FLOA
 `crates/oracle/src/sql.rs`, from Oracle's SQL Language Reference: identifiers in double quotes
 (`"` doubled), text constants `'…'` (`'` doubled; an empty text is refused, since Oracle reads
 `''` as null), dates `DATE 'yyyy-mm-dd'`, a row limit `FETCH FIRST n ROWS ONLY` (no rows: an
-outer `WHERE 1 = 0`), sorts `ASC NULLS FIRST` / `DESC NULLS LAST` (M's order). Column selection,
+outer `WHERE 1 = 0`), sorts `ASC NULLS FIRST` / `DESC NULLS LAST` (M's order). `NaN` is over every
+number there and over none for M: `>` and `>=` on a `BINARY_DOUBLE` add `c IS NOT NAN`. Column selection,
 row filters, sorts and row limits fold; logical constants, grouping and joins do not (the step
 runs in BIcraft).
 
@@ -146,7 +153,7 @@ returned; the password's `Debug` is hidden.
 ## Not done yet
 
 `tnsnames.ora` aliases and connect descriptors, wallets, Kerberos and Windows authentication,
-Oracle's native network encryption, LOBs, intervals, ROWIDs, objects, JSON and vectors, time
+Oracle's native network encryption, intervals, ROWIDs, objects, JSON and vectors, time
 zones given by region name, folding of groups and joins, the Get data gallery entry, and a check
 against a real server ([gaps-open.md](../gaps-open.md), G21).
 
@@ -159,5 +166,5 @@ session key, and a wrong proof stops the connection before any statement), an un
 refused, the listener's refusal and redirect, TLS with the fake's test CA, every mapped type with
 nulls at field versions 8, 13 and 24 with repeated values sent as bit vectors and both national
 character sets, rows over several fetches with their cursors closed, server errors with and
-without a break marker, LOBs and intervals refused, navigation flat and by schema, the folded
+without a break marker, large objects over several fetches, intervals refused, navigation flat and by schema, the folded
 `SELECT`, `Value.NativeQuery`, and Get data's M, preview, load and refresh in the engine.

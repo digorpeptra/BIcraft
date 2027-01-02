@@ -13,6 +13,8 @@ pub struct Query {
     pub parts: Vec<Select>,
     /// The operator between each part and the next, and whether it keeps duplicates (`ALL`).
     pub ops: Vec<(SetOp, bool)>,
+    /// Which of them is DuckDB's `UNION BY NAME`.
+    pub by_name: Vec<bool>,
     pub order: Vec<OrderItem>,
     pub limit: Option<Expr>,
     pub offset: Option<Expr>,
@@ -40,6 +42,10 @@ impl SetOp {
 pub struct Cte {
     pub name: String,
     pub columns: Vec<String>,
+    /// `MATERIALIZED` (true) or `NOT MATERIALIZED` (false), which change no row.
+    pub materialized: Option<bool>,
+    /// It may name itself: after `RECURSIVE`, which SQLite does not ask for.
+    pub recursive: bool,
     pub query: std::rc::Rc<Query>,
 }
 
@@ -59,10 +65,15 @@ pub struct Select {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
-    /// `*`, or `t.*` with the qualifier, without the columns DuckDB's `EXCLUDE` names.
+    /// `*`, or `t.*` with the qualifier.
     Star {
         table: Option<String>,
+        /// The columns DuckDB's `EXCLUDE` leaves out.
         exclude: Vec<String>,
+        /// The expressions its `REPLACE` gives in the place of the columns of these names.
+        replace: Vec<(Expr, String)>,
+        /// The columns its `RENAME` names, and their new names.
+        rename: Vec<(String, String)>,
     },
     /// An expression, its alias, and its text as written (SQLite names a column by it).
     Expr {
@@ -98,10 +109,19 @@ pub struct Join {
     pub right: bool,
     /// `NATURAL`: by the columns both sides have.
     pub natural: bool,
+    /// Every row with every other: by `CROSS JOIN`, or by a comma.
+    pub cross: Option<Cross>,
     pub table: TableRef,
     pub on: Expr,
     /// The columns of `USING (…)`; `on` is then `TRUE`.
     pub using: Vec<String>,
+}
+
+/// How a join of every row with every other is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cross {
+    Join,
+    Comma,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -209,6 +229,8 @@ pub enum Expr {
         pattern: Box<Expr>,
         /// `ILIKE` (DuckDB).
         insensitive: bool,
+        /// The text of its `ESCAPE`: one character, or none in DuckDB.
+        escape: Option<String>,
         not: bool,
     },
     Case {

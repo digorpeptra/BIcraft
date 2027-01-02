@@ -1,5 +1,6 @@
-//! Filters of the plan by blocks that keep several values for each row of a frame (`docs/dev/batch-evaluation.md`, "Lists
-//! of values"): the days of a period, the members a condition keeps, a table given to `CALCULATE`. A frame's filter context holds
+//! Filters of the plan by blocks that keep several values for each row of a frame (`docs/dev/engine.md`, "Lists of
+//! values"): the days of a period, the members a condition keeps, a table given to `CALCULATE`. A frame's filter
+//! context holds
 //! them as lists, each once for the rows that have the same; what reads rows takes a row of the frame for each value of its list.
 //!
 //! Role: evaluate dax-expression filter
@@ -42,6 +43,8 @@ pub(super) struct Among {
     pub(super) parts: MadeOf,
     /// The rows of the column's own table that the lists are, by which its columns are added up without the lists.
     pub(super) rows: Option<OwnRows>,
+    /// It says the rows of a cell (`preview_eval_as_one.rs`).
+    pub(super) of_cell: bool,
 }
 
 /// Rows of the table `home`, each in the table of its cell.
@@ -111,32 +114,65 @@ fn next_place(out: &mut Vec<(u32, u32)>, x: u32) {
 /// The runs of the places `place` of the codes in each of `count` cells, each list by itself, on every thread.
 fn runs_of_codes(codes: &[u32], cell: &Map, count: usize, place: &[u32]) -> Runs {
     let of_cell = lists(cell, codes.len(), count);
-    let held = |c: usize| {
-        let rows = list(&of_cell, c);
-        let codes = rows.iter().filter_map(|r| codes.get(*r as usize));
-        let codes = codes.filter(|c| **c != NONE);
-        let places = codes.filter_map(|c| place.get(*c as usize).copied());
-        if rows.len().saturating_mul(MARKED.get()) < place.len() {
-            return runs(places.collect());
-        }
-        let mut marks = vec![0u64; place.len().div_ceil(64)];
-        for p in places {
-            if let Some(m) = marks.get_mut((p >> 6) as usize) {
-                *m |= 1 << (p & 63);
+    // (a thread puts the lists of its cells one after the other, in room that it keeps from one to the next)
+    let part = |p: usize| -> (Vec<u32>, Vec<(u32, u32)>) {
+        let from = p.saturating_mul(TOGETHER.get());
+        let to = from.saturating_add(TOGETHER.get()).min(count);
+        let (mut ends, mut all) = (Vec::with_capacity(to.saturating_sub(from)), Vec::new());
+        let (mut own, mut marks): (Vec<u32>, Vec<u64>) = (Vec::new(), Vec::new());
+        let mut one: Vec<(u32, u32)> = Vec::new();
+        for c in from..to {
+            let rows = list(&of_cell, c);
+            own.clear();
+            own.extend(rows.iter().filter_map(|r| {
+                let code = codes.get(*r as usize).filter(|c| **c != NONE)?;
+                place.get(*code as usize).copied()
+            }));
+            one.clear();
+            if own.is_sorted() {
+                own.iter().for_each(|p| next_place(&mut one, *p));
+            } else if rows.len().saturating_mul(MARKED.get()) < place.len() {
+                own.sort_unstable();
+                own.iter().for_each(|p| next_place(&mut one, *p));
+            } else {
+                marks.clear();
+                marks.resize(place.len().div_ceil(64), 0);
+                for p in &own {
+                    if let Some(m) = marks.get_mut((p >> 6) as usize) {
+                        *m |= 1 << (p & 63);
+                    }
+                }
+                for (at, m) in (0u32..).step_by(64).zip(&marks) {
+                    let mut m = *m;
+                    while m != 0 {
+                        next_place(&mut one, at.saturating_add(m.trailing_zeros()));
+                        m &= m.wrapping_sub(1);
+                    }
+                }
             }
+            all.extend_from_slice(&one);
+            ends.push(row_number(all.len()));
         }
-        let mut out = Vec::new();
-        for (at, mut m) in (0u32..).step_by(64).zip(marks) {
-            while m != 0 {
-                next_place(&mut out, at.saturating_add(m.trailing_zeros()));
-                m &= m.wrapping_sub(1);
-            }
-        }
-        out
+        (ends, all)
     };
-    let made = pool::map(count, held).unwrap_or_else(|| (0..count).map(held).collect());
-    one_after_another(made.into_iter())
+    let parts = count.div_ceil(TOGETHER.get());
+    let made = pool::map(parts, part).unwrap_or_else(|| (0..parts).map(part).collect());
+    let size = made.iter().fold(0usize, |s, (_, r)| s.saturating_add(r.len()));
+    let (mut first, mut all) = (
+        Vec::with_capacity(count.saturating_add(1)),
+        Vec::with_capacity(size),
+    );
+    first.push(0);
+    for (ends, runs) in made {
+        let before = row_number(all.len());
+        first.extend(ends.into_iter().map(|e| before.saturating_add(e)));
+        all.extend(runs);
+    }
+    (first, all)
 }
+
+/// Cells whose lists a thread makes together.
+const TOGETHER: Seam = crate::preview::seam("batch::lists::TOGETHER", 256, 3);
 
 /// Places of a list for one of its column's values past which they are marked, not sorted.
 const MARKED: Seam = Seam::new("batch::lists::MARKED", 32);
@@ -275,6 +311,7 @@ impl Run<'_, '_, '_> {
             from,
             parts: None,
             rows: None,
+            of_cell: false,
         })
     }
 
@@ -419,7 +456,7 @@ impl Run<'_, '_, '_> {
                 Part::Among(new.clone()),
             ),
         };
-        let led = old.led && new.led;
+        let (led, of_cell) = (old.led && new.led, old.of_cell && new.of_cell);
         let from = Origin::met(old.from, new.from);
         among.push(Among {
             col: new.col,
@@ -431,6 +468,7 @@ impl Run<'_, '_, '_> {
             led,
             parts,
             rows: None,
+            of_cell,
         });
         Ok(())
     }
@@ -556,6 +594,7 @@ impl Run<'_, '_, '_> {
                 led: false,
                 parts: None,
                 rows: None,
+                of_cell: false,
             });
         }
         let up = Some((Rc::clone(f), None));
@@ -613,6 +652,7 @@ impl Run<'_, '_, '_> {
             led: false,
             parts: None,
             rows: None,
+            of_cell: false,
         }))
     }
 

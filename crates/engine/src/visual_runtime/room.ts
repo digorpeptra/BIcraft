@@ -1,7 +1,7 @@
 // BIcraft's visual runtime (docs/dev/community-visuals.md "Runtime"): how a small visual gives way, first
 // the axis titles, then the legend, then the axis's values and names, every other one, and last the
 // items without room, which are counted (./cuts). The TypeScript twin of crates/render/src/room.rs,
-// held equal by the engine's golden tests; docs/dev/drawing-limits.md "In a small place" has the order.
+// held equal by the engine's golden tests; docs/dev/render.md "In a small place" has the order.
 "use strict";
 
 import { aside } from "./side_legend";
@@ -72,6 +72,19 @@ export function nameIn(s: string, size: number, width: number): string {
     }
     const n = Math.floor(width / one);
     return n >= FEWEST && isFinite(n) ? clipTo(s, n) : "";
+}
+
+/** The smallest size a name is written at before it is cut. */
+const LEAST_NAME = 8;
+
+/** The size under `size`, to a tenth, at which `s` is whole in `width` pixels: `size` itself where it is, or where it would be cut at the smallest one too. */
+export function nameSize(s: string, size: number, width: number): number {
+    const units = widthUnits(s) * 0.55;
+    if (units * size <= width + 0.01) {
+        return size;
+    }
+    const less = Math.floor((width / units) * 10) / 10;
+    return less >= LEAST_NAME && less < size ? less : size;
 }
 
 /** Most labels placed one by one: past them a drawing has no more. */

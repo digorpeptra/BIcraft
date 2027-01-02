@@ -64,7 +64,12 @@ pub(crate) fn number(text: &str, c: &Culture) -> Option<Written> {
     let (t, before) = unsigned(t);
     let t = bicraft_locale::parse::strip_symbol(t, c.currency_symbol).unwrap_or(t);
     let (t, after) = unsigned(t);
-    if u8::from(bracketed) + u8::from(before) + u8::from(after) > 1 {
+    // `12-`, as accounting programs write it
+    let (t, last) = match t.strip_suffix(['-', '\u{2212}']) {
+        Some(r) => (r.trim_end_matches(blank), true),
+        None => (t, false),
+    };
+    if u8::from(bracketed) + u8::from(before) + u8::from(after) + u8::from(last) > 1 {
         return None;
     }
     let (t, percent) = match t.strip_suffix('%') {
@@ -85,7 +90,7 @@ pub(crate) fn number(text: &str, c: &Culture) -> Option<Written> {
         return None;
     }
     let mut plain = String::with_capacity(t.len() + 4);
-    if bracketed || before || after {
+    if bracketed || before || after || last {
         plain.push('-');
     }
     plain.push_str(&whole);
@@ -101,7 +106,7 @@ pub(crate) fn number(text: &str, c: &Culture) -> Option<Written> {
 
 /// A number or a date written with the digits of Arabic (`١٦٣٤٫٣٢`), Persian or Urdu, with the digits
 /// 0 to 9 and the culture's decimal separator; invisible direction marks, which spreadsheets write
-/// into such dates, are left out. Power Query reads neither (.NET's parsers take the digits 0 to 9
+/// into such dates, are left out. The digits and signs of full width (`１２．５`) too. Power Query reads neither (.NET's parsers take the digits 0 to 9
 /// only), so only a file read by BIcraft goes through this. A text column keeps its texts.
 fn western<'a>(text: &'a str, culture: &Culture) -> Cow<'a, str> {
     if text.is_ascii() {
@@ -111,13 +116,20 @@ fn western<'a>(text: &'a str, culture: &Culture) -> Cow<'a, str> {
         let n = u32::from(c).checked_sub(u32::from(zero)).filter(|n| *n < 10)?;
         char::from_digit(n, 10)
     };
-    let known = |c: char| digit(c, '\u{660}').or_else(|| digit(c, '\u{6f0}'));
+    let known = |c: char| {
+        let arabic = digit(c, '\u{660}').or_else(|| digit(c, '\u{6f0}'));
+        arabic.or_else(|| digit(c, '\u{ff10}'))
+    };
     let mark = |c: char| matches!(c, '\u{200e}' | '\u{200f}' | '\u{61c}');
     if !text.chars().any(|c| mark(c) || known(c).is_some()) {
         return Cow::Borrowed(text);
     }
     let one = |c: char| match c {
         '\u{66b}' => culture.decimal_separator,
+        // `％` `，` `－` `．` `／` `：`, beside digits of full width
+        '\u{ff05}' | '\u{ff0c}'..='\u{ff0f}' | '\u{ff1a}' => {
+            char::from_u32(u32::from(c) - 0xfee0).unwrap_or(c)
+        }
         _ => known(c).unwrap_or(c),
     };
     // `٬` groups thousands and nothing else, so it can go
@@ -158,7 +170,21 @@ fn forms(text: &str, c: &Culture) -> Option<String> {
     if let Some(w) = number(t, c) {
         return Some(w.plain);
     }
-    value::with_century(t, c).filter(|_| short_year(t))
+    if let Some(longer) = value::with_century(t, c).filter(|_| short_year(t)) {
+        return Some(longer);
+    }
+    if let Some(date) = value::signed_date(t) {
+        return Some(date);
+    }
+    // `p. m.` after a time, whatever the culture
+    value::half_day(t, "am", "pm").filter(|told| t.contains(':') && told != t)
+}
+
+/// The time of day alone that `text` is (`10:30`, `1:45 PM`, `1:45 p. m.`), as a part of a day.
+pub(crate) fn clock(text: &str) -> Option<f64> {
+    let t = western(text.trim(), &Culture::INVARIANT);
+    let read = value::time_of_day(&t).or_else(|| value::time_of_day(&value::half_day(&t, "am", "pm")?));
+    read.map(|ms| ms as f64 / 86_400_000.0)
 }
 
 /// Records looked at for a delimiter.

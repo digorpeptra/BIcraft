@@ -113,6 +113,25 @@ fn a_step_of_errors_is_kept_with_their_details() {
     }
 }
 
+/// The index a lookup makes of a kept table's column counts in the room of the kept tables (G1044).
+#[test]
+fn an_index_made_in_a_kept_table_counts_in_its_room() {
+    let dir = folder(2_000);
+    let store = Arc::new(StepStore::new(64 << 20));
+    let show = |last: &str| {
+        let (opts, reuse) = options(&dir, &store);
+        load_m_with(&preview(&dir, last), &opts).unwrap();
+        reuse.report()
+    };
+    show(DOUBLED);
+    let before = store.recount();
+    let looked = "Table.AddColumn(Table.FirstN(Typed, 50), \"All\", each Sorted{[Region = [Region]]}[Qty])";
+    let report = show(looked);
+    assert!(report.kept.contains(&"Sorted".to_string()), "{report:?}");
+    assert!(store.recount() > before, "{before} bytes: no index was made");
+    assert_eq!(store.bytes(), store.recount());
+}
+
 #[test]
 fn a_source_file_changed_on_disk_is_read_again() {
     let dir = folder(500);
@@ -599,4 +618,58 @@ fn a_kept_table_equals_the_evaluated_one_on_generated_queries() {
     }
     // the runs compare something: many give a table, many read a kept one
     assert!(tables > 150 && kept > 150, "{tables} tables, {kept} kept");
+}
+
+/// A step whose errors are about a table, a key that matches no row of it, is kept with that table, once for all of
+/// them.
+#[test]
+fn a_step_of_errors_about_a_table_is_kept() {
+    let dir = folder(200);
+    let store = Arc::new(StepStore::new(64 << 20));
+    let wrong = "Table.AddColumn(Grouped, \"X\", each Grouped{[Region = \"none \" & [Region]]}[Region])";
+    let query = |n: usize| {
+        let last = format!(
+            "Table.FromRecords(List.Transform({{0..4}}, each let d = (try Sorted{{_}}[X])[Error][Detail] in \
+             [Rows = Table.RowCount(d[Table]), K = d[Key][Region], N = {n}]))"
+        );
+        preview(&dir, &last).replace("Table.Sort(Grouped, {{\"Region\", Order.Ascending}})", wrong)
+    };
+    let (opts, _) = options(&dir, &store);
+    load_m_with(&query(1), &opts).unwrap();
+    let (opts, again) = options(&dir, &store);
+    let kept = load_m_with(&query(2), &opts).unwrap();
+    let report = again.report();
+    assert_eq!(report.kept, vec!["Sorted".to_string()], "{report:?}");
+    let plain = SourceOptions {
+        file_roots: vec![dir.to_path_buf()],
+        ..SourceOptions::default()
+    };
+    assert_eq!(kept, load_m_with(&query(2), &plain).unwrap());
+}
+
+/// Two steps that are each a group's table keep each their own rows: a column made only to be kept is gone when the
+/// next step's is made, which may take its place in memory.
+#[test]
+fn the_tables_of_two_groups_are_kept_apart() {
+    let dir = folder(2_000);
+    let store = Arc::new(StepStore::new(64 << 20));
+    let query = |last: &str| {
+        let steps = "All = Table.Group(Typed, {\"Region\"}, {{\"Rows\", each _, type table}}), \
+                     A = All{0}[Rows], B = All{1}[Rows], C = All{2}[Rows], Grouped =";
+        preview(&dir, last).replace("Grouped =", steps)
+    };
+    let (opts, _) = options(&dir, &store);
+    let all = "Table.FromRecords({[n = Table.RowCount(A) + Table.RowCount(B) + Table.RowCount(C)]})";
+    load_m_with(&query(all), &opts).unwrap();
+    for (step, n) in [("A", 1), ("B", 2), ("C", 3)] {
+        let last = query(&format!("Table.AddColumn({step}, \"N\", each {n})"));
+        let (opts, again) = options(&dir, &store);
+        let kept = load_m_with(&last, &opts).unwrap();
+        assert_eq!(again.report().kept, [step], "{:?}", again.report());
+        let plain = SourceOptions {
+            file_roots: vec![dir.to_path_buf()],
+            ..SourceOptions::default()
+        };
+        assert_eq!(kept, load_m_with(&last, &plain).unwrap(), "{step}");
+    }
 }

@@ -7,7 +7,7 @@
 
 import { Ink } from "./contrast";
 import { lower } from "./direction";
-import { Key, keyOf, pushKey, reach } from "./legend";
+import { Key, LegendView, keyOf, legendLines, legendStrip, pushKey, reach } from "./legend";
 import { Look, clipTo, estW, textW } from "./style";
 
 /** The legend's places (`legend.position`). */
@@ -19,6 +19,11 @@ const GAP = 3;
 /** The widest item, its swatch included, and the most of the visual the column takes. */
 const WIDEST = 154;
 const SHARE = 0.4;
+
+/** The width of a column whose widest item is cut, in a visual wide enough for any. */
+export function sideMost(): number {
+    return WIDEST + PAD + GAP;
+}
 
 /** Whether `place` is one of the visual's sides. */
 export function aside(place: string): boolean {
@@ -82,8 +87,8 @@ export function sideTitle(out: any[], k: Look, title: string, x: number, wide: n
     return PAD + 4 + Math.max(size, 10) + 6;
 }
 
-/** Draws the legend in its column, as many rows as the height `h` holds; `inkAt` what tells swatch `i` apart in high contrast. */
-export function sideLegend(out: any[], k: Look, place: string, wide: number, title: string, names: string[], colors: string[], key: Key, size: number, ink: string, w: number, h: number, dress: (p: any) => any, inkAt: (i: number) => { kind: Ink["kind"] | ""; n: number }): void {
+/** Draws the legend in its column, as many rows as the height `h` holds, from item `want` on when they do not all fit; `inkAt` what tells swatch `i` apart in high contrast. The view of a column that overflows, which the reader scrolls. */
+export function sideLegend(out: any[], k: Look, place: string, wide: number, title: string, names: string[], colors: string[], key: Key, size: number, ink: string, w: number, h: number, dress: (p: any) => any, inkAt: (i: number) => { kind: Ink["kind"] | ""; n: number }, want: number): LegendView | null {
     const x = sideLeft(place, wide, w);
     const from = out.length;
     const after = reach(key);
@@ -92,7 +97,9 @@ export function sideLegend(out: any[], k: Look, place: string, wide: number, tit
     // as many rows as the height holds, the last one how many are left out when some are
     const rows = Math.max(Math.floor((h - PAD - y + 6) / (tall + 6)), 0);
     const shown = names.length > rows ? Math.max(rows - 1, 0) : names.length;
-    for (let i = 0; i < shown; i++) {
+    const head = y;
+    const first = shown > 0 && !k.earlier ? Math.min(want, names.length - shown) : 0;
+    for (let i = first; i < first + shown; i++) {
         const mark = inkAt(i);
         // each its mark's shape, in the room of the widest
         const shape = key === "disc" || (key !== "bar" && mark.kind === "dash") || mark.kind === "" ? key : keyOf(mark.kind);
@@ -104,8 +111,16 @@ export function sideLegend(out: any[], k: Look, place: string, wide: number, tit
         y += tall + 6;
     }
     if (names.length > rows && rows > 0) {
-        out.push(dress(textW(x + after, y + tall / 2, "+" + (names.length - shown), size, ink, "start", 0, 400)));
-        return;
+        const more = "+" + (names.length - shown);
+        out.push(dress(textW(x + after, y + tall / 2, more, size, ink, "start", 0, 400)));
+        if (shown === 0 || k.earlier) {
+            return null;
+        }
+        // the bar in the visual's margin, beside the column
+        const bar = legendStrip(place === "Left" ? PAD - 2 : w - 2, head, h - PAD);
+        const rest = names.slice(0, first).concat(names.slice(first + shown));
+        return legendLines(first, shown, names.length, tall + 6, [x, head, sideRoom(wide, 0), h - PAD - head], bar, [x + after, y - 3, estW(more, size), tall + 6], k.text, rest);
     }
     settleSide(out, from, y - 6, h, k);
+    return null;
 }

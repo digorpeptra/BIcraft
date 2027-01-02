@@ -216,6 +216,22 @@ impl Finder {
         self.fold || !self.piece.iter().any(char::is_ascii_alphabetic)
     }
 
+    /// The characters it is made of, folded, without its wildcards; `None`: some are halves of one, or the case of a letter counts.
+    pub(super) fn letters(&self) -> Option<Vec<char>> {
+        let mut all = Vec::new();
+        for run in self.parts.iter().flat_map(|p| p.split(|p| *p == Pat::One)) {
+            let units = run.iter().filter_map(|p| match p {
+                Pat::Unit(c) => Some(*c),
+                _ => None,
+            });
+            for c in char::decode_utf16(units) {
+                all.push(c.ok()?);
+            }
+        }
+        let caseless = |c: &char| c.is_ascii() && !c.is_ascii_alphabetic();
+        (self.fold || all.iter().all(caseless)).then_some(all)
+    }
+
     /// `mark` of each text of `block` that holds it, by its place. They are searched at once by their bytes: which text an
     /// occurrence is in matters where there is one. `false`, and nothing is marked: they are to be searched one by one.
     pub(super) fn in_texts(&self, block: TextBlock<'_>, mark: impl FnMut(usize)) -> bool {
@@ -331,6 +347,12 @@ fn count(v: &V) -> Option<i64> {
     (x.is_finite() && x.abs() <= 1.0e9).then_some(x.trunc() as i64)
 }
 
+/// [`count`] of `LEFT`, `RIGHT` and `MID` ([`pieces::nearest`]).
+fn nearest(v: &V) -> Option<i64> {
+    let x = num(v).ok()?.unwrap_or(0.0);
+    (x.is_finite() && x.abs() <= 1.0e9).then_some(pieces::nearest(x) as i64)
+}
+
 impl TextOf {
     /// The position in the arguments of `up` of the text it reads, when the others may be constants.
     pub(super) fn text_at(up: &str, args: usize) -> Option<usize> {
@@ -348,7 +370,7 @@ impl TextOf {
     /// `None`: left to the evaluator.
     pub(super) fn new(up: &str, with: &[Option<V>]) -> Option<TextOf> {
         let at = |i: usize| with.get(i).and_then(Option::as_ref);
-        let size = |v: Option<&V>| v.map_or(Some(1), count).and_then(|n| usize::try_from(n).ok());
+        let size = |v: Option<&V>| v.map_or(Some(1), nearest).and_then(|n| usize::try_from(n).ok());
         Some(match up {
             "CONTAINSSTRING" => TextOf::Contains(Finder::new(&text_of(at(1)?), true)?),
             "CONTAINSSTRINGEXACT" => TextOf::Contains(Finder::new(&text_of(at(1)?), false)?),
@@ -361,8 +383,11 @@ impl TextOf {
             "LEFT" => TextOf::Left(size(at(1))?),
             "RIGHT" => TextOf::Right(size(at(1))?),
             "MID" => {
-                let from = count(at(1)?)?.checked_sub(1)?;
-                TextOf::Mid(usize::try_from(from).ok()?, usize::try_from(count(at(2)?)?).ok()?)
+                let from = nearest(at(1)?)?.checked_sub(1)?;
+                TextOf::Mid(
+                    usize::try_from(from).ok()?,
+                    usize::try_from(nearest(at(2)?)?).ok()?,
+                )
             }
             "LEN" => TextOf::Len,
             "UPPER" => TextOf::Upper,

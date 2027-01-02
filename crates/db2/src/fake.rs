@@ -16,6 +16,7 @@
 //!
 //! Role: serve connector (test)
 
+use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
@@ -61,7 +62,7 @@ impl Col {
             _ => 40,
         };
         let ccsid = match sqltype {
-            sqltype::VARGRAPH | sqltype::GRAPHIC => ccsid::UTF16,
+            sqltype::VARGRAPH | sqltype::GRAPHIC | sqltype::DBCLOB => ccsid::UTF16,
             sqltype::CHAR | sqltype::VARCHAR | sqltype::LONG | sqltype::CLOB => ccsid::UTF8,
             _ => 0,
         };
@@ -123,6 +124,7 @@ impl Col {
             sqltype::VARGRAPH => (drda::VARGRAPH, self.length),
             sqltype::BLOB => (drda::LOBBYTES, 0x8004),
             sqltype::CLOB => (drda::LOBCMIXED, 0x8004),
+            sqltype::DBCLOB => (drda::LOBCDBCS, 0x8004),
             sqltype::DECFLOAT => (drda::FLOAT16, 16),
             _ => (0x7E, self.length),
         };
@@ -194,6 +196,10 @@ pub struct Script {
     /// Never end a query (a hostile server): its rows without the end, then an empty query block
     /// for each `CNTQRY`.
     pub endless: bool,
+    /// Bytes left out of the end of a query's data, which ends all the same (a hostile server).
+    pub cut: usize,
+    /// Keep the last large object of a query (a hostile server).
+    pub lose_object: bool,
     /// Run the TLS handshake first, else speak DRDA on the bare connection (a listener without
     /// TLS, the port Db2's and Informix's DRDA listeners use by default).
     pub tls: bool,
@@ -215,6 +221,8 @@ impl Script {
             implicit_close: true,
             informix: false,
             endless: false,
+            cut: 0,
+            lose_object: false,
             tls: true,
             answer,
         }
@@ -488,6 +496,12 @@ fn value(o: &mut Out, c: &Col, t: &str) -> Result<(), String> {
             o.length(u16::try_from(b.len() / 2).map_err(|e| e.to_string())?);
             o.v.extend(b);
         }
+        drda::LOBBYTES | drda::LOBCDBCS | drda::LOBCMIXED => {
+            let b = if c.ccsid == 0 { hex(t)? } else { text(c, t)? };
+            let unit = if c.sqltype == sqltype::DBCLOB { 2 } else { 1 };
+            let n = u32::try_from(b.len() / unit).map_err(|e| e.to_string())?;
+            o.v.extend_from_slice(&n.to_be_bytes());
+        }
         _ => {
             let b = text(c, t)?;
             o.length(u16::try_from(b.len()).map_err(|e| e.to_string())?);
@@ -522,6 +536,36 @@ pub fn rows_data(little: bool, columns: &[Col], rows: &[Vec<Option<String>>]) ->
     o.v.extend(sqlca(little, 100, "02000", ""));
     o.v.push(0xFF);
     Ok(o.v)
+}
+
+/// The large objects of the rows, in order, each with the place its row ends at in the rows' data, as Db2 11.5.8 sends
+/// them (`EXTDTA`): an empty one and a null one are not sent, and a nullable column's has its null indicator first.
+fn objects_data(
+    little: bool,
+    columns: &[Col],
+    rows: &[Vec<Option<String>>],
+) -> Result<VecDeque<(usize, Vec<u8>)>, String> {
+    let end = rows_data(little, columns, &[])?.len();
+    let (mut out, mut at) = (VecDeque::new(), 0);
+    for r in rows {
+        at += rows_data(little, columns, std::slice::from_ref(r))?.len() - end;
+        for (c, cell) in columns.iter().zip(r) {
+            let (sqltype::BLOB | sqltype::CLOB | sqltype::DBCLOB, Some(t)) = (c.sqltype, cell) else {
+                continue;
+            };
+            let data = if c.ccsid == 0 {
+                hex(t)?
+            } else {
+                ccsid::encode(c.ccsid, t)?
+            };
+            if !data.is_empty() {
+                let mut b = vec![0u8; usize::from(c.nullable)];
+                b.extend(data);
+                out.push_back((at, b));
+            }
+        }
+    }
+    Ok(out)
 }
 
 trait Io: io::Read + Write {}
@@ -576,6 +620,10 @@ fn ddm_text(unicode: bool, b: &[u8]) -> String {
 struct Open {
     /// The rows' data not sent yet.
     rest: Vec<u8>,
+    /// The bytes of the rows' data sent.
+    sent: usize,
+    /// The large objects not sent: each goes after the block that ends its row ([`objects_data`]).
+    large: VecDeque<(usize, Vec<u8>)>,
 }
 
 fn serve(tcp: TcpStream, script: &Script, tls: Arc<ServerConfig>, seen: &Mutex<Seen>) -> io::Result<()> {
@@ -739,7 +787,19 @@ fn serve(tcp: TcpStream, script: &Script, tls: Arc<ServerConfig>, seen: &Mutex<S
                         let end = rows_data(little, columns, &[]).map_err(other)?.len();
                         data.truncate(data.len().saturating_sub(end));
                     }
-                    open = Some(Open { rest: data });
+                    if script.cut > 0 {
+                        let end = rows_data(little, columns, &[]).map_err(other)?.len();
+                        data.truncate(data.len().saturating_sub(end + script.cut));
+                    }
+                    let mut large = objects_data(little, columns, rows).map_err(other)?;
+                    if script.lose_object {
+                        large.pop_back();
+                    }
+                    open = Some(Open {
+                        rest: data,
+                        sent: 0,
+                        large,
+                    });
                     let opened = rm(cp::OPNQRYRM, 0)
                         .u16(cp::QRYPRCTYP, cp::LMTBLKPRC)
                         .bytes(cp::QRYINSID, &[0, 0, 0, 0, 0, 0, 0, 1]);
@@ -763,7 +823,13 @@ fn serve(tcp: TcpStream, script: &Script, tls: Arc<ServerConfig>, seen: &Mutex<S
                     send(io, corr, &[(false, rm(cp::QRYNOPRM, 8).encode())])?;
                     continue;
                 };
-                let n = o.rest.len().min(script.block.max(1));
+                // (the answer to the opening of a query with large objects has no row, as Db2 11.5.8 has it)
+                let waits = command == cp::OPNQRY && !o.large.is_empty();
+                let n = if waits {
+                    0
+                } else {
+                    o.rest.len().min(script.block.max(1))
+                };
                 let block: Vec<u8> = o.rest.drain(..n).collect();
                 parts.push((
                     true,
@@ -773,6 +839,10 @@ fn serve(tcp: TcpStream, script: &Script, tls: Arc<ServerConfig>, seen: &Mutex<S
                     }
                     .encode(),
                 ));
+                o.sent += n;
+                while let Some((_, data)) = o.large.pop_front_if(|(at, _)| *at <= o.sent) {
+                    parts.push((true, Ddm { cp: cp::EXTDTA, data }.encode()));
+                }
                 if o.rest.is_empty() && script.implicit_close && !script.endless {
                     open = None;
                     parts.push((false, rm(cp::ENDQRYRM, 4).encode()));

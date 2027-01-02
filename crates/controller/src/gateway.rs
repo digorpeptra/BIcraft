@@ -3,6 +3,9 @@
 //! - `/healthz`, `/readyz`: probes (no authentication, before the `Host` check).
 //! - `/.well-known/oauth-protected-resource[/w/<id>/mcp]`: the protected resource metadata
 //!   (RFC 9728), answered here so it never wakes a workspace.
+//! - `POST /oidc/backchannel-logout`: a provider says that a session ended (docs/dev/auth.md, "A
+//!   sign-out at the provider"): its access tokens are refused here from then on, by the next controller
+//!   too ([`crate::signouts`]).
 //! - `/api/v1/workspaces[/<id>[/wake|/stop]]`: the admin and agent API.
 //! - `/w/<id>/…`: the workspace's MCP endpoint and files, forwarded to its pod after
 //!   authentication and the workspace's grants; a workspace at zero replicas is woken up and the
@@ -29,18 +32,18 @@
 //! owners (they issue and revoke the tokens).
 
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use bicraft_auth::acl::{Access, Acl};
 use bicraft_auth::scope::{ENFORCES_HEADER, ENFORCES_SCOPE};
-use bicraft_auth::{Authenticator, Denial, GatewayScope, Identity};
+use bicraft_auth::{Authenticator, Denial, GatewayScope, Identity, logout};
 use bicraft_http::{
-    Conn, Connections, Handler, Head, Limits, Patience, ReadError, Status, accept_loop, finish, head_end,
-    parse_head, read_body, respond_status, write_response,
+    Conn, Connections, Exempt, Handler, Head, Limits, Patience, ReadError, Slot, Status, accept_loop, finish,
+    head_end, note_response, parse_head, read_body, respond_status, take_response_note, write_response,
 };
 use serde_json::{Value, json};
 
@@ -49,9 +52,11 @@ use crate::config::{
     SCOPE_HEADER, USER_HEADER, VERSION,
 };
 use crate::kube::Resource;
+use crate::metrics::{self, Open, Route};
 use crate::reconcile::{Controller, Phase};
 use crate::render;
 use crate::replicas::Places;
+use crate::signouts::SignOuts;
 use crate::spec::{Object, WorkspaceSpec, claim_name, recovery_claim_name, resolve};
 use crate::waiting;
 
@@ -65,6 +70,9 @@ const API_BODY_DEADLINE: Duration = Duration::from_secs(10);
 const READY_POLL: Duration = Duration::from_millis(500);
 /// Wait for a read replica to take a connection before the next one is tried.
 const READ_CONNECT: Duration = Duration::from_secs(2);
+/// Connections at once, and those of one client address, when the operator says nothing.
+pub const MAX_CONNECTIONS: usize = 512;
+pub const MAX_PER_ADDRESS: usize = 64;
 /// Buffer of the byte pump.
 const PUMP_BUF: usize = 64 * 1024;
 
@@ -83,8 +91,15 @@ pub struct GatewayConfig {
     pub hosts: Vec<String>,
     /// Browser origins allowed on the API (requests with another `Origin` get 403).
     pub allowed_origins: Vec<String>,
+    /// Open connections at most. The event streams of the open pages are among them, and may take half.
     pub max_connections: usize,
+    /// Open connections of one client address at most (`None`: as many as there are), without the event
+    /// streams: behind an ingress every page is at its address.
     pub max_per_ip: Option<usize>,
+    /// Where Prometheus reads the figures ([`crate::metrics`]); `None`: nowhere.
+    pub metrics_listen: Option<SocketAddr>,
+    /// Where the sessions ended at their provider are kept; `None`: in memory.
+    pub sign_outs: Option<Arc<SignOuts>>,
     pub upstream: Upstream,
     pub read_upstream: ReadUpstream,
     /// Longest silence of the upstream (the longest DAX query is 600 s).
@@ -108,8 +123,10 @@ impl GatewayConfig {
             admins,
             hosts: Vec::new(),
             allowed_origins: Vec::new(),
-            max_connections: 512,
-            max_per_ip: Some(64),
+            max_connections: MAX_CONNECTIONS,
+            max_per_ip: Some(MAX_PER_ADDRESS),
+            metrics_listen: None,
+            sign_outs: None,
             upstream,
             read_upstream: Arc::new(|_| Vec::new()),
             upstream_idle: Duration::from_secs(660),
@@ -125,6 +142,7 @@ pub struct Gateway {
     stop: Arc<AtomicBool>,
     conns: Arc<Connections>,
     accept: Option<JoinHandle<()>>,
+    metrics: Option<metrics::Listener>,
 }
 
 impl std::fmt::Debug for Gateway {
@@ -139,6 +157,9 @@ struct Ctx {
     draining: Arc<AtomicBool>,
     /// The read replica each reader is on.
     places: Places,
+    conns: Arc<Connections>,
+    /// The event streams of pages that are open.
+    streams: AtomicUsize,
 }
 
 impl Gateway {
@@ -153,8 +174,32 @@ impl Gateway {
             cfg,
             draining: Arc::clone(&stop),
             places: Places::default(),
+            conns: Arc::clone(&conns),
+            streams: AtomicUsize::new(0),
         });
-        let handler: Handler = Arc::new(move |stream, peer| handle(&ctx, stream, peer));
+        let metrics = match ctx.cfg.metrics_listen {
+            Some(listen) => {
+                let ctx = Arc::clone(&ctx);
+                Some(metrics::Listener::start(listen, move || {
+                    let open = Open {
+                        connections: ctx.conns.open(),
+                        most: ctx.cfg.max_connections,
+                        streams: ctx.streams.load(Ordering::SeqCst),
+                        refused: ctx.conns.refused(),
+                    };
+                    metrics::render(&ctx.ctl, open)
+                })?)
+            }
+            None => None,
+        };
+        let handler: Handler = Arc::new(move |stream, peer| {
+            let _ = take_response_note();
+            let route = handle(&ctx, stream, peer);
+            // (a connection that asked for nothing is no request)
+            if let Some(route) = route {
+                ctx.ctl.metrics.request(route, take_response_note().0);
+            }
+        });
         let (s, c) = (Arc::clone(&stop), Arc::clone(&conns));
         let accept = thread::Builder::new()
             .name("bicraft-gateway-accept".into())
@@ -164,11 +209,17 @@ impl Gateway {
             stop,
             conns,
             accept: Some(accept),
+            metrics,
         })
     }
 
     pub fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// Where the figures are, when they are asked for.
+    pub fn metrics_addr(&self) -> Option<SocketAddr> {
+        self.metrics.as_ref().map(|m| m.addr)
     }
 
     /// Open connections now.
@@ -286,7 +337,8 @@ fn workspace_of(path: &str) -> Option<(&str, &str)> {
     (!id.is_empty()).then_some((id, tail))
 }
 
-fn handle(ctx: &Arc<Ctx>, mut stream: TcpStream, peer: SocketAddr) {
+/// Answers one request; what it asked for, `None` when nothing was asked.
+fn handle(ctx: &Arc<Ctx>, mut stream: TcpStream, peer: SocketAddr) -> Option<Route> {
     let unique_owned = ctx.cfg.auth.unique_headers();
     let mut unique: Vec<&str> = unique_owned.iter().map(String::as_str).collect();
     unique.push("host");
@@ -295,10 +347,16 @@ fn handle(ctx: &Arc<Ctx>, mut stream: TcpStream, peer: SocketAddr) {
         Err(ReadError::Respond(s)) => {
             respond_status(&mut stream, s, &[]);
             finish(stream);
-            return;
+            return Some(Route::Other);
         }
-        Err(ReadError::Close) => return,
+        Err(ReadError::Close) => return None,
     };
+    let route = Route::of(&head.path);
+    answer(ctx, stream, peer, &raw, &head, rest);
+    Some(route)
+}
+
+fn answer(ctx: &Arc<Ctx>, mut stream: TcpStream, peer: SocketAddr, raw: &[u8], head: &Head, rest: Vec<u8>) {
     let _ = stream.set_write_timeout(Some(ctx.cfg.client_write));
     match head.path.as_str() {
         "/healthz" => {
@@ -309,7 +367,7 @@ fn handle(ctx: &Arc<Ctx>, mut stream: TcpStream, peer: SocketAddr) {
         "/readyz" => {
             let (s, body): (Status, &[u8]) = if ctx.draining.load(Ordering::SeqCst) {
                 (Status::Unavailable, b"draining\n")
-            } else if ctx.ctl.is_ready() {
+            } else if ctx.ctl.is_ready() && knows_sign_outs(ctx) {
                 (Status::Ok, b"ok\n")
             } else if ctx.ctl.serves() {
                 (Status::Unavailable, b"starting\n")
@@ -349,14 +407,22 @@ fn handle(ctx: &Arc<Ctx>, mut stream: TcpStream, peer: SocketAddr) {
         finish(stream);
         return;
     }
+    if head.path == logout::PATH {
+        sign_out(ctx, &mut stream, head, rest);
+        finish(stream);
+        return;
+    }
     if let Some((ws, tail)) = workspace_of(&head.path) {
-        match embed_request(ctx, &head, ws, tail) {
+        match embed_request(ctx, head, ws, tail) {
             Some(Ok(EmbedRequest::Page)) => {
-                embed_page(ctx, stream, &raw, rest, &head, ws, tail);
+                embed_page(ctx, stream, raw, rest, head, ws, tail);
                 return;
             }
             Some(Ok(EmbedRequest::Token)) => {
-                proxy(ctx, stream, &raw, rest, Forward::EmbedToken, ws);
+                let Ok(_stream) = PageStream::of(ctx, head, tail, peer.ip()) else {
+                    return too_many_streams(stream);
+                };
+                proxy(ctx, stream, raw, rest, Forward::EmbedToken, ws);
                 return;
             }
             Some(Err((status, why))) => {
@@ -370,6 +436,17 @@ fn handle(ctx: &Arc<Ctx>, mut stream: TcpStream, peer: SocketAddr) {
             }
             None => {}
         }
+    }
+    // (somebody signed out before this controller started could be among the callers)
+    if !knows_sign_outs(ctx) {
+        json_response(
+            &mut stream,
+            Status::Unavailable,
+            &json!({"error": "this controller is starting; retry"}),
+            &[("Retry-After", "2")],
+        );
+        finish(stream);
+        return;
     }
     let ws = workspace_of(&head.path).map(|(id, _)| id.to_string());
     let resources: Vec<String> = match (&public, &ws) {
@@ -389,20 +466,99 @@ fn handle(ctx: &Arc<Ctx>, mut stream: TcpStream, peer: SocketAddr) {
         }
     };
     if let Some(ws) = ws {
-        proxy(ctx, stream, &raw, rest, Forward::As(&id), &ws);
+        let tail = workspace_of(&head.path).map_or("", |(_, tail)| tail);
+        let Ok(_stream) = PageStream::of(ctx, head, tail, peer.ip()) else {
+            return too_many_streams(stream);
+        };
+        proxy(ctx, stream, raw, rest, Forward::As(&id), &ws);
     } else if head.path == "/api/v1/workspaces" || head.path.starts_with("/api/v1/workspaces/") {
         if let Some(o) = head.header("origin")
             && !ctx.cfg.allowed_origins.iter().any(|a| a.eq_ignore_ascii_case(o))
         {
             error(&mut stream, Status::Forbidden, "Origin not allowed");
         } else {
-            api(ctx, &mut stream, &head, rest, &id);
+            api(ctx, &mut stream, head, rest, &id);
         }
         finish(stream);
     } else {
         error(&mut stream, Status::NotFound, "not found");
         finish(stream);
     }
+}
+
+/// Whether the sessions ended at their provider are known, which an earlier controller may have been told.
+fn knows_sign_outs(ctx: &Ctx) -> bool {
+    let kept = ctx
+        .cfg
+        .sign_outs
+        .as_ref()
+        .filter(|_| ctx.cfg.auth.takes_logouts());
+    kept.is_none_or(|s| s.ready(&ctx.cfg.auth))
+}
+
+/// `POST /oidc/backchannel-logout`, as `bicraft-cli serve` answers it: 200 once the session ended, 400
+/// for a token that is refused, 404 when no issuer's logouts are taken.
+fn sign_out(ctx: &Ctx, stream: &mut TcpStream, head: &Head, rest: Vec<u8>) {
+    if !ctx.cfg.auth.takes_logouts() {
+        return error(stream, Status::NotFound, "not found");
+    }
+    if head.method != "POST" {
+        return respond_status(stream, Status::MethodNotAllowed, &[("Allow", "POST")]);
+    }
+    let length = head.content_length.unwrap_or(0);
+    if length > logout::MAX_BODY {
+        return error(stream, Status::PayloadTooLarge, "the body is too large");
+    }
+    let body = match read_body(stream, rest, length, API_BODY_DEADLINE) {
+        Ok(b) => b,
+        Err(s) => return respond_status(stream, s, &[]),
+    };
+    match ctx.cfg.auth.logout(&logout::token_of(&body)) {
+        Ok(_) => {
+            if let Some(kept) = &ctx.cfg.sign_outs {
+                kept.keep(&ctx.cfg.auth);
+            }
+            json_response(stream, Status::Ok, &json!({}), &[]);
+        }
+        Err(why) => json_response(
+            stream,
+            Status::BadRequest,
+            &json!({"error": "invalid_request", "error_description": why}),
+            &[],
+        ),
+    }
+}
+
+/// The event stream of an open page (`GET …/view/…/api/events`) of a caller who was let in: it lasts as long as
+/// the page, so it is not counted for its address, and leaves half of the connections to the requests. The pod
+/// limits how many pages one reader has open.
+struct PageStream<'a> {
+    _slot: Slot<'a>,
+    _address: Option<Exempt>,
+}
+
+impl<'a> PageStream<'a> {
+    /// `None` for any other request; `Err` when there are too many streams.
+    fn of(ctx: &'a Ctx, head: &Head, tail: &str, peer: IpAddr) -> Result<Option<Self>, ()> {
+        if head.method != "GET" || !tail.starts_with("view/") || !tail.ends_with("/api/events") {
+            return Ok(None);
+        }
+        let most = (ctx.cfg.max_connections / 2).max(1);
+        Ok(Some(Self {
+            _slot: Slot::acquire(&ctx.streams, most).ok_or(())?,
+            _address: ctx.conns.exempt(peer),
+        }))
+    }
+}
+
+fn too_many_streams(mut stream: TcpStream) {
+    json_response(
+        &mut stream,
+        Status::Unavailable,
+        &json!({"error": "too many pages are open; retry later"}),
+        &[("Retry-After", "10")],
+    );
+    finish(stream);
 }
 
 /// How a request goes to the pod.
@@ -1121,6 +1277,17 @@ fn copy(mut from: impl Read, mut to: impl Write) -> u64 {
     }
 }
 
+/// Notes the status of the pod's answer, which then goes to the client as it comes.
+fn note_status(pod: &TcpStream) {
+    let mut line = [0u8; 12];
+    // (looked at, not taken; a pod sends its head at once)
+    let Ok(n) = pod.peek(&mut line) else { return };
+    let said = std::str::from_utf8(line.get(..n).unwrap_or_default()).unwrap_or_default();
+    if let Some(code) = said.strip_prefix("HTTP/1.1 ").and_then(|c| c.parse().ok()) {
+        note_response(code, 0);
+    }
+}
+
 /// How often the reader of a silent client looks whether the answer is over.
 const UPLOAD_LOOK: Duration = Duration::from_secs(1);
 
@@ -1175,10 +1342,9 @@ fn pump(client: TcpStream, upstream: TcpStream, cfg: &GatewayConfig) {
             }
         });
     if let Ok(c_write) = client.try_clone() {
-        copy(
-            upstream.try_clone().unwrap_or(upstream),
-            Conn::patient(c_write, cfg.patience),
-        );
+        let answer = upstream.try_clone().unwrap_or(upstream);
+        note_status(&answer);
+        copy(answer, Conn::patient(c_write, cfg.patience));
     }
     answered.store(true, Ordering::SeqCst);
     let _ = client.shutdown(Shutdown::Both);
@@ -1279,6 +1445,12 @@ mod tests {
                         return;
                     }
                     s.lock().unwrap().push(text.clone());
+                    if text.starts_with("GET ") && text.contains("/api/events") {
+                        // a page's stream: open until the page leaves
+                        let _ = c.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n");
+                        while c.read(&mut chunk).is_ok_and(|n| n > 0) {}
+                        return;
+                    }
                     if text.lines().next().is_some_and(|l| l.contains("large.bin")) {
                         let _ = c.write_all(
                             format!(
@@ -1379,12 +1551,12 @@ mod tests {
         let auth = token
             .map(|t| format!("Authorization: Bearer {t}\r\n"))
             .unwrap_or_default();
-        write!(
-            s,
+        let request = format!(
             "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{auth}{extra}Content-Length: {}\r\n\r\n{body}",
             body.len()
-        )
-        .unwrap();
+        );
+        // (a full gateway answers and closes before it reads: its answer is what is judged)
+        let _ = s.write_all(request.as_bytes());
         let mut out = Vec::new();
         let _ = s.read_to_end(&mut out);
         let text = String::from_utf8_lossy(&out).to_string();
@@ -1394,6 +1566,192 @@ mod tests {
             .map(|(_, b)| b.to_string())
             .unwrap_or_default();
         (status, body)
+    }
+
+    /// A person signs out at the provider, which tells the gateway: the session's access token opens no
+    /// workspace any more, another session's still does. Without a client listed there is no route.
+    #[test]
+    fn a_sign_out_at_the_provider_ends_the_sessions_access_token() {
+        use crate::idp::{Idp, Key, now};
+        let (key, forger) = (Key::ec("k"), Key::ec("k"));
+        let idp = Idp::start(&[&key]);
+        let gateway = |clients: &[&str]| {
+            let mut issuer = bicraft_auth::IssuerConfig::new(idp.issuer.clone());
+            issuer.audiences = vec!["bicraft".into()];
+            issuer.logout_clients = clients.iter().map(|c| c.to_string()).collect();
+            env_with(|_, ac| ac.issuers = vec![issuer])
+        };
+        let of = |sid: &str| {
+            let mut c = idp.claims("bicraft");
+            c["sid"] = json!(sid);
+            key.token(&c)
+        };
+        let ends = |e: &Env, method: &str, by: &Key| {
+            let claims = json!({"iss": idp.issuer, "aud": "app", "iat": now(), "exp": now() + 60,
+                "jti": "j", "sid": "s1", "events": {"http://schemas.openid.net/event/backchannel-logout": {}}});
+            let body = format!("logout_token={}", by.token(&claims));
+            send(&e.gw, method, "/oidc/backchannel-logout", None, "", &body).0
+        };
+        let e = gateway(&["app"]);
+        let lists = |token: &str| send(&e.gw, "GET", "/api/v1/workspaces", Some(token), "", "").0;
+        let (gone, stays) = (of("s1"), of("s2"));
+        assert_eq!((ends(&e, "GET", &key), ends(&e, "POST", &forger)), (405, 400));
+        assert_eq!((lists(&gone), lists(&stays)), (200, 200));
+        assert_eq!(ends(&e, "POST", &key), 200);
+        assert_eq!((lists(&gone), lists(&stays)), (401, 200));
+        assert_eq!(ends(&gateway(&[]), "POST", &key), 404);
+    }
+
+    /// A session ended at its provider stays ended for the next controller, and nobody is let in before it
+    /// knows; one whose cluster takes no write keeps it once it does.
+    #[test]
+    fn a_sign_out_outlives_the_controller() {
+        use crate::idp::{Idp, Key, now};
+        let key = Key::ec("k");
+        let idp = Idp::start(&[&key]);
+        let cluster = Arc::new(FakeKube::new());
+        let secret = json!({"metadata": {"name": "ended"}, "type": "Opaque"});
+        cluster.create(Resource::Secret, &secret).unwrap();
+        let gateway = || {
+            let mut issuer = bicraft_auth::IssuerConfig::new(idp.issuer.clone());
+            issuer.audiences = vec!["bicraft".into()];
+            issuer.logout_clients = vec!["app".into()];
+            let kept = SignOuts::new(cluster.clone(), "ended");
+            env_at(|_, ac| ac.issuers = vec![issuer], |gc| gc.sign_outs = Some(kept))
+        };
+        let of = |sid: &str| {
+            let mut c = idp.claims("bicraft");
+            c["sid"] = json!(sid);
+            key.token(&c)
+        };
+        let end = |e: &Env, sid: &str| {
+            let claims = json!({"iss": idp.issuer, "aud": "app", "iat": now(), "exp": now() + 60,
+                "jti": "j", "sid": sid, "events": {"http://schemas.openid.net/event/backchannel-logout": {}}});
+            let body = format!("logout_token={}", key.token(&claims));
+            send(&e.gw, "POST", "/oidc/backchannel-logout", None, "", &body).0
+        };
+        let lists = |e: &Env, sid: &str| send(&e.gw, "GET", "/api/v1/workspaces", Some(&of(sid)), "", "").0;
+        let (first, other) = (gateway(), gateway());
+        assert_eq!((lists(&first, "s1"), lists(&other, "s2")), (200, 200));
+        assert_eq!((end(&first, "s1"), end(&other, "s2")), (200, 200));
+        let next = gateway();
+        assert_eq!(
+            (lists(&next, "s1"), lists(&next, "s2"), lists(&next, "s3")),
+            (401, 401, 200)
+        );
+        cluster.fail_writes(Some((Resource::Secret, 500)));
+        assert_eq!((end(&next, "s3"), lists(&next, "s3")), (200, 401));
+        cluster.fail_writes(None);
+        let end = Instant::now() + Duration::from_secs(30);
+        while lists(&gateway(), "s3") != 401 {
+            assert!(Instant::now() < end, "the sign-out was never written");
+            thread::sleep(Duration::from_millis(200));
+        }
+        assert_eq!(
+            cluster.object(Resource::Secret, "ended").unwrap()["type"],
+            "Opaque"
+        );
+    }
+
+    /// Behind an ingress every page is at one address: the pages open do not take the connections of the
+    /// requests, whatever their number, up to half of all.
+    #[test]
+    fn open_pages_leave_the_requests_their_connections() {
+        let e = env_at(
+            |_, _| {},
+            |gc| {
+                gc.max_connections = 12;
+                gc.max_per_ip = Some(2);
+            },
+        );
+        let create = json!({"name": "sales"}).to_string();
+        assert_eq!(
+            send(&e.gw, "POST", "/api/v1/workspaces", Some(ADMIN), "", &create).0,
+            201
+        );
+        e.pod.ready.store(true, Ordering::SeqCst);
+        let open = || {
+            let mut s = TcpStream::connect(e.gw.addr()).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            write!(
+                s,
+                "GET /w/sales/view/a.pbix/api/events?v=1 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {ADMIN}\r\n\r\n"
+            )
+            .unwrap();
+            let mut head = [0u8; 12];
+            s.read_exact(&mut head).unwrap();
+            (s, String::from_utf8_lossy(&head[9..]).to_string())
+        };
+        let pages: Vec<_> = (0..7).map(|_| open()).collect();
+        let codes: Vec<&str> = pages.iter().map(|(_, c)| c.as_str()).collect();
+        assert_eq!(codes, ["200", "200", "200", "200", "200", "200", "503"]);
+        assert_eq!(send(&e.gw, "GET", "/w/sales/files/", Some(ADMIN), "", "").0, 200);
+        drop(pages);
+        let end = Instant::now() + Duration::from_secs(20);
+        while open().1 != "200" {
+            assert!(Instant::now() < end, "a page closed keeps its place");
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// What was asked and answered, by whom it was answered, and what runs; never a name.
+    #[test]
+    fn the_figures_count_requests_refusals_and_pods() {
+        let e = env_at(
+            |_, _| {},
+            |gc| {
+                gc.metrics_listen = Some("127.0.0.1:0".parse().unwrap());
+                gc.max_connections = 1;
+            },
+        );
+        let figures = || {
+            let mut s = TcpStream::connect(e.gw.metrics_addr().unwrap()).unwrap();
+            write!(s, "GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+            let mut text = String::new();
+            s.read_to_string(&mut text).unwrap();
+            text
+        };
+        // (one connection is served at once: each ends before the next)
+        let until = |open: usize| {
+            let end = Instant::now() + Duration::from_secs(20);
+            while e.gw.open_connections() != open {
+                assert!(Instant::now() < end);
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let send = |method: &str, path: &str, token: Option<&str>, body: &str| {
+            until(0);
+            send(&e.gw, method, path, token, "", body).0
+        };
+        let create = json!({"name": "sales"}).to_string();
+        assert_eq!(send("POST", "/api/v1/workspaces", Some(ADMIN), &create), 201);
+        e.pod.ready.store(true, Ordering::SeqCst);
+        assert_eq!(send("GET", "/w/sales/files/", Some(ADMIN), ""), 200);
+        assert_eq!(send("GET", "/w/sales/files/", None, ""), 401);
+        e.kube
+            .set_status(Resource::Deployment, "bws-sales", json!({"readyReplicas": 1}));
+        e.ctl.reconcile_all(Instant::now(), 0).unwrap();
+        until(0);
+        let held = TcpStream::connect(e.gw.addr()).unwrap();
+        until(1);
+        let refused = super::tests::send(&e.gw, "GET", "/w/sales/files/", Some(ADMIN), "", "");
+        assert_eq!(refused.0, 503);
+        drop(held);
+        let text = figures();
+        for line in [
+            "bicraft_gateway_requests_total{route=\"api\",code=\"201\"} 1",
+            "bicraft_gateway_requests_total{route=\"workspace\",code=\"200\"} 1",
+            "bicraft_gateway_requests_total{route=\"workspace\",code=\"401\"} 1",
+            "bicraft_gateway_connections_refused_total 1",
+            "bicraft_controller_workspaces{phase=\"Running\"} 1",
+            "bicraft_controller_pods{part=\"main\",state=\"ready\"} 1",
+            "bicraft_controller_wakes_total 1",
+        ] {
+            assert!(text.contains(line), "{line}: {text}");
+        }
+        assert!(!text.contains("sales") && !text.contains("token:admin"), "{text}");
+        // the figures are on their own port only
+        assert_eq!(send("GET", "/metrics", Some(ADMIN), ""), 404);
     }
 
     #[test]

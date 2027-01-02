@@ -21,8 +21,9 @@ import { turnRoot, turned } from "./runtime/direction";
 import { formatValue } from "./runtime/format";
 import { alignment, card, color, dropdown, group, model, number, textArea, textInput, toggle, withLook } from "./runtime/formatting";
 import { Interactions, Target } from "./runtime/interactions";
-import { landingText, showLanding, showMessage } from "./runtime/landing";
+import { noDataText, showLanding, showMessage } from "./runtime/landing";
 import { Framed, autoTitle } from "./runtime/frame";
+import { LinePoint, Near } from "./runtime/near";
 import { LegendScroll } from "./runtime/legend";
 import { HostTheme, decorate, freshData, hostTheme, iconElement, lookSvg, motionAllowed, svgOf } from "./runtime/paint";
 import { Shape, Sheet } from "./runtime/sheet";
@@ -31,7 +32,7 @@ import { PLACES, aside } from "./runtime/side_legend";
 import { ALIGNS, along, lookOf, valueWeight } from "./runtime/style";
 import { TextShown, mergeText, textOf, withText } from "./runtime/textsettings";
 import { langOf, word } from "./runtime/strings";
-import { tooltipItems, tooltipText } from "./runtime/tooltips";
+import { TooltipItem, tooltipItems, tooltipText } from "./runtime/tooltips";
 import { Unchanged } from "./runtime/unchanged";
 
 /** Most primitives drawn (the layout's own bounds keep far below). */
@@ -182,7 +183,7 @@ export class Visual implements IVisual {
         if (boundRoles(dataView).length === 0) {
             this.sheet.none();
             const roles = [word(this.locale, "Category"), word(this.locale, "Values")];
-            showLanding(this.root, "BIcraft Spec", landingText(this.locale, roles));
+            showLanding(this.root, "BIcraft Spec", noDataText(this.locale, roles));
             return;
         }
         if (text.trim() === "") {
@@ -231,6 +232,7 @@ export class Visual implements IVisual {
             data.legendFirst = this.legend.first;
             data.unread = unread({ rows: data.cats, unread: unreadOf(dataView) }, MAX_ROWS);
             prims = layout(spec, data, w, h, hits, theme, extra);
+            this.frame.told(extra.zones);
         } catch (e) {
             this.sheet.none();
             showMessage(this.root, word(this.locale, "The spec cannot be drawn: {0}", faultText(this.locale, e)));
@@ -257,6 +259,7 @@ export class Visual implements IVisual {
             label: (row: number) => tooltipText(tooltipItems(table, row, this.locale).concat(facetTip(row))),
             contrast,
             rtl,
+            near: this.near(hits, [w, h], contrast, lookOf(this.style, this.theme).text, (row) => tooltipItems(table, row, this.locale).concat(facetTip(row))),
         };
         this.interactions.wire(wiring, () => this.sheet.show(shape));
         const svg: Element = shape.el;
@@ -310,7 +313,7 @@ export class Visual implements IVisual {
             ]),
         ]);
         const cards = withText([spec, axis, legend], this.locale, this.shown).concat([plot, outline]);
-        return model(withLook(cards, this.locale, look, this.style.palette, this.style.direction)) as any;
+        return model(withLook(cards, this.locale, look, this.style.palette, this.style.direction, this.frame.lost)) as any;
     }
 
     /** Each text element's settings as drawn, for the format pane. */
@@ -330,6 +333,37 @@ export class Visual implements IVisual {
             yTitle: shown("yTitle", look.name, look.text, r.y.title !== null, false),
             legend: shown("legend", look.name, look.text, r.legend !== false, false),
         };
+    }
+
+    /** The plots of the lines and areas (one per small multiple), read at any height; a row that is also a bar or a point keeps its own tooltip there. */
+    private near(hits: Hit[], size: [number, number], contrast: Contrast | null, ink: string, tip: (row: number) => TooltipItem[]): Near {
+        const plots: { area: number[]; points: LinePoint[]; rows: number[] }[] = [];
+        const through: { [row: number]: boolean } = {};
+        for (const h of hits) {
+            if (!h.line || typeof h.x !== "number" || typeof h.y !== "number") {
+                continue;
+            }
+            const [left, top, right, bottom] = h.line.reach;
+            const area = [h.x + left, h.y + top, right - left, bottom - top];
+            let plot = plots.filter((p) => Math.abs(p.area[0] - area[0]) < 1 && Math.abs(p.area[1] - area[1]) < 1)[0];
+            if (!plot) {
+                plot = { area, points: [], rows: [] };
+                plots.push(plot);
+            }
+            plot.points.push({ x: h.x, y: h.y, color: contrast ? contrast.foreground : h.line.color });
+            plot.rows.push(h.row);
+            through[h.row] = true;
+        }
+        for (const h of hits) {
+            if (h.prim >= 0 && !h.label) {
+                through[h.row] = false;
+            }
+        }
+        const read = (p: number, i: number) => {
+            const row = plots[p].rows[i];
+            return { row, id: this.interactions.selection.id(row), head: "", lines: tip(row) };
+        };
+        return { size, plots, read, guide: contrast ? contrast.foreground : ink, through };
     }
 
     /** The data points' elements: bars, points, rules and labels as drawn, invisible circles at the vertices of lines and areas (drawn on top). */
@@ -375,10 +409,11 @@ export class Visual implements IVisual {
         }
         // each value's own format string, for a measure whose format is dynamic
         const formats = columns.slice(0, 16).map((c: any) => (c && Array.isArray(c.objects) && Array.isArray(c.values) ? c.values.map((_: any, i: number) => rowFormat(c, i)) : []));
+        const valueFormats = columns.slice(0, 16).map((c: any) => formatOf(c && c.source ? c.source.format : ""));
         const source = category && category.source ? category.source : {};
         const names = columns.slice(0, 16).map((c: any) => (c && c.source && typeof c.source.displayName === "string" ? c.source.displayName : ""));
         const catName = typeof source.displayName === "string" ? source.displayName : "";
-        return { cats, values, highlights: highlights.length === values.length ? highlights : [], catFormat: formatOf(source.format), lang: langOf(this.locale), locale: this.locale, catName, names, facets, texts: someTexts(texts), formats: someTexts(formats) };
+        return { cats, values, highlights: highlights.length === values.length ? highlights : [], catFormat: formatOf(source.format), lang: langOf(this.locale), locale: this.locale, catName, names, facets, texts: someTexts(texts), formats: someTexts(formats), valueFormats, facetFormat: formatOf(facet && facet.source ? facet.source.format : "") };
     }
 
     private element(p: Prim): Shape | null {

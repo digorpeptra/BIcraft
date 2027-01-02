@@ -192,6 +192,9 @@ const SHORT: usize = 15;
 impl To<'_> {
     /// `c` converted ([`convert::convert_to`]): the usual texts here, the others by it.
     fn convert<'c>(&self, w: &mut Worker<'_>, c: Cell<'c>) -> Result<Cell<'c>, Stop> {
+        if let (Cell::Text(s), Some(l)) = (&c, self.losing) {
+            l.note_zeros(s.as_bytes());
+        }
         let fast = match (&c, self.kind, self.facet) {
             (Cell::Null, ..) => Some(Cell::Null),
             (Cell::Text(_), Kind::Text, _) => return Ok(c),
@@ -508,7 +511,7 @@ pub(super) fn compare(v: View<'_>, x: usize, y: usize) -> Ordering {
 fn raw(c: &Cell<'_>) -> i64 {
     match c {
         Cell::Logical(b) => i64::from(*b),
-        Cell::Date(x) | Cell::DateTime(x) | Cell::Time(x) | Cell::Duration(x) => *x,
+        Cell::Date(x) | Cell::DateTime(x) | Cell::Time(x) | Cell::Duration(x) | Cell::Utc(x) => *x,
         Cell::Null | Cell::Double(_) | Cell::Decimal(..) | Cell::Text(_) => 0,
     }
 }
@@ -681,7 +684,7 @@ impl Seed {
         let h = match c {
             Cell::Text(t) => self.text(self.0, t.as_bytes()),
             Cell::Logical(b) => self.mix(self.0, u64::from(*b)),
-            Cell::Date(x) | Cell::DateTime(x) | Cell::Time(x) | Cell::Duration(x) => {
+            Cell::Date(x) | Cell::DateTime(x) | Cell::Time(x) | Cell::Duration(x) | Cell::Utc(x) => {
                 self.mix(self.mix(self.0, c.kind() as u64), *x as u64)
             }
             c => self.mix(self.0, number_bits(c).unwrap_or(1)),
@@ -777,6 +780,12 @@ pub(crate) struct Dict {
 }
 
 impl Dict {
+    /// The bytes it takes.
+    pub fn bytes(&self) -> usize {
+        let slots = self.slots.capacity().saturating_mul(size_of::<u32>());
+        slots.saturating_add(self.groups.capacity().saturating_mul(size_of::<(u64, u32)>()))
+    }
+
     /// For the keys of `rows` rows: small at first, for keys that repeat to stay close to each other in
     /// memory.
     pub fn new(rows: usize) -> Self {
@@ -976,6 +985,12 @@ fn equal(v: View<'_>, x: usize, y: usize) -> bool {
 }
 
 impl Groups {
+    /// The bytes it takes.
+    pub fn bytes(&self) -> usize {
+        let places = self.starts.len().saturating_add(self.rows.len());
+        places.saturating_mul(size_of::<u32>())
+    }
+
     pub fn len(&self) -> usize {
         self.starts.len().saturating_sub(1)
     }

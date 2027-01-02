@@ -3,9 +3,11 @@
 // names stand whole (or with the leaves in equal slots), each node a box with its label (and value), collapsible; a tree larger than the visual is moved. The TypeScript twin of crates/render/src/chart_pack/org.rs.
 "use strict";
 
-import { Hit, Out, PAD, Prim, cellLabel, cellNum, cellText, circle, dressed, fit, fmtAuto, highlighted, hlNum, line, linkInk, localNum, langOf, lookOfInput, optBool, optColor, optEnum, optNum, optTexts, optionsOf, outlined, rect, respelled, rowsOf, shownOr, text, textIn, twoLines, unitText, ownText, est } from "./kit";
+import { Hit, Out, PAD, Prim, cellLabel, cellNum, cellText, circle, dressed, fit, fmtAuto, formatIn, highlighted, hlNum, line, linkInk, localNum, langOf, lookOfInput, optBool, optColor, optEnum, optNum, optText, optTexts, optionsOf, outlined, rect, respelled, rowsOf, shownOr, text, textIn, twoLines, unitIn, ownText, est } from "./kit";
 import { styled } from "./spec";
 import { accent, bold, card, color as colorOf, dot, gradTop, minimal, mix, onColor, pushCard, textW, valueWeight, ledBy } from "./runtime/style";
+import { numberText } from "./runtime/format";
+import { namedInks } from "./runtime/named";
 import { marked } from "./runtime/marks";
 import { inked } from "./runtime/contrast";
 import { Cut, MAX_ROWS, cut, nothing } from "./runtime/cuts";
@@ -342,7 +344,7 @@ export function layoutOrg(input: any, w: number, h: number): Drawn {
         }
     }
     // what is shown: a node is open when its depth is within `levels` (0: all), toggled otherwise
-    const toggledSet = new Set<string>(respelled(toggled, nodes.map((n) => n.id)));
+    const toggledSet = new Set<string>(respelled(toggled, nodes.map((n) => n.id), optText(o, "modelLanguage", 35)));
     const vis: number[] = [];
     const stack: number[] = [];
     for (let j = roots.length - 1; j >= 0; j--) {
@@ -522,6 +524,9 @@ export function layoutOrg(input: any, w: number, h: number): Drawn {
     }
     // under Bold the root or the branch named is the one in colour
     const hued = ledBy(lk, vis.filter((n) => nodes[n].depth <= 1).map((n) => nodes[n].label));
+    // (a branch takes the colour given to the name of its head)
+    const byName = namedInks(hued);
+    const branchNames = vis.filter((n) => nodes[n].depth === 1).map((n) => nodes[n].label);
     // connectors: the parent's stem, the bar over its children, each child's stem (left to
     // right: from the parent's right edge, the bar left of the children)
     for (const n of vis) {
@@ -553,6 +558,8 @@ export function layoutOrg(input: any, w: number, h: number): Drawn {
     }
     // the values' largest size, for automatic display units
     const lang = langOf(input);
+    const format = formatIn(input, 3);
+    const unit = unitIn(input, 3);
     let most = 0;
     for (const nd of nodes) {
         if (nd.value !== null) {
@@ -574,7 +581,7 @@ export function layoutOrg(input: any, w: number, h: number): Drawn {
             continue;
         }
         const b = branch.get(n);
-        const pc = paint(byBranch && b !== undefined ? colorOf(hued, b + 1) : color0);
+        const pc = paint(byName((b !== undefined && b >= 0 ? branchNames[b] : node.label) || "", byBranch && b !== undefined ? colorOf(hued, b + 1) : color0));
         // a node with an image: a round avatar at the box's left (the picture drawn over it by the
         // visual in Power BI), the texts centred in the rest of the box
         const strip = stripOf(bw);
@@ -623,7 +630,7 @@ export function layoutOrg(input: any, w: number, h: number): Drawn {
                 const over = under > 0 ? bh / 2 + down - (bh - under) : 0;
                 return y + bh / 2 - Math.min(Math.max(over, 0), Math.max(bh / 2 - up, 0));
             };
-            const value = node.value !== null && valuedIn(node, bh, under) ? unitText(tl, node.value, most, lang, own !== null ? own : localNum(fmtAuto(node.value), lang)) : "";
+            const value = node.value !== null && valuedIn(node, bh, under) ? unit.label(tl, node.value, most, own !== null ? own : numberText(node.value, format, lang) || localNum(fmtAuto(node.value), lang)) : "";
             const names = twoLines(node.label, size, tw, nameHigh(bh, under, value !== ""));
             // the rows' middles, in heights of the text, and how far they reach over and under theirs
             const two = names.length > 1;
@@ -634,6 +641,10 @@ export function layoutOrg(input: any, w: number, h: number): Drawn {
             if (vt !== "") {
                 p.push(dressed(text(tx0, middle + size * vy, vt, size - 1, pc.valueInk, "middle"), tl));
             }
+        }
+        // its bar, its avatar and its texts fade with its box
+        if (!lk.earlier && p.length > hit.prim + 1) {
+            hit.more = p.slice(hit.prim + 1).map((_, j) => hit.prim + 1 + j);
         }
         // on the box's bottom edge (left to right: its right edge)
         const tx = ltr ? x + bw / 2 : x;

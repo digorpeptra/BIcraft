@@ -1,6 +1,6 @@
 //! Fuzz smoke test: mutated Power Query (M) text, parsed and evaluated together with no file
 //! access and no connector, must give `Err` or a table, never a panic, a hang, a stack overflow
-//! or an unbounded allocation. Mirrors the `m_evaluate` cargo-fuzz target (docs/dev/fuzzing.md).
+//! or an unbounded allocation. Mirrors the `m_evaluate` cargo-fuzz target (docs/dev/checks.md, "The smoke tests").
 
 #[path = "../../../testsupport/tempdir.rs"]
 mod tempdir;
@@ -221,6 +221,9 @@ const LOCAL_SQL_SEEDS: &[&str] = &[
     "WITH p AS (SELECT a, b FROM t), q (k) AS MATERIALIZED (SELECT a FROM p WHERE a > (SELECT min(a) FROM u)) SELECT * FROM q",
     "SELECT a, row_number() OVER (PARTITION BY b ORDER BY a DESC NULLS LAST), rank() OVER (ORDER BY c), ntile(3) OVER (), lag(b, 1, 'z') OVER (ORDER BY a), sum(a) OVER (ORDER BY a ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING), last_value(d) OVER (ORDER BY a RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM t",
     "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r) SELECT * FROM r",
+    "WITH RECURSIVE r(n, m) AS (SELECT a, b FROM t UNION SELECT t.a + 1, r.m FROM r JOIN t ON t.a = r.n WHERE n < 9 LIMIT 3, 40) SELECT n, m FROM r ORDER BY n",
+    "SELECT EXTRACT(year FROM e), date_part('isoyear', e), date_diff('week', e, DATE '2024-01-01'), last_day(e), dayname(e), make_date(a, 2, 30), median(c), total(a), left(b, -2), right(b, 9), split_part(b, '', -1), contains(b, 'n'), b LIKE 'A!%' ESCAPE '!' FROM t",
+    "SELECT julianday(b, '+1 day'), unixepoch('2024-02-29'), printf('%-08.3f|%+,d|%5.1s|%x|%%', d, a, b, c), total(a) FROM t LIMIT 1, 2",
     "SELECT \"select\" + 1, -0, -.5, -0.0, 00012, 1e3, 5., - -1, +a, NOT a, a > 1 AND b = 'x' AND c < 2 OR a <> 3, TRUE, b NOT ILIKE 'a', a NOT BETWEEN 1 AND 2, CAST(a AS INT1), CAST(d AS NUMERIC(5)), CASE a WHEN 1 THEN 'i''s' END, count(*) OVER () FROM t",
     "SELECT trim(b), ltrim(b, 'A'), rtrim(b, NULL), replace(b, 'o', 'oo'), instr(b, 'o'), strpos(b, ''), concat(a, b, d, e), sign(c), floor(d), ceil(c), ceiling(a), greatest(a, 1, 300), least(d, 2), max(a, b), min(1, 1.0), typeof(b) FROM t",
     "SELECT date('2024-01-31', '+1 month', 'start of month', 'weekday 0', '-3 days'), time(a, 'unixepoch'), datetime(b, '+9999999999 years'), strftime('%Y %m %d %H %M %S %f %j %w %u %W %U %e %k %l %I %p %P %F %R %T %s %%', '2024-02-29 23:59:59.999'), date_trunc('week', e), year(e), month(e), day(e), strftime(e, '%a %A %b %B %-d %-m %y %-j %g %f %Q') FROM t",
@@ -784,18 +787,69 @@ fn snapshot_exercise(data: &[u8]) {
     };
     let _ = store::read_snapshot(data, &limits);
     let _ = store::read_head(data);
+    // the whole body of version 1, then the directory of version 2 and the piece after it
     let packed = miniz_oxide::deflate::compress_to_vec(data, 1);
-    let mut file = b"BICRAFT-DATA\0\0\0\0\x01\0\0\0".to_vec();
-    file.extend_from_slice(&(packed.len() as u64).to_le_bytes());
-    file.extend_from_slice(&packed);
-    let whole = store::read_snapshot(&file, &limits);
-    let _ = store::read_head(&file[..]);
-    // what is read is written again, and a table may be left in the file
-    if let Ok(snap) = whole {
-        store::write_snapshot(&snap).unwrap();
-        let some = store::read_some(&file[..], &limits, &|name| name.len() % 2 == 0, &mut |_| Ok(()));
-        assert_eq!(some.unwrap().tables.len(), snap.tables.len());
+    let pieces = [(1u8, &[][..]), (2, &packed[..])];
+    for (version, rest) in pieces {
+        let mut file = b"BICRAFT-DATA\0\0\0\0".to_vec();
+        file.extend_from_slice(&[version, 0, 0, 0]);
+        file.extend_from_slice(&(packed.len() as u64).to_le_bytes());
+        file.extend_from_slice(&packed);
+        file.extend_from_slice(rest);
+        let whole = store::read_snapshot(&file, &limits);
+        let _ = store::read_head(&file[..]);
+        // what is read is written again, and a table may be left in the file
+        if let Ok(snap) = whole {
+            store::write_snapshot(&snap).unwrap();
+            let file = std::io::Cursor::new(&file[..]);
+            let some = store::read_some(file, &limits, &|name| name.len() % 2 == 0, &mut |_| Ok(()));
+            assert_eq!(some.unwrap().tables.len(), snap.tables.len());
+        }
     }
+    for rows in [3, 1_000] {
+        if let Ok(snap) = piece_exercise(data, rows) {
+            assert_eq!(snap.tables[0].row_count() as u64, rows);
+            store::write_snapshot(&snap).unwrap();
+        }
+    }
+}
+
+/// A file of one column of `rows` rows, all in the piece `data`: its directory says how long it is, and is right.
+fn piece_exercise(data: &[u8], rows: u64) -> Result<store::Snapshot, bicraft_data::Error> {
+    let packed = miniz_oxide::deflate::compress_to_vec(data, 1);
+    let text = |t: &str| [&(t.len() as u32).to_le_bytes()[..], t.as_bytes()].concat();
+    let directory = [
+        &text("t")[..],
+        &text("p"),
+        &0u32.to_le_bytes(),
+        &65_536u32.to_le_bytes(),
+        &1u32.to_le_bytes(),
+        &text("T"),
+        &7u64.to_le_bytes(),
+        &text("m"),
+        &rows.to_le_bytes(),
+        &1u32.to_le_bytes(),
+        &text("c"),
+        &[8],
+        &(packed.len() as u64).to_le_bytes(),
+        &(data.len() as u64).to_le_bytes(),
+    ];
+    let directory = miniz_oxide::deflate::compress_to_vec(&directory.concat(), 1);
+    let length = (directory.len() as u64).to_le_bytes();
+    let file = [
+        &b"BICRAFT-DATA\0\0\0\0\x02\0\0\0"[..],
+        &length,
+        &directory,
+        &packed,
+    ]
+    .concat();
+    store::read_snapshot(
+        &file,
+        &Limits {
+            max_rows: 100_000,
+            ..Limits::default()
+        },
+    )
 }
 
 #[test]
@@ -829,9 +883,25 @@ fn data_snapshot() {
         }],
     })
     .unwrap();
-    // the header is 28 bytes: 16 of magic, the version, the length of the deflated body
-    let body = miniz_oxide::inflate::decompress_to_vec(&file[28..]).unwrap();
-    smoke::run("data_snapshot", &[body, file], &[], 15_000, snapshot_exercise);
+    // the header is 28 bytes: 16 of magic, the version, the length of the deflated directory
+    let length = u64::from_le_bytes(*file[20..].first_chunk().unwrap()) as usize;
+    let directory = miniz_oxide::inflate::decompress_to_vec(&file[28..28 + length]).unwrap();
+    // rows of a piece, of each kind: whole numbers, doubles with a blank, texts, few values, cells
+    let pieces = [
+        b"\x01\0\x05\0\0\0\0\0\0\0\x01abc".to_vec(),
+        [&b"\x02\x01\0\x01\0"[..], &[7; 24]].concat(),
+        b"\x06\x01\xff\x02\0\xff\0\0\xff\0\0\xff\0abc".to_vec(),
+        b"\x07\x02\0\0\0\x01\x01\0\x02\x06\x01\x01\0\0\0\0\0\0ab".to_vec(),
+        b"\x07\x02\0\0\0\x01\x01\x02\x01\0\x05\x01\x05\0".to_vec(),
+        b"\0\x05\x01\0\x06\x01\0\0\0a".to_vec(),
+    ];
+    let mut seeds = vec![directory, file];
+    for piece in pieces {
+        let back = piece_exercise(&piece, 3);
+        assert!(back.is_ok(), "{piece:?}: {back:?}");
+        seeds.push(piece);
+    }
+    smoke::run("data_snapshot", &seeds, &[], 15_000, snapshot_exercise);
 }
 
 /// The queries Get data writes over a local file, by the first frame's kind: the direct loaders

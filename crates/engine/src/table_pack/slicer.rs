@@ -17,7 +17,7 @@ pub(crate) const DEF: Def = Def {
     guid: "bicraftListSlicer3D8C1F6A9E2B7054C6A1F8E3",
     name: "bicraftListSlicer",
     display_name: "BIcraft List slicer",
-    version: "2.4.1.0",
+    version: "2.7.0.0",
     description: "The values of a field to filter the page by, as a list or as buttons, one or several, with a search box, read from left to right or from right to left (BIcraft, docs/formats/table-pack.md)",
     roles: &[Role {
         name: "field",

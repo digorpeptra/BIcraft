@@ -26,6 +26,9 @@ function checked(v: any, kind: Kind): any {
         // (its length in bytes, as BIcraft counts it)
         return typeof v === "string" && v.charAt(0) === "{" && unescape(encodeURIComponent(v)).length <= 30000 && !/[\u0000-\u001f\u007f-\u009f]/.test(v) ? v : undefined;
     }
+    if (kind === "names") {
+        return typeof v === "string" && unescape(encodeURIComponent(v)).length <= 30000 && !/[\u0000-\u001f\u007f-\u009f]/.test(v) && /=\s*#[0-9A-Fa-f]{6}/.test(v) ? v : undefined;
+    }
     return typeof v === "string" && v.trim() !== "" && Array.from(v).length <= 200 && !/[\u0000-\u001f\u007f-\u009f]/.test(v) ? v : undefined;
 }
 
@@ -57,6 +60,14 @@ export function identityOf(v: any): Identity | null {
         out.images = images;
     }
     return out;
+}
+
+/** The images that the marks or the ground of `id` ask for and its report does not hold: those of a visual copied to another report in Power BI, which leaves them behind (pictures.rs `missing`). */
+export function missingImages(id: Identity | null): string[] {
+    const images = (id && id.images) || {};
+    const marks = setting(id, "fills", "kind", "") === "image" ? ["image1", "image2", "image3", "image4"].map((key) => setting(id, "fills", key, "")) : [];
+    const names: string[] = marks.concat(setting(id, "ground", "image", ""));
+    return names.filter((n, i) => n !== "" && !Object.prototype.hasOwnProperty.call(images, n) && names.indexOf(n) === i);
 }
 
 /** Whether `section` says where a part of the visual stands (./zones): high contrast keeps it. */
@@ -106,7 +117,7 @@ export function setting(id: Identity | null | undefined, section: string, key: s
  * a piece of a mosaic, `step` one of a scale of colours, whose fill is its value, `under` the shadow of shapes side by side, `area` a translucent shape, `swatch` a legend's, `plate` holds texts, `dot`
  * a point; `value` and `name` the texts.
  */
-export type Mark = "bar" | "block" | "tile" | "step" | "under" | "area" | "swatch" | "plate" | "dot" | "value" | "name";
+export type Mark = "bar" | "block" | "tile" | "step" | "under" | "area" | "flow" | "swatch" | "plate" | "dot" | "value" | "name";
 
 /** Where a primitive keeps what it is: symbols, which copies keep and which are no part of its JSON. */
 const MARK = Symbol("mark");

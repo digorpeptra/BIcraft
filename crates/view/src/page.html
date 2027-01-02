@@ -18,17 +18,18 @@
   color-scheme: light dark;
   --bg: #f3f4f7; --surface: #ffffff; --surface2: #eef0f4; --text: #1b2230; --muted: #5d6879; --faint: #8b95a4;
   --border: #d7dce4; --accent: #2563c9; --accent-soft: rgba(37, 99, 201, .12);
-  --err: #cf3434; --err-soft: rgba(207, 52, 52, .10); --warn: #c97800; --warn-soft: rgba(217, 130, 0, .13);
+  --err: #c02a2a; --err-soft: rgba(207, 52, 52, .10); --warn: #8f5400; --on-mark: #ffffff; --warn-soft: rgba(217, 130, 0, .13);
   --ok: #166b3a; --ok-soft: rgba(29, 138, 76, .12);
   --sheet: #ffffff; --sheet-border: #c6cdd8; --vis: #f6f8fb; --vis-border: #9ba8ba; --flash: rgba(255, 190, 0, .55);
   --shadow: 0 1px 2px rgba(16, 24, 40, .06), 0 6px 22px rgba(16, 24, 40, .08); --wall: #e8e8e8;
+  --pop: #ffffff; --pop-text: #252423; --pop-border: #c8c6c4; --pop-hover: #f3f2f1; --pop-scheme: light;
   --mono: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", Menlo, monospace;
 }
 @media (prefers-color-scheme: dark) {
   :root {
     --bg: #0f1217; --surface: #161b22; --surface2: #1d232c; --text: #e3e7ed; --muted: #9ca6b4; --faint: #6c7786;
     --border: #2b333e; --accent: #6fa3ff; --accent-soft: rgba(111, 163, 255, .16);
-    --err: #ff6b6b; --err-soft: rgba(255, 107, 107, .13); --warn: #f0a535; --warn-soft: rgba(240, 165, 53, .14);
+    --err: #ff6b6b; --err-soft: rgba(255, 107, 107, .13); --on-mark: #0f1217; --warn: #f0a535; --warn-soft: rgba(240, 165, 53, .14);
     --ok: #4cc47f; --ok-soft: rgba(76, 196, 127, .14);
     --sheet: #1a2028; --sheet-border: #384250; --vis: #222a35; --vis-border: #586577; --flash: rgba(255, 200, 40, .40);
     --shadow: 0 0 0 1px rgba(0, 0, 0, .3), 0 8px 26px rgba(0, 0, 0, .35); --wall: #2e3135;
@@ -103,7 +104,7 @@ header {
 .tab:hover { color: var(--text); }
 .tab.on { color: var(--text); border-bottom-color: var(--accent); font-weight: 600; }
 .count { font-size: 11px; padding: 0 6px; border-radius: 999px; color: var(--surface); background: var(--muted); font-weight: 600; }
-.count.err { background: var(--err); } .count.warn { background: var(--warn); }
+.count.err { background: var(--err); color: var(--on-mark); } .count.warn { background: var(--warn); color: var(--on-mark); }
 
 main { flex: 1; min-height: 0; display: flex; }
 .col { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
@@ -146,7 +147,7 @@ main { flex: 1; min-height: 0; display: flex; }
 .seg button { border: 0; background: none; padding: 2px 10px; cursor: pointer; color: var(--muted); font-size: 12px; white-space: nowrap; }
 .seg button + button { border-left: 1px solid var(--border); }
 .seg button.on { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
-/* high contrast (the renderer's drawing of the page on black; docs/dev/view-snapshot.md "High contrast") */
+/* high contrast (the renderer's drawing of the page on black; docs/dev/interface.md "The older HTML page") */
 .hcbtn { border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--text); padding: 2px 10px; cursor: pointer; font-size: 12px; white-space: nowrap; }
 .hcbtn.on { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); font-weight: 600; }
 .hcbtn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
@@ -188,7 +189,7 @@ main { flex: 1; min-height: 0; display: flex; }
 .vb { color: var(--muted); font-size: .92em; overflow: hidden; }
 .role { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .role b { font-weight: 600; color: var(--muted); margin-right: 4px; }
-.ib { margin-left: auto; flex: none; color: #fff; background: var(--err); border-radius: 8px; padding: 0 5px; font-size: .85em; font-weight: 600; line-height: 1.35; }
+.ib { margin-left: auto; flex: none; color: var(--on-mark); background: var(--err); border-radius: 8px; padding: 0 5px; font-size: .85em; font-weight: 600; line-height: 1.35; }
 .ib.warn { background: var(--warn); }
 .ico { flex: none; width: 1.25em; height: 1.25em; color: var(--accent); }
 .ico path { fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linecap: round; stroke-linejoin: round; }
@@ -287,9 +288,9 @@ svg.rels { position: absolute; left: 0; top: 0; z-index: 0; overflow: visible; }
 
 /* rendered visuals (M8.2): `.rv` is laid out in report pixels and scaled by --k */
 .stage.wall { background: var(--wall); }
-.stage.wall .pageinfo { color: #605e5c; }
+:root:not([data-contrast="on"]) .stage.wall .pageinfo { color: #605e5c; }
 .canvas.themed { color: var(--text); border-color: transparent; box-shadow: 0 1px 4px rgba(0, 0, 0, .18); }
-@media (prefers-color-scheme: dark) { .stage.wall .pageinfo { color: var(--muted); } }
+@media (prefers-color-scheme: dark) { :root:not([data-contrast="on"]) .stage.wall .pageinfo { color: var(--muted); } }
 .vis.r { border: 0; background: transparent; padding: 0; border-radius: 0; font-size: 12px; }
 .vis.r:hover { outline: 1px solid var(--accent); }
 .vis.r.err, .vis.r.warn { border: 0; background: transparent; outline: 2px solid var(--err); outline-offset: -1px; }
@@ -307,7 +308,7 @@ svg.rels { position: absolute; left: 0; top: 0; z-index: 0; overflow: visible; }
 /* Power BI's DIN (wf_standard-font) is not a system font: Segoe UI stands in at DIN's width */
 @font-face { font-family: "pbc-din"; src: local("Segoe UI"); size-adjust: 92%; }
 .rv { position: absolute; left: 0; top: 0; transform-origin: 0 0; transform: scale(var(--k)); overflow: hidden; font-size: 12px; line-height: 1.25; text-align: left; }
-.rt { position: absolute; left: 0; right: 0; top: 0; padding: 0 8px; font-weight: 600; white-space: pre; overflow: hidden; text-overflow: ellipsis; }
+.rt { position: absolute; left: 0; right: 0; top: 0; padding: 0 8px; font-weight: 600; white-space: pre; overflow: hidden; }
 .rb { position: absolute; overflow: hidden; }
 .svw { position: relative; width: 100%; height: 100%; }
 .svw > svg { display: block; overflow: hidden; }
@@ -329,7 +330,7 @@ svg.rels { position: absolute; left: 0; top: 0; z-index: 0; overflow: visible; }
 .rtx.ph i { display: block; border-radius: 3px; margin-top: 2px; }
 .rtx p { margin: 0; min-height: 1.25em; }
 .rdv { position: absolute; left: 8px; right: 8px; height: 0; }
-.rst { position: absolute; left: 0; right: 0; padding: 0 8px; white-space: pre; overflow: hidden; text-overflow: ellipsis; }
+.rst { position: absolute; left: 0; right: 0; padding: 0 8px; white-space: pre; overflow: hidden; }
 .smg { position: relative; width: 100%; height: 100%; }
 .smp { position: absolute; overflow: hidden; }
 .smt { position: absolute; left: 0; right: 0; top: 0; }
@@ -407,7 +408,7 @@ svg.rels { position: absolute; left: 0; top: 0; z-index: 0; overflow: visible; }
 #ixrec th, #ixrec td { text-align: left; padding: 3px 10px 3px 0; border-bottom: 1px solid #edebe9; white-space: nowrap; }
 #ixrec button { font: inherit; padding: 3px 10px; }
 #ixrec .ft { padding: 6px 12px; color: #605e5c; font-size: 12px; }
-#ixtip { position: fixed; z-index: 1000; pointer-events: none; background: #ffffff; color: #252423; border: 1px solid #c8c6c4;
+#ixtip { position: fixed; z-index: 1000; pointer-events: none; background: var(--pop); color: var(--pop-text); border: 1px solid var(--pop-border);
   box-shadow: 0 2px 6px rgba(0,0,0,.18); font: 12px "Segoe UI", sans-serif; padding: 6px 8px; max-width: 360px; display: none; }
 #ixtip table { border-collapse: collapse; }
 #ixtip td { padding: 1px 6px 1px 0; vertical-align: top; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 220px; }
@@ -416,19 +417,19 @@ svg.rels { position: absolute; left: 0; top: 0; z-index: 0; overflow: visible; }
 #ixtip .hd { font-weight: 700; padding-bottom: 3px; }
 #ixtip td.d { padding-right: 6px; vertical-align: middle; }
 #ixtip td.d span { display: inline-block; width: 10px; height: 10px; border-radius: 50%; }
-#ixpop { position: fixed; z-index: 1001; background: #ffffff; color: #252423; border: 1px solid #c8c6c4; box-shadow: 0 4px 12px rgba(0,0,0,.2);
+#ixpop { position: fixed; z-index: 1001; background: var(--pop); color: var(--pop-text); border: 1px solid var(--pop-border); color-scheme: var(--pop-scheme); box-shadow: 0 4px 12px rgba(0,0,0,.2);
   font: 13px "Segoe UI", sans-serif; padding: 8px; min-width: 180px; max-width: 320px; max-height: 360px; overflow: auto; }
 #ixpop .it { display: flex; align-items: center; gap: 6px; padding: 3px 4px; cursor: pointer; white-space: nowrap; }
-#ixpop .it:hover { background: #f3f2f1; }
-#ixpop .it .bx { width: 12px; height: 12px; border: 1px solid #605e5c; flex: none; }
-#ixpop .it.on .bx { background: #252423; border-color: #252423; }
+#ixpop .it:hover { background: var(--pop-hover); }
+#ixpop .it .bx { width: 12px; height: 12px; border: 1px solid var(--pop-text); flex: none; }
+#ixpop .it.on .bx { background: var(--pop-text); border-color: var(--pop-text); }
 #ixpop input, #ixpop select { font: inherit; margin: 2px 0 6px; padding: 3px 4px; width: 100%; box-sizing: border-box; }
 #ixpop .row { display: flex; gap: 6px; }
 #ixpop button { font: inherit; padding: 3px 10px; margin-right: 6px; }
 #ixmsg { position: fixed; z-index: 1002; right: 16px; bottom: 16px; background: #a4262c; color: #ffffff; font: 12px "Segoe UI", sans-serif;
   padding: 6px 10px; max-width: 420px; display: none; }
 .nod.pend { background: #fff4ce; color: #6d5700; }
-/* High contrast (docs/dev/view-snapshot.md "High contrast"): the egui app's high-contrast UI tokens
+/* High contrast (docs/dev/interface.md "The older HTML page"): the egui app's high-contrast UI tokens
    (bicraft-ui Tokens::high_contrast: white text on black, yellow accent, cyan focus; the accent, focus,
    error, warning and success colours are the renderer's high-contrast report palette), applied while the
    system asks for more contrast unless the reader turned the High contrast button off, or while it is on.
@@ -439,7 +440,8 @@ svg.rels { position: absolute; left: 0; top: 0; z-index: 0; overflow: visible; }
     --border: #ffffff; --accent: #ffff00; --accent-soft: rgba(26, 235, 255, .27); --focus: #1aebff;
     --err: #ff8c8c; --err-soft: #3d0000; --warn: #ffb000; --warn-soft: #3d2a00; --ok: #3ff23f; --ok-soft: #003d00;
     --sheet: #000000; --sheet-border: #ffffff; --vis: #000000; --vis-border: #ffffff; --flash: rgba(26, 235, 255, .45);
-    --shadow: none; --wall: #000000;
+    --shadow: none; --wall: #000000; --on-mark: #000000;
+    --pop: #000000; --pop-text: #ffffff; --pop-border: #ffffff; --pop-hover: #333333; --pop-scheme: dark;
   }
 }
 :root[data-contrast="on"] {
@@ -447,7 +449,8 @@ svg.rels { position: absolute; left: 0; top: 0; z-index: 0; overflow: visible; }
     --border: #ffffff; --accent: #ffff00; --accent-soft: rgba(26, 235, 255, .27); --focus: #1aebff;
     --err: #ff8c8c; --err-soft: #3d0000; --warn: #ffb000; --warn-soft: #3d2a00; --ok: #3ff23f; --ok-soft: #003d00;
     --sheet: #000000; --sheet-border: #ffffff; --vis: #000000; --vis-border: #ffffff; --flash: rgba(26, 235, 255, .45);
-    --shadow: none; --wall: #000000;
+    --shadow: none; --wall: #000000; --on-mark: #000000;
+    --pop: #000000; --pop-text: #ffffff; --pop-border: #ffffff; --pop-hover: #333333; --pop-scheme: dark;
 }
 @media (prefers-contrast: more) {
   :root:not([data-contrast="off"]) :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
@@ -461,8 +464,12 @@ svg.rels { position: absolute; left: 0; top: 0; z-index: 0; overflow: visible; }
     --border: CanvasText; --accent: Highlight; --accent-soft: Canvas; --focus: Highlight;
     --err: CanvasText; --err-soft: Canvas; --warn: CanvasText; --warn-soft: Canvas; --ok: CanvasText; --ok-soft: Canvas;
     --sheet: Canvas; --sheet-border: CanvasText; --vis: Canvas; --vis-border: CanvasText; --flash: Highlight;
-    --shadow: none; --wall: Canvas;
+    --shadow: none; --wall: Canvas; --on-mark: Canvas;
+    --pop: Canvas; --pop-text: CanvasText; --pop-border: CanvasText; --pop-hover: Canvas; --pop-scheme: light dark;
   }
+  /* a count on its mark: the browser would lay a plate of Canvas under letters that are Canvas too */
+  .ib, .count { forced-color-adjust: none; }
+  #ixpop .it.on .bx { forced-color-adjust: none; background: Highlight; border-color: Highlight; }
   :focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
   [aria-pressed="true"], .on { outline: 2px solid Highlight; }
   .canvas.hc .hcpage, .rimg { forced-color-adjust: none; }
@@ -494,6 +501,8 @@ const VIEW_ID = (() => {
   return /^[0-9a-f]{32}$/.test(t) ? t : '';
 })();
 const VQ = VIEW_ID ? '?v=' + VIEW_ID : '';
+// A server's view is sent the pictures of its maps and BIcraft visuals when it asks (`bicraft-cli view` always sends them).
+const DRAWN = VQ && VQ + '&drawn=1';
 // The language the server opened this page in (docs/dev/server-mode.md, "The reader's language"), said on
 // every request so that the words inside the visuals are in the page's; '' for `bicraft-cli view`.
 const PAGE_LANGUAGE = (() => {
@@ -820,7 +829,7 @@ function onEvent(data) {
   if (!isObj(msg)) return;
   if (Object.prototype.hasOwnProperty.call(msg, 'snapshot')) { fetchSeq++; applySnapshot(msg.snapshot); return; }
   const mine = ++fetchSeq;
-  fetch('api/state' + VQ, { cache: 'no-store', headers: IN_LANGUAGE })
+  fetch('api/state' + DRAWN, { cache: 'no-store', redirect: 'manual', headers: IN_LANGUAGE })
     .then(stateAnswer)
     .then(s => { if (mine === fetchSeq) applySnapshot(s); })
     .catch(() => { /* the next event retries */ });
@@ -834,13 +843,15 @@ const accessOver = (role, status, body) => role === 'reader'
 function stateAnswer(r) {
   if (r.ok) return r.json();
   return r.json().catch(() => null).then(b => {
-    if (accessOver(str(obj(S.snap && S.snap.view).role), r.status, b)) endAccess();
+    // (a redirection comes from a sign-in proxy whose session ran out: the server makes none here)
+    const status = r.type === 'opaqueredirect' ? 401 : r.status;
+    if (accessOver(str(obj(S.snap && S.snap.view).role), status, b)) endAccess();
     throw new Error(String(r.status));
   });
 }
 function checkAccess() {
   if (!ENDED && str(obj(S.snap && S.snap.view).role) === 'reader') {
-    fetch('api/state' + VQ, { cache: 'no-store', headers: IN_LANGUAGE }).then(stateAnswer).catch(() => { /* the retry goes on */ });
+    fetch('api/state' + DRAWN, { cache: 'no-store', redirect: 'manual', headers: IN_LANGUAGE }).then(stateAnswer).catch(() => { /* the retry goes on */ });
   }
 }
 function endAccess() {
@@ -1078,7 +1089,7 @@ function openInDesktop() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Interactions (docs/dev/view-snapshot.md, "Interactions"). The page is a report reader when the
+// Interactions (docs/dev/interface.md, "The older HTML page"). The page is a report reader when the
 // server embedded a token (`bicraft-cli view` without --read-only). Every rule lives in bicraft
 // (`view.interact`): the page only says what was clicked, then draws the next snapshot.
 const IX_TOKEN = (() => {
@@ -1126,7 +1137,7 @@ function ixRect(P, x, y, w, hh, act, tip) {
   return ixHit(r, act, tip);
 }
 // Equal values: the engine writes the values a selection or a colour names as the rows spell them
-// (docs/dev/view-snapshot.md), a browser cannot tell which texts the model's language takes for one.
+// (docs/dev/interface.md), a browser cannot tell which texts the model's language takes for one.
 // (a long whole number is its digits in a point made here, a number in what the engine answers)
 const ixSame = (a, b) => a === b || (a == null && b == null) || (typeof a !== typeof b && /^-?\d{16,19}$/.test(a) && Number(a) === Number(b));
 // The grouping values of category i and series j of a chart (chartData) as a view.interact point.
@@ -1296,7 +1307,7 @@ function ixPopup(e, kids) {
   if (first) first.focus();
 }
 function ixClose() { const el = document.getElementById('ixpop'); if (el) el.remove(); }
-// Exports (docs/dev/view-snapshot.md, "Exports"): with interactions on (`bicraft-cli view`, and
+// Exports (docs/dev/interface.md, "The older HTML page"): with interactions on (`bicraft-cli view`, and
 // `bicraft-cli serve` for editors and readers alike), a visual's More options (⋯) exports its data
 // and the page bar exports the report to PDF. The page only asks: the front end runs
 // visual.export_data or report.export_pdf under this page's view, which apply the report's export
@@ -1641,6 +1652,12 @@ function tellVisual(v, kind, ctx, drawn) {
   const grid = kind === 'table' || kind === 'matrix';
   if (!grid && kind && !CHARTS.has(kind) || str(obj(v.data).status) !== 'ok') return null;
   const ds = dataset(v, kind, ctx), cols = ds.cols.slice(0, TOLD_COLS), rows = ds.rows;
+  // a scatter chart of many points: its rows are not all of them, nor their ends
+  const many = obj(v.data.scatter);
+  if (cols.length && num(many.points)) {
+    const ends = role => { const c = cols.find(c => str(c.role).toLowerCase() === role), l = arr(many[role]); return c && l.length === 2 ? [c.name + T(' : ', ': ') + l.map(x => fmtCell(x, c, ctx)).join(' – ')] : []; };
+    return { said: [many.points + ' points', ...ends('x'), ...ends('y')].join('. '), table: null };
+  }
   if (!cols.length || !rows.length) return null;
   const text = (r, i) => { const x = rows[r][i]; return x == null ? U('blank', '(Vide)', '(Blank)') : clip(fmtCell(x, cellCol(rows[r], i, cols[i]), ctx), 200); };
   const heads = cols.map((c, i) => i).filter(i => ['cat', 'col', 'leg'].includes(cols[i].rc) || cols[i].kind === 'column' && !cols[i].fn);
@@ -2048,7 +2065,7 @@ const T = (fr, en) => {
 };
 // Generated visual text (auto titles, (Blank), Total, slicer All…) follows the snapshot's UI
 // language (`ui.strings`, M10.2); the viewer's own chrome follows the browser.
-const UI_KEYS = new Set(['and', 'list_separator', 'blank', 'total', 'all', 'multiple_selections', 'search', 'other', 'increase', 'decrease', 'goal', 'empty_visual', 'no_values', 'no_values_above_zero', 'no_items', 'visual_error', 'visual_error_calculation', 'visual_error_legend', 'visual_error_sparkline_group', 'visual_error_measure', 'visual_error_value', 'visual_error_too_large', 'visual_error_by_zero', 'cause_reading', 'cause_paused', 'cause_no_data', 'cause_refresh_failed', 'cause_refresh_file', 'cause_memory', 'cause_time', 'cause_cancelled', 'cause_roles', 'cause_field', 'cause_source', 'cause_unsupported', 'cause_fault', 'no_filters_applied', 'negatives_not_drawn', 'first_rows_only', 'series_not_drawn', 'columns_not_drawn', 'lacks_order', 'lacks_totals', 'lacks_shares', 'lacks_items', 'lacks_sparklines', 'lacks_calculations', 'lacks_highlight', 'lacks_formatting', 'not_computed', 'infinity', 'open_in_desktop', 'cause_memory_machine']);
+const UI_KEYS = new Set(['and', 'list_separator', 'blank', 'total', 'all', 'multiple_selections', 'search', 'other', 'increase', 'decrease', 'goal', 'empty_visual', 'no_values', 'no_values_above_zero', 'no_items', 'visual_error', 'visual_error_calculation', 'visual_error_legend', 'visual_error_sparkline_group', 'visual_error_measure', 'visual_error_value', 'visual_error_too_large', 'visual_error_by_zero', 'cause_reading', 'cause_paused', 'cause_no_data', 'cause_refresh_failed', 'cause_refresh_file', 'cause_memory', 'cause_time', 'cause_cancelled', 'cause_roles', 'cause_field', 'cause_source', 'cause_unsupported', 'cause_fault', 'no_filters_applied', 'negatives_not_drawn', 'first_rows_only', 'series_not_drawn', 'columns_not_drawn', 'lacks_order', 'lacks_totals', 'lacks_shares', 'lacks_items', 'lacks_sparklines', 'lacks_calculations', 'lacks_highlight', 'lacks_formatting', 'lacks_text', 'not_computed', 'infinity', 'open_in_desktop', 'cause_memory_machine']);
 function U(key, fr, en) {
   const st = isObj(S.snap) && isObj(S.snap.ui) && isObj(S.snap.ui.strings) ? S.snap.ui.strings : null;
   const x = st && UI_KEYS.has(key) ? st[key] : null;
@@ -2070,7 +2087,7 @@ const CLASSIC_TITLE = '#c8c8c8', CLASSIC_TITLE_PX = 12, CLASSIC_GOOD = '#3bb44a'
 const rd = x => Math.round(x * 10) / 10;
 const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 
-// High contrast (docs/dev/view-snapshot.md, "High contrast"): the page drawn by the renderer with the
+// High contrast (docs/dev/interface.md, "The older HTML page"): the page drawn by the renderer with the
 // app's high-contrast palette (`GET api/contrast/<page>`, as report.render {high_contrast} and the PDF
 // export draw it), its hit map clickable as a BIcraft visual's drawing. It follows the system
 // (`forced-colors: active`, `prefers-contrast: more`) until the reader turns it on or off.
@@ -2228,8 +2245,12 @@ function pageImageLayer(page, pw, ph) {
   return el;
 }
 const onColor = hex => lum(hex) > 0.4 ? '#252423' : '#ffffff';
+// Beside each Office font, those of its widths that a computer without it may have (fonts.rs `METRIC_TWINS`).
+const METRIC_TWINS = { calibri: ['Carlito'], 'segoe ui': ['Selawik'], arial: ['Liberation Sans', 'Arimo'], 'times new roman': ['Liberation Serif', 'Tinos'],
+  'courier new': ['Liberation Mono', 'Cousine'], cambria: ['Caladea'], georgia: ['Gelasio'] };
 function safeFont(v) {
-  const names = str(v).split(',').map(s => s.replace(/[^A-Za-z0-9 _-]/g, '').trim()).filter(Boolean).slice(0, 4);
+  const names = str(v).split(',').map(s => s.replace(/[^A-Za-z0-9 _-]/g, '').trim()).filter(Boolean).slice(0, 4)
+    .flatMap(n => [n].concat(own(METRIC_TWINS, n.toLowerCase()) ? METRIC_TWINS[n.toLowerCase()] : []));
   return names.concat(['Segoe UI', 'Helvetica Neue', 'Arial']).map(n => '"' + n + '"').join(', ') + ', sans-serif';
 }
 // Chrome-like variables for the wireframe boxes drawn on a themed (light or dark) canvas.
@@ -2244,6 +2265,12 @@ function themedVars(bg) {
 // culture only gives the decimal and group separators (French groups with U+00A0, not Intl's
 // U+202F); display units stay K, M, bn, T ("912K") and `%` sits where the format string puts it
 // ("0.0%" → "38,0%", "+0.0 %" → "+30,4 %").
+// The model's own marks, as the engine writes them (`model.number_marks`): a browser's are those of its release
+// of CLDR. Null for another culture, which the browser writes.
+function ownMarks(loc) {
+  const model = obj(S.snap && S.snap.model), m = obj(model.number_marks);
+  return typeof m.group === 'string' && typeof m.decimal === 'string' && locOf(model.culture) === loc ? m : null;
+}
 const NF = new Map();
 function nf(loc, o) {
   // groups of three digits, as FORMAT's, where a browser makes them of two past the first
@@ -2280,8 +2307,11 @@ let WHOLE = null;
 function numText(ctx, n, min, max, group) {
   if (!Number.isFinite(n)) return Number.isNaN(n) ? 'NaN' : n > 0 ? '∞' : '-∞';
   max = clamp(Math.floor(max) || 0, 0, 15); min = clamp(Math.floor(min) || 0, 0, max);
-  const t = nf(ctx.loc, { minimumFractionDigits: min, maximumFractionDigits: max, useGrouping: group === false ? false : 'auto' }).format(WHOLE && WHOLE.n === n ? BigInt(WHOLE.t) : n)
-    .replace(/[\u202f\u2009]/g, NB).replace(/\u2212/g, '-').replace(/\u200e/g, '');
+  const own = ownMarks(ctx.loc), x = WHOLE && WHOLE.n === n ? BigInt(WHOLE.t) : n;
+  const grouped = group === false ? false : !own ? 'auto' : own.min_grouping >= 2 ? 'min2' : 'always';
+  let t = nf(own ? 'en-US' : ctx.loc, { minimumFractionDigits: min, maximumFractionDigits: max, useGrouping: grouped }).format(x);
+  if (own) t = t.replace(/[.,]/g, c => c === '.' ? own.decimal : own.group);
+  t = t.replace(/[\u202f\u2009]/g, NB).replace(/\u2212/g, '-').replace(/\u200e/g, '');
   return /[1-9]/.test(t) ? t : t.replace('-', '');
 }
 // A percentage: the number, then `%` right after it, or after a no-break space when the format
@@ -2290,7 +2320,11 @@ function numText(ctx, n, min, max, group) {
 const pctText = (ctx, n, min, max, p) => numText(ctx, n * 100, min, max, p ? p.group : true) + (p && p.pctSp ? NB : '') + '%';
 // The KPI's distance to its goal keeps the culture's own percent pattern with 2 decimals
 // ("-33,33 %" in fr-FR, Desktop 2.158), unlike values with a format string.
-const cultPct = (ctx, n) => nf(ctx.loc, { style: 'percent', minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(n).replace(/[\u202f\u2009]/g, NB).replace(/\u2212/g, '-').replace('\u066a', '%');
+const cultPct = (ctx, n) => {
+  const own = ownMarks(ctx.loc), around = own && arr(own.percent);
+  return around && around.length === 2 ? str(around[0]) + numText(ctx, n * 100, 2, 2, true) + str(around[1]) : browserPct(ctx, n);
+};
+const browserPct = (ctx, n) => nf(ctx.loc, { style: 'percent', minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(n).replace(/[\u202f\u2009]/g, NB).replace(/\u2212/g, '-').replace('\u066a', '%');
 const DIV = [1, 1e3, 1e6, 1e9, 1e12];
 const unitOf = a => a >= 1e12 ? 4 : a >= 1e9 ? 3 : a >= 1e6 ? 2 : a >= 1e3 ? 1 : 0;
 const FP = new Map();
@@ -2302,8 +2336,11 @@ function fmtParts(f) {
   const sec = raw.replace(/"[^"]*"|\\./g, '');
   const first = sec.search(/[0#]/);
   const dm = /\.([0#]+)/.exec(sec);
-  const cm = /€|\$|£|¥|₹|CHF/.exec(raw);
-  const ci = cm ? raw.indexOf(cm[0]) : -1, fi = raw.search(/[0#]/);
+  const fi = raw.search(/[0#]/);
+  // a currency's sign alone before or after the digits ("kr"), else a sign no word holds (fmt.rs `currency_sign`)
+  const ends = literalEnds(raw), alone = arr(obj(S.snap && S.snap.model).currency_signs).find(s => s === ends[0] || s === ends[1]);
+  const cm = alone ? [alone] : /CHF|[€$£¥₹\u20a0-\u20cf฿]/.exec(raw);
+  const ci = cm ? raw.indexOf(cm[0]) : -1;
   const pi = sec.indexOf('%');
   p = {
     pct: pi >= 0, group: !sec || /[#0],[#0]/.test(sec),
@@ -2312,7 +2349,8 @@ function fmtParts(f) {
     min: dm ? Math.min(15, (dm[1].match(/0/g) || []).length) : first >= 0 ? 0 : null,
     max: dm ? Math.min(15, dm[1].length) : first >= 0 ? 0 : null,
     cur: cm ? cm[0] : '', pre: cm ? fi < 0 || ci < fi : false,
-    sp: cm ? /[\s"]/.test(raw.charAt(fi < 0 || ci < fi ? ci + cm[0].length : ci - 1)) : false,
+    // the character beside the sign, past its quotes
+    sp: cm ? /\s/.test(fi < 0 || ci < fi ? raw.slice(ci + cm[0].length).replace(/"/g, '').charAt(0) : raw.slice(0, ci).replace(/"/g, '').slice(-1)) : false,
   };
   if (FP.size > 2000) FP.clear();
   FP.set(f, p);
@@ -2399,6 +2437,8 @@ function vbDigits(x, places) {
 }
 const SEPS = new Map();
 function separators(ctx) {
+  const own = ownMarks(ctx.loc);
+  if (own) return [own.decimal, own.group];
   let v = SEPS.get(ctx.loc);
   if (!v) {
     const at = t => { const p = nf(ctx.loc, { minimumFractionDigits: 1, useGrouping: 'always' }).formatToParts(1234567.5).find(x => x.type === t); return p ? p.value.replace(/[\u202f\u2009]/g, NB) : ''; };
@@ -2938,7 +2978,7 @@ function namedDate(dt, f, ctx) {
   if (k === 'general date') return netDate(dt, p[0], ctx) + ' ' + netDate(dt, p[2], ctx);
   return netDate(dt, NAMED[k] < 0 ? 'HH:mm' : p[NAMED[k]], ctx);
 }
-const ISO = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2}))?)?/;
+const ISO = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(\.\d+)?)?)?/;
 // A date without a format string: the culture's order and separator, two digits a day and a month, its
 // time beside it when it has one (fmt.rs `fmt_date`).
 function plainDate(d, time, ctx) {
@@ -3058,7 +3098,8 @@ const RK = {
   piechart: 'pie', donutchart: 'donut', tableex: 'table', pivottable: 'matrix', slicer: 'slicer',
   textbox: 'text', shape: 'shape', basicshape: 'shape', image: 'image', actionbutton: 'button', gauge: 'gauge', kpi: 'kpi',
 };
-const renderKind = v => { const t = str(v.type).toLowerCase(); return own(RK, t) ? RK[t] : null; };
+// (a scatter chart of many points is the server's drawing)
+const renderKind = v => { const t = str(v.type).toLowerCase(); return own(RK, t) && !(t === 'scatterchart' && ownDrawn(v)) ? RK[t] : null; };
 const NO_TITLE = new Set(['card', 'cardNew', 'multiRow', 'text', 'shape', 'image', 'button', 'nav', 'slicer', 'slicerList', 'slicerTiles', 'slicerText', 'table', 'matrix']);
 const DECOR = new Set(['text', 'shape', 'image', 'button', 'nav']);
 const NO_BG = new Set(['shape', 'image', 'button', 'nav']);
@@ -3092,6 +3133,12 @@ function fontOf(o, title) {
     fontStyle: o.italic === true ? 'italic' : null,
     textDecoration: o.underline === true ? 'underline' : null,
   };
+}
+// A title or subtitle `text` on one line of `room` pixels, cut as the renderer cuts it (lib.rs
+// `draw_header_line`) in the font `f` it is written in: what its element says then, and the line.
+function headLine(text, room, f, weight) {
+  const face = { family: f.font.fontFamily, italic: f.font.fontStyle === 'italic' }, t = fitText(text, Math.max(room, 0), f.size, f.font.fontWeight == null ? weight : f.font.fontWeight, face);
+  return [t === text ? {} : { title: text }, t];
 }
 // The format of `v`, its settings by data column moved past the hidden fields `dropHidden` leaves out
 // (data.rs `moved_format`).
@@ -3189,7 +3236,7 @@ function autoTitle(v) {
   const vals = by('val', 'y2'), cats = by('cat', 'leg', 'col');
   if (typeof v.auto_title === 'string') return clip(v.auto_title, 400);
   if (!vals.length) return cats.slice(0, 3).join(', ');
-  return joinAnd(vals.slice(0, 3)) + (cats.length ? T(' par ', ' by ') + joinAnd(cats.slice(0, 2)) : '');
+  return joinAnd(vals.slice(0, 3)) + (cats.length ? T(' par ', ' by ') + joinAnd(cats) : '');
 }
 
 // Columns and rows: the snapshot's evaluated data, or deterministic placeholder values.
@@ -3463,7 +3510,7 @@ function chartData(ds, ctx, o) {
     });
     const by = byColumn(cols[li]);
     series.sort((a, b) => by(a.raw, b.raw));
-    const extra = vi.filter(i => cols[i].rc === 'y2').slice(0, 4).map(j => ({ name: cols[j].name, col: cols[j], vals: [], y2: true, j, src: j }));
+    const extra = vi.filter(i => cols[i].rc === 'y2').slice(0, most).map(j => ({ name: cols[j].name, col: cols[j], vals: [], y2: true, j, src: j }));
     for (const s of extra) {
       // on the axis alone: the engine's value of each category, not its rows' (below)
       if (wider(ds) || noWider(ds, s.j)) continue;
@@ -3552,19 +3599,20 @@ function chartData(ds, ctx, o) {
 
 // SVG pieces (report pixels).
 // Text width in the report font, measured by the browser (the renderer measures its bundled
-// fonts); an estimate when no canvas is available. TW_FONT is the theme's font (renderCtx).
+// fonts); an estimate when no canvas is available. TW_FONT is the theme's font (renderCtx), which a
+// text has unless it names its own (`face`: a CSS family list, or {family, italic}).
 let TW_FONT = '"Segoe UI", sans-serif', TW_CTX;
 const TW = new Map();
-function tw(s, px, wt) {
+function tw(s, px, wt, face) {
   s = String(s);
   if (TW_CTX === undefined) { try { TW_CTX = document.createElement('canvas').getContext('2d'); } catch (e) { TW_CTX = null; } }
   if (!TW_CTX) return s.length * px * 0.56;
   // an optional weight (100–900)
   wt = Number.isInteger(wt) && wt >= 100 && wt <= 900 ? wt : 400;
-  const k = px + '|' + wt + '|' + TW_FONT + '|' + s;
+  const font = (face && face.italic ? 'italic ' : '') + (wt === 400 ? '' : wt + ' ') + rd2(px) + 'px ' + ((isObj(face) ? face.family : face) || TW_FONT), k = font + '|' + s;
   let w = TW.get(k);
   if (w == null) {
-    TW_CTX.font = (wt === 400 ? '' : wt + ' ') + rd2(px) + 'px ' + TW_FONT;
+    TW_CTX.font = font;
     w = TW_CTX.measureText(s.slice(0, 4000)).width;
     if (!Number.isFinite(w)) w = s.length * px * 0.56;
     if (TW.size > 20000) TW.clear();
@@ -3573,12 +3621,12 @@ function tw(s, px, wt) {
   return w;
 }
 // The longest prefix that fits with an ellipsis (the renderer's Fonts::fit).
-function fitText(s, w, px, wt) {
+function fitText(s, w, px, wt, face) {
   s = String(s);
-  if (tw(s, px, wt) <= w) return s;
-  const ell = tw('…', px, wt), chars = Array.from(s.slice(0, 4000));
+  if (tw(s, px, wt, face) <= w) return s;
+  const ell = tw('…', px, wt, face), chars = Array.from(s.slice(0, 4000));
   let lo = 0, hi = chars.length;
-  while (lo < hi) { const mid = Math.ceil((lo + hi) / 2); if (tw(chars.slice(0, mid).join('').trimEnd(), px, wt) + ell <= w) lo = mid; else hi = mid - 1; }
+  while (lo < hi) { const mid = Math.ceil((lo + hi) / 2); if (tw(chars.slice(0, mid).join('').trimEnd(), px, wt, face) + ell <= w) lo = mid; else hi = mid - 1; }
   return lo === 0 ? (ell <= w ? '…' : '') : chars.slice(0, lo).join('').trimEnd() + '…';
 }
 const svgRoot = (w, hh, ctx) => svg('svg', { width: rd(w), height: rd(hh), viewBox: '0 0 ' + rd(w) + ' ' + rd(hh), 'font-size': rd(ctx.chartPx), fill: ctx.muted });
@@ -3639,8 +3687,7 @@ function multiplesOf(a, b, st) {
   for (let i = 0; i <= 60; i++) { const t = first + i * st; if (!(t <= b + st * 1e-6)) break; out.push(Math.abs(t) < st * 1e-9 ? 0 : t); }
   return out;
 }
-// Desktop's secondary value axis, a combo's lines (axes.rs `secondary`, docs/dev/render.md "Secondary
-// value axis"): made nice twice for 3.2 intervals, sparser ticks under 150 px, an end drawn in when
+// Desktop's secondary value axis, a combo's lines (axes.rs `secondary`, docs/dev/render.md "The secondary value axis"): made nice twice for 3.2 intervals, sparser ticks under 150 px, an end drawn in when
 // it is half a step or more from the data.
 function secondaryScale(lo, hi, len, ax) {
   if ((ax && (ax.log || ax.min != null || ax.max != null)) || !Number.isFinite(lo) || !Number.isFinite(hi)) return axisScale(lo, hi, len, true, ax);
@@ -3708,10 +3755,10 @@ function cluster(group, m, ctx) { m = Math.max(1, m); if (!ctx.fluent2) return [
 // gets one (charts.rs); a column chart without axes: its plot's top and bottom, its scroll bar.
 const INSIDE_MARGIN = 7, MIN_INSIDE_BAR = 12.3, BARE = { top: 9, bottom: 1, scroll: 10, gap: 6 }, BARE_BAR = { t: BARE.scroll, track: '#f4f4f4', thumb: '#707070' };
 const stackGap = ctx => ctx.fluent2 ? 1 : 0;
-// Continuous category axes (the renderer's timeaxis.rs, docs/dev/render.md "Continuous date axes"
+// Continuous category axes (the renderer's timeaxis.rs, docs/dev/render.md "Continuous date and number axes"
 // and "Continuous numeric axes"): a single date or number category column, unless the axis type
 // is Categorical, puts each category at its value. Dates are OLE serials (days).
-const serialOf = x => { const m = typeof x === 'string' ? ISO.exec(x) : null; if (!m) return null; const t = Date.UTC(+m[1], +m[2] - 1, +m[3], +(m[4] || 0), +(m[5] || 0), +(m[6] || 0)) / 864e5 + 25569; return Number.isFinite(t) ? t : null; };
+const serialOf = x => { const m = typeof x === 'string' ? ISO.exec(x) : null; if (!m) return null; const t = Date.UTC(+m[1], +m[2] - 1, +m[3], +(m[4] || 0), +(m[5] || 0), +(m[6] || 0), Math.round(+(m[7] || 0) * 1e3)) / 864e5 + 25569; return Number.isFinite(t) ? t : null; };
 const isoOf = t => { const d = new Date(Math.round((t - 25569) * 864e5)); return Number.isFinite(d.getTime()) ? d.toISOString().slice(0, 19) : ''; };
 const dateBound = x => { const t = typeof x === 'string' ? serialOf(x.trim()) : Number.isFinite(x) ? (Math.abs(x) > 1e8 ? x / 864e5 + 25569 : x) : null; return t != null && t >= -7e5 && t <= 3e6 ? t : null; };
 // The category values of a continuous axis, null when it is categorical (a number level of a
@@ -3959,7 +4006,10 @@ function mergeLabel(st, l) {
     st.bg = l.background ? { c: hexColor(l.background_color, null) || (st.bg && st.bg.c) || '#ffffff', a: 1 - t / 100 } : null;
   }
 }
+// The weight of the data labels drawn last (`format.labels.bold`), which `drawLabels` writes them in.
+let LABEL_WT = 400;
 function labelStyles(F, ser) {
+  LABEL_WT = obj(F.raw.labels).bold === true ? 700 : 400;
   const base = { show: F.labels === true, pos: null, color: null, units: null, precision: null, bg: null, px: null };
   mergeLabel(base, obj(F.raw.labels));
   if (typeof F.labels === 'boolean') base.show = F.labels;
@@ -4027,7 +4077,7 @@ function drawLabels(s, ctx, labels, apart) {
   const g = svg('g'), taken = [];
   for (let l of labels) {
     if (apart) {
-      const w = tw(l.text, l.px), x = l.anchor === 'middle' && w < apart ? clamp(l.x, w / 2, apart - w / 2) : l.x;
+      const w = tw(l.text, l.px, LABEL_WT), x = l.anchor === 'middle' && w < apart ? clamp(l.x, w / 2, apart - w / 2) : l.x;
       const x0 = l.anchor === 'start' ? x : l.anchor === 'end' ? x - w : x - w / 2, k = l.px * 0.4;
       const y = [l.y, l.other].find(y => y != null && taken.every(q => Math.min(x0 + w, q[2]) - Math.max(x0, q[0]) <= 1 || Math.min(y + k, q[3]) - Math.max(y - k, q[1]) <= 0));
       if (y == null) continue;
@@ -4035,7 +4085,7 @@ function drawLabels(s, ctx, labels, apart) {
       l = Object.assign({}, l, { x, y });
     }
     if (l.bg) g.append(labelBox(l.x, l.y, l.text, l.px, l.anchor, l.bg));
-    g.append(tx(l.x, l.y, l.text, { 'text-anchor': l.anchor, 'dominant-baseline': 'central', 'font-size': rd(l.px), fill: l.color }));
+    g.append(tx(l.x, l.y, l.text, { 'text-anchor': l.anchor, 'dominant-baseline': 'central', 'font-size': rd(l.px), 'font-weight': LABEL_WT === 400 ? null : LABEL_WT, fill: l.color }));
   }
   s.append(g);
 }
@@ -5380,12 +5430,12 @@ function lineChart(ds, box, F, ctx, v, o) {
         if (hl !== undefined && st.rows.length < 12) { st.rows.push([T('Surligné', 'Highlighted'), hl == null ? U('blank', '(Vide)', '(Blank)') : fmtCell(hl, serCol(se, p[2]), ctx)]); st.marks.push(null); }
       }
     }
-    if (st.show && !o.stacked && band > lpxOf(all.indexOf(se)) * 2) {
+    if (st.show && !o.pct && band > lpxOf(all.indexOf(se)) * 2) {
       // a point's label keeps its distance whatever its size
       const unit = dual ? unitR : unitL, lpx = lpxOf(all.indexOf(se)), lh = lineH(lpx), off = 9 + (lpx - px) / 2;
       for (let i = s0; i < s1; i++) {
         const x = se.vals[i];
-        if (x != null) labels.push({ x: X(i), y: Y(x) - off - (ls.marker || 0) * 0.5, text: labelText(x, serCol(se, i), st, unit, ctx), anchor: 'middle', bg: st.bg, px: lpx, color: (se.lpts && se.lpts[i]) || st.color || ctx.muted,
+        if (x != null) labels.push({ x: X(i), y: Y(x) - off - (ls.marker || 0) * 0.5, text: labelText(x - ((se.base && se.base[i]) || 0), serCol(se, i), st, unit, ctx), anchor: 'middle', bg: st.bg, px: lpx, color: (se.lpts && se.lpts[i]) || st.color || ctx.muted,
           // under its point when another label is above it (a combo's columns are there)
           other: !colS.length && Y(x) + off + (ls.marker || 0) * 0.5 + lh / 2 <= bb ? Y(x) + off + (ls.marker || 0) * 0.5 : null });
       }
@@ -5434,8 +5484,8 @@ function lineChart(ds, box, F, ctx, v, o) {
 // the `pbc-din` face, measured at 0.92 of the size); themed reports label in the theme's font.
 const LABEL_PX = 12, DIN_STAND_IN = 0.92;
 const labelFace = ctx => ctx.classic ? { family: '"DIN", "pbc-din", ' + ctx.font, k: DIN_STAND_IN } : { family: null, k: 1 };
-const faceW = (s, px, face, wt) => tw(s, px * face.k, wt);
-const faceFit = (s, w, px, face, wt) => fitText(s, w, px * face.k, wt);
+const faceW = (s, px, face, wt) => tw(s, px * face.k, wt, face.k === 1 ? face.family : null);
+const faceFit = (s, w, px, face, wt) => fitText(s, w, px * face.k, wt, face.k === 1 ? face.family : null);
 const faceAttrs = (face, px, wt, o) => Object.assign({ 'font-size': rd2(px), 'font-weight': wt === 400 ? null : wt, 'font-family': face.family }, o);
 // The `format.labels` font: size, colour, weight.
 function labelFont(F, defPx, defColor) {
@@ -5475,8 +5525,7 @@ function sliceParts(x, v, share, style, F, ctx) {
     default: return [x.name, ''];
   }
 }
-// Fluent 2's pie labels, where Desktop 2.161.732.0 puts them (pie_labels.rs, docs/dev/render.md "Pie and donut
-// labels"): a leader from just outside the arc, bent outward and then run across, the text after it. A label
+// Fluent 2's pie labels, where Desktop 2.161.732.0 puts them (pie_labels.rs, docs/dev/render.md "Pie and donut, and their labels"): a leader from just outside the arc, bent outward and then run across, the text after it. A label
 // that does not fit at its slice's middle moves a quarter of the slice along, wraps onto two lines, is cut at the
 // plot's edge, or is left out. In radii: where a leader starts and bends; in px: its run, the gap to the text and
 // the room kept towards the plot's side; in font sizes: a line's height.
@@ -5553,13 +5602,15 @@ function pieChart(ds, box, F, ctx, v, o) {
     const s0 = cd.series[0], order = cd.cats.map((_, i) => i).sort((a, b) => cd.catBy(cd.raw[a], cd.raw[b]) || a - b), rank = [];
     order.forEach((i, k) => { rank[i] = k; });
     const colour = i => (s0.pts && s0.pts[i]) || ctx.colors[(rank[i] != null ? rank[i] : i) % ctx.colors.length];
-    sl = cd.cats.flatMap((c, i) => (detailed ? cd.series : [s0]).flatMap((se, j) => !(se.vals[i] > 0) ? [] : [{ name: detailed ? c + ' ' + se.name : c, i, v: se.vals[i], col: serCol(se, i), color: colour(i), pt: cdPoint(cd, i, detailed ? j : null), tip: cdTip(cd, i, j, ctx), h: hv(se, i) }]));
+    sl = cd.cats.flatMap((c, i) => (detailed ? cd.series : [s0]).flatMap((se, j) => !finite(se.vals[i]) || !se.vals[i] ? [] : [{ name: detailed ? c + ' ' + se.name : c, i, v: se.vals[i], col: serCol(se, i), color: colour(i), pt: cdPoint(cd, i, detailed ? j : null), tip: cdTip(cd, i, j, ctx), h: hv(se, i) }]));
   } else sl = [];
-  sl = sl.filter(x => finite(x.v) && x.v > 0);
+  // (the legend keeps a negative member, whose slice is not drawn)
+  const given = sl.filter(x => finite(x.v) && x.v);
+  sl = given.filter(x => x.v > 0);
   if (!sl.length) return sayNothing(box, ctx, v, cd.series.length ? 'no_values_above_zero' : 'empty_visual', s);
   const most = Math.max(...sl.map(x => x.v));
   for (const x of sl) x.most = most;
-  const its = detailed ? cd.cats.flatMap((name, i) => sl.filter(x => x.i === i).slice(0, 1).map(x => ({ name, color: x.color }))) : sl;
+  const its = detailed ? cd.cats.flatMap((name, i) => given.filter(x => x.i === i).slice(0, 1).map(x => ({ name, color: x.color }))) : given;
   // Desktop 2.158: no legend unless the report turns it on; the labels name the slices
   const beside = F.legend.show === true && sideLegend(F, its, cd.catName, box, ctx, true, (b, f) => pieChart(ds, b, f, ctx, v, o));
   if (beside) return beside;
@@ -5597,14 +5648,14 @@ function pieChart(ds, box, F, ctx, v, o) {
   // slices of one colour, parted where both are wide enough to keep it beside the line (parts.rs `MIN_PARTED`)
   if (detailed) sl.forEach((x, k) => { if (k && sl[k - 1].i === x.i && Math.min(arcs[k - 1][1], arcs[k][1]) * r >= 4) { const [c, si] = [Math.cos(arcs[k][0]), Math.sin(arcs[k][0])]; g.append(svg('line', { x1: rd(cx + ri * c), y1: rd(cy + ri * si), x2: rd(cx + r * c), y2: rd(cy + r * si), stroke: ctx.bg, 'stroke-width': 1 })); } });
   s.append(g);
-  // the total in a donut's hole under Fluent 2 (parts.rs `donut_total`), unless the hole is too narrow
+  // the total in a donut's hole under Fluent 2 (parts.rs `donut_total`), cut to the hole's width, unless it is too narrow
   if (o.donut && ctx.fluent2) {
     // the value of the whole visual, as the engine evaluated it, negative slices not drawn counted too; of several
     // values, the first one's
     const s0 = cd.series[0], j = s0.src != null ? s0.src : s0.j, one = cd.li >= 0 || !bySeries, l = one && wider(ds), c0 = s0.col;
     const whole = !one ? s0.vals[0] : noWider(ds, j) ? null : l && l.data[0] ? l.data[0][j] : ds.rows.reduce((a, r) => a + (finite(r[j]) ? r[j] : 0), 0);
     const t = finite(whole) || infinite(whole) ? lblText(whole, l ? totalCol(c0) : one ? sl[0].col : serCol(s0, 0), F, ctx) : '';
-    if (t && DONUT_TOTAL_PX <= ri && tw(t, DONUT_TOTAL_PX, 600) <= ri * 1.8) s.append(tx(cx, cy, t, Object.assign({ 'font-size': DONUT_TOTAL_PX, 'font-weight': 600, fill: ctx.fg }, MID)));
+    if (t && DONUT_TOTAL_PX <= ri) s.append(tx(cx, cy, fitText(t, ri * 1.8, DONUT_TOTAL_PX, 600), Object.assign({ 'font-size': DONUT_TOTAL_PX, 'font-weight': 600, fill: ctx.fg }, MID)));
   }
   if (!showLab) return s;
   const lab = obj(F.raw.labels);
@@ -5935,9 +5986,10 @@ const LACKS = { order: ['Tri demandé non appliqué', 'Not sorted as asked'], to
   shares: ['Valeurs, et non pourcentages', 'Values, not percentages'], items: ['Éléments manquants', 'Items missing'],
   sparklines: ['Graphiques sparkline incomplets', 'Sparklines incomplete'], calculations: ['Calculs incomplets', 'Calculations incomplete'],
   highlight: ['Mise en évidence incomplète', 'Highlighting incomplete'],
-  formatting: ['Mise en forme conditionnelle non appliquée', 'Conditional formatting not applied'] };
+  formatting: ['Mise en forme conditionnelle non appliquée', 'Conditional formatting not applied'],
+  text: ['Texte incomplet', 'Text cut short'] };
 function lacksOf(v) {
-  const l = arr(obj(v.data).cut_short).slice(0, 8).filter(x => isObj(x) && Object.hasOwn(LACKS, str(x.what)));
+  const l = arr(obj(v.data).cut_short).concat(arr(v.cut_short)).slice(0, 9).filter(x => isObj(x) && Object.hasOwn(LACKS, str(x.what)));
   if (!l.length) return null;
   return { t: '⚠ ' + l.map(x => U('lacks_' + x.what, ...LACKS[x.what])).join(' · '), count: '⚠', why: l.map(x => clip(str(x.why), 400)).join('\n') };
 }
@@ -5963,8 +6015,11 @@ function funnelChart(ds, box, F, ctx, v) {
   const cd = chartData(ds, ctx, { F, maxCats: MAX_SCROLLED_CATEGORIES });
   const se = cd.series[0], n = cd.cats.length;
   if (!se || !n) return sayNothing(box, ctx, v, se ? 'no_values' : 'empty_visual', s);
-  const face = labelFace(ctx), cpx = LABEL_PX, vw = box.w, vh = box.h;
-  const catW = Math.min(vw * 0.3, Math.max(0, ...cd.cats.map(c => faceW(c, cpx, face))) + 18);
+  // the figures, then the stages' names: their sizes and colours as the report sets them
+  const lf = labelFont(F, LABEL_PX, ctx.muted), x0f = obj(F.raw.x_axis), own = hexColor(obj(F.raw.labels).color, null);
+  const face = labelFace(ctx), cpx = lf.px, vw = box.w, vh = box.h;
+  const npx = Number.isFinite(x0f.font_size) ? clamp(x0f.font_size, 6, 40) * PT : LABEL_PX, nameInk = hexColor(x0f.labels_color, ctx.muted);
+  const catW = Math.min(vw * 0.3, Math.max(0, ...cd.cats.map(c => faceW(c, npx, face))) + 18);
   const x0 = catW;
   let wAll = Math.max(1, vw - catW - 4);
   // the conversion rate bar, on by default; the label style: the value, a percent of the first or of the
@@ -5984,7 +6039,7 @@ function funnelChart(ds, box, F, ctx, v) {
   const max = Math.max(1e-9, ...se.vals.map(x => Math.abs(x || 0)));
   const width = i => Math.max(1, Math.abs(se.vals[i] || 0) / max * wAll);
   // value labels at the label weight (Desktop 2.158: 400 unless `labels.bold`)
-  const wt = labelFont(F, cpx, ctx.muted).wt, l = obj(F.raw.labels);
+  const wt = lf.wt, l = obj(F.raw.labels);
   // auto display units are the visual's (from the largest stage: "0K" next to "78K")
   const autoU = [1e12, 1e9, 1e6, 1e3].find(u => max >= u) || 1;
   const prec = Number.isFinite(l.precision) ? Math.floor(clamp(l.precision, 0, 10)) : null;
@@ -5994,17 +6049,17 @@ function funnelChart(ds, box, F, ctx, v) {
     const fh = hv(se, i);
     if (x < 0) { /* no bar */ } else if (fh === undefined) s.append(el);
     else { const hw = fh ? Math.max(1, Math.abs(fh) / max * wAll) : 0; hlBar(s, el, hw ? svg('rect', { x: rd(x0 + (wAll - hw) / 2), y: rd(y), width: rd(hw), height: rd(gh), fill: fillC }) : null); }
-    if (band > cpx * 0.8) s.append(tx(0, y + gh / 2, faceFit(c, Math.max(0, catW - 4), cpx, face), faceAttrs(face, cpx, 400, { fill: ctx.muted, 'dominant-baseline': 'central' })));
+    if (band > npx * 0.8) s.append(tx(0, y + gh / 2, faceFit(c, Math.max(0, catW - 4), npx, face), faceAttrs(face, npx, 400, { fill: nameInk, 'dominant-baseline': 'central' })));
     if (F.labels === false) return;
     let t = Number.isFinite(l.display_units) && l.display_units !== 0 ? lblText(x, serCol(se, i), F, ctx) : fmtLabel(x, serCol(se, i), ctx, autoU, prec);
     if (/^percent of (first|previous)$/.test(ls)) t = share(i) || t; else if (ls.startsWith('data, percent') && share(i)) t += ' (' + share(i) + ')';
     const lw = faceW(t, cpx, face, wt);
     const chip = x => { if (lbg) s.append(svg('rect', { x: rd(x), y: rd(y + gh / 2 - lineH(cpx) / 2 - 1.2), width: rd(tw(t, cpx) + 16), height: rd(lineH(cpx) + 2.4), rx: 3, fill: lbg.c, 'fill-opacity': rd(lbg.a * 100) / 100 })); };
-    if (gh >= digits && lw + 6 < w) { chip(x0 + wAll / 2 - tw(t, cpx) / 2 - 8); s.append(tx(x0 + wAll / 2, y + gh / 2, t, faceAttrs(face, cpx, wt, Object.assign({ fill: lbg ? onColor(lbg.c) : ctx.bg }, MID)))); }
+    if (gh >= digits && lw + 6 < w) { chip(x0 + wAll / 2 - tw(t, cpx) / 2 - 8); s.append(tx(x0 + wAll / 2, y + gh / 2, t, faceAttrs(face, cpx, wt, Object.assign({ fill: own || (lbg ? onColor(lbg.c) : ctx.bg) }, MID)))); }
     // a bar too thin for its label: the label after it
     else if (gh >= digits && x0 + (wAll + w) / 2 + 8 + lw < x0 + wAll + 4) {
       chip(x0 + (wAll + w) / 2);
-      s.append(tx(x0 + (wAll + w) / 2 + 8, y + gh / 2, t, faceAttrs(face, cpx, 400, { fill: lbg ? labelFont(F, cpx, ctx.muted).color : ctx.muted, 'dominant-baseline': 'central' })));
+      s.append(tx(x0 + (wAll + w) / 2 + 8, y + gh / 2, t, faceAttrs(face, cpx, 400, { fill: lbg || contrastOf(lf.color, ctx.bg) >= 3 ? lf.color : ctx.muted, 'dominant-baseline': 'central' })));
     }
   });
   if (rates) {
@@ -6026,7 +6081,7 @@ function funnelChart(ds, box, F, ctx, v) {
 const WATERFALL_BREAKDOWNS = 5, MAX_BREAKDOWN_ITEMS = 1000, WATERFALL_OTHER = '#fdcfb4';
 // A waterfall's breakdown (charts.rs `waterfall_breakdown`), as Desktop 2.161.732.0 draws it: for
 // each category after the first, the change of each item (the value column summed over the
-// category's rows of that item) from the previous category, items without a change left out, the
+// category's rows of that item) from the previous category, a change of 0 among them, the
 // `max` largest by size (of equal ones the first in the field's order) and one Other step for the rest of the
 // category's change, the steps in decreasing order of their change. The first category has no steps; null without a breakdown column.
 function waterfallBreakdown(ds, cd, se, ctx, max) {
@@ -6050,9 +6105,9 @@ function waterfallBreakdown(ds, cd, se, ctx, max) {
   const order = names.map((_, n) => n).sort((a, b) => by(members[a], members[b]) || a - b);
   for (let i = 1; i < per.length; i++) {
     const was = per[i - 1], now = per[i], val = (m, n) => m.items.get(n) || 0;
-    const held = order.filter(n => was.items.has(n) || now.items.has(n)), changes = held.map(n => [names[n], val(now, n) - val(was, n)]).filter(e => e[1] !== 0).sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]));
+    const held = order.filter(n => was.items.has(n) || now.items.has(n)), changes = held.map(n => [names[n], val(now, n) - val(was, n)]).sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]));
     const over = now.over - was.over;
-    let many = changes.length > max || over !== 0, rest = changes.slice(max).reduce((a, e) => a + e[1], 0) + over;
+    let many = changes.slice(max).some(e => e[1] !== 0) || over !== 0, rest = changes.slice(max).reduce((a, e) => a + e[1], 0) + over;
     if (whole) {
       // the engine's value of each category: Other takes the rest (charts.rs `rest`)
       const from = se.vals[i - 1] || 0, to = se.vals[i] || 0, drawn = changes.slice(0, max), size = Math.max(Math.abs(from), Math.abs(to), ...drawn.map(e => Math.abs(e[1])));
@@ -6297,7 +6352,7 @@ function scatterChart(ds, box, F, ctx, v) {
   const xi = at('x'), yi = at('y'), si = at('size'), li = cols.findIndex(c => c.rc === 'leg');
   if (xi < 0 || yi < 0) return sayNothing(box, ctx, v, 'empty_visual', s);
   const pts = [];
-  for (const r of rows) { if (pts.length >= 3000) break; if (finite(r[xi]) && finite(r[yi])) pts.push({ x: r[xi], y: r[yi], z: si >= 0 && finite(r[si]) ? r[si] : null, l: li >= 0 ? r[li] : null, r }); }
+  for (const r of rows) { if (pts.length >= 3500) break; if (finite(r[xi]) && finite(r[yi])) pts.push({ x: r[xi], y: r[yi], z: si >= 0 && finite(r[si]) ? r[si] : null, l: li >= 0 ? r[li] : null, r }); }
   if (!pts.length) return sayNothing(box, ctx, v, 'no_values', s);
   const px = ctx.chartPx;
   const legs = li >= 0 ? [...new Map(pts.map(p => [keyOf(p.l), p.l])).values()].sort(byColumn(cols[li])).slice(0, MAX_SERIES) : [];
@@ -6402,7 +6457,7 @@ function scatterChart(ds, box, F, ctx, v) {
 // Its look is the report's (`navigator`: orientation, columns, padding, shape, the default and the
 // selected state's styles; bodies.rs `nav_buttons`), else the theme's.
 function navBody(v, box, ctx, pk) {
-  const o = obj(v.navigator), all = ctx.pages.filter(p => (o.show_hidden_pages === true || !p.hidden) && (o.show_tooltip_pages === true || !p.tooltip));
+  const o = obj(v.navigator), own = obj(o.pages), all = ctx.pages.filter(p => typeof own[p.name] === 'boolean' ? own[p.name] : o.show_pages !== false && (o.show_hidden_pages === true || !p.hidden) && (o.show_tooltip_pages === true || !p.tooltip));
   const pages = all.length ? all : [{ key: pk, label: 'Page' }], n = pages.length;
   const given = k => Number.isInteger(o[k]) && o[k] >= 0 ? clamp(o[k], 1, 100) : null, way = str(o.orientation);
   const cols = way === 'vertical' ? 1 : way === 'horizontal' ? n : way === 'grid' ? clamp(given('columns') || (given('rows') ? Math.ceil(n / given('rows')) : Math.ceil(Math.sqrt(n))), 1, n) : box.h > box.w * 1.4 ? 1 : n;
@@ -6524,8 +6579,8 @@ function cardTile(P, ctx, t, x, y, w, hh) {
   const b1 = top + 1.06 * first, b2 = firstOn ? top + 1.33 * first + gap + 1.06 * second : top + 1.06 * second;
   const [lb, vb] = t.below ? [b2, b1] : [b1, b2];
   const place = a => a === 'center' ? [x + w / 2, 'middle'] : a === 'right' ? [x + w - inset, 'end'] : [x + inset, 'start'];
-  if (t.showL) { const [lx, la] = place(t.lalign); pText(P, lx, lb, fitText(t.label, inner, t.lpx), t.lpx, t.lcolor, { anchor: la, base: true }); }
-  if (t.showV) { const [vx, va] = place(t.valign); pText(P, vx, vb, fitText(t.value, inner, t.vpx, t.vwt), t.vpx, t.vcolor, { anchor: va, wt: t.vwt, base: true }); }
+  if (t.showL) { const [lx, la] = place(t.lalign); pText(P, lx, lb, fitText(t.label, inner, t.lpx, 400, t.lfamily), t.lpx, t.lcolor, { anchor: la, base: true, family: t.lfamily }); }
+  if (t.showV) { const [vx, va] = place(t.valign); pText(P, vx, vb, fitText(t.value, inner, t.vpx, t.vwt, t.vfamily), t.vpx, t.vcolor, { anchor: va, wt: t.vwt, base: true, family: t.vfamily }); }
 }
 // The new card (`cardVisual`, bodies.rs `card_new_body`), Desktop 2.158: one tile per measure in
 // a row or a column (whichever gives tiles nearer 3:2, or `layout.orientation`: 0 column, 1 row,
@@ -6548,6 +6603,7 @@ function cardNewBody(ds, box, F, ctx) {
     lpx: pt(lo, ctx.classic ? 24 : FLUENT2_TILE.label), vpx: pt(vo, ctx.classic ? 24 : ctx.fluent2 ? FLUENT2_TILE.value : 28 * PT),
     lcolor: hexColor(lo.color, ctx.fluent2 ? ctx.secondary : classicInk(ctx, ctx.clsCat, '#666666', ctx.muted)), vcolor: hexColor(vo.color, ctx.fg),
     vwt: vo.bold === false ? 400 : ctx.classic ? 700 : 600, below: str(lo.position).toLowerCase() === 'belowvalue',
+    lfamily: str(lo.font_family) ? safeFont(lo.font_family) : null, vfamily: str(vo.font_family) ? safeFont(vo.font_family) : null,
     showL: lo.show !== false, showV: vo.show !== false, lalign: str(lo.alignment).toLowerCase(), valign: str(vo.alignment).toLowerCase(),
   };
   const draw = (P, label, value, x, y, w, hh) => cardTile(P, ctx, Object.assign({ label, value }, tile), x, y, w, hh);
@@ -7457,7 +7513,7 @@ function searchGlass(P, x, y, size, c) {
   P.s.append(svg('path', { d: 'M7 1a4 4 0 1 1 0 8 4 4 0 0 1 0-8zM4.2 7.8L0.8 11.2', fill: 'none', stroke: c, 'stroke-width': rd2(1 / Math.max(k, 0.1)),
     transform: 'translate(' + rd(x) + ' ' + rd(y) + ') scale(' + rd2(k) + ')' }));
 }
-// The slicer state the snapshot gives (docs/dev/view-snapshot.md, "slicer").
+// The slicer state the snapshot gives (docs/dev/interface.md, "The older HTML page").
 function slState(v, dmode) {
   const sl = obj(v.slicer), sm = str(sl.mode).toLowerCase();
   const selRaw = arr(sl.selected).slice(0, 1000), sel = new Set(selRaw.map(keyOf)), inverted = sl.inverted === true;
@@ -7916,7 +7972,7 @@ function buttonBody(v, box, ctx) {
   const paths = b.show_icon === false ? [] : BTN_ICONS[str(b.icon).toLowerCase()] || [];
   const isz = Math.min(box.h * 0.6, Math.max(px * 1.2, size * 1.1));
   const gap = !paths.length || !text ? 0 : size * 0.4, iconW = paths.length ? isz : 0;
-  const t = fitText(text, Math.max(box.w - iconW - gap, 0), size, wt), tW = t ? tw(t, size, wt) : 0, total = iconW + gap + tW;
+  const t = fitText(text, Math.max(box.w - iconW - gap, 0), size, wt, family), tW = t ? tw(t, size, wt, family) : 0, total = iconW + gap + tW;
   const al = str(b.align);
   let x = al === 'left' ? 0 : al === 'right' ? box.w - total : (box.w - total) / 2;
   const right = str(b.icon_placement) === 'right', ic = hexColor(b.icon_color, null) || color;
@@ -8209,7 +8265,8 @@ function buildRendered(v, kind, ctx, pk) {
     const t = F.title.text || (split ? split[0] : str(v.title) || autoTitle(v));
     if (t) {
       const th = ctx.fluent2 && kind === 'kpi' ? kpiTitleLine(F.title.size) : Math.round(F.title.size * 1.42);
-      root.append(h('div', { class: 'rt', role: 'heading', 'aria-level': '2', style: Object.assign({ top: hy + 'px', padding: hpad, fontSize: rd(F.title.size) + 'px', color: F.title.color, textAlign: F.title.align, height: th + 'px', lineHeight: th + 'px' }, F.title.font) }, clip(t, 300)));
+      const [whole, line] = headLine(clip(t, 300), W - pl - pr, F.title, 600);
+      root.append(h('div', Object.assign(whole, { class: 'rt', role: 'heading', 'aria-level': '2', style: Object.assign({ top: hy + 'px', padding: hpad, fontSize: rd(F.title.size) + 'px', color: F.title.color, textAlign: F.title.align, height: th + 'px', lineHeight: th + 'px' }, F.title.font) }), line));
       hy += th; top = hy;
     }
   }
@@ -8219,7 +8276,8 @@ function buildRendered(v, kind, ctx, pk) {
   if (F.title.show && F.sub.show && subText) {
     const sh = Math.round(F.sub.size * 1.4 + 2);
     // a visual too low for the subtitle's line leaves it out rather than cut it
-    if (hy + sh <= H) root.append(h('div', { class: 'rst', style: Object.assign({ top: hy + 'px', padding: hpad, fontSize: rd(F.sub.size) + 'px', color: F.sub.color, textAlign: F.sub.align, height: sh + 'px', lineHeight: sh + 'px' }, F.sub.font) }, clip(subText, 300)));
+    const [whole, line] = headLine(clip(subText, 300), W - pl - pr, F.sub, 400);
+    if (hy + sh <= H) root.append(h('div', Object.assign(whole, { class: 'rst', style: Object.assign({ top: hy + 'px', padding: hpad, fontSize: rd(F.sub.size) + 'px', color: F.sub.color, textAlign: F.sub.align, height: sh + 'px', lineHeight: sh + 'px' }, F.sub.font) }), line));
     if (hy + sh <= H) { hy += sh; top = hy; }
   }
   // the divider, a line under the title and subtitle
@@ -8344,7 +8402,7 @@ function mapPlaces(P, v, places) {
     el.onblur = ixTipOff;
   });
 }
-// BIcraft's own visuals and the maps (docs/dev/view-snapshot.md, "BIcraft visuals"): the publisher's `drawing`,
+// BIcraft's own visuals and the maps (docs/dev/interface.md, "The older HTML page"): the publisher's `drawing`,
 // the renderer's image of the visual (its selection dimmed) and its hit map in the visual's
 // pixels; a click sends the hit's view.interact action (Ctrl adds), a hover shows its rows.
 const ownDrawn = v => isObj(v.drawing) && IMG_ID.test(str(v.drawing.asset));
@@ -8359,7 +8417,7 @@ function ownDrawing(v, pk) {
     style: { objectFit: 'fill' }, onerror: e => e.target.classList.add('broken') }));
   const s = svg('svg', { width: rd(W), height: rd(H), viewBox: '0 0 ' + rd(W) + ' ' + rd(H), style: { position: 'absolute', left: '0', top: '0' } });
   // the scroll bars (#35) and slicer items (G175) of a page the server drew, over the image
-  const tl = h('div', { class: 'tl' }), P = { el: root, tl }, groups = new Map(), hits = arr(d.hits).slice(0, 5000);
+  const tl = h('div', { class: 'tl' }), P = { el: root, tl }, groups = new Map(), hits = arr(d.hits).slice(0, 10010);
   const views = new Map(hits.map(x => obj(obj(x).scroll)).filter(m => str(m.visual) && str(m.key) === str(m.visual)).map(m => [str(m.visual), m]));
   const isMap = MAP_TYPES.has(str(v.type).toLowerCase()), places = [];
   const box4 = sh => { const r = arr(obj(sh).rect).map(Number); return r.length === 4 && r.every(Number.isFinite) && r[2] > 0 && r[3] > 0 ? r : null; };

@@ -5,11 +5,14 @@
 // The TypeScript twin of crates/render/src/chart_pack/calendar.rs.
 "use strict";
 
-import { MS_PER_DAY, Out, PAD, Prim, beside, cellNum, civilFromDays, daysFromCivil, dressed, est, fit, fmtAuto, highlighted, localNum, hlNum, langOf, legendPlace, legendTitle, ownText, lerpColor, lookOfInput, optBool, optColor, optNum, optionsOf, parseIso, r2, rowsOf, shownOr, text, textOpts, titleBefore, unitText } from "./kit";
-import { TextOpts } from "./spec";
+import { MS_PER_DAY, Out, PAD, Prim, beside, cellNum, civilFromDays, daysFromCivil, describe, dressed, est, fit, fmtAuto, formatIn, highlighted, line, localNum, hlNum, langOf, legendPlace, legendTitle, ownText, lerpColor, lookOfInput, optBool, optColor, optNum, optionsOf, parseIso, r2, rowsOf, shownOr, text, textOpts, titleBefore, unitIn } from "./kit";
+import { FormatUnit, TextOpts } from "./spec";
 import { LEGACY_PALETTE, Look, bold, color, dim, minimal, mix, onColor, part, pushCard, textW, tile } from "./runtime/style";
+import { numberText } from "./runtime/format";
+import { reach } from "./runtime/legend";
 import { inked } from "./runtime/contrast";
 import { shift } from "./runtime/direction";
+import { marked } from "./runtime/marks";
 import { aside, sideHolds, sideLeft, sideTitle, sideWidth, settleSide, sideRoom } from "./runtime/side_legend";
 import { Cut, MAX_ROWS, cut, nothing, sums } from "./runtime/cuts";
 import { cultureOf, word } from "./runtime/strings";
@@ -131,6 +134,7 @@ function minimalCell(aw: number, ah: number, weeks: number, rows: number): numbe
 
 /** What the modern drawing of the days needs. */
 interface Grid {
+    input: any;
     /** The rows of weeks, one over the other: a year each, or the parts of one year. */
     blocks: Block[];
     weeks: number;
@@ -163,6 +167,9 @@ interface Values {
     t: TextOpts;
     most: number;
     lang: string;
+    /** What the measure's format says of a number. */
+    unit: FormatUnit;
+    input: any;
     /** The days one row gives, written with their value's own dynamic format. */
     own: Map<number, string | null>;
 }
@@ -172,7 +179,7 @@ function dayValue(out: Out, lk: Look, b: number[], c: string, z: number, v: numb
     const [x, y, w, h] = b;
     const size = s.t.set.size;
     const own = s.own.get(z);
-    const label = unitText(s.t, v, s.most, s.lang, typeof own === "string" ? own : localNum(fmtAuto(v), s.lang));
+    const label = s.unit.label(s.t, v, s.most, typeof own === "string" ? own : figure(s.input, v, s.lang));
     if (est(label, size) + 2 <= w && size + 1 <= h) {
         out.prims.push(dressed(text(x + w / 2, y + h / 2, label, size, onColor(lk, c, c), "middle"), s.t));
     }
@@ -186,7 +193,8 @@ function dayValue(out: Out, lk: Look, b: number[], c: string, z: number, v: numb
 function dayCell(out: Out, lk: Look, b: number[], c: string, scale: number, corner: number, z: number, row: number, v: number, parts: Map<number, number> | null, values: Values | null): void {
     const [x, y, w, h] = b;
     out.hits.push({ row, prim: out.prims.length, day: z, value: v });
-    const t = tile(lk, x, y, w, h, c, corner, false);
+    const cell = (y: number, h: number) => marked(tile(lk, x, y, w, h, c, corner, false), "flow");
+    const t = cell(y, h);
     if (!parts) {
         out.prims.push(inked(t, "size", scale));
         if (values) {
@@ -200,7 +208,7 @@ function dayCell(out: Out, lk: Look, b: number[], c: string, scale: number, corn
     if (p !== null) {
         const ph = (h * p) / v;
         out.hits.push({ row, prim: out.prims.length, day: z, value: v });
-        out.prims.push(tile(lk, x, y + h - ph, w, ph, c, corner, false));
+        out.prims.push(cell(y + h - ph, ph));
     }
 }
 
@@ -228,10 +236,11 @@ function modern(out: Out, lk: Look, g: Grid, days: Map<number, number[]>, row: (
     const yearGap = YEAR_GAP;
     // the scale at the left or right takes its column from the days
     const full = w;
-    const lo = localNum(fmtAuto(g.vmin), lang);
-    const hi = localNum(fmtAuto(g.vmax), lang);
+    const lo = figure(g.input, g.vmin, lang);
+    const hi = figure(g.input, g.vmax, lang);
+    const all = limitsOf(g.input, g.vmin, g.vmax, lang);
     const flat = g.vmax <= g.vmin;
-    const side = g.showLegend ? scaleWidth(g.place, g.title, lo, hi, tg.set.size, 12 + 3, w, h) : 0;
+    const side = g.showLegend ? scaleWidth(g.place, g.title, lo, hi, all, tg.set.size, 12 + 3, w, h) : 0;
     w -= side;
     const rowed = g.showLegend && side === 0 && h >= SCALED;
     const legendTop = g.place !== "Bottom";
@@ -254,7 +263,7 @@ function modern(out: Out, lk: Look, g: Grid, days: Map<number, number[]>, row: (
     const y0 = head + (legendTop ? legendH : 0);
     pushCard(p, lk, full, h);
     if (side > 0) {
-        scaleAside(out, lk, g.place, side, g.title, lo, hi, g.low, g.high, tg, 12, 3, full, h, flat);
+        scaleAside(out, lk, g.place, side, g.title, lo, hi, all, g.low, g.high, tg, 12, 3, full, h, flat);
     }
     for (let i = 0; i < years; i++) {
         const { year: y, z0, z1, headed } = g.blocks[i];
@@ -319,9 +328,13 @@ function modern(out: Out, lk: Look, g: Grid, days: Map<number, number[]>, row: (
         const maxText = hi;
         const s = 12;
         const ly = (legendTop ? head : y0 + total) + (legendH - s) / 2;
-        const wide = est(minText, tg.set.size) + est(maxText, tg.set.size) + 84;
+        const size = tg.set.size;
+        const plain = est(minText, size) + est(maxText, size) + 84;
+        const limits = limitsInRow(all, size, plain, w - 2 * PAD);
+        const more = limitsBefore(limits, Infinity, size);
+        const wide = plain + more;
         const right = Math.min(Math.max(x0 + gw - gap, PAD + wide), w - PAD);
-        const xs = right - est(maxText, tg.set.size) - 6 - 5 * (s + 3) + 3;
+        const xs = right - est(maxText, tg.set.size) - 6 - 5 * (s + 3) + 3 - more;
         const from = xs - 6 - est(minText, tg.set.size);
         const start = p.length;
         if (from >= PAD) {
@@ -330,10 +343,14 @@ function modern(out: Out, lk: Look, g: Grid, days: Map<number, number[]>, row: (
             if (!flat) {
                 p.push(dressed(text(xs - 6, ly + s / 2, minText, tg.set.size, lk.text, "end"), tg));
             }
+            const steps: number[][] = [];
             for (let k = flat ? 4 : 0; k < 5; k++) {
-                p.push(inked(tile(lk, xs + k * (s + 3), ly, s, s, shade(lk, g.low, g.high, k / 4), 2, false), "size", k / 4));
+                const x = xs + k * (s + 3) + limitsBefore(limits, k / 4, size);
+                steps.push([k / 4, x]);
+                p.push(inked(tile(lk, x, ly, s, s, shade(lk, g.low, g.high, k / 4), 2, false), "size", k / 4));
             }
-            p.push(dressed(text(xs + 5 * (s + 3) - 3 + 6, ly + s / 2, maxText, tg.set.size, lk.text, "start"), tg));
+            markLimits(p, lk, tg, limits, steps, ly + s / 2, s + 6);
+            p.push(dressed(text(xs + more + 5 * (s + 3) - 3 + 6, ly + s / 2, maxText, tg.set.size, lk.text, "start"), tg));
             rowAlong(p, start, lk, x0, head, from);
         }
     }
@@ -347,6 +364,7 @@ export function stripeEnds(lk: Look): { low: string; high: string; empty: string
 
 /** What the stripes are drawn from. */
 interface Stripes {
+    input: any;
     o: any;
     lk: Look;
     /** The text cards' settings. */
@@ -382,11 +400,12 @@ function stripes(out: Out, s: Stripes, days: Map<number, number[]>, w: number, h
     const missing = optColor(s.o, "empty", ends.empty);
     const tx = textOpts(s.text, "x", lk.tick, lk.text);
     const tg = textOpts(s.text, "legend", lk.tick, lk.text);
-    const lo = localNum(fmtAuto(s.vmin), s.lang);
-    const hi = localNum(fmtAuto(s.vmax), s.lang);
+    const lo = figure(s.input, s.vmin, s.lang);
+    const hi = figure(s.input, s.vmax, s.lang);
+    const limits = limitsOf(s.input, s.vmin, s.vmax, s.lang);
     const flat = s.vmax <= s.vmin;
     const full = w;
-    const side = s.showLegend ? scaleWidth(s.place, s.title, lo, hi, tg.set.size, 15, w, h) : 0;
+    const side = s.showLegend ? scaleWidth(s.place, s.title, lo, hi, limits, tg.set.size, 15, w, h) : 0;
     w -= side;
     const years: number[][] = [];
     // the days of a year from its first one, the same stretch for every year
@@ -404,6 +423,9 @@ function stripes(out: Out, s: Stripes, days: Map<number, number[]>, w: number, h
             gaps = gaps || !days.has(z);
         }
     }
+    if (s.showLegend) {
+        scaleKey(out, lk, s.place, s.title, [lo, hi], limits, [low, high], flat, s.lang, tg, gaps ? missing : "");
+    }
     const rowed = s.showLegend && h >= SCALED && (side === 0 || gaps);
     const row = rowed ? tg.set.size + 13 : 0;
     const above = rowed && side === 0 && s.place !== "Bottom";
@@ -419,7 +441,7 @@ function stripes(out: Out, s: Stripes, days: Map<number, number[]>, w: number, h
     }
     pushCard(p, lk, full, h);
     if (side > 0) {
-        scaleAside(out, lk, s.place, side, s.title, lo, hi, low, high, tg, 12, 3, full, h, flat);
+        scaleAside(out, lk, s.place, side, s.title, lo, hi, limits, low, high, tg, 12, 3, full, h, flat);
     }
     const one = (right - left) / (to - from);
     years.forEach(([y, start, z0, z1], k) => {
@@ -448,7 +470,7 @@ function stripes(out: Out, s: Stripes, days: Map<number, number[]>, w: number, h
             const c = shade(lk, low, high, at);
             // a little over the next day's stroke, so that no light shows between the two
             const wide = one + (days.has(z + 1) && z < z1 ? 0.4 : 0);
-            const stroke = (y: number, high: number) => tile(lk, x(z), y, wide, high, c, 0, false);
+            const stroke = (y: number, high: number) => marked(tile(lk, x(z), y, wide, high, c, 0, false), "flow");
             out.hits.push({ row: d[1], prim: p.length, day: z, value: v });
             if (!s.parts) {
                 p.push(inked(stroke(t, highBand), "rise", at));
@@ -481,12 +503,31 @@ function stripes(out: Out, s: Stripes, days: Map<number, number[]>, w: number, h
     }
     if (rowed) {
         const y = above ? PAD + tg.set.size / 2 + 1 : h - PAD - tg.set.size / 2 - 1;
-        stripesKey(p, s, tg, [lo, hi], [low, high], flat, gaps ? missing : "", side, left, right, y);
+        stripesKey(p, s, tg, [lo, hi], limits, [low, high], flat, gaps ? missing : "", side, left, right, y);
     }
 }
 
+/** Describes the scale for a zone of its own: its five steps, the lowest and the highest value beside the first and the last, and what the dash of a day without data (`missing`: its colour) stands for. */
+function scaleKey(out: Out, lk: Look, place: string, title: string, values: string[], limits: Limit[], colors: string[], flat: boolean, lang: string, t: TextOpts, missing: string): void {
+    const steps = flat ? [1] : [0, 1, 2, 3, 4].map((i) => i / 4);
+    const names = steps.map((_, i) => (i === steps.length - 1 ? values[1] : i === 0 ? values[0] : ""));
+    const inks = steps.map((s) => shade(lk, colors[0], colors[1], s));
+    // (each limit after the last step under it)
+    for (const l of limits) {
+        const i = steps.filter((s) => s <= l.t).length - 1;
+        if (i >= 0) {
+            names[i] += (names[i] === "" ? "| " : " | ") + l.s;
+        }
+    }
+    if (missing !== "") {
+        names.push(word(lang, "Day without data"));
+        inks.push(missing);
+    }
+    describe(out, lk, place === "" ? "Bottom" : place, title, names, inks, t, "bar", (i) => (i < steps.length ? { kind: "size", n: steps[i] } : { kind: "empty", n: 0 }));
+}
+
 /** The scale of the colours at the right of a row, the lowest and the highest value at its ends, and at its left what the dash of a day without data (`missing`: its colour) stands for. */
-function stripesKey(p: Prim[], s: Stripes, tg: TextOpts, values: string[], colors: string[], flat: boolean, missing: string, side: number, left: number, right: number, y: number): void {
+function stripesKey(p: Prim[], s: Stripes, tg: TextOpts, values: string[], all: Limit[], colors: string[], flat: boolean, missing: string, side: number, left: number, right: number, y: number): void {
     const lk = s.lk;
     const size = tg.set.size;
     const put = (x: number, t: string, anchor: string) => p.push(dressed(text(x, y, t, size, lk.text, anchor), tg));
@@ -495,8 +536,11 @@ function stripesKey(p: Prim[], s: Stripes, tg: TextOpts, values: string[], color
     let end = right;
     if (side === 0) {
         const steps = flat ? 1 : STEPS;
-        const xs = right - est(values[1], size) - 6 - STEP * STEPS;
-        const from = xs - (flat ? 0 : 6 + est(values[0], size));
+        const first = flat ? 0 : 6 + est(values[0], size);
+        const limits = limitsInRow(all, size, first + est(values[1], size) + 6 + STEP * STEPS, right - PAD);
+        const more = limitsBefore(limits, Infinity, size);
+        const xs = right - est(values[1], size) - 6 - STEP * STEPS - more;
+        const from = xs - first;
         const drawn = from >= PAD;
         end = drawn ? from - 14 : right;
         x = titleBefore(p, lk, s.title, left, y, end, tg);
@@ -505,11 +549,15 @@ function stripesKey(p: Prim[], s: Stripes, tg: TextOpts, values: string[], color
             if (!flat) {
                 row.push(dressed(text(xs - 6, y, values[0], size, lk.text, "end"), tg));
             }
+            const at: number[][] = [];
             for (let k = 0; k < steps; k++) {
                 const t = flat ? 1 : k / (STEPS - 1);
                 const wide = (STEP * STEPS) / steps;
-                row.push(inked(tile(lk, xs + wide * k, y - SCALE_HIGH / 2, wide, SCALE_HIGH, shade(lk, colors[0], colors[1], t), 0, false), "rise", t));
+                const x = xs + wide * k + limitsBefore(limits, t, size);
+                at.push([t, x]);
+                row.push(inked(tile(lk, x, y - SCALE_HIGH / 2, wide, SCALE_HIGH, shade(lk, colors[0], colors[1], t), 0, false), "rise", t));
             }
+            markLimits(row, lk, tg, limits, at, y, SCALE_HIGH + 6);
             row.push(dressed(text(right, y, values[1], size, lk.text, "end"), tg));
             if (lk.align !== null && lk.align < 1) {
                 const by = Math.max(from - x, 0) * (1 - lk.align);
@@ -555,13 +603,60 @@ function shade(lk: Look, low: string, high: string, t: number): string {
     return t <= 0.5 ? lerpColor(low, mid, t * 2) : lerpColor(mid, high, t * 2 - 1);
 }
 
+/** `v`, a value of the calendar, as its measure's format writes it. */
+function figure(input: any, v: number, lang: string): string {
+    const s = numberText(v, formatIn(input, 1), lang);
+    return s !== null ? s : localNum(fmtAuto(v), lang);
+}
+
+/** A limit of the author's on the scale: where (0 to 1), and as text. */
+interface Limit { t: number; s: string; }
+
+/** The width of a limit in the scale's row beside its text: its line and the space round both. */
+const LIMIT = 14;
+
+/** The author's limits between the lowest and the highest value. */
+function limitsOf(input: any, vmin: number, vmax: number, lang: string): Limit[] {
+    const o = optionsOf(input);
+    const l = [o.limit1, o.limit2]
+        .filter((v) => typeof v === "number" && isFinite(v) && Math.abs(v) <= 1e15 && v > vmin && v < vmax)
+        .map((v: number) => ({ t: (v - vmin) / (vmax - vmin), s: figure(input, v, lang) }))
+        .sort((a, b) => a.t - b.t);
+    return l.filter((x, i) => i === 0 || x.s !== l[i - 1].s);
+}
+
+/** `limits` where a row with them fits in `room` pixels, `wide` being its width without; else none. */
+function limitsInRow(limits: Limit[], size: number, wide: number, room: number): Limit[] {
+    return wide + limitsBefore(limits, Infinity, size) > room ? [] : limits;
+}
+
+/** The width the limits under step `t` take in the row. */
+function limitsBefore(limits: Limit[], t: number, size: number): number {
+    return limits.reduce((a, l) => (l.t < t ? a + est(l.s, size) + LIMIT : a), 0);
+}
+
+/** The limits of a row whose steps are `steps` (`[t, x]`), each before the first step over it: a line across the row, `high` pixels high, and its value. */
+function markLimits(p: Prim[], lk: Look, t: TextOpts, limits: Limit[], steps: number[][], y: number, high: number): void {
+    const size = t.set.size;
+    limits.forEach((l, i) => {
+        const over = steps.filter((s) => s[0] > l.t)[0];
+        if (!over) {
+            return;
+        }
+        // (two under one step stand side by side)
+        const x = over[1] - limitsBefore(limits.slice(i), over[0], size) + 2;
+        p.push(line(x, y - high / 2, x, y + high / 2, lk.label, 1.5));
+        p.push(dressed(text(x + 4, y, l.s, size, lk.text, "start"), t));
+    });
+}
+
 /** The width the scale takes at a side, its steps `pitch` pixels apart (0: in a row, above the days when the side has no room for it). */
-function scaleWidth(place: string, title: string, lo: string, hi: string, size: number, pitch: number, w: number, h: number): number {
-    return aside(place) && sideHolds(title, size, 2 * (size + 4) + 5 * pitch, h) ? sideWidth(title, [lo, hi], "bar", size, w) : 0;
+function scaleWidth(place: string, title: string, lo: string, hi: string, limits: Limit[], size: number, pitch: number, w: number, h: number): number {
+    return aside(place) && sideHolds(title, size, 2 * (size + 4) + 5 * pitch, h) ? sideWidth(title, [lo, hi].concat(limits.map((l) => l.s)), "bar", size, w) : 0;
 }
 
 /** The scale in its column at the side, from the highest value down: its title, `hi`, five steps of `s` pixels parted by `gap`, `lo`; the days drawn after it stand beside it. */
-function scaleAside(out: Out, lk: Look, place: string, wide: number, title: string, lo: string, hi: string, low: string, high: string, t: TextOpts, s: number, gap: number, w: number, h: number, flat: boolean): void {
+function scaleAside(out: Out, lk: Look, place: string, wide: number, title: string, lo: string, hi: string, limits: Limit[], low: string, high: string, t: TextOpts, s: number, gap: number, w: number, h: number, flat: boolean): void {
     const p = out.prims;
     const size = t.set.size;
     const x = sideLeft(place, wide, w);
@@ -569,7 +664,20 @@ function scaleAside(out: Out, lk: Look, place: string, wide: number, title: stri
     let y = sideTitle(p, lk, title, x, wide, size, (q) => dressed(q, t));
     p.push(dressed(text(x, y + size / 2, fit(hi, size, sideRoom(wide, 0)), size, lk.text, "start"), t));
     y += size + 4;
+    const head = y;
+    let free = Infinity;
     for (let k = 4; k >= (flat ? 4 : 0); k--) {
+        // a limit: a line between the step over it and the one under it, its value beside them
+        for (const l of limits.filter((q) => q.t >= k / 4 && q.t < k / 4 + 0.25).reverse()) {
+            const edge = y - gap / 2;
+            const beside = Math.max(reach("bar"), s + 2);
+            const v = fit(l.s, size, sideRoom(wide, beside));
+            p.push(line(x - 2, edge, x + s, edge, lk.label, 1.5));
+            if (v !== "" && (free === Infinity || edge - free >= size + 1)) {
+                free = edge;
+                p.push(dressed(text(x + beside, Math.max(edge, head), v, size, lk.text, "start"), t));
+            }
+        }
         p.push(inked(tile(lk, x, y, s, s, shade(lk, low, high, k / 4), 2, false), "size", k / 4));
         y += s + gap;
     }
@@ -647,7 +755,8 @@ export function layoutCalendar(input: any, w: number, h: number): Out {
     const low = optColor(o, "low", tintOf(lk, high));
     const empty = optColor(o, "empty", lk.empty);
     const text9 = input ? input.text : undefined;
-    const showLegend = shownOr(textOpts(text9, "legend", 9, lk.text), optBool(o, "showLegend", true));
+    // (in a zone of its own, the scale is drawn there: `scaleKey`)
+    const showLegend = lk.pass !== "chart" && shownOr(textOpts(text9, "legend", 9, lk.text), optBool(o, "showLegend", true));
     const tx9 = textOpts(text9, "x", 9, lk.text);
     const tg9 = textOpts(text9, "legend", 9, lk.text);
     const showX9 = shownOr(tx9, true);
@@ -664,6 +773,11 @@ export function layoutCalendar(input: any, w: number, h: number): Out {
     const lang = langOf(input);
     const cuts: Cut[] = [];
     const out: Out = { prims: [], hits: [], cuts };
+    // (the cells are all of one size: a day is told by its value)
+    out.items = (l) => {
+        const of = new Map((out.hits as any[]).map((h): [number, number] => [h.row, h.value]));
+        return l.map((r) => Object.assign({}, r, { value: of.get(r.row) }));
+    };
     // the value (summed) and first row of each day, and its highlighted part
     const days = new Map<number, number[]>();
     const own = new Map<number, string | null>();
@@ -724,7 +838,7 @@ export function layoutCalendar(input: any, w: number, h: number): Out {
         }
     });
     const tl = textOpts(text9, "labels", lk.tick, lk.label);
-    const values: Values | null = shownOr(tl, false) ? { t: tl, most: Math.max(Math.abs(vmin), Math.abs(vmax)), lang, own } : null;
+    const values: Values | null = shownOr(tl, false) ? { t: tl, most: Math.max(Math.abs(vmin), Math.abs(vmax)), lang, unit: unitIn(input, 1), input, own } : null;
     // the days drawn: whole years, or from the first week (month) with data to the last
     const a = civilFromDays(minDay);
     const b = civilFromDays(maxDay);
@@ -746,7 +860,7 @@ export function layoutCalendar(input: any, w: number, h: number): Out {
             older += y < firstYear ? 1 : 0;
         });
         cut(cuts, "Years not drawn: {0}", older);
-        stripes(out, { o, lk, text: text9, firstYear, lastYear, fiscal, span: [firstDay, lastDay], showLegend, place, title, vmin, vmax, lang, parts }, days, w, h);
+        stripes(out, { input, o, lk, text: text9, firstYear, lastYear, fiscal, span: [firstDay, lastDay], showLegend, place, title, vmin, vmax, lang, parts }, days, w, h);
         return out;
     }
     // a fiscal year's longer heading widens the gutter when it needs to
@@ -760,11 +874,15 @@ export function layoutCalendar(input: any, w: number, h: number): Out {
         }
     }
     // the scale at the left or right takes its column from the days
-    const lo = localNum(fmtAuto(vmin), lang);
-    const hi = localNum(fmtAuto(vmax), lang);
+    const lo = figure(input, vmin, lang);
+    const hi = figure(input, vmax, lang);
+    const all = limitsOf(input, vmin, vmax, lang);
     const flat = vmax <= vmin;
     const scaled = minimal(lk) ? tg9 : textOpts(text9, "legend", lk.tick, lk.text);
-    const side = showLegend ? scaleWidth(place, title, lo, hi, scaled.set.size, minimal(lk) ? 12 : 15, w, h) : 0;
+    if (showLegend) {
+        scaleKey(out, lk, place, title, [lo, hi], all, [low, high], flat, lang, scaled, "");
+    }
+    const side = showLegend ? scaleWidth(place, title, lo, hi, all, scaled.set.size, minimal(lk) ? 12 : 15, w, h) : 0;
     const least = minimal(lk) ? 2 : 3;
     // a year alone goes on several rows of whole months where that makes its days much larger
     const rowed = showLegend && side === 0 && h >= SCALED;
@@ -815,7 +933,7 @@ export function layoutCalendar(input: any, w: number, h: number): Out {
     const weeks = mostWeeks(blocks, row);
     if (!minimal(lk)) {
         // Modern and Bold: the cells fill the visual (calendar.rs `modern`)
-        const g: Grid = { blocks, weeks, sundayFirst, fiscal, gutter, showLegend, place, title, vmin, vmax, low, high, empty, edge: optColor(o, "monthEdge", bold(lk) ? lk.label : lk.axis), parts, values, text: text9 };
+        const g: Grid = { input, blocks, weeks, sundayFirst, fiscal, gutter, showLegend, place, title, vmin, vmax, low, high, empty, edge: optColor(o, "monthEdge", bold(lk) ? lk.label : lk.axis), parts, values, text: text9 };
         modern(out, lk, g, days, row, lang, w, h);
         return out;
     }
@@ -830,7 +948,7 @@ export function layoutCalendar(input: any, w: number, h: number): Out {
     const x0 = PAD + gutter;
     const p = out.prims;
     if (side > 0) {
-        scaleAside(out, lk, place, side, title, lo, hi, low, high, tg9, 10, 2, w, h, flat);
+        scaleAside(out, lk, place, side, title, lo, hi, all, low, high, tg9, 10, 2, w, h, flat);
     }
     for (let i = 0; i < years; i++) {
         const { year: y, z0, z1, headed } = blocks[i];
@@ -876,9 +994,13 @@ export function layoutCalendar(input: any, w: number, h: number): Out {
         const ly = legendTop ? PAD : Math.min(PAD + years * (22 + 7 * c) - 8 - gap + 12, h - PAD - 12);
         const minText = lo;
         const maxText = hi;
-        const wide = est(minText, tg9.set.size) + est(maxText, tg9.set.size) + 68;
+        const size = tg9.set.size;
+        const plain = est(minText, size) + est(maxText, size) + 68;
+        const limits = limitsInRow(all, size, plain, w - 2 * PAD);
+        const more = limitsBefore(limits, Infinity, size);
+        const wide = plain + more;
         const right = Math.min(Math.max(x0 + weeks * c - gap, PAD + wide), w - PAD);
-        const xs = right - est(maxText, tg9.set.size) - 4 - 5 * 12;
+        const xs = right - est(maxText, tg9.set.size) - 4 - 5 * 12 - more;
         const from = xs - 4 - est(minText, tg9.set.size);
         const start = p.length;
         if (from >= PAD) {
@@ -886,10 +1008,14 @@ export function layoutCalendar(input: any, w: number, h: number): Out {
             if (!flat) {
                 p.push(dressed(text(xs - 4, ly + 5, minText, tg9.set.size, lk.text, "end"), tg9));
             }
+            const steps: number[][] = [];
             for (let k = flat ? 4 : 0; k < 5; k++) {
-                p.push(inked(tile(lk, xs + k * 12, ly, 10, 10, shade(lk, low, high, k / 4), 2, false), "size", k / 4));
+                const x = xs + k * 12 + limitsBefore(limits, k / 4, size);
+                steps.push([k / 4, x]);
+                p.push(inked(tile(lk, x, ly, 10, 10, shade(lk, low, high, k / 4), 2, false), "size", k / 4));
             }
-            p.push(dressed(text(xs + 5 * 12 + 2, ly + 5, maxText, tg9.set.size, lk.text, "start"), tg9));
+            markLimits(p, lk, tg9, limits, steps, ly + 5, 14);
+            p.push(dressed(text(xs + more + 5 * 12 + 2, ly + 5, maxText, tg9.set.size, lk.text, "start"), tg9));
             rowAlong(p, start, lk, x0, head, from);
         }
     }

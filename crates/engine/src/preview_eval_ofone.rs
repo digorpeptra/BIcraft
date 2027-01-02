@@ -18,7 +18,7 @@ use bicraft_vertipaq::CellValue;
 
 use super::super::Fail;
 use super::once::Bound;
-use super::pieces::{Moment, cased, length, part, push_cased, substituted, trimmed};
+use super::pieces::{Moment, cased, length, nearest, part, push_cased, substituted, trimmed};
 use super::pred::{Cmp, cmp};
 use super::storage::blocks::{One, Two, of_one, of_two, stops};
 use super::text::{MAX_TEXT, format_value, value_of, week_part};
@@ -67,18 +67,6 @@ impl<'t> Item<'t> {
         if date { Item::Date(x) } else { Item::Num(x) }
     }
 
-    /// [`Item::of`], a text staying where it is.
-    pub(super) fn of_value(v: &'t V) -> Option<Item<'t>> {
-        match v {
-            V::Text(t) => Some(Item::Text(Cow::Borrowed(t))),
-            v => Item::of(v.clone()),
-        }
-    }
-
-    pub(super) fn cell(&self) -> CellValue {
-        self.v().to_cell()
-    }
-
     pub(super) fn of_cell(v: &'t CellValue) -> Option<Item<'t>> {
         match v {
             CellValue::Text(t) => Some(Item::Text(Cow::Borrowed(t))),
@@ -116,13 +104,17 @@ impl<'t> Item<'t> {
 
     /// The number of characters it gives, or a position.
     fn count(&self) -> Option<i64> {
-        let x = match self {
+        whole_part(self.asked()?)
+    }
+
+    /// The number it gives where one of characters, or a position, is asked for.
+    fn asked(&self) -> Option<f64> {
+        Some(match self {
             Item::Num(x) => *x,
             Item::Blank => 0.0,
             Item::Text(_) => return None,
             v => num(&v.v()).ok()?.unwrap_or(0.0),
-        };
-        whole_part(x)
+        })
     }
 }
 
@@ -183,7 +175,6 @@ enum Node {
 #[derive(Debug)]
 pub(super) struct OfOne {
     root: Node,
-    two: bool,
     lang: TextOrder,
 }
 
@@ -243,11 +234,6 @@ fn stored(n: &Node, cells: &Cells<'_>) -> bool {
 type Cells<'t> = [Item<'t>; 2];
 
 impl OfOne {
-    /// Whether it reads two columns.
-    pub(super) fn of_two(&self) -> bool {
-        self.two
-    }
-
     /// Gives `keep` its value for the value `v` of the column; `None`: the evaluator is to be asked. `room`: a
     /// text a thread uses again.
     pub(super) fn of<'t, R>(
@@ -311,6 +297,17 @@ impl OfOne {
         }
     }
 
+    /// [`OfOne::count`] of `LEFT`, `RIGHT` and `MID`, to the nearest whole number.
+    #[inline]
+    fn nearest<'t>(&self, n: &Node, cells: &Cells<'t>, names: &mut Known<'t>) -> Option<i64> {
+        let x = match n {
+            Node::Const(V::Num(x)) => *x,
+            Node::Sum(..) | Node::Find(_, _, _, None) => self.number(n, cells, names)?,
+            n => self.value(n, cells, names)?.asked()?,
+        };
+        (x.abs() <= 1.0e9).then_some(nearest(x) as i64)
+    }
+
     /// [`OfOne::value`] of an operation that gives numbers alone; `None`: another value, or the evaluator is to be
     /// asked.
     fn number<'t>(&self, n: &Node, cells: &Cells<'t>, names: &mut Known<'t>) -> Option<f64> {
@@ -348,9 +345,11 @@ impl OfOne {
                 }
             }
             Node::Part(part, a) => match (a.as_ref(), cells) {
-                (Node::Cell(false), [Item::Date(x) | Item::Num(x), _]) => part.from(*x),
+                (Node::Cell(false), [Item::Date(x), _]) => part.from(*x),
+                (Node::Cell(false), [Item::Num(x), _]) => part.of_number(*x),
                 (a, _) => match self.value(a, cells, names)? {
-                    Item::Date(x) | Item::Num(x) => part.from(x),
+                    Item::Date(x) => part.from(x),
+                    Item::Num(x) => part.of_number(x),
                     _ => None,
                 },
             },
@@ -373,7 +372,7 @@ impl OfOne {
         }
         macro_rules! count {
             ($n:expr) => {
-                usize::try_from(self.count($n, cells, names)?).ok()?
+                usize::try_from(self.nearest($n, cells, names)?).ok()?
             };
         }
         Some(match n {
@@ -521,8 +520,9 @@ impl OfOne {
             Node::Part(part, a) => match self.value(a, cells, names)? {
                 Item::Blank => Item::Blank,
                 Item::Text(_) => return None,
-                Item::Date(x) | Item::Num(x) => Item::Num(part.from(x)?),
-                v => Item::Num(part.from(num(&v.v()).ok()??)?),
+                Item::Date(x) => Item::Num(part.from(x)?),
+                Item::Num(x) => Item::Num(part.of_number(x)?),
+                v => Item::Num(part.of_number(num(&v.v()).ok()??)?),
             },
             Node::One(name, f, a) => match self.value(a, cells, names)? {
                 Item::Text(_) => return None,
@@ -543,8 +543,6 @@ pub(super) type Reads<'r, 'c, 'a> = &'r mut dyn FnMut(&mut Engine<'c, 'a>, &Expr
 struct Names {
     known: Vec<String>,
     env: Env,
-    /// Whether a second column was read.
-    two: bool,
 }
 
 impl<'c, 'a> Engine<'c, 'a> {
@@ -559,12 +557,10 @@ impl<'c, 'a> Engine<'c, 'a> {
         let mut names = Names {
             known: Vec::new(),
             env: s.env.clone(),
-            two: false,
         };
         let root = self.of_one_node(e, s, reads, &mut names, 0)?;
         Ok(root.map(|root| OfOne {
             root,
-            two: names.two,
             lang: self.lang,
         }))
     }
@@ -589,14 +585,13 @@ impl<'c, 'a> Engine<'c, 'a> {
         }
         if self.reads_no_row(e, &names.env, &Bound::default(), 0) {
             let env = names.env.clone();
-            return match self.once_for_all(e, &Scope { env: &env, ..*s }) {
+            return match self.value_once(e, &Scope { env: &env, ..*s }) {
                 Ok(v) => Ok(Some(Node::Const(v))),
                 Err(f) if stops(&f) => Err(f),
                 Err(_) => Ok(None),
             };
         }
         if let Some(second) = reads(self, e) {
-            names.two |= second;
             return Ok(Some(Node::Cell(second)));
         }
         macro_rules! at {

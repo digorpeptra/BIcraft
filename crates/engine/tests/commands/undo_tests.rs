@@ -720,11 +720,6 @@ fn settle(v: &mut Value, dir: &str) {
     }
 }
 
-/// Whether a query's answer changes from one evaluation to the next (`table.add_refresh_info`).
-fn tells_the_time(text: &str) -> bool {
-    text.contains("LocalNow") || text.contains("UtcNow") || text.contains("Refresh info")
-}
-
 /// The data-load options of `model.set`, which are kept beside the model and not in a model.bim.
 const BIM_DROPS: [&str; 4] = [
     "autodetect_relationships",
@@ -749,20 +744,11 @@ fn answers(s: &mut Session, dir: &Path, base: &Base) -> Answers {
     ));
     let mut queries = Vec::new();
     for t in s.model.iter().flat_map(|m| m.tables.iter()) {
-        if t.partitions
-            .iter()
-            .filter_map(|p| p.expression.as_deref())
-            .any(tells_the_time)
-        {
-            continue;
-        }
         if !t.columns.is_empty() {
             queries.push(format!("EVALUATE {}", dax_table(&t.name)));
         }
         for m in &t.measures {
-            if !tells_the_time(&m.expression) {
-                queries.push(format!("EVALUATE ROW(\"v\", {})", dax_measure(&m.name)));
-            }
+            queries.push(format!("EVALUATE ROW(\"v\", {})", dax_measure(&m.name)));
         }
     }
     for q in queries {
@@ -936,7 +922,18 @@ struct Known {
 }
 
 /// Runs a case in `dir`; `Err` names the property that fails.
+/// The case, run again when it failed while the day changed: a session that answered before midnight and a new
+/// one that answers after it do not have the same today.
 fn run_case(case: &Case, bases: &[Base], files: &Path, dir: &Path) -> Result<Ran, Failure> {
+    let day = || bicraft_engine::utc_now_ms().div_euclid(86_400_000);
+    let started = day();
+    match run_once(case, bases, files, dir) {
+        Err(_) if day() != started => run_once(case, bases, files, &dir.join("the day after")),
+        ran => ran,
+    }
+}
+
+fn run_once(case: &Case, bases: &[Base], files: &Path, dir: &Path) -> Result<Ran, Failure> {
     let mut ran = Ran::default();
     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         run_steps(case, bases, files, dir, &mut ran)
@@ -1144,7 +1141,7 @@ fn case(seed: u64, i: usize, commands: &[&'static str]) -> Case {
 }
 
 /// Takes steps out of a failing case while it still fails.
-fn shrink(case: &Case, bases: &[Base], files: &Path, dir: &Path) -> (Case, Failure) {
+fn shrink(case: &Case, first: Failure, bases: &[Base], files: &Path, dir: &Path) -> (Case, Failure) {
     let mut n = 0usize;
     let mut fails = |c: &Case| {
         n += 1;
@@ -1155,8 +1152,8 @@ fn shrink(case: &Case, bases: &[Base], files: &Path, dir: &Path) -> (Case, Failu
     };
     let mut case = case.clone();
     let mut failure = fails(&case).unwrap_or_else(|| Failure {
-        what: "(it does not fail again)".into(),
-        ran: Ran::default(),
+        what: format!("(it does not fail again) {}", first.what),
+        ran: first.ran,
     });
     let mut size = case.steps.len().div_ceil(2).max(1);
     loop {
@@ -1192,6 +1189,8 @@ fn drawn() -> Vec<&'static str> {
 
 #[test]
 fn undo_gives_back_what_was_there_and_redo_the_changed_one() {
+    // (the time of the last refresh is shown: a second between two answers would tell them apart)
+    let _clock = crate::local_clock::Clock::stopped("2026-06-15T12:00:00Z");
     let tmp = TempDir::new("engine-undo-everything");
     let files = tmp.path().join("files");
     std::fs::create_dir_all(&files).unwrap();
@@ -1241,8 +1240,8 @@ fn undo_gives_back_what_was_there_and_redo_the_changed_one() {
                                 f.insert(id, e);
                             }
                         }
-                        Err(_) => {
-                            let (small, failure) = shrink(&case, &bases, &files, &dir);
+                        Err(first) => {
+                            let (small, failure) = shrink(&case, first, &bases, &files, &dir);
                             let changed = failure.ran.changed.iter().map(|(id, p)| format!("    {id} {p}"));
                             // one of these can be what it takes to fail
                             let refused = failure
@@ -1300,6 +1299,49 @@ fn undo_gives_back_what_was_there_and_redo_the_changed_one() {
             "the sequences leave out too much"
         );
     }
+}
+
+/// A dry run leaves the session as it is, its revision too, or the next edit of another caller would be refused
+/// (G1409).
+#[test]
+fn a_dry_run_leaves_the_session_and_its_revision() {
+    let tmp = TempDir::new("engine-dry-runs");
+    let files = tmp.path().join("files");
+    let dir = tmp.path().join("base");
+    for d in [&files, &dir] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    write_files(&files);
+    let base = build(&dir, 0);
+    let mut s = Session::new();
+    run(&mut s, "file.open", json!({"path": dir.join(base.file)}));
+    let takes = |c: &&bicraft_engine::Command| c.params.contains("dry_run") && is_mutating(c.id);
+    let (mut ran, mut never) = (Vec::new(), Vec::new());
+    for id in COMMANDS.iter().filter(takes).map(|c| c.id) {
+        if NOT_UNDONE.iter().any(|(x, _)| *x == id) {
+            continue;
+        }
+        let done = (0..40).any(|seed| {
+            let drawn = Draw {
+                r: Rng::new(seed),
+                s: &mut s,
+                files: &files,
+            }
+            .params(id);
+            let Some(mut p) = drawn else { return false };
+            p["dry_run"] = json!(true);
+            let (before, revision) = (shot(&s, &base), s.revision);
+            let done = s.execute(id, &p).is_ok();
+            same_shot(&shot(&s, &base), &before).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+            assert_eq!(s.revision, revision, "{id} {p}");
+            done
+        });
+        if done { ran.push(id) } else { never.push(id) }
+    }
+    assert!(
+        never.is_empty(),
+        "no dry run of {never:?} was done, of {ran:?} one was"
+    );
 }
 
 /// The commands undo does not take back say so wherever they are offered (`list_commands`, the

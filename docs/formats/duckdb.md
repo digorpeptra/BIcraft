@@ -8,8 +8,8 @@
 | Method | BIcraft's own Rust reader written from the layouts in those files; no DuckDB code is ported. ZSTD frames (RFC 8878) are decoded by the `ruzstd` crate (MIT, crates.io), as in the Parquet reader. DuckDB's command-line shell v1.5.6 wrote the test fixtures from synthetic SQL (`crates/duckdb/tests/fixtures/make.sql`, `SOURCE.txt`), and its shell v0.9.2 (commit `3c695d7ba94d95d9facee48d395f46ed0bd72b46`, the last release that writes Chimp and Patas) wrote `chimp.duckdb` (`make-v0.9.2.sql`); neither is a dependency, and no v0.9.2 source was read |
 | Date | 2026-12-16; nested, ENUM, INTERVAL, UUID and TIMESTAMP_NS columns, Chimp, Patas and 128-bit BitPacking, storage versions 65 to 68 with DictFSST, Empty, Roaring and ZSTD, the write-ahead log, its ALTER entries and STRUCT field updates 2026-12-17; TIME_NS, TIME WITH TIME ZONE, BIT, BIGNUM and GEOMETRY statistics 2026-12-21; storage version 69 (DuckDB 2.0) and TIMESTAMPTZ_NS 2026-12-23 |
 
-The reader works on an in-memory image of the whole file (at most 4 GiB, `MAX_FILE_BYTES`; the
-memory a load may take, `Limits::max_load_bytes`, applies first). It reads what a checkpoint wrote, then applies the changes
+The reader works on an image held in memory, or on a file left on the disk, whose blocks are read as its tables are
+([as for SQLite](sqlite.md#reading-from-the-disk), from 32 MiB on). It reads what a checkpoint wrote, then applies the changes
 still in the `.wal` file next to the database ([Write-ahead log](#write-ahead-log)); a change it
 does not apply makes it refuse the log by name, with a message saying to run `CHECKPOINT` in
 DuckDB (or close it) first, rather than give rows the log has changed.
@@ -91,8 +91,8 @@ each with its kind and its create info. A table entry is followed by its table d
   its delete information.
 
 A column's data is a list of data pointers (row start, count, block pointer, compression id,
-statistics, segment state) and, for a nullable column, the same for its validity. Generated
-columns have no data.
+statistics, segment state) and, for a nullable column, the same for its validity.
+[Generated columns](#generated-columns) have no data.
 
 Nested columns (`column_data.cpp`, `PersistentColumnData`) add field 102, their children, each
 a column of its own with its segments and validity:
@@ -370,13 +370,13 @@ Every compression it holds is one the reader decodes: no column of this table is
 | DECIMAL(w, s) | `Decimal` (stored as 16, 32, 64 or 128-bit integers by width) | `Decimal.Type` (a value past 28 digits as a double) |
 | VARCHAR, BLOB | `Text`, `Blob` | `text`, `binary` |
 | DATE | days since 1970-01-01 | `date` |
-| TIME | microseconds since midnight | `time` (to the millisecond) |
-| TIME_NS | `TimeNs`, nanoseconds since midnight | `time` (to the millisecond, rounded down) |
+| TIME | microseconds since midnight | `time` |
+| TIME_NS | `TimeNs`, nanoseconds since midnight | `time` (to 100 ns, rounded down) |
 | TIME WITH TIME ZONE | `TimeTz`: one 64-bit word, the microseconds since midnight in its top 40 bits and, in its low 24, 15:59:59 minus the offset from UTC in seconds (`dtime_tz_t`), so that the offset is `57599 - low` | `time`, the time as written; the offset is dropped (M times have none) |
-| TIMESTAMP, TIMESTAMP_S, TIMESTAMP_MS | microseconds since 1970-01-01 | `datetime` (to the millisecond) |
+| TIMESTAMP, TIMESTAMP_S, TIMESTAMP_MS | microseconds since 1970-01-01 | `datetime` |
 | TIMESTAMPTZ | microseconds since 1970-01-01 UTC | `datetimezone` at +00:00 |
-| TIMESTAMPTZ_NS (DuckDB 2.0) | `TimestampTzNs`, nanoseconds since 1970-01-01 UTC | `datetimezone` at +00:00 (to the millisecond, rounded down) |
-| TIMESTAMP_NS | `TimestampNs`, nanoseconds since 1970-01-01 | `datetime` (to the millisecond, rounded down) |
+| TIMESTAMPTZ_NS (DuckDB 2.0) | `TimestampTzNs`, nanoseconds since 1970-01-01 UTC | `datetimezone` at +00:00 (to 100 ns, rounded down) |
+| TIMESTAMP_NS | `TimestampNs`, nanoseconds since 1970-01-01 | `datetime` (to 100 ns, rounded down) |
 | INTERVAL | `Interval`: months (`i32`), days (`i32`), microseconds (`i64`), 16 bytes in that order | `duration`, a month counted as 30 days as DuckDB counts one (`Interval::DAYS_PER_MONTH`), to the millisecond |
 | BIT | `Bit`, stored as a string: a first byte counting the padding bits (0 to 7) at the top of the next byte, then the bits, most significant first (`bit.cpp`); read as its bits, `0` and `1`, as DuckDB prints them | `text` |
 | BIGNUM | `BigNum`, stored as a string: a three-byte big-endian header holding the magnitude's length in bytes with its top bit set, then the magnitude, most significant byte first; a negative number has the header and the magnitude bitwise inverted (`bignum.cpp`) | `number`: exact while it fits 128 bits (as HUGEINT), else the nearest double; an error cell past a double's range |
@@ -386,14 +386,61 @@ Every compression it holds is one the reader decodes: no column of this table is
 | STRUCT | `Struct` (field names and values) | `record` |
 | MAP | `Map` (keys and values in order) | `list` of records `[Key, Value]` (keys need not be text) |
 | UNION | the value of the member its tag names | `any` |
+| [VARIANT](#variant) | the value, of its own type: an object as `Struct`, a list as `List` | `any`: a `record`, a `list` or a value of the types above |
 
 DuckDB's infinite dates and timestamps, any value outside M's years 1 to 9999, and a time of
 24:00:00 (which DuckDB allows) are error cells. The M types of TIME_NS, TIME WITH TIME ZONE, BIT
 and BIGNUM are BIcraft's choice: what DuckDB's ODBC driver hands Desktop for them was not
-observed. A BIT string or BIGNUM whose layout does not hold makes the file damaged. VARIANT and other types are not read either, and a table holding a VARIANT column is
-refused whole, by name: its statistics follow the shredded type DuckDB chose for the column,
-which this reader does not parse. A generated column's cells say BIcraft does not compute
-it. An ENUM index past its dictionary makes the file damaged.
+observed. A BIT string or BIGNUM whose layout does not hold makes the file damaged. An ENUM index past its dictionary makes the file damaged.
+
+### VARIANT
+
+Since storage version 68 (DuckDB 1.5). Read from `src/common/types.cpp` (`LogicalType::VARIANT`), `src/storage/table/column_data.cpp`,
+`src/storage/statistics/variant_stats.cpp`, `src/storage/table/variant/`, `src/function/scalar/variant/variant_utils.cpp` and
+`src/include/duckdb/common/types/variant_visitor.hpp`; implemented in `variant.rs`.
+
+- **The column's data** has, beside its NULL mask (101), its *store* (102) and, where DuckDB gave columns to the parts most
+  rows have alike, those (103), of the type the extra data gives (99: {100 the kind, 1, 101 the type}). Statistics: {200 a
+  state, 225 the store's, 230 the type of the other columns, 235 theirs}.
+- **The store** is a `STRUCT(keys VARCHAR[], children STRUCT(keys_index UINTEGER, values_index UINTEGER)[], values
+  STRUCT(type_id UTINYINT, byte_offset UINTEGER)[], data BLOB)`. A row's value is its first of `values`: a kind, and where
+  its bytes start in `data`. Numbers, dates and the like have the bytes of a column of their type; texts (kinds 16 BLOB 17,
+  BIGNUM 31, BIT 32, GEOMETRY 33) their length as a varint first; a DECIMAL (15) its digits and its scale as varints, then
+  the integer; an object (29) or a list (30) the number of its children and, if any, the place of the first in `children`,
+  each child the number of a value and, in an object, of a key. 0 is NULL, 1 true, 2 false, 3 to 7 TINYINT to HUGEINT, 8 to
+  12 UTINYINT to UHUGEINT, 13 FLOAT, 14 DOUBLE, 18 UUID, 19 DATE, 20 TIME, 21 TIME_NS, 22 to 25 TIMESTAMP_S, _MS, in
+  microseconds and _NS, 26 TIMETZ, 27 TIMESTAMPTZ, 28 INTERVAL.
+- **A part with columns of its own** is `STRUCT(typed_value T, untyped_value_index UINTEGER)`, or `T` alone. `T` is a STRUCT of
+  such parts for an object, a LIST of one for a list, else a type. The index is NULL where the typed value is all, 0 where the
+  object has no such field, else one more than the number of a value of the store: the value itself, or the fields of the
+  object that have no columns (those without a name).
+- **In a `.wal`** the column is a STRUCT vector of the store's four parts.
+
+A value nested more than 64 deep is refused. BIcraft's SQL hands a VARIANT over and does not compute with it. Checked: 6,000
+rows of objects, lists and values, in columns of their own and not, as DuckDB 1.5.6 and 2.0.1 print them, and one value of each
+kind (`variant.duckdb`, `variant2.duckdb`).
+
+### Generated columns
+
+DuckDB stores no value of a generated column: its entry in the catalog holds its expression (field 102 of
+the column) as a tree of the classes above. `expr.rs` prints the tree back as SQL and BIcraft's own SQL
+([local-sql.md](local-sql.md)) computes it over the columns it names, other generated columns
+included, then casts it to the column's type. Read from `src/include/duckdb/common/enums/expression_type.hpp`,
+`src/storage/serialization/serialize_parsed_expression.cpp` and, for 2.0, the same files of its release:
+
+| Class | Printed as |
+|---|---|
+| 2 CASE (200 the WHENs {100, 101}, 201 ELSE), 3 cast (200, 201 or 203 the type), 4 column (the last name of 200) | the same |
+| 5 comparison (200, 201; the kind 25 to 30) | `= <> < > <= >=` |
+| 6 conjunction (200; the kind 50 AND, 51 OR) | its parts joined |
+| 7 constant (200 a value, since 2.0 201 its text and kind) | a literal |
+| 9 function (200 or 210 the name, 202 or 209 the arguments) | a call, an operator, or `INTERVAL n unit` for `to_days(…)` and its like |
+| 10 operator | `NOT`, `IS [NOT] NULL`, `[NOT] IN`, `nullif`, `coalesce` |
+| 19 BETWEEN (200 to 202) | the same |
+
+Cells stay errors, naming what was met, when the expression has something else (`IS DISTINCT FROM`, `TRY_CAST`,
+`COLLATE`, a nested type) or a function or cast BIcraft's SQL does not run (`md5`, FLOAT). Checked with every cell of
+`generated.duckdb` (v1.5.6) and `generated2.duckdb` (v2.0.1) beside DuckDB's answers.
 
 ### GEOMETRY
 
@@ -549,7 +596,7 @@ v1.4.4, v1.5.6 and v2.0.1 with their defaults; and by v1.5.6 and v2.0.1 with 20,
 `STORAGE_VERSION`, in 16 KiB blocks and with each compression forced (uncompressed, rle,
 bitpacking, dictionary, fsst, alp, alprd, zstd, roaring, dict_fsst). FLOAT and DOUBLE compare bit
 for bit. Before that day every file of DuckDB 2.0 was refused; no other difference was found.
-GEOMETRY, VARIANT and generated columns were not part of it.
+GEOMETRY, VARIANT and generated columns were not part of it (each has its own check above).
 
 ## As a data source
 
@@ -570,9 +617,8 @@ in
   fields) names `driver=DuckDB Driver` (compared without regard to case, braces allowed) and a
   `database=` file; `:memory:` and an empty name are refused. The file is read as `File.Contents`
   reads one (the file roots, a relative path from the first root, the refresh
-  stamps, the privacy firewall and Data source settings as a `file` source), but is held to the memory a load may take, not to the byte cap. Any other driver or a
-  DSN stays an external source, never run. The `.wal` next to the file is read the same way (the
-  roots, the memory) as part of the database's source, not a second one: the privacy firewall
+  stamps, the privacy firewall and Data source settings as a `file` source), of any size: the byte cap of text sources is not a database's. Any other driver or a
+  DSN stays an external source, never run. The `.wal` next to the file is read under the same roots and held whole, within the memory a load may take, as part of the database's source, not a second one: the privacy firewall
   and Data source settings see the database file only. It is replayed with the `.wal.checkpoint` of an interrupted checkpoint, read the same way;
   both are stamped even when missing, so one that appears later refreshes the query. A log BIcraft does not replay is a `DataSource.Error`
   naming it and saying to run `CHECKPOINT`; a damaged one a `DataFormat.Error`.
@@ -591,8 +637,7 @@ in
   is refused rather than read from this file. A view outside the subset is listed and its `Data`
   is an error naming the construct.
 - `Odbc.Query` runs one statement of the same subset (names may be quoted; `main` by default);
-  a statement outside it is refused as unsupported, naming the construct, and so is a result
-  column that is an expression without `AS`.
+  a statement outside it is refused as unsupported, naming the construct.
 - Nested values load as M lists and records (MAP entries as `[Key, Value]` records), so
   `Table.ExpandListColumn` and `Table.ExpandRecordColumn` work on them. This is BIcraft's choice:
   ODBC has no nested types, Learn's ODBC page does not say how Power Query shows them, and what
@@ -619,4 +664,4 @@ The Navigator's shape and the M follow Learn's ODBC page; they were not compared
   reads are bounded by the file's size and checked for loops.
 - Every block's checksum is checked when the block is read; a damaged or cut file is an error,
   never a crash (fuzz targets `duckdb_database` and `duckdb_wal` and their smoke tests,
-  [fuzzing.md](../dev/fuzzing.md)).
+  [checks.md](../dev/checks.md#fuzzing)).

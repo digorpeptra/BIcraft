@@ -416,6 +416,75 @@ fn a_page_deleted_on_one_side_and_changed_on_the_other_is_one_conflict() {
     }
 }
 
+/// A page's folder and a visual's renamed by hand on one side are followed: the other side's changes go into the
+/// new folders, two that exchanged their names too (G486).
+#[test]
+fn folders_renamed_by_hand_are_followed() {
+    let dir = TempDir::new("engine-merge-folders");
+    let [b, o, t] = versions(
+        &dir,
+        "tmdl",
+        |p| p.report.pages[1].visuals[0].position.y = 33.0,
+        |p| {
+            p.report.pages[1].visuals[0].position.x = 77.0;
+            p.report.pages[1].visuals.remove(2);
+            p.report.pages[2].display_name = "Seen".into();
+        },
+    );
+    let pages = Path::new("Shop.Report/definition/pages");
+    let root = |project: &Path| match project.is_dir() {
+        true => project.to_path_buf(),
+        false => project.parent().unwrap().to_path_buf(),
+    };
+    let at = root(&o).join(pages);
+    let visual = pairs::read(&b).report.pages[1].visuals[0].name.clone();
+    let rename = |from: &str, to: &str| std::fs::rename(at.join(from), at.join(to)).unwrap();
+    rename(&format!("page1/visuals/{visual}"), "page1/visuals/Sales by month");
+    rename("page1", "aside");
+    rename("page2", "page1");
+    rename("aside", "page2");
+    let changed = |p: &Project| {
+        let page = |n: &str| p.report.pages.iter().find(|x| x.name == n).unwrap();
+        let (one, two) = (page("page1"), page("page2"));
+        let v = one.visuals.iter().find(|v| v.name == visual).unwrap();
+        (
+            v.position.x,
+            v.position.y,
+            one.visuals.len(),
+            two.display_name.clone(),
+        )
+    };
+    let visuals = pairs::read(&b).report.pages[1].visuals.len();
+    for (i, sides) in [[&b, &o, &t], [&b, &t, &o]].into_iter().enumerate() {
+        let out = dir.join(format!("out{i}"));
+        let r = merge(sides.map(PathBuf::as_path), json!({"out": out})).unwrap();
+        assert_eq!(r["clean"], true, "{r:#}");
+        assert_eq!(
+            changed(&pairs::read(&out)),
+            (77.0, 33.0, visuals - 1, "Seen".to_string()),
+            "{i}"
+        );
+        let all = listed(&out);
+        let page2 = format!("{}/page2/", pages.display());
+        assert!(
+            all.contains(&format!("{page2}visuals/Sales by month/visual.json")),
+            "{all:#?}"
+        );
+        assert!(
+            !all.iter().any(|f| f.contains(&format!("/{visual}/"))),
+            "{all:#?}"
+        );
+    }
+    // over ours, whose folders have the former names
+    let r = merge([&b, &t, &o], json!({"out": t})).unwrap();
+    assert_eq!(r["clean"], true, "{r:#}");
+    assert!(
+        !listed(&root(&t))
+            .iter()
+            .any(|f| f.contains(&format!("/{visual}/")))
+    );
+}
+
 #[test]
 fn what_only_the_merge_breaks_is_said_and_nothing_else() {
     let dir = TempDir::new("engine-merge-check");
@@ -458,12 +527,12 @@ fn what_only_the_merge_breaks_is_said_and_nothing_else() {
             .unwrap_or_else(|| panic!("nothing about {name}: {problems:#?}"))
     };
     assert!(of("Spent")["message"].as_str().unwrap().contains("Cost"));
-    let twice = of("Twice");
-    assert_eq!(twice["severity"], "error");
+    // the name ours changed is followed in the measure theirs added
     assert_eq!(
-        twice["renamed"],
+        r["followed"],
         json!([{"from": "measure 'Sales'[M3]", "to": "measure 'Sales'[Margin]", "by": "ours"}])
     );
+    assert!(!r["problems"].to_string().contains("Twice"), "{problems:#?}");
     assert!(
         !problems.iter().any(|p| p.to_string().contains("Nowhere")),
         "{problems:#?}"
@@ -493,6 +562,215 @@ fn what_only_the_merge_breaks_is_said_and_nothing_else() {
     let one = merge([&bim(&b), &bim(&o), &bim(&t)], json!({})).unwrap();
     assert_eq!((&one["kind"], &one["clean"]), (&json!("tmsl"), &json!(false)));
     assert_eq!(one["problems"], r["problems"]);
+}
+
+/// What one side renames or moves, the other side's new formulas, fields and changes follow, whichever side is
+/// ours: nothing conflicts and nothing is broken.
+#[test]
+fn names_one_side_changed_are_followed_in_what_the_other_did() {
+    for format in ["tmdl", "tmsl"] {
+        let dir = TempDir::new("engine-merge-names");
+        let [base, renamed, used] = versions(&dir, format, |_| {}, |_| {});
+        branch(
+            &renamed.join("Shop.pbip"),
+            &[
+                ("table.rename", json!({"name": "Stores", "new_name": "Shops"})),
+                (
+                    "column.rename",
+                    json!({"table": "Shops", "name": "City", "new_name": "Town"}),
+                ),
+                (
+                    "column.rename",
+                    json!({"table": "Sales", "name": "Cost", "new_name": "Spend"}),
+                ),
+                ("measure.rename", json!({"name": "M3", "new_name": "Margin"})),
+                (
+                    "table.add",
+                    json!({"name": "KPIs", "partition": {"source_type": "m", "expression": "#table({\"K\"}, {})"}}),
+                ),
+                ("measure.move", json!({"name": "M1", "to_table": "KPIs"})),
+                ("measure.move", json!({"name": "M2", "to_table": "Date"})),
+            ],
+        );
+        branch(
+            &used.join("Shop.pbip"),
+            &[
+                (
+                    "measure.add",
+                    json!({"table": "Date", "name": "Told", "expression":
+                        "CALCULATE([M3] + SUM(Sales[Cost]), Stores[City] = 1) + COUNTROWS(Stores)"}),
+                ),
+                (
+                    "measure.set",
+                    json!({"table": "Sales", "name": "M3", "expression": "SUM(Sales[Cost]) * 3"}),
+                ),
+                (
+                    "measure.set",
+                    json!({"table": "Sales", "name": "M1", "expression": "[M2] + 10", "format_string": "0.00"}),
+                ),
+                (
+                    "visual.add",
+                    json!({"page": "Page 0", "visual_type": "tableEx", "x": 0, "y": 0, "width": 99, "height": 99,
+                           "fields": [{"role": "Values", "field": "Stores[City]"},
+                                      {"role": "Values", "field": "[M2]"}, {"role": "Values", "field": "[M3]"}]}),
+                ),
+            ],
+        );
+        for (i, at) in [[&base, &renamed, &used], [&base, &used, &renamed]]
+            .into_iter()
+            .enumerate()
+        {
+            let out = dir.join(format!("out{i}"));
+            let r = merge(at.map(PathBuf::as_path), json!({"out": out})).unwrap();
+            assert_eq!(r["clean"], true, "{format} {i}: {r:#}");
+            assert_eq!(r["problems"], json!([]), "{format} {i}");
+            let mut p = pairs::read(&out);
+            let of = |p: &Project, name: &str| {
+                let (t, m) = p.model.measure(name).unwrap_or_else(|| panic!("no {name}"));
+                (t.name.clone(), m.expression.clone())
+            };
+            let said = |t: &str, e: &str| (t.to_string(), e.to_string());
+            assert_eq!(
+                of(&p, "Told"),
+                said(
+                    "Date",
+                    "CALCULATE([Margin] + SUM(Sales[Spend]), Shops[Town] = 1) + COUNTROWS(Shops)"
+                )
+            );
+            assert_eq!(of(&p, "Margin"), said("Sales", "SUM(Sales[Spend]) * 3"));
+            assert_eq!(of(&p, "M1"), said("KPIs", "[M2] + 10"));
+            assert_eq!(of(&p, "M2").0, "Date");
+            let m1 = pairs::measure(&mut p.model, "m1").unwrap();
+            assert_eq!(m1.format_string.as_deref(), Some("0.00"));
+            let visuals = &p.report.pages[0].visuals;
+            let added = visuals
+                .iter()
+                .find(|v| v.visual_type.as_deref() == Some("tableEx"));
+            let fields = format!("{:?}", added.unwrap().fields);
+            for (new, old) in [("Town", "City"), ("Margin", "M3"), ("Shops", "Stores")] {
+                assert!(fields.contains(new) && !fields.contains(old), "{fields}");
+            }
+            let m2 = fields.split("Measure").find(|f| f.contains("M2")).unwrap();
+            assert!(m2.contains("Date"), "{fields}");
+        }
+    }
+}
+
+/// Three PBIX files merge as their projects do, into a PBIX that keeps ours' rows or into a project; a conflict
+/// is written only with a side, and git's copies, which have no extension, go by the file's name.
+#[test]
+fn packages_merge_as_their_projects_do() {
+    let dir = TempDir::new("engine-merge-packages");
+    let at = |n: &str| dir.join(n);
+    let base = at("base.pbix");
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Shop"}));
+    run(
+        &mut s,
+        "table.import",
+        json!({"name": "Sales", "csv": "Product,Amount\nA,1\nB,2\nC,5\n"}),
+    );
+    run(
+        &mut s,
+        "measure.add",
+        json!({"table": "Sales", "name": "Total", "expression": "SUM(Sales[Amount])"}),
+    );
+    run(&mut s, "report.new", json!({"pages": ["Overview"]}));
+    run(&mut s, "file.save_as", json!({"path": base}));
+    let edited = |name: &str, edits: &[(&str, Value)]| {
+        std::fs::copy(&base, at(name)).unwrap();
+        branch(&at(name), edits);
+        at(name)
+    };
+    let ours = edited(
+        "ours.pbix",
+        &[
+            ("measure.rename", json!({"name": "Total", "new_name": "Revenue"})),
+            (
+                "column.add",
+                json!({"table": "Sales", "name": "Twice", "data_type": "int64", "expression": "Sales[Amount] * 2"}),
+            ),
+        ],
+    );
+    let theirs = edited(
+        "theirs.pbix",
+        &[
+            (
+                "measure.add",
+                json!({"table": "Sales", "name": "Half", "expression": "[Total] / 2"}),
+            ),
+            (
+                "visual.add",
+                json!({"page": "Overview", "visual_type": "card", "x": 0, "y": 0, "width": 99, "height": 99,
+                       "fields": [{"role": "Values", "field": "[Total]"}]}),
+            ),
+        ],
+    );
+    let out = at("out.pbix");
+    let r = merge([&base, &ours, &theirs], json!({"out": out})).unwrap();
+    assert_eq!(
+        (&r["kind"], &r["clean"], &r["problems"]),
+        (&json!("package"), &json!(true), &json!([])),
+        "{r:#}"
+    );
+    let mut m = Session::new();
+    run(&mut m, "file.open", json!({"path": out}));
+    let v = run(
+        &mut m,
+        "dax.evaluate",
+        json!({"query": "EVALUATE ROW(\"h\", [Half], \"r\", [Revenue], \"t\", SUM(Sales[Twice]))"}),
+    );
+    assert_eq!(
+        v["results"][0]["rows"][0],
+        json!({"[h]": 4.0, "[r]": 8, "[t]": 16}),
+        "{v}"
+    );
+    let card = format!("{:?}", m.report.as_ref().unwrap().pages[0].visuals[0].fields);
+    assert!(card.contains("Revenue"), "{card}");
+    // or a project
+    let folder = at("project");
+    merge([&base, &ours, &theirs], json!({"out": folder})).unwrap();
+    assert!(pairs::read(&folder).model.measure("Half").is_some());
+
+    // both changed one formula: nothing is written before a side is chosen
+    let set = |name: &str, e: &str| {
+        edited(
+            name,
+            &[(
+                "measure.set",
+                json!({"table": "Sales", "name": "Total", "expression": e}),
+            )],
+        )
+    };
+    let (one, two) = (set("one.pbix", "1"), set("two.pbix", "2"));
+    let copies = ["O", "A", "B"].map(at);
+    for (from, to) in [&base, &one, &two].into_iter().zip(&copies) {
+        std::fs::copy(from, to).unwrap();
+    }
+    let was = std::fs::read(&copies[1]).unwrap();
+    let as_git = |more: Value| {
+        let mut p = json!({"path": "reports/Shop.pbix", "out": copies[1]});
+        for (k, v) in more.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        merge([&copies[0], &copies[1], &copies[2]], p).unwrap()
+    };
+    let r = as_git(json!({}));
+    assert_eq!(r["conflicts"].as_array().unwrap().len(), 1, "{r:#}");
+    assert!(
+        r["not_written"].as_str().unwrap().contains("on_conflict") && r.get("out").is_none(),
+        "{r:#}"
+    );
+    assert_eq!(std::fs::read(&copies[1]).unwrap(), was);
+    as_git(json!({"on_conflict": "theirs"}));
+    std::fs::copy(&copies[1], at("done.pbix")).unwrap();
+    let mut m = Session::new();
+    run(&mut m, "file.open", json!({"path": at("done.pbix")}));
+    let total = m.model.as_ref().unwrap().measure("Total").unwrap().1;
+    assert_eq!(total.expression, "2");
+
+    let project = merge([&folder, &ours, &theirs], json!({})).unwrap_err();
+    assert!(project.contains("three packages, or three projects"), "{project}");
 }
 
 #[test]

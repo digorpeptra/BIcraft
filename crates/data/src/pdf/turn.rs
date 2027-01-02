@@ -7,8 +7,8 @@
 
 use std::collections::BTreeMap;
 
-use super::layout;
 use super::text::Rule;
+use super::{layout, reading};
 
 /// A glyph as the page's content places it, in user space (y grows upwards).
 #[derive(Debug, Clone)]
@@ -44,6 +44,8 @@ pub(crate) struct Glyph {
     pub(crate) y: f64,
     pub(crate) size: f64,
     pub(crate) text: String,
+    /// The page is read from right to left: most of its letters are of Arabic, Hebrew or another such script.
+    pub(crate) from_right: bool,
 }
 
 impl Glyph {
@@ -109,11 +111,12 @@ pub(crate) fn upright(shown: Vec<Shown>, rules: Vec<Rule>) -> Upright {
     let most = votes.iter().copied().max().unwrap_or(0);
     let page = votes.iter().position(|v| *v == most).unwrap_or(0);
     let axis = axis_of(page as i32 * 90);
+    let from_right = shown.iter().map(|s| reading::leaning(&s.text)).sum::<i64>() > 0;
     let mut out = Upright::default();
     for s in shown {
         let q = quarter(s.dir);
         if q == Some(page) {
-            out.glyphs.push(along(s, axis));
+            out.glyphs.push(along(s, axis, from_right));
             continue;
         }
         let angle = match q {
@@ -129,7 +132,7 @@ pub(crate) fn upright(shown: Vec<Shown>, rules: Vec<Rule>) -> Upright {
         out.turned.push(Turned {
             angle,
             middle: turn(middle, axis),
-            glyph: along(s, axis_of(angle)),
+            glyph: along(s, axis_of(angle), from_right),
         });
     }
     out.rules = rules
@@ -157,7 +160,7 @@ pub(crate) fn turned_lines<'t>(turned: impl Iterator<Item = &'t Turned>) -> Vec<
         .into_values()
         .flat_map(layout::lines)
         .map(|l| {
-            let words: Vec<String> = l.cells.into_iter().map(|c| c.text).collect();
+            let words: Vec<&str> = l.in_order().map(|c| c.text.as_str()).collect();
             words.join(" ")
         })
         .collect()
@@ -193,7 +196,7 @@ fn turn((x, y): (f64, f64), (ax, ay): (f64, f64)) -> (f64, f64) {
 }
 
 /// The glyph in the frame whose first axis is `axis`, along which it runs.
-fn along(s: Shown, axis: (f64, f64)) -> Glyph {
+fn along(s: Shown, axis: (f64, f64), from_right: bool) -> Glyph {
     let (x, y) = turn((s.x, s.y), axis);
     Glyph {
         x0: x.min(x + s.advance),
@@ -201,5 +204,6 @@ fn along(s: Shown, axis: (f64, f64)) -> Glyph {
         y,
         size: s.size,
         text: s.text,
+        from_right,
     }
 }

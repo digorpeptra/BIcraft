@@ -18,10 +18,12 @@ use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 use serde_json::json;
 
 use crate::b64;
-use crate::signin::{code_challenge, encode, pairs};
+use crate::signin::{code_challenge, pairs};
 
 /// The client id the provider accepts.
 pub const CLIENT_ID: &str = "11111111-2222-3333-4444-555555555555";
+/// The secret by which that application signs in as a service.
+pub const SECRET: &str = "made-up~secret_of.the-service";
 /// The account it signs in.
 pub const ACCOUNT: &str = "ada@contoso.example";
 
@@ -37,6 +39,8 @@ struct State {
     access: HashMap<String, String>,
     /// grant types seen at the token endpoint, in order
     grants: Vec<String>,
+    /// The certificates of the application: their digest, and their public key.
+    certificates: HashMap<String, Vec<u8>>,
     /// polls answered `authorization_pending`
     pending_polls: usize,
 }
@@ -109,6 +113,13 @@ impl FakeProvider {
     /// Sets the lifetime of the next access tokens (0: expired at once).
     pub fn set_lifetime(&self, secs: i64) {
         *lock(&self.lifetime) = secs;
+    }
+
+    /// Registers a certificate of the application: its bytes, and its RSA public key.
+    pub fn trust(&self, certificate: &[u8], public_key: &[u8]) {
+        let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, certificate);
+        let all = &mut lock(&self.state).certificates;
+        all.insert(b64::encode(digest.as_ref()), public_key.to_vec());
     }
 
     /// Forgets every refresh token (as a revocation would).
@@ -260,7 +271,11 @@ fn serve(
             lock(state)
                 .codes
                 .insert(code.clone(), (redirect.clone(), challenge, scope));
-            let location = format!("{redirect}?code={}&state={}", encode(&code), encode(&state_param));
+            let location = format!(
+                "{redirect}?code={}&state={}",
+                bicraft_env::encode::url_part(&code),
+                bicraft_env::encode::url_part(&state_param)
+            );
             respond(&mut s, 302, &format!("Location: {location}\r\n"), "")
         }
         ("POST", "devicecode") => {
@@ -333,6 +348,34 @@ fn serve(
                     st.devices.remove(&device);
                     scope
                 }
+                // the application itself: its secret, or what it signs with its certificate
+                "client_credentials" => {
+                    let scope = get(f, "scope").unwrap_or_default();
+                    let proven = match get(f, "client_secret") {
+                        Some(secret) => secret == SECRET,
+                        None => {
+                            get(f, "client_assertion_type").as_deref()
+                                == Some("urn:ietf:params:oauth:client-assertion-type:jwt-bearer")
+                                && asserted(
+                                    &get(f, "client_assertion").unwrap_or_default(),
+                                    &lock(state).certificates,
+                                    &format!("http://127.0.0.1:{port}{}", r.path),
+                                )
+                        }
+                    };
+                    if !proven {
+                        return error(&mut s, "invalid_client");
+                    }
+                    if !scope.ends_with("/.default") || scope.contains(' ') {
+                        return error(&mut s, "invalid_scope");
+                    }
+                    let access = random_text("at-");
+                    lock(state).access.insert(access.clone(), scope);
+                    let expires = *lock(lifetime);
+                    let answer =
+                        json!({"token_type": "Bearer", "expires_in": expires, "access_token": access});
+                    return respond(&mut s, 200, "", &answer.to_string());
+                }
                 _ => return error(&mut s, "unsupported_grant_type"),
             };
             let access = random_text("at-");
@@ -360,6 +403,33 @@ fn serve(
         }
         _ => respond(&mut s, 404, "", "{}"),
     }
+}
+
+/// Whether `jwt` is a token of the application for this endpoint, signed with one of its certificates.
+fn asserted(jwt: &str, certificates: &HashMap<String, Vec<u8>>, endpoint: &str) -> bool {
+    let part = |n: usize| {
+        let bytes = b64::decode(jwt.split('.').nth(n)?)?;
+        serde_json::from_slice::<serde_json::Value>(&bytes).ok()
+    };
+    let (Some(head), Some(claims)) = (part(0), part(1)) else {
+        return false;
+    };
+    let key = head["x5t#S256"].as_str().and_then(|t| certificates.get(t));
+    let signed = jwt
+        .rsplit_once('.')
+        .and_then(|(text, signature)| Some((text, b64::decode(signature)?)));
+    let now = crate::oidc::now_secs();
+    let (Some(key), Some((text, signature))) = (key, signed) else {
+        return false;
+    };
+    head["alg"] == "PS256"
+        && claims["iss"] == CLIENT_ID
+        && claims["sub"] == CLIENT_ID
+        && claims["aud"] == endpoint
+        && claims["exp"].as_i64().is_some_and(|t| t > now)
+        && aws_lc_rs::signature::UnparsedPublicKey::new(&aws_lc_rs::signature::RSA_PSS_2048_8192_SHA256, key)
+            .verify(text.as_bytes(), &signature)
+            .is_ok()
 }
 
 /// Plays the browser: GETs `url` (the provider's authorization page), then the `Location` it

@@ -1152,6 +1152,60 @@ fn long_sums_of_large_whole_numbers_keep_their_digits() {
     }
 }
 
+/// An amount that is a whole number past 2^53 is written with all its digits, as a whole number is: a `GROUPBY` over a column of
+/// both gave the one or the other (G1389).
+#[test]
+fn a_large_whole_amount_keeps_its_last_digit() {
+    let mut s = literal_session();
+    let q = "EVALUATE ROW(\"x\", CURRENCY(900000000000000) * 11 + 3, \"y\", SUMX(GROUPBY(SELECTCOLUMNS({1, 2}, \"g\", 1, \"v\", \
+             IF([Value] = 1, 9007199254740992, CURRENCY(1))), [g], \"s\", SUMX(CURRENTGROUP(), [v])), [s]))";
+    let r = eval(&mut s, q)["results"][0]["rows"][0].clone();
+    assert_eq!(
+        (r["[x]"].as_i64(), r["[y]"].as_i64()),
+        (Some(9_900_000_000_000_003), Some(9_007_199_254_740_993)),
+        "{r}"
+    );
+}
+
+/// Under calculation groups a variable has the type of what it holds: differences of whole numbers near 9 x 10^15 add up as whole
+/// numbers, whether the variable is made in each row or around them (G492).
+#[test]
+fn a_variable_under_calculation_groups_keeps_the_last_digit() {
+    let mut s = Session::new();
+    let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+    run("model.new", json!({"name": "Groups"}));
+    let rows: Vec<String> = (1..=40)
+        .map(|k| format!("{{{k}, {}}}", if k == 40 { 8_999_999_999_999_999_i64 } else { k }))
+        .collect();
+    let e = format!(
+        "DATATABLE(\"k\", INTEGER, \"q\", INTEGER, {{{}}})",
+        rows.join(", ")
+    );
+    let made = json!({"source_type": "calculated", "expression": e});
+    run("table.add", json!({"name": "T", "partition": made}));
+    run(
+        "measure.add",
+        json!({"table": "T", "name": "Units", "expression": "SUM(T[q])"}),
+    );
+    run("calculation_group.add", json!({"name": "Shown"}));
+    let item = json!({"group": "Shown", "name": "As it is", "expression": "SELECTEDMEASURE()"});
+    run("calculation_item.add", item);
+    let window = "WINDOW(1, ABS, 7, ABS, ALL(T[k]), ORDERBY(T[k]))";
+    let q = format!(
+        "EVALUATE ADDCOLUMNS(FILTER(VALUES(T[k]), T[k] = 40), \"around\", VAR m = [Units] RETURN SUMX({window}, [Units] - m), \
+         \"within\", CALCULATE(SUMX({window}, VAR m = [Units] RETURN m - 8999999999999999)))"
+    );
+    let r = s.execute("dax.evaluate", &json!({"query": q})).unwrap();
+    let r = &r["results"][0]["rows"][0];
+    // 1 + 2 + ... + 7 less seven times the last one
+    let want = Some(28 - 7 * 8_999_999_999_999_999_i64);
+    assert_eq!(
+        (r["[around]"].as_i64(), r["[within]"].as_i64()),
+        (want, want),
+        "{r}"
+    );
+}
+
 /// A measure of thousands of operands is evaluated by group, over rows, renamed and formatted like
 /// any other.
 #[test]

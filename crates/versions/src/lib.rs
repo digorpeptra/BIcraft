@@ -4,7 +4,7 @@
 //! `bicraft-engine`, `bicraft-visuals`) take their `$schema` URLs, file `version` values and the
 //! new-model compatibility level from here, and `cargo xtask schema-watch` compares the same table
 //! against the schemas Microsoft publishes in <https://github.com/microsoft/json-schemas>
-//! (`fabric/…`). See docs/dev/schema-watch.md.
+//! (`fabric/…`). See docs/dev/checks.md, "Format version watch".
 //!
 //! Choices and their reasons are in docs/formats/pbip.md ("Versions chosen, and why") and
 //! docs/formats/pbix-package.md (§4 and §6).
@@ -240,7 +240,7 @@ pub const PBIX_VERSION_COPILOT_MINOR: u32 = 36;
 pub const MASHUP_PACKAGE_VERSION: &str = "2.130.0.0";
 /// Report theme JSON schema vendored in `crates/visuals/schemas/` (published in
 /// microsoft/powerbi-desktop-samples, "Report Theme JSON Schema").
-pub const REPORT_THEME_SCHEMA_VERSION: &str = "2.157";
+pub const REPORT_THEME_SCHEMA_VERSION: &str = "2.159";
 /// The Power BI Desktop release the formats were last checked against.
 pub const DESKTOP_BASELINE: &str = "2.158.1304.0";
 
@@ -317,6 +317,21 @@ mod tests {
         );
         assert_eq!(PAGE.name(), "page");
         assert_eq!(PBIP.name(), "pbipProperties");
+    }
+
+    /// The version told of the theme's schema is that of the file the themes are checked against.
+    #[test]
+    fn the_theme_schema_is_that_of_the_file_kept() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../visuals/schemas");
+        let kept: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|f| {
+                let name = f.unwrap().file_name().into_string().unwrap();
+                let version = name.strip_prefix("reportThemeSchema-")?.strip_suffix(".json")?;
+                Some(version.to_string())
+            })
+            .collect();
+        assert_eq!(kept, [REPORT_THEME_SCHEMA_VERSION]);
     }
 
     #[test]

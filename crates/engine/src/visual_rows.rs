@@ -180,6 +180,11 @@ impl<K: PartialEq> Wholes<K> {
         true
     }
 
+    /// Drops the result kept under `key`, which another holds the rows of.
+    pub(crate) fn forget(&mut self, key: &K) {
+        self.entries.retain(|e| e.key != *key);
+    }
+
     /// Drops every result kept, for a reservation that does not fit under the memory limit: the
     /// bytes given back.
     pub(crate) fn release(&mut self) -> usize {
@@ -286,7 +291,7 @@ pub(crate) fn count(p: &Value, key: &str, default: usize, min: usize, max: usize
 /// `visual.rows {page, visual, offset?, limit?, search?}`: the visual's `data` as the snapshot
 /// gives it, its rows from `offset` (`data.offset`), under the reader's state (slicer selections,
 /// cross-filters) as the visual shows it; `search`: a slicer's, a table's or a multi-row card's
-/// rows whose first value's label (as the reader sees it) holds it, case ignored (`data.search`,
+/// rows whose first value's label (as the reader sees it) holds it, without regard to case, accents and vowel marks (`data.search`,
 /// `data.total_rows` their count); `as_table`: the rows of any visual as a table lists them (Show
 /// as a table), one per row of its result in the visual's order, without its subtotals, totals
 /// and highlights.
@@ -349,6 +354,17 @@ pub(crate) fn rows_in(s: &Session, view: &crate::Interactions, p: &Value) -> Res
         true => json!({"status": "error", "reason": crate::snapshot::CONCEALED}),
         false => crate::preview::visual_window(s, report, page, v, (offset, limit), search, as_table),
     };
+    // a visual that another's selection highlights: the lit part of the rows read, as the snapshot gives it
+    if !as_table
+        && let Some(e) = &effective
+        && let Some(h) = &e.highlight
+        && !s.conceals(v)
+    {
+        let key = (page.name.clone(), v.name.clone());
+        if e.highlight_targets.contains(&key) {
+            data = lit(s, h, key, data);
+        }
+    }
     if let Some(mut told) = crate::role_values::Told::of(s) {
         told.data(v, &mut data);
     }
@@ -371,6 +387,98 @@ pub(crate) fn rows_in(s: &Session, view: &crate::Interactions, p: &Value) -> Res
         o.insert("bound".into(), bound_in(s, report, page, v));
     }
     Ok(out)
+}
+
+/// Most windows of a visual's result under a selection read for the lit part of one of its windows.
+const LIT_WINDOWS: usize = 20;
+
+/// `data`, a window of the visual `key` = (page, visual), with the part of its rows that another visual's
+/// selection highlights ([`crate::interact::merge_highlights`]); `h`: the report under that selection. Its
+/// categories there are fewer, and in another order when a value sorts them: its windows are read from the
+/// first until every row of `data` is met, [`LIT_WINDOWS`] at most.
+fn lit(s: &Session, h: &bicraft_report::Report, key: (String, String), data: Value) -> Value {
+    let found = h.pages.iter().find(|p| p.name == key.0);
+    let found = found.and_then(|p| Some((p, p.visuals.iter().find(|v| v.name == key.1)?)));
+    let Some((page, v)) = found else {
+        return data;
+    };
+    // (the points kept of a continuous axis are not those kept under the selection)
+    let sampled = |d: &Value| {
+        let n = |k: &str| d.pointer(k).and_then(Value::as_u64);
+        n("/categories/sampled").is_some_and(|all| n("/categories/all").is_some_and(|kept| kept < all))
+    };
+    let columns = data.get("columns").and_then(Value::as_array);
+    let groups: Vec<usize> = columns
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter(|(_, c)| c.get("kind").and_then(Value::as_str) == Some("column"))
+        .map(|(i, _)| i)
+        .collect();
+    let member = |r: &Value| -> String {
+        let cells = groups
+            .iter()
+            .map(|i| r.get(*i).unwrap_or(&Value::Null).to_string());
+        cells.collect::<Vec<_>>().join("\u{1}")
+    };
+    let rows_of = |d: &Value| {
+        d.get("rows")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let mut wanted: std::collections::HashSet<String> = rows_of(&data).iter().map(&member).collect();
+    let mut all: Option<Value> = None;
+    let (mut offset, mut ended) = (0usize, false);
+    for _ in 0..LIT_WINDOWS {
+        let mut d = crate::preview::visual_window(s, h, page, v, (offset, MAX_WINDOW), None, false);
+        if d.get("status").and_then(Value::as_str) != Some("ok") {
+            // (nothing is lit, or the reason why it cannot be said)
+            all.get_or_insert(d);
+            ended = true;
+            break;
+        }
+        let (from, held) = bicraft_render::further::window_span(&d, offset);
+        let rows = rows_of(&d);
+        for r in &rows {
+            wanted.remove(&member(r));
+        }
+        offset = from.saturating_add(held);
+        ended = held == 0 || d.get("truncated").and_then(Value::as_bool) != Some(true);
+        ended |= wanted.is_empty();
+        if sampled(&d) || sampled(&data) {
+            d = json!({"status": "error", "reason": "the points read under the selection are not those drawn"});
+            ended = true;
+        }
+        match &mut all {
+            None => all = Some(d),
+            Some(all) => {
+                for at in ["/rows", "/subtotals/0/data"] {
+                    let more = d
+                        .pointer_mut(at)
+                        .and_then(Value::as_array_mut)
+                        .map(std::mem::take);
+                    if let Some(to) = all.pointer_mut(at).and_then(Value::as_array_mut) {
+                        to.extend(more.into_iter().flatten());
+                    }
+                }
+            }
+        }
+        if ended {
+            break;
+        }
+    }
+    let Some(mut part) = all else {
+        return data;
+    };
+    if let Some(o) = part.as_object_mut() {
+        o.insert("truncated".into(), json!(!ended));
+    }
+    let mut held = HashMap::from([(key.clone(), data)]);
+    let parts = HashMap::from([(key.clone(), part)]);
+    let keys = crate::datasrc::member_keys(s.model.as_ref());
+    crate::interact::merge_highlights(&mut held, &parts, &keys);
+    held.remove(&key).unwrap_or_default()
 }
 
 /// What the measures written in the texts of `v` give (`bound_values.rs`), under the keys the snapshot has
@@ -397,7 +505,7 @@ fn bound_in(s: &Session, report: &bicraft_report::Report, page: &bicraft_report:
             false,
         )),
     };
-    crate::bound_values::apply(&mut out, v, data.as_ref(), s.model.as_ref());
+    crate::bound_values::apply(&mut out, v, &fields, data.as_ref(), s.model.as_ref());
     Value::Object(out)
 }
 
@@ -410,11 +518,17 @@ pub(crate) fn without_rows(mut d: Value) -> Value {
 }
 
 /// Whether visual `v`'s windows are ranges of its rows: a table, a multi-row card, a slicer of one
-/// field.
+/// field, BIcraft's List slicer, or its Card with a card for each value.
 pub(crate) fn by_rows(v: &bicraft_report::Visual) -> bool {
     match v.visual_type.as_deref() {
         Some("tableEx" | "multiRowCard") => true,
         Some("slicer" | "listSlicer" | "advancedSlicerVisual") => v.fields.len() <= 1,
+        // BIcraft's own two whose layout takes a window of them (`bicraft_render::further`)
+        Some(own) => match crate::identity::kind_of(own) {
+            Some("slicer") => v.fields.len() <= 1,
+            Some("card") => v.fields.iter().any(|b| b.role.eq_ignore_ascii_case("category")),
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -938,13 +1052,11 @@ impl Held {
                 )));
             }
             Some((q, labels)) => {
-                let q = q.to_lowercase();
+                let q = bicraft_env::letters::searched(q);
                 let found: Vec<usize> = (0..given)
                     .filter(|i| {
-                        labels
-                            .text(&self.rows.table().at(*i, 0))
-                            .to_lowercase()
-                            .contains(&q)
+                        let text = labels.text(&self.rows.table().at(*i, 0));
+                        bicraft_env::letters::searched(&text).contains(&q)
                     })
                     .collect();
                 let n = found.len();
@@ -1045,7 +1157,9 @@ impl Held {
             None => (offset.min(all), 0),
         };
         let lead = usize::from(c.steps.is_some() && start > 0 && start < all);
-        let rows_of = |k: usize| c.per.get(k).copied().unwrap_or(0);
+        // (an item of a slicer is told by its first rows)
+        let most = c.above.as_ref().map_or(usize::MAX, |_| ITEM_ROWS);
+        let rows_of = |k: usize| c.per.get(k).copied().unwrap_or(0).min(most);
         let steps_of = |k: usize| c.steps.as_ref().and_then(|s| s.get(k)).copied().unwrap_or(0);
         let first = start.saturating_sub(lead);
         let mut rows = (first..start).map(rows_of).sum::<usize>();
@@ -1064,8 +1178,40 @@ impl Held {
             held = held.saturating_add(st);
             end = end.saturating_add(1);
         }
-        let mut out = self.take(&rows_in_range(&c.of, first..end));
+        // the items above the first row's, listed before the window; and an open item at its end whose own are
+        // not in it: no row tells it, so the next window has it
+        let mut within = 0usize;
+        if let Some(above) = &c.above {
+            while end > start.saturating_add(1) && end < all && rows_of(end.saturating_sub(1)) == 0 {
+                end = end.saturating_sub(1);
+            }
+            let mut at = (start..end).find(|k| rows_of(*k) > 0);
+            while let Some(up) = at.and_then(|k| above.get(k)).filter(|u| **u != NO_PATH) {
+                let up = *up as usize;
+                within = within.saturating_add(usize::from(up < start));
+                at = Some(up);
+            }
+        }
+        let mut rows = rows_in_range(&c.of, first..end);
         let mut window = Map::new();
+        if let Some(above) = &c.above {
+            let mut given: HashMap<u32, usize> = HashMap::new();
+            rows.retain(|r| {
+                let n = given.entry(c.of.get(*r).copied().unwrap_or(NO_PATH)).or_default();
+                *n = n.saturating_add(1);
+                *n <= most
+            });
+            if within > 0 {
+                window.insert("within".into(), json!(within));
+            }
+            // an item whose rows are not all here cannot be told ticked whole by them
+            let more = |k: usize| c.per.get(k).is_some_and(|n| *n > most);
+            let inside = |k: usize| above.get(k).is_some_and(|u| *u != NO_PATH);
+            if within > 0 || inside(end) || (start..end).any(more) {
+                window.insert("in_part".into(), json!(true));
+            }
+        }
+        let mut out = self.take(&rows);
         window.insert("all".into(), json!(all));
         window.insert("offset".into(), json!(start));
         window.insert("lead".into(), json!(lead));
@@ -1326,9 +1472,11 @@ impl Body {
         }
         // without the engine's subtotals the renderer would add up the window's leaves only
         let Some(subtotals) = d.get("subtotals").and_then(Value::as_array) else {
-            return Err(
-                "the matrix's subtotals could not be evaluated: its rows past the first are not read".into(),
-            );
+            let why = d.get("subtotals_reason").and_then(Value::as_str);
+            let why = why.map(|w| format!(" ({w})")).unwrap_or_default();
+            return Err(format!(
+                "the matrix's subtotals could not be evaluated{why}: its rows past the first are not read"
+            ));
         };
         // the tables: the data's rows, then each level's that is of some row fields
         let dims = |l: &Value| {
@@ -1404,6 +1552,10 @@ fn partial(d: &Value, given: usize) -> bool {
 /// data): a window of many series holds fewer categories.
 const CHART_WINDOW_ROWS: usize = 5_000;
 
+/// Most rows of one item of a hierarchy slicer a window gives: those under a closed item are not listed, and a
+/// country of 50,000 customers would leave no room for the next one.
+const ITEM_ROWS: usize = 200;
+
 /// What a chart's window depends on besides its data: whether it is a waterfall (and its
 /// `format.waterfall`) and whether its category axis is set categorical. `multiples`: the data
 /// column that splits a chart into small multiples, whose windows are ranges of its multiples
@@ -1415,6 +1567,10 @@ pub(crate) struct ChartCut {
     pub categorical: bool,
     pub multiples: Option<usize>,
     pub items: bool,
+    /// The items open of a hierarchy slicer (`slicer.open` of the snapshot): those under them are items too.
+    pub open: Option<Value>,
+    /// Which texts are one item, in the model's language.
+    pub identity: bicraft_locale::collation::TextIdentity,
     /// The order of texts in the model's language: the multiples'.
     pub lang: TextOrder,
 }
@@ -1467,6 +1623,8 @@ struct Categories {
     steps: Option<Vec<usize>>,
     /// The legend's values, when the chart has one.
     series: Option<Vec<Value>>,
+    /// Of each item of a hierarchy slicer, the item above it ([`NO_PATH`]: none).
+    above: Option<Vec<u32>>,
 }
 
 /// A chart over a continuous axis: Power BI draws such an axis whole, its points reduced, instead
@@ -1600,6 +1758,17 @@ fn chart_layout(
     }
     // each row's category, the categories in order of first appearance
     let table = rows.table();
+    if cut.items {
+        let open = cut.open.as_ref().unwrap_or(&Value::Null);
+        let (of, above) = shown_items(table, columns.len(), open, cut.identity);
+        return Ok(Layout::Categories(Categories {
+            per: counts(&of, above.len()),
+            of,
+            steps: None,
+            series: None,
+            above: Some(above),
+        }));
+    }
     let of = table.numbered(&levels);
     let all = of.first.len();
     let series = columns
@@ -1631,7 +1800,85 @@ fn chart_layout(
         of: of.of,
         steps,
         series,
+        above: None,
     }))
+}
+
+/// The items a hierarchy slicer of `levels` fields shows with `open` open (`slicer.open` of the snapshot), as
+/// the renderer lists them (`bicraft_render::slicer_levels`): of each row, the place of the deepest item
+/// shown for it; of each item, that of the item above it ([`NO_PATH`]: none).
+fn shown_items(
+    table: &dyn Table,
+    levels: usize,
+    open: &Value,
+    identity: bicraft_locale::collation::TextIdentity,
+) -> (Vec<u32>, Vec<u32>) {
+    use bicraft_render::slicer_levels::{MAX_LEVELS, Open};
+    let open = Open::of(open, identity);
+    let rows = table.count();
+    /// An item while they are counted: the item above it, and those under it.
+    #[derive(Default)]
+    struct Item {
+        above: Option<usize>,
+        under: Vec<usize>,
+    }
+    let mut items: Vec<Item> = Vec::new();
+    // each row's deepest item shown so far, and whether it goes on to the next level
+    let mut of: Vec<Option<usize>> = vec![None; rows];
+    let mut goes_on: Vec<bool> = vec![true; rows];
+    let columns: Vec<usize> = (0..levels.min(MAX_LEVELS)).collect();
+    for level in 0..columns.len() {
+        if !goes_on.contains(&true) {
+            break;
+        }
+        let upto = columns.get(..=level).unwrap_or_default();
+        let numbered = table.numbered(upto);
+        let mut known: Vec<Option<(usize, bool)>> = vec![None; numbered.first.len()];
+        for (r, n) in numbered.of.iter().enumerate() {
+            if goes_on.get(r) != Some(&true) {
+                continue;
+            }
+            let Some(slot) = known.get_mut(*n as usize) else {
+                continue;
+            };
+            let above = of.get(r).copied().flatten();
+            let (i, is_open) = *slot.get_or_insert_with(|| {
+                let path: Vec<Value> = upto.iter().map(|c| table.at(r, *c)).collect();
+                let i = items.len();
+                items.push(Item {
+                    above,
+                    under: Vec::new(),
+                });
+                if let Some(a) = above.and_then(|a| items.get_mut(a)) {
+                    a.under.push(i);
+                }
+                (i, level.saturating_add(1) < columns.len() && open.is_open(&path))
+            });
+            if let (Some(o), Some(g)) = (of.get_mut(r), goes_on.get_mut(r)) {
+                *o = Some(i);
+                *g = is_open;
+            }
+        }
+    }
+    // their places as they are listed: each open item's own under it
+    let mut place: Vec<u32> = vec![NO_PATH; items.len()];
+    let mut above: Vec<u32> = Vec::with_capacity(items.len());
+    let tops = items.iter().enumerate().filter(|(_, x)| x.above.is_none());
+    let mut next: Vec<usize> = tops.map(|(i, _)| i).collect();
+    next.reverse();
+    while let Some(i) = next.pop() {
+        let Some(x) = items.get(i) else { continue };
+        if let Some(p) = place.get_mut(i) {
+            *p = number(above.len());
+        }
+        let over = x.above.and_then(|a| place.get(a)).copied();
+        above.push(over.unwrap_or(NO_PATH));
+        next.extend(x.under.iter().rev());
+    }
+    let of = of
+        .into_iter()
+        .map(|i| i.and_then(|i| place.get(i)).copied().unwrap_or(NO_PATH));
+    (of.collect(), above)
 }
 
 /// The values of column `column` the rows of `table` are numbered by, the `most` first.

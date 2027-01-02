@@ -4,7 +4,7 @@
 //! included), the same errors in cells, the same error that stops the query and the same count of
 //! evaluation steps. Blocks are tiny in tests, so these small tables cross many of them.
 
-mod pieces;
+pub(in crate::m) mod pieces;
 mod rowwise;
 
 use std::sync::{Arc, Mutex};
@@ -541,6 +541,47 @@ fn names_with_metadata_are_the_evaluators() {
             ),
             &culture("en-US"),
         );
+    }
+}
+
+/// Dates with a time zone, those of offset 0 in cells and the others not, are compared, grouped and sorted by their
+/// moment whichever they are.
+#[test]
+fn moments_of_every_offset_are_compared_alike() {
+    let moment = |i: i64| {
+        let hours = [0, 2, 0, -5, 0][(i % 5) as usize];
+        format!(
+            "#datetimezone(2024, 1, 1 + {}, {}, 0, 0, {hours}, 0)",
+            i % 3,
+            6 + hours
+        )
+    };
+    let table = |name: &str, rows: std::ops::Range<i64>, step: i64| {
+        let rows: Vec<String> = rows.map(|i| format!("{{{i}, {}}}", moment(i * step))).collect();
+        format!("{name} = #table({{\"i\", \"at\"}}, {{{}}})", rows.join(", "))
+    };
+    for (left, right) in [(1, 1), (5, 1), (1, 5), (5, 5)] {
+        let tables = format!("{}, {}", table("T", 0..40, left), table("R", 0..12, right));
+        for step in [
+            "Table.Group(T, {\"at\"}, {{\"n\", Table.RowCount}, {\"m\", each List.Max([i])}})",
+            "Table.Group(T, {}, {{\"lo\", each List.Min([at])}, {\"hi\", each List.Max([at])}})",
+            "Table.Sort(T, {{\"at\", Order.Descending}, {\"i\", Order.Ascending}})",
+            "Table.Distinct(T, {\"at\"})",
+            "Table.Join(T, {\"at\"}, Table.RenameColumns(R, {{\"i\", \"j\"}, {\"at\", \"when\"}}), {\"when\"})",
+            "Table.ExpandTableColumn(Table.NestedJoin(T, {\"at\"}, R, {\"at\"}, \"r\"), \"r\", {\"i\"}, {\"j\"})",
+            "Table.AddColumn(T, \"x\", (r) => Table.SelectRows(R, each [at] = r[at])[i])",
+            "Table.AddColumn(T, \"x\", each List.Contains(R[at], [at]))",
+            "Table.AddColumn(T, \"x\", each List.PositionOf(R[at], [at]))",
+            "Table.AddColumn(T, \"x\", each R{[at = [at]]}?[i]?)",
+            "Table.SelectRows(T, each [at] = #datetimezone(2024, 1, 2, 8, 0, 0, 2, 0))",
+            "Table.SelectRows(T, each [at] > #datetimezone(2024, 1, 2, 5, 0, 0, 0, 0))",
+            "Table.AddColumn(T, \"x\", each {[at] + #duration(0, 1, 0, 0), [at] is datetimezone, DateTimeZone.ToUtc([at])})",
+            "Table.AddColumn(T, \"x\", each Text.From([at]) & DateTimeZone.ToText([at], \"yyyy-MM-dd HH:mm zzz\"))",
+            "Table.ReplaceValue(T, #datetimezone(2024, 1, 1, 6, 0, 0, 0, 0), null, Replacer.ReplaceValue, {\"at\"})",
+            "Table.FillDown(Table.ReplaceValue(T, 3, null, Replacer.ReplaceValue, {\"i\"}), {\"i\", \"at\"})",
+        ] {
+            same_but_steps(&format!("let {tables} in {step}"), &culture("en-US"));
+        }
     }
 }
 

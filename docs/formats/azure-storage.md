@@ -3,8 +3,10 @@
 Status: implemented 2026-12-14 (G21); Get data's entries and shared access signatures
 2026-12-14; Azure Table Storage, `HdInsight.*`, Data Lake's `Date created` and Data source
 settings' credential kinds 2026-12-15. **It has not been tried against a real storage account.**
-No account was available, so the Storage REST API is implemented from the sources below and
-tested only against the scripted HTTP server of `crates/azstorage/src/fake.rs`.
+The Storage REST API is implemented from the sources below and tested against the scripted HTTP server of
+`crates/azstorage/src/fake.rs` and, for blobs and tables, against Azurite, Microsoft's own storage emulator
+(2027-01-01, `crates/azstorage/tests/real_storage.rs`, `oracles/real-servers/azurite.sh`): Shared Key of both services, blobs
+whose names a path and a signature have to encode, and 1,050 typed entities over two pages.
 
 It runs these functions in BIcraft's Power Query evaluator:
 
@@ -56,7 +58,7 @@ Desktop observation: the tables' columns and the Navigator's M are not compared 
 | `AzureStorage.DataLake(url, [HierarchicalNavigation = true])` | One folder level, folders first: a folder's `Content` is the next level's table (`Kind` `Folder`, `Directory` true), a file's its bytes |
 | `AzureStorage.BlobContents(url)`, `AzureStorage.DataLakeContents(url)` | The bytes of the blob or file at the URL |
 | `AzureStorage.Tables(account)` | The account's tables: `Name`, `Data` (the table's entities, read when used) |
-| a table's `Data` | One row per entity: `PartitionKey`, `RowKey` (text), `Timestamp` (a UTC datetime, to the millisecond), `Content` (a record of the entity's other properties, in the answer's order, typed as below) |
+| a table's `Data` | One row per entity: `PartitionKey`, `RowKey` (text), `Timestamp` (a UTC datetime, to 100 ns), `Content` (a record of the entity's other properties, in the answer's order, typed as below) |
 | `HdInsight.Containers(account)`, `HdInsight.Contents(account)` | The storage account's containers, as `AzureStorage.Blobs` lists them (`Name`, `Data`) |
 | `HdInsight.Files(account, containerName)` | The container's blobs: the columns of a container's `Data` above |
 
@@ -69,7 +71,7 @@ query expanding the `Content` record column (`Table.ExpandRecordColumn`) runs; w
 An entity's property is typed by its `<name>@odata.type` annotation (Learn, *Payload format for
 Table service operations*): `Edm.Int64` (a JSON string) and `Edm.Int32` as whole numbers,
 `Edm.Double` as a number (`NaN`, `Infinity`, `-Infinity` written as strings), `Edm.DateTime` as a
-UTC datetime to the millisecond (the service writes seven decimals), `Edm.Binary` (base64) as a
+UTC datetime to 100 ns (the service writes seven decimals), `Edm.Binary` (base64) as a
 binary, `Edm.Guid` and `Edm.String` as text, `Edm.Boolean` as a logical. Without an annotation the
 JSON type decides (Learn: `Edm.Int32`, `Edm.Double`, `Edm.Boolean` and `Edm.String` are not
 annotated): a number without a fraction is a whole number, with one a double. A value that is not
@@ -214,7 +216,7 @@ and plain HTTP to a remote host refused before any request. Get data's two entri
 (`crates/ui/src/tests/get_data_storage_ui_tests.rs`): a container's CSV files combined, previewed
 and loaded with the account key, the containers with a token, a Data Lake folder anonymously and
 with a shared access signature. The readers are fuzzed (`azstorage_answers`,
-[fuzzing.md](../dev/fuzzing.md)).
+[checks.md](../dev/checks.md#fuzzing)).
 
 Table Storage and HDInsight (2026-12-15), against the fake only: the Table service's string to
 sign (Learn's layout, the fake's own canonicalization), tables and entities over several pages
@@ -272,10 +274,9 @@ entry (2026-12-16) takes the path and an optional access token, stored as the ac
 
 ## Not done
 
-- A real storage account: the Shared Key signature, the bearer token and the listings as the
-  service writes them are untried.
+- A real storage account: the bearer token, Data Lake folders (Azurite serves none) and OneLake are untried.
 - Service principals (Learn lists them); Table Storage's Shared Key Lite, `$filter`/`$select`
-  folding and Atom answers (JSON only); `Timestamp` and `Edm.DateTime` below the millisecond.
+  folding and Atom answers (JSON only).
 - A shared access signature in an environment variable, and a SAS URL pasted whole (the token is
   typed alone).
 - Get data's Blob entry lists one container at a time as a folder (no combine across

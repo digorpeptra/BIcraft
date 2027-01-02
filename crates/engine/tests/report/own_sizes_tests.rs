@@ -1,5 +1,5 @@
-//! BIcraft's own visuals from 120 x 80 pixels to a whole page (docs/dev/drawing-limits.md "In a small
-//! place"): the TypeScript of the packages, run with Node when Node is on the PATH, gives way as the
+//! BIcraft's own visuals from 120 x 80 pixels to a whole page (docs/dev/render.md "In a small place"): the
+//! TypeScript of the packages, run with Node when Node is on the PATH, gives way as the
 //! renderer does, over the data and in the modes of `testsupport/own_sizes.rs`. What the drawings
 //! must hold is checked by `bicraft-render`'s own tests.
 
@@ -11,7 +11,7 @@ use crate::own_sizes::{BVIS, Data, KINDS, SCROLLED, SIZES, TINY, input, modes, s
 use crate::tempdir::TempDir;
 
 /// What the renderer draws.
-fn drawn(kind: &str, v: &Value, w: f64, h: f64) -> Value {
+pub(crate) fn drawn(kind: &str, v: &Value, w: f64, h: f64) -> Value {
     if BVIS.contains(&kind) {
         let data = bvis::Data::from_json(&v["data"]);
         let (prims, u) = bvis::layout_units(kind, &data, &v["opts"], w, h).unwrap();
@@ -77,6 +77,22 @@ fn the_typescript_gives_way_as_the_renderer_does() {
         inputs.push((format!("spec, {count} small multiples"), "spec", v));
     }
     let sizes: Vec<[f64; 2]> = SIZES.into_iter().chain(TINY).collect();
+    let ts = ts_drawn(&inputs, &sizes);
+    assert_eq!(ts.len(), inputs.len());
+    let mut errors = Vec::new();
+    for ((name, kind, v), got) in inputs.iter().zip(&ts) {
+        for ([w, h], got) in sizes.iter().zip(got) {
+            if let Err(e) = same(got, &drawn(kind, v, *w, *h), &format!("{name} {w}x{h}")) {
+                errors.push(e.chars().take(400).collect::<String>());
+            }
+        }
+    }
+    let shown: Vec<&String> = errors.iter().step_by(errors.len() / 30 + 1).collect();
+    assert!(errors.is_empty(), "{} errors: {shown:#?}", errors.len());
+}
+
+/// The layouts of every package in one script, which draws each input it is given at each size.
+fn script() -> String {
     let mut js = format!(
         "var fs = require('fs'), B = {{}};\nvar pack = {}\nvar table = {}\nvar spec = {}\n",
         bicraft_engine::chart_pack::layout_script().unwrap(),
@@ -102,6 +118,14 @@ fn the_typescript_gives_way_as_the_renderer_does() {
            });\n\
          })));\n",
     );
+    js
+}
+
+/// What the TypeScript draws of each input (its name, its kind, itself) at each of `sizes`.
+pub(crate) fn ts_drawn(inputs: &[(String, &str, Value)], sizes: &[[f64; 2]]) -> Vec<Vec<Value>> {
+    // (the packages' layouts are the same for every call)
+    static SCRIPT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let js = SCRIPT.get_or_init(script);
     let given: Vec<Value> = inputs.iter().map(|(_, kind, v)| json!([kind, v])).collect();
     let dir = TempDir::new("own-sizes");
     let (script, data, out) = (dir.join("run.js"), dir.join("in.json"), dir.join("out.json"));
@@ -112,16 +136,5 @@ fn the_typescript_gives_way_as_the_renderer_does() {
         .output()
         .unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-    let ts: Vec<Vec<Value>> = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
-    assert_eq!(ts.len(), inputs.len());
-    let mut errors = Vec::new();
-    for ((name, kind, v), got) in inputs.iter().zip(&ts) {
-        for ([w, h], got) in sizes.iter().zip(got) {
-            if let Err(e) = same(got, &drawn(kind, v, *w, *h), &format!("{name} {w}x{h}")) {
-                errors.push(e.chars().take(400).collect::<String>());
-            }
-        }
-    }
-    let shown: Vec<&String> = errors.iter().step_by(errors.len() / 30 + 1).collect();
-    assert!(errors.is_empty(), "{} errors: {shown:#?}", errors.len());
+    serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap()
 }

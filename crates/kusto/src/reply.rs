@@ -33,10 +33,12 @@ pub const MAX_FRAMES: usize = 1_000_000;
 pub const PRODUCT: &str = "Azure Data Explorer";
 
 fn protocol(message: impl Into<String>) -> ConnectError {
-    ConnectError::new(
-        ConnectErrorKind::Network,
-        format!("{PRODUCT}: {}", message.into()),
-    )
+    bicraft_data::wire::protocol(PRODUCT, message)
+}
+
+/// A limit met on this side, or what the connector does not do: `message` says it whole.
+fn stopped(message: impl Into<String>) -> ConnectError {
+    bicraft_data::wire::stopped(PRODUCT, message)
 }
 
 /// The `code` and message of an error object (`{"error": {…}}` or the inner object), the
@@ -104,7 +106,7 @@ fn json_error(e: &serde_json::Error) -> ConnectError {
     let text = e.to_string();
     let lower = text.to_ascii_lowercase();
     if e.is_io() && (lower.contains("timeout") || lower.contains("timed out")) {
-        protocol("the query did not finish within its command timeout")
+        stopped("the query did not finish within its command timeout")
     } else if e.is_io() && lower.contains("limit") {
         ConnectError::new(
             ConnectErrorKind::Limit,
@@ -135,7 +137,7 @@ struct ColumnDef {
 
 fn columns_of(defs: Vec<ColumnDef>) -> Result<Vec<RemoteColumn>, ConnectError> {
     if defs.len() > MAX_COLUMNS {
-        return Err(protocol(format!("more than {MAX_COLUMNS} columns")));
+        return Err(stopped(format!("more than {MAX_COLUMNS} columns")));
     }
     Ok(defs
         .iter()
@@ -338,7 +340,7 @@ impl<'de> Visitor<'de> for FrameSeed<'_, '_, '_> {
         }
         st.frames = st.frames.saturating_add(1);
         if st.frames > MAX_FRAMES {
-            return Err(st.fail(protocol(format!("more than {MAX_FRAMES} frames"))));
+            return Err(st.fail(stopped(format!("more than {MAX_FRAMES} frames"))));
         }
         let r = finish_frame(
             st,
@@ -415,7 +417,7 @@ fn finish_frame(st: &mut State<'_, '_>, f: Frame<'_>) -> Result<(), ConnectError
         }
         "TableFragment" if f.id.is_some() && f.id == st.primary_id => {
             if f.fragment == Some("DataReplace") {
-                return Err(protocol(
+                return Err(stopped(
                     "a progressive answer replaced its rows (DataReplace), which the connector does not read",
                 ));
             }

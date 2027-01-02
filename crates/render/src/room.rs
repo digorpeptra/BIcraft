@@ -2,7 +2,7 @@
 //! visuals' TypeScript (`crates/engine/src/visual_runtime/room.ts`): first the axis titles, then the
 //! legend (beside a low and wide drawing, else left out), then the axis's values and names, every
 //! other one, and last the items without room, which are counted (`crate::cuts`).
-//! docs/dev/drawing-limits.md "In a small place" has the order.
+//! docs/dev/render.md "In a small place" has the order.
 //! Role: render visual
 
 use crate::look::{clip_to, width_units};
@@ -76,6 +76,24 @@ pub(crate) fn name(s: &str, size: f64, width: f64) -> String {
         clip_to(s, n as usize)
     } else {
         String::new()
+    }
+}
+
+/// The smallest size a name is written at before it is cut.
+const LEAST_NAME: f64 = 8.0;
+
+/// The size under `size`, to a tenth, at which `s` is whole in `width` pixels: `size` itself where it is, or where
+/// it would be cut at the smallest one too.
+pub(crate) fn name_size(s: &str, size: f64, width: f64) -> f64 {
+    let units = width_units(s) as f64 * 0.55;
+    if units * size <= width + 0.01 {
+        return size;
+    }
+    let less = (width / units * 10.0).floor() / 10.0;
+    if less >= LEAST_NAME && less < size {
+        less
+    } else {
+        size
     }
 }
 

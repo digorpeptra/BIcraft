@@ -11,7 +11,7 @@
 //!
 //! Role: parse value type
 
-use bicraft_data::connect::{RemoteColumn, RemoteType, RemoteValue, ValueWriter};
+use bicraft_data::connect::{RemoteColumn, RemoteType, RemoteValue, ValueWriter, ticks_below};
 
 use crate::ccsid;
 
@@ -276,7 +276,7 @@ pub fn sqlca(r: &mut Fd<'_>) -> Result<Option<Sqlca>, Short> {
         let s = r.vcs(r.rep.sbcs)?;
         let tokens = if m.is_empty() { s } else { m };
         ca.tokens = tokens
-            .split('\u{FF}')
+            .split(['\u{FF}', '\u{FFFD}'])
             .filter(|t| !t.is_empty())
             .collect::<Vec<_>>()
             .join(", ")
@@ -477,6 +477,46 @@ pub enum Kind {
     FixBytes(usize),
     VarBytes,
     Logical,
+    /// A large object: its length in `size` bytes here, its `unit`-byte characters in `ccsid` (bytes when `None`) in an
+    /// object of its own after the block ([`Row::Waiting`]).
+    Lob {
+        size: usize,
+        unit: usize,
+        ccsid: Option<u16>,
+    },
+}
+
+/// A large object a row waits for: the place of its value, and how it is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Due {
+    pub at: usize,
+    pub bytes: usize,
+    /// A null indicator precedes its data.
+    pub nullable: bool,
+    pub ccsid: Option<u16>,
+}
+
+impl Due {
+    /// The value in `data`, an `EXTDTA` object's.
+    pub fn read(&self, data: &[u8]) -> Result<RemoteValue, Short> {
+        let data = match (self.nullable, data.split_first()) {
+            (false, _) => data,
+            (true, Some((0, rest))) => rest,
+            (true, Some(_)) => return Ok(RemoteValue::Null),
+            (true, None) => return Err(Short::Bad("a large object without its null indicator".into())),
+        };
+        if data.len() != self.bytes {
+            return Err(Short::Bad(format!(
+                "a large object of {} bytes where its row says {}",
+                data.len(),
+                self.bytes
+            )));
+        }
+        Ok(match self.ccsid {
+            Some(c) => RemoteValue::Text(text_of(c, data)?),
+            None => RemoteValue::Binary(data.to_vec()),
+        })
+    }
 }
 
 /// Whether a column of `d` holds bytes rather than text (`FOR BIT DATA`, CCSID 0 or 65535).
@@ -551,7 +591,21 @@ pub fn kind(w: Wire, d: &Described, rep: Rep) -> Result<Kind, String> {
             ccsid: text_ccsid(rep.graphic),
         },
         drda::LOBBYTES | drda::LOBCSBCS | drda::LOBCDBCS | drda::LOBCMIXED => {
-            return Err("a large object (BLOB, CLOB or DBCLOB), which bicraft does not read yet: CAST it to VARCHAR or VARBINARY in the query".into());
+            // (the high bit: a length that stands for the data, which follow in an object of their own)
+            let size = usize::from(w.len & 0x7FFF);
+            if w.len & 0x8000 == 0 || !matches!(size, 1..=8) {
+                return Err(format!(
+                    "a large object laid out as 0x{:04X}, which bicraft does not read",
+                    w.len
+                ));
+            }
+            let (unit, ccsid) = match w.ty {
+                drda::LOBBYTES => (1, None),
+                drda::LOBCSBCS => (1, Some(text_ccsid(rep.sbcs))),
+                drda::LOBCMIXED => (1, Some(text_ccsid(rep.mixed))),
+                _ => (2, Some(text_ccsid(rep.graphic))),
+            };
+            Kind::Lob { size, unit, ccsid }
         }
         drda::FLOAT16 => {
             return Err("a DECFLOAT(34) value, which bicraft does not read yet: CAST it to DECIMAL or DOUBLE in the query".into());
@@ -717,6 +771,11 @@ fn millis_of(p: &[&str]) -> Option<u32> {
     Some(h * 3_600_000 + m * 60_000 + s * 1000 + ms)
 }
 
+/// The digits below the millisecond of the time whose parts are `p`.
+fn below(p: &[&str]) -> u16 {
+    ticks_below(&format!(".{}", p.get(3).copied().unwrap_or_default()))
+}
+
 /// The text of fixed or varying characters in `ccsid`, trailing blanks kept.
 fn text_of(ccsid: u16, b: &[u8]) -> Result<String, Short> {
     ccsid::decode(ccsid, b).map_err(Short::Bad)
@@ -778,17 +837,19 @@ pub fn value(r: &mut Fd<'_>, k: Kind, max_value: usize, out: &mut dyn ValueWrite
                 }
                 Kind::Time(_) => RemoteValue::Time {
                     millis: millis_of(&p).ok_or_else(|| bad("TIME", b))?,
-                },
+                }
+                .finer(below(&p)),
                 _ => {
                     let (year, month, day) = date_of(&p).ok_or_else(|| bad("TIMESTAMP", b))?;
-                    let millis =
-                        millis_of(p.get(3..).unwrap_or_default()).ok_or_else(|| bad("TIMESTAMP", b))?;
+                    let time = p.get(3..).unwrap_or_default();
+                    let millis = millis_of(time).ok_or_else(|| bad("TIMESTAMP", b))?;
                     RemoteValue::DateTime {
                         year,
                         month,
                         day,
                         millis,
                     }
+                    .finer(below(time))
                 }
             }
         }
@@ -815,6 +876,7 @@ pub fn value(r: &mut Fd<'_>, k: Kind, max_value: usize, out: &mut dyn ValueWrite
             }
             RemoteValue::Binary(r.take(n)?.to_vec())
         }
+        Kind::Lob { .. } => return Err(Short::Bad("a large object outside a row".into())),
     };
     out.value(v);
     Ok(())
@@ -832,6 +894,8 @@ pub struct Slot {
 pub enum Row {
     /// A row of values.
     Values(Vec<RemoteValue>),
+    /// A row whose large objects follow, in this order: null until then.
+    Waiting(Vec<RemoteValue>, Vec<Due>),
     /// The end of the answer (SQLCODE +100).
     End,
     /// A warning without data: nothing to hand over.
@@ -866,14 +930,41 @@ fn row_inner(r: &mut Fd<'_>, slots: &[Slot], max_value: usize) -> Result<Row, Sh
         return Ok(Row::Skip);
     }
     let mut values = Vec::with_capacity(slots.len());
+    let mut due = Vec::new();
     for s in slots {
         if s.nullable && r.null()? {
             values.push(RemoteValue::Null);
             continue;
         }
-        value(r, s.kind, max_value, &mut values)?;
+        let Kind::Lob { size, unit, ccsid } = s.kind else {
+            value(r, s.kind, max_value, &mut values)?;
+            continue;
+        };
+        let n = r.take(size)?.iter().fold(0u64, |n, b| n << 8 | u64::from(*b));
+        let bytes = usize::try_from(n).unwrap_or(usize::MAX).saturating_mul(unit);
+        if bytes > max_value {
+            return Err(Short::Bad("a value larger than the cap".into()));
+        }
+        if bytes == 0 {
+            // nothing follows for an empty one
+            values.push(ccsid.map_or(RemoteValue::Binary(Vec::new()), |_| {
+                RemoteValue::Text(String::new())
+            }));
+            continue;
+        }
+        due.push(Due {
+            at: values.len(),
+            bytes,
+            nullable: s.nullable,
+            ccsid,
+        });
+        values.push(RemoteValue::Null);
     }
-    Ok(Row::Values(values))
+    Ok(if due.is_empty() {
+        Row::Values(values)
+    } else {
+        Row::Waiting(values, due)
+    })
 }
 
 #[cfg(test)]
@@ -968,9 +1059,30 @@ mod tests {
                 month: 12,
                 day: 11,
                 millis: 49_530_123
-            }]
+            }
+            .finer(4560)]
         );
         assert!(read(Kind::Date(10), "2026-13-11").is_err() && read(Kind::Time(8), "24.00.00").is_err());
         assert_eq!(read(Kind::Date(10), "2026-12"), Err(Short::More));
+    }
+
+    /// The message tokens stand apart whatever code page the server writes them in: the 0xFF between two
+    /// is not a character of UTF-8.
+    #[test]
+    fn message_tokens_are_told_apart() {
+        let x86 = Rep::new("QTDSQLX86", None, None, None).unwrap();
+        let mut b = vec![0];
+        b.extend((-206i32).to_le_bytes());
+        b.extend(b"42703SQLRI01F");
+        b.push(0);
+        b.extend([0; 24]);
+        b.extend([b' '; 11]);
+        b.extend([0, 0]);
+        let tokens = b"A.X\xFFB.Y";
+        b.extend([0, tokens.len() as u8]);
+        b.extend(tokens);
+        b.extend([0, 0, 0xFF]);
+        let ca = sqlca(&mut Fd::new(&b, x86)).unwrap().unwrap();
+        assert_eq!(ca.tokens, "A.X, B.Y");
     }
 }

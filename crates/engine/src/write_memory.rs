@@ -12,7 +12,7 @@ use bicraft_env::aside::SetAside;
 use bicraft_mem::{Class, Pool, Reservation, WriteTicket, size_text};
 use bicraft_model::{SemanticModel, Table};
 use bicraft_pbix::structural::{
-    DataModelEditor, ENCODE_AHEAD_BYTES, ENCODE_ROW_BYTES, EncodedTable, StructuralData, asked_again,
+    Again, DataModelEditor, ENCODE_AHEAD_BYTES, ENCODE_ROW_BYTES, EncodedTable, StructuralData, asked_again,
     is_related,
 };
 use bicraft_vertipaq::{CodedColumn, GrowingColumn, JoinedColumn};
@@ -22,6 +22,55 @@ use crate::preview::store::StoredPart;
 
 /// How long a write that lacks room waits for what works in the background.
 const BACKGROUND_ENDS: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The bytes a stored column takes for a row while it is read: its id, then its code.
+const READ_ROW_BYTES: usize = 8;
+
+/// The bytes reading a dictionary takes for one of it: the file, its values, and those of the column made of them.
+const READ_DICTIONARY: usize = 4;
+
+/// What reading back a column of `rows` rows with a dictionary of so many bytes takes.
+pub(crate) fn read_bytes(rows: u64, dictionary: usize) -> usize {
+    let rows = usize::try_from(rows).unwrap_or(usize::MAX);
+    rows.saturating_mul(READ_ROW_BYTES)
+        .saturating_add(dictionary.saturating_mul(READ_DICTIONARY))
+}
+
+/// See [`WriteMemory::reading`].
+pub(crate) struct Reading {
+    held: Reservation,
+}
+
+impl Reading {
+    /// Reserves what reading `table[column]` takes beside the columns `read` already.
+    pub fn column(
+        &mut self,
+        editor: &DataModelEditor<'_>,
+        table: &str,
+        column: &str,
+        read: &Cols,
+    ) -> Result<(), String> {
+        if self.held.limit().is_none() {
+            return Ok(());
+        }
+        // (one that is not there is said by its reading)
+        let Ok((rows, dictionary)) = editor.stored_size(table, column) else {
+            return Ok(());
+        };
+        let (rows, bytes) = (
+            usize::try_from(rows).unwrap_or(usize::MAX),
+            read_bytes(rows, dictionary),
+        );
+        self.held.set(held_bytes(read));
+        self.held.grow(bytes, None, &mut |_| 0).map_err(|e| {
+            format!(
+                "column '{table}'[{column}] ({rows} rows) is read back to be written again and needs about {} of \
+                 memory, {e}",
+                size_text(bytes)
+            )
+        })
+    }
+}
 
 /// The share of a source that must be read before the size of its table is estimated from it.
 const ESTIMATE_FROM: u64 = 16;
@@ -42,7 +91,7 @@ pub(crate) const HELD_FILES: usize = if cfg!(test) { 1 << 20 } else { 128 << 20 
 
 /// The bytes of a new part held until the package is written, past which it goes to a temporary file: an eighth of
 /// the limit. The rows written before it took more, and it is written once instead of twice.
-fn part_held(pool: &Pool) -> usize {
+pub(crate) fn part_held(pool: &Pool) -> usize {
     const LEAST: usize = if cfg!(test) { 1 << 20 } else { 64 << 20 };
     pool.limit().map_or(1 << 30, |limit| limit / 8).max(LEAST)
 }
@@ -65,7 +114,7 @@ impl Drop for WriteMemory {
 fn work_beside() -> usize {
     const BLOCKS: usize = 32 << 20;
     const A_THREAD: usize = 16 << 20;
-    let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let threads = bicraft_env::threads::processors();
     let threads = threads.min(bicraft_xpress9::datamodel::MAX_AUTO_THREADS);
     BLOCKS.saturating_add(threads.saturating_mul(A_THREAD))
 }
@@ -74,7 +123,7 @@ fn work_beside() -> usize {
 /// questions can be asked of it.
 pub(crate) fn by_ranges() -> bicraft_pbix::DataModelLimits {
     bicraft_pbix::DataModelLimits {
-        max_bytes: crate::preview::MAX_BACKUP_BYTES,
+        max_bytes: crate::preview::RANGED_BACKUP_BYTES,
         ..bicraft_pbix::DataModelLimits::default()
     }
 }
@@ -129,6 +178,9 @@ impl WriteMemory {
                 return Ok((memory, editor));
             }
         }
+        if !crate::preview::may_hold(part) {
+            return Err(bicraft_pbix::Error::DataModelTooLargeToWrite(part.len()).to_string());
+        }
         let mut memory = Self::new(pool, part.len())?;
         let editor = {
             let bytes = part.bytes().map_err(|e| e.to_string())?;
@@ -177,6 +229,24 @@ impl WriteMemory {
         }
     }
 
+    /// What is counted now, for [`WriteMemory::back_to`].
+    pub fn counted(&self) -> usize {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner).bytes()
+    }
+
+    /// What was counted since `counted` was let go of: a try that failed, before another.
+    pub fn back_to(&self, counted: usize) {
+        self.held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .shrink_to(counted);
+    }
+
+    /// What to tell of the temporary file ([`SetAside::told`]).
+    pub fn told(&self) -> Option<String> {
+        self.aside.as_ref().and_then(|a| a.told())
+    }
+
     fn freed(&self, bytes: usize) {
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         let left = held.bytes().saturating_sub(bytes);
@@ -214,6 +284,13 @@ impl WriteMemory {
         self.grow(bytes).map_err(|e| too_large(table, rows, bytes, &e))
     }
 
+    /// What reading a table back from the stored data takes, counted before each column is.
+    pub fn reading(&self) -> Reading {
+        Reading {
+            held: self.pool.empty(Class::Io),
+        }
+    }
+
     /// Reserves the values of a computed column.
     pub fn column(&self, table: &str, column: &str, values: &CodedColumn) -> Result<(), String> {
         if self.pool.limit().is_none() {
@@ -232,10 +309,28 @@ impl WriteMemory {
     /// Reserves a stored column that is written again beside what [`WriteMemory::encoding`]
     /// counted (`DataModelEditor::with_count`): its values, its files, and what encoding the largest of
     /// these columns takes.
-    pub fn written_again(&self, table: &str, column: &str, values: &CodedColumn) -> Result<(), String> {
+    /// Before it is read, what its rows take meanwhile is.
+    pub fn written_again(&self, table: &str, column: &str, values: Again<'_>) -> Result<(), String> {
         if self.pool.limit().is_none() {
             return Ok(());
         }
+        let refused = |rows: usize, bytes: usize, e: bicraft_mem::Refused| {
+            format!(
+                "column '{table}'[{column}] ({rows} rows) is written again for a relationship and needs about \
+                 {} of memory, {e}",
+                size_text(bytes)
+            )
+        };
+        let values = match values {
+            Again::Rows(rows) => {
+                let rows = usize::try_from(rows).unwrap_or(usize::MAX);
+                let bytes = rows.saturating_mul(READ_ROW_BYTES);
+                return self.grow(bytes).map_err(|e| refused(rows, bytes, e));
+            }
+            Again::Read(values) => values,
+        };
+        // (what was counted for reading it is given back)
+        self.freed(values.len().saturating_mul(READ_ROW_BYTES));
         let work = work_bytes(values);
         let before = self.work.fetch_max(work, Ordering::Relaxed);
         let bytes = sum([
@@ -244,14 +339,7 @@ impl WriteMemory {
             work.saturating_sub(before),
         ]
         .into_iter());
-        self.grow(bytes).map_err(|e| {
-            format!(
-                "column '{table}'[{column}] ({} rows) is written again for a relationship and needs about \
-                 {} of memory, {e}",
-                values.len(),
-                size_text(bytes)
-            )
-        })
+        self.grow(bytes).map_err(|e| refused(values.len(), bytes, e))
     }
 
     pub fn pool(&self) -> &'static Pool {
@@ -560,6 +648,11 @@ impl Loading {
         }
     }
 
+    /// The memory limit they are held against.
+    pub fn pool(&self) -> &'static Pool {
+        self.pool
+    }
+
     /// The rows are held to answer questions, not written.
     pub fn to_be_asked(pool: &'static Pool) -> Self {
         Loading {
@@ -671,7 +764,7 @@ fn encoded_bytes(c: &CodedColumn, rows: usize) -> usize {
 /// the start of a text's sort key.
 fn work_bytes(c: &CodedColumn) -> usize {
     const SEGMENT_ROWS: usize = 1 << 20;
-    let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let threads = bicraft_env::threads::processors();
     let rows = c.len().min(threads.saturating_mul(SEGMENT_ROWS));
     let text = c.text_bytes();
     // (texts left where they were read are compared there, not copied)
@@ -692,7 +785,7 @@ fn turn_bytes(c: &CodedColumn, related: bool) -> usize {
     const SEGMENT_ROWS: usize = 1 << 20;
     /// The pages of texts written together.
     const PAGES: usize = 160 << 20;
-    let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let threads = bicraft_env::threads::processors();
     let rows = c.len().min(threads.saturating_mul(SEGMENT_ROWS));
     let distinct = c.distinct_len();
     let bits = usize::BITS.saturating_sub(distinct.leading_zeros()) as usize;
