@@ -462,11 +462,12 @@ impl Run<'_, '_, '_> {
         Ok(out)
     }
 
-    /// The row of a table that each row of `f` is, as filters.
+    /// The row of a table that each row of `f` is, as filters: on it and on the tables it leads to but `spared`.
     pub(super) fn row_filters(
         &mut self,
         rows: Rows,
         t: TabId,
+        spared: &HashSet<TabId>,
         f: &Rc<Frame>,
     ) -> Out<(Vec<By>, Option<Rowed>)> {
         let Some((at, rel)) = self.rows.get(rows).cloned().flatten() else {
@@ -479,7 +480,7 @@ impl Run<'_, '_, '_> {
         let from = self.origin(t, &base.rels);
         let map = self.map(f, &at)?;
         let (mut out, mut rowed) = (Vec::new(), None);
-        for (d, u) in self.leads_to(&base, t)? {
+        for (d, u) in self.leads_but(&base, t, spared)? {
             let Some(u) = u else {
                 // (the rows that are the same as this one)
                 let (class, lists) = self.same_rows(t)?;
@@ -519,8 +520,9 @@ impl Run<'_, '_, '_> {
         let n = self.eng.rows(t)?;
         let mut parts = Vec::new();
         for c in self.eng.value_cols(t) {
-            // (but by a column whose values are not there: the calculated one that is being computed is one)
-            if self.eng.col(c).is_ok() {
+            // (but by a column whose values are not there: the calculated one that is being computed is one, and none is
+            // computed for it, since rows equal in the others are equal there)
+            if !self.eng.not_computed(c) && self.eng.col(c).is_ok() {
                 parts.push((self.row_codes(c)?, 0));
             }
         }

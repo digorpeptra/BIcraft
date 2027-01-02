@@ -3550,7 +3550,8 @@ impl<'c, 'a> Engine<'c, 'a> {
         cols.sort_by_key(|c| !keys.contains(c));
         for c in cols {
             // (nor is one asked for that a DirectQuery table was read without: what needs every column asks for it)
-            if !self.left_at_source(c) && self.row_each(c).unwrap_or(false) {
+            // (nor a calculated column computed for it: its expression may need this answer)
+            if !self.left_at_source(c) && !self.not_computed(c) && self.row_each(c).unwrap_or(false) {
                 found = Some(c);
                 break;
             }
@@ -4240,10 +4241,15 @@ impl<'c, 'a> Engine<'c, 'a> {
             kind: FKind::Rows(Arc::new(m)),
         }];
         let path = self.expanded_in(fc, t);
+        let unread = self.unread_of(&path)?;
         for &(d, how) in &path {
             let Some((r, from)) = how else {
                 continue;
             };
+            if unread.contains(&d) {
+                out.push(self.row_filter(d, NONE));
+                continue;
+            }
             let Some(sub) = masks.get(&from).cloned() else {
                 continue;
             };
@@ -4519,7 +4525,8 @@ impl<'c, 'a> Engine<'c, 'a> {
                         }
                     } else {
                         let mut datas = Vec::new();
-                        for c in self.table_cols(*table) {
+                        let cols = self.table_cols(*table);
+                        for c in self.telling(*table, &cols) {
                             if let Ok(d) = self.col(c) {
                                 datas.push(d);
                             }

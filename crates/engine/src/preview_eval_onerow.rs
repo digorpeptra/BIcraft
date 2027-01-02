@@ -51,7 +51,11 @@ impl Engine<'_, '_> {
             return Ok(None);
         }
         let path = self.expanded_in(fc, t);
+        let unread = self.unread_of(&path)?;
         for (d, _) in &path {
+            if unread.contains(d) {
+                continue;
+            }
             // (what a source would be asked for, to know the rows of a table)
             let read = self.tabs.get(*d).is_some_and(|t| t.imported);
             if !read || self.unique_col(*d)?.is_none() {
@@ -60,6 +64,10 @@ impl Engine<'_, '_> {
         }
         let mut out = Vec::with_capacity(path.len());
         for (d, how) in &path {
+            if unread.contains(d) {
+                out.push(self.row_filter(*d, NONE));
+                continue;
+            }
             let of = match how {
                 None => row,
                 Some(_) => {
@@ -83,6 +91,69 @@ impl Engine<'_, '_> {
             });
         }
         Ok(Some(out))
+    }
+
+    /// The calculated tables of `path`, past its first, that have no rows yet, and those reached through them. A row's
+    /// filter on one is on the row [`NONE`]: what reads it is an error, and it goes unread with the filters an
+    /// `ALL` or `ALLEXCEPT` of the expanded table removes. So a calculated column of a fact is computed before the
+    /// calculated table it leads to, which reads that column.
+    pub(super) fn unread_of(&mut self, path: &[(TabId, Option<(usize, TabId)>)]) -> Result<Vec<TabId>, Fail> {
+        let mut out = Vec::new();
+        for (d, how) in path {
+            let Some((_, from)) = how else {
+                continue;
+            };
+            let calculated = || {
+                let name = &self.tabs.get(*d)?.name;
+                let t = crate::preview::store::model_table(self.ctx.model, name)?;
+                Some(t.partitions.iter().any(|p| p.source_type == "calculated"))
+            };
+            if out.contains(from) {
+                out.push(*d);
+            } else if self.tabs.get(*d).is_some_and(|t| t.rows.is_some()) {
+                // (its rows are known)
+            } else if calculated().unwrap_or(false) {
+                match self.rows(*d) {
+                    Ok(_) => {}
+                    Err(Fail::Miss(m)) if !crate::preview::may_pass(&m) => out.push(*d),
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The error of a filter on the row [`NONE`] of `t`, a table without rows yet ([`Self::unread_of`]).
+    fn there(&mut self, t: TabId, row: u32) -> Result<(), Fail> {
+        if row != NONE {
+            return Ok(());
+        }
+        self.rows(t)?;
+        let name = self.tabs.get(t).map_or("", |t| &t.name);
+        Err(Fail::Miss(crate::preview::store::Miss::Unavailable(format!(
+            "calculated table '{name}' is not computed yet"
+        ))))
+    }
+
+    /// The columns among `cols`, of `t`, that tell its rows apart: all but the calculated columns not computed yet
+    /// where every other column is there, since rows equal on those are equal on these.
+    pub(super) fn telling(&self, t: TabId, cols: &[ColId]) -> Vec<ColId> {
+        let waits: Vec<ColId> = (self.table_cols(t).into_iter())
+            .filter(|c| self.not_computed(*c))
+            .collect();
+        let whole = (self.table_cols(t).iter()).all(|c| waits.contains(c) || cols.contains(c));
+        (cols.iter().copied())
+            .filter(|c| !whole || !waits.contains(c))
+            .collect()
+    }
+
+    /// Whether `c` is a calculated column whose values nothing holds: asking for it computes it.
+    pub(super) fn not_computed(&self, c: ColId) -> bool {
+        let Some(info) = self.cols.get(c).filter(|i| i.data.is_none()) else {
+            return false;
+        };
+        let table = self.tabs.get(info.table).map_or("", |t| &t.name);
+        self.ctx.column_waits(table, &info.name)
     }
 
     /// The filter on the whole row `row` of `t` (as many as its rows: the blank row).
@@ -166,15 +237,18 @@ impl Engine<'_, '_> {
             // (the blank row, past the others, is blank everywhere)
             Some((c, eng.col(c).ok()?.codes.get(row as usize).unwrap_or(0)))
         };
+        self.there(f.table, row)?;
         if let Some(k) = self.tells_row(f.table, &f.cols)? {
             return Ok(code(self, k).into_iter().collect());
         }
-        Ok(f.cols.iter().filter_map(|c| code(self, *c)).collect())
+        let cols = self.telling(f.table, &f.cols);
+        Ok(cols.into_iter().filter_map(|c| code(self, c)).collect())
     }
 
     /// Whether the filter `f` on row `row` of its table, of `n` rows, keeps the blank row: the row itself, or a row that is blank
     /// in all the columns it is left with, as a written filter on a blank does (Desktop 2.161.851.0, G892).
     pub(super) fn row_keeps_blank(&mut self, f: &Filter, row: u32, n: usize) -> Result<bool, Fail> {
+        self.there(f.table, row)?;
         if row as usize >= n {
             return Ok(true);
         }
@@ -186,6 +260,7 @@ impl Engine<'_, '_> {
 
     /// Which of the `n` rows of its table (the last one its blank row) the filter `f` on row `row` keeps.
     pub(super) fn row_mask(&mut self, f: &Filter, row: u32, n: usize) -> Result<Vec<bool>, Fail> {
+        self.there(f.table, row)?;
         let mut m = vec![false; n.saturating_add(1)];
         if self.tells_row(f.table, &f.cols)?.is_some() {
             if let Some(kept) = m.get_mut((row as usize).min(n)) {

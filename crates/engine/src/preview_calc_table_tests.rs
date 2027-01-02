@@ -188,3 +188,46 @@ fn view_as_reads_the_calculated_table_as_computed_without_roles() {
         );
     }
 }
+
+/// A fact leads to a calculated table that reads a calculated column of the fact: the column takes away the filters of
+/// its row's whole expanded table but on its own columns, so it does not need that table, and none needs itself.
+#[test]
+fn a_fact_column_does_not_need_the_calculated_table_its_rows_lead_to() {
+    let mut s = loaded();
+    run(
+        &mut s,
+        "table.import",
+        json!({"name": "Places",
+               "dax": "ADDCOLUMNS(DISTINCT(Sales[Region]), \"Big\", CALCULATE(COUNTROWS(Sales), Sales[Size] = \"big\"))"}),
+    );
+    run(
+        &mut s,
+        "relationship.add",
+        json!({"from": "Sales[Region]", "to": "Places[Region]"}),
+    );
+    let m = s.model.as_mut().unwrap();
+    let sales = m.table_mut("Sales").unwrap();
+    for (name, data_type, e) in [
+        (
+            "In region",
+            bicraft_model::DataType::Int64,
+            "CALCULATE(SUM(Sales[Amount]), ALLEXCEPT(Sales, Sales[Region]))",
+        ),
+        (
+            "Size",
+            bicraft_model::DataType::String,
+            "IF(Sales[In region] > 6, \"big\", \"small\")",
+        ),
+    ] {
+        sales.columns.push(bicraft_model::Column {
+            name: name.into(),
+            data_type,
+            expression: Some(e.into()),
+            ..Default::default()
+        });
+    }
+    let q = "EVALUATE SELECTCOLUMNS(Sales, \"t\", Sales[In region]) ORDER BY [t]";
+    assert_eq!(first(&mut s, q), [json!(5), json!(17), json!(17)]);
+    let q = "EVALUATE SELECTCOLUMNS(FILTER(Places, Places[Big] > 0), \"t\", Places[Region] & Places[Big])";
+    assert_eq!(first(&mut s, q), [json!("North2")]);
+}

@@ -2310,6 +2310,23 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
         Ok(out)
     }
 
+    /// The tables that a row of `home` leads to and whose filters an argument of `c` takes away whole: they are not read for
+    /// it. A calculated column of a fact (`CALCULATE(…, ALLEXCEPT(Sales, Sales[Day]))`) is computed before the calculated
+    /// table its rows lead to, which may read that column.
+    fn taken_away(&self, c: &Calc, home: TabId) -> HashSet<TabId> {
+        if c.of_group || !c.selected.is_empty() || self.turns {
+            return HashSet::new();
+        }
+        let same = c.same.iter().filter(|e| e.table.is_none() && !e.keep);
+        let gone: HashSet<ColId> = same.flat_map(|e| self.freed_by(&e.written)).collect();
+        if gone.is_empty() {
+            return HashSet::new();
+        }
+        let to = self.eng.expanded(home).into_iter().map(|(d, _)| d);
+        to.filter(|d| *d != home && self.eng.table_cols(*d).iter().all(|c| gone.contains(c)))
+            .collect()
+    }
+
     fn calculated_for(
         &mut self,
         read: Option<Needs>,
@@ -2546,7 +2563,8 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
             let turned: Vec<By> = match r.model {
                 // (a row of a table filters the tables it leads to as well)
                 Some(t) => {
-                    let (by, own) = self.row_filters(r.rows, t, f)?;
+                    let less = self.taken_away(c, t);
+                    let (by, own) = self.row_filters(r.rows, t, &less, f)?;
                     turned_rows = own;
                     by
                 }

@@ -193,6 +193,8 @@ impl StructEval {
             let data = data.map_err(miss_text)?;
             map.insert(name.to_lowercase(), Arc::new(data));
         }
+        // (a column that failed for want of this table is computed again)
+        self.st.computed.retain(|_, (_, c)| c.is_ok());
         if stored {
             self.st.provided_rows.insert(lower.clone(), rows);
             if let Some(t) = model_table(&self.model, table) {
@@ -227,6 +229,8 @@ impl StructEval {
     ) -> Result<(), String> {
         let data = Arc::new(ColData::of_coded(values).map_err(miss_text)?);
         let lower = table.to_lowercase();
+        // (a column that failed for want of this one is computed again)
+        self.st.computed.retain(|_, (_, c)| c.is_ok());
         if let Some((_, Ok(lit))) = self.st.literal.get_mut(&lower) {
             let mut next = LiteralTable::of(lit.rows, lit.columns.clone());
             next.waiting = lit.waiting.clone();
