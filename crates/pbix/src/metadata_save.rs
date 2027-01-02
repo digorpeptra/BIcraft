@@ -36,6 +36,9 @@ pub struct StoredModel<'s> {
     base: SemanticModel,
 }
 
+/// What takes the pieces of a backup, given how many of the first bytes of each it had already ([`StoredModel::each_window`]).
+pub type Window<'f> = dyn FnMut(&[u8], usize) -> Result<(), String> + 'f;
+
 /// The folder a backup's log says it was made in when BIcraft writes it (docs/formats/datamodel-fresh.md).
 const OWN_FOLDER: &str = r"\\?\C:\bicraft\Data";
 /// How the folder that takes the place of another starts.
@@ -44,21 +47,24 @@ pub const NO_FOLDER: &str = r"C:\redacted\x";
 /// The backup `abf` with the folders of the machine that made it, which its log says before the name of
 /// each file, replaced by others of the same length; whether there was one.
 fn without_folders(abf: &mut [u8]) -> Result<bool, Error> {
-    let (log, folders) = {
-        let read = bicraft_abf::Abf::parse(abf)?;
-        let log = read
-            .files()
-            .iter()
-            .find(|f| f.kind == bicraft_abf::FileKind::BackupLog);
-        let Some(log) = log.filter(|f| f.size == f.stored_size) else {
-            return Ok(false);
-        };
-        let range = log.offset..log.offset.saturating_add(log.size);
-        let Some(Ok((text, _))) = abf
-            .get(range.clone())
-            .map(|b| bicraft_opc::decode_text("BackupLog", b))
-        else {
-            return Ok(false);
+    let log = log_of(bicraft_abf::Abf::parse(abf)?.files());
+    Ok(log
+        .and_then(|log| abf.get_mut(log))
+        .is_some_and(log_without_folders))
+}
+
+/// Where the log of a backup of the files `files` is, unless it is compressed there.
+fn log_of(files: &[FileEntry]) -> Option<Range<usize>> {
+    let log = files.iter().find(|f| f.kind == bicraft_abf::FileKind::BackupLog);
+    let log = log.filter(|f| f.size == f.stored_size)?;
+    Some(log.offset..log.offset.saturating_add(log.size))
+}
+
+/// [`without_folders`] of the log alone.
+fn log_without_folders(bytes: &mut [u8]) -> bool {
+    let folders = {
+        let Ok((text, _)) = bicraft_opc::decode_text("BackupLog", bytes) else {
+            return false;
         };
         let mut folders = Vec::new();
         for (open, close) in [
@@ -81,11 +87,11 @@ fn without_folders(abf: &mut [u8]) -> Result<bool, Error> {
                 }
             }
         }
-        (range, folders)
+        folders
     };
-    let Some(bytes) = abf.get_mut(log).filter(|_| !folders.is_empty()) else {
-        return Ok(false);
-    };
+    if folders.is_empty() {
+        return false;
+    }
     // the longest first: one may be in another
     let mut folders = folders;
     folders.sort_by_key(|f| std::cmp::Reverse(f.len()));
@@ -114,21 +120,40 @@ fn without_folders(abf: &mut [u8]) -> Result<bool, Error> {
             }
         }
     }
-    Ok(true)
+    true
 }
 
 /// The `DataModel` part `part` with what its metadata database keeps of deleted and moved rows
 /// zeroed ([`bicraft_sqlite::wipe_free_space`]), and without the folders of the machine that made it
 /// ([`without_folders`]); `None`: it keeps nothing.
 pub fn without_deleted_rows(part: &[u8], limits: &DataModelLimits) -> Result<Option<Vec<u8>>, Error> {
+    // (a part that is not read by ranges is decompressed)
+    deleted_rows_by_ranges(part, limits).or_else(|_| deleted_rows_of_the_whole(part, limits))
+}
+
+/// [`without_deleted_rows`] with the blocks of what stays copied: nothing else of the backup is held.
+fn deleted_rows_by_ranges(part: &[u8], limits: &DataModelLimits) -> Result<Option<Vec<u8>>, Error> {
+    let source = &part;
+    let mut m = StoredModel::open(source, limits)?;
+    let folders = m.forget_folders()?;
+    let (sqlitedb, wiped) = wiped(&m.sqlitedb)?;
+    if wiped == 0 && !folders {
+        return Ok(None);
+    }
+    let edits = Edits {
+        sqlitedb,
+        ..Edits::default()
+    };
+    m.rewritten(edits, None)?.map(held).transpose()
+}
+
+fn deleted_rows_of_the_whole(part: &[u8], limits: &DataModelLimits) -> Result<Option<Vec<u8>>, Error> {
     let info = bicraft_xpress9::inspect_datamodel(part)?;
     let mut abf = crate::decompress_data_model(part, limits)?;
     let folders = without_folders(&mut abf)?;
     let edits = {
         let read = bicraft_abf::Abf::parse(&abf)?;
-        let old = read.metadata_sqlitedb().ok_or(Error::NoMetadata)?;
-        let (sqlitedb, wiped) = bicraft_sqlite::wipe_free_space(old)
-            .map_err(|e| Error::Abf(bicraft_abf::Error::Write(format!("metadata.sqlitedb: {e}"))))?;
+        let (sqlitedb, wiped) = wiped(read.metadata_sqlitedb().ok_or(Error::NoMetadata)?)?;
         if wiped == 0 {
             return if folders {
                 crate::structural::seal(&info, abf).map(Some)
@@ -141,30 +166,21 @@ pub fn without_deleted_rows(part: &[u8], limits: &DataModelLimits) -> Result<Opt
             ..Edits::default()
         }
     };
-    // the blocks of what stays are copied when the part is read by ranges
-    let source = &part;
-    if !folders
-        && let Ok(m) = StoredModel::open(source, limits)
-        && let Ok(new) = m.rewritten(
-            Edits {
-                sqlitedb: edits.sqlitedb.clone(),
-                ..Edits::default()
-            },
-            None,
-        )
-    {
-        return new.map(held).transpose();
-    }
     let new = crate::structural::backup(&abf, edits)?.over(abf)?;
     crate::structural::seal(&info, new).map(Some)
 }
 
-/// The stored rows of `abf` (segments, their statistics, dictionaries and hash indexes) that its metadata name
-/// nowhere, as those a deleted table leaves: nothing reads them.
-fn unlisted(abf: &bicraft_abf::Abf<'_>) -> Result<Vec<String>, Error> {
+/// The database `old` without what it keeps of deleted rows, and how many bytes that was.
+fn wiped(old: &[u8]) -> Result<(Vec<u8>, usize), Error> {
+    bicraft_sqlite::wipe_free_space(old)
+        .map_err(|e| Error::Abf(bicraft_abf::Error::Write(format!("metadata.sqlitedb: {e}"))))
+}
+
+/// The stored rows among the files of a backup (segments, their statistics, dictionaries and hash indexes) that its metadata `db`
+/// name nowhere, as those a deleted table leaves: nothing reads them.
+fn unlisted(files: &[FileEntry], db: &[u8]) -> Result<Vec<String>, Error> {
     use bicraft_abf::FileKind as F;
     let unread = |e: &dyn std::fmt::Display| Error::Structural(format!("metadata.sqlitedb: {e}"));
-    let db = abf.metadata_sqlitedb().ok_or(Error::NoMetadata)?;
     let db = bicraft_sqlite::Database::from_bytes(db).map_err(|e| unread(&e))?;
     let mut listed = std::collections::HashSet::new();
     for t in db.tables() {
@@ -178,8 +194,7 @@ fn unlisted(abf: &bicraft_abf::Abf<'_>) -> Result<Vec<String>, Error> {
             }
         }
     }
-    Ok(abf
-        .files()
+    Ok(files
         .iter()
         .filter(|f| matches!(f.kind, F::Idf | F::IdfMeta | F::Dictionary | F::HashIndex))
         .filter(|f| {
@@ -195,11 +210,31 @@ fn unlisted(abf: &bicraft_abf::Abf<'_>) -> Result<Vec<String>, Error> {
 /// The `DataModel` part `part` without the stored rows that no table of its metadata has ([`unlisted`]); `None`: it
 /// has none.
 pub fn without_unlisted_files(part: &[u8], limits: &DataModelLimits) -> Result<Option<Vec<u8>>, Error> {
+    unlisted_by_ranges(part, limits).or_else(|_| unlisted_of_the_whole(part, limits))
+}
+
+/// [`without_unlisted_files`] with the blocks of what stays copied: nothing else of the backup is held.
+fn unlisted_by_ranges(part: &[u8], limits: &DataModelLimits) -> Result<Option<Vec<u8>>, Error> {
+    let source = &part;
+    let m = StoredModel::open(source, limits)?;
+    let removes = unlisted(m.files(), &m.sqlitedb)?;
+    if removes.is_empty() {
+        return Ok(None);
+    }
+    let edits = Edits {
+        sqlitedb: m.sqlitedb.clone(),
+        removes,
+        ..Edits::default()
+    };
+    m.rewritten(edits, None)?.map(held).transpose()
+}
+
+fn unlisted_of_the_whole(part: &[u8], limits: &DataModelLimits) -> Result<Option<Vec<u8>>, Error> {
     let info = bicraft_xpress9::inspect_datamodel(part)?;
     let abf = crate::decompress_data_model(part, limits)?;
     let new = {
         let read = bicraft_abf::Abf::parse(&abf)?;
-        let all = unlisted(&read)?;
+        let all = unlisted(read.files(), read.metadata_sqlitedb().ok_or(Error::NoMetadata)?)?;
         if all.is_empty() {
             return Ok(None);
         }
@@ -323,8 +358,39 @@ impl<'s> StoredModel<'s> {
         })
     }
 
-    pub(crate) fn sqlitedb(&self) -> &[u8] {
+    /// Takes the folders of the machine that made the backup out of its log; whether there was one.
+    fn forget_folders(&mut self) -> Result<bool, Error> {
+        let mut log = self.log.clone();
+        if log_of(&self.index.files).is_none() || !log_without_folders(&mut log) {
+            return Ok(false);
+        }
+        let mut index = bicraft_abf::streamed_index(self.index.header.clone(), &self.directory, &log)?;
+        index.compatibility_level = self.index.compatibility_level;
+        (self.index, self.log) = (index, log);
+        Ok(true)
+    }
+
+    /// The metadata database.
+    pub fn sqlitedb(&self) -> &[u8] {
         &self.sqlitedb
+    }
+
+    /// The whole backup through `f`, some megabytes at a time in order: with each, how many of its first bytes were the last ones of
+    /// the one before, `over` or all there are. An error: that of `f`, or the backup does not read.
+    pub fn each_window(&self, over: usize, f: &mut Window<'_>) -> Result<Result<(), String>, Error> {
+        const WINDOW: usize = if cfg!(test) { 1 << 12 } else { 16 << 20 };
+        let (mut at, mut kept) = (0usize, Vec::new());
+        while at < self.backup_len() {
+            let end = at.saturating_add(WINDOW).min(self.backup_len());
+            let again = kept.len();
+            kept.extend(self.range(at..end)?);
+            if let Err(e) = f(&kept, again) {
+                return Ok(Err(e));
+            }
+            kept.drain(..kept.len().saturating_sub(over));
+            at = end;
+        }
+        Ok(Ok(()))
     }
 
     /// Bytes of the decompressed backup.
@@ -333,14 +399,19 @@ impl<'s> StoredModel<'s> {
     }
 
     /// Every file of the backup.
-    pub(crate) fn files(&self) -> &[FileEntry] {
+    pub fn files(&self) -> &[FileEntry] {
         &self.index.files
     }
 
     /// The bytes of the file at `path`; `None`: it is not there, or cannot be read.
     pub(crate) fn file(&self, path: &str) -> Option<Vec<u8>> {
-        let f = self.index.entry(path).filter(|f| !f.compressed)?;
-        self.range(f.offset..f.offset.checked_add(f.size)?).ok()
+        self.data(self.index.entry(path)?)
+    }
+
+    /// The bytes of `f`, one of [`StoredModel::files`]; `None`: it is compressed, or cannot be read.
+    pub fn data(&self, f: &FileEntry) -> Option<Vec<u8>> {
+        let end = f.offset.checked_add(f.size).filter(|_| !f.compressed)?;
+        self.range(f.offset..end).ok()
     }
 
     /// The size of the file at `path`.
@@ -450,6 +521,105 @@ mod tests {
     use crate::structural::{DataModelEditor, StructuralData};
 
     const NOW: i64 = 134_364_379_681_883_581;
+
+    /// The files of the backup of `part`, by name, but the lists of them.
+    fn files_of(part: &[u8]) -> Vec<(String, Vec<u8>)> {
+        let abf = crate::decompress_data_model(part, &DataModelLimits::default()).unwrap();
+        let abf = bicraft_abf::Abf::parse(&abf).unwrap();
+        let all = abf.files().iter();
+        all.map(|f| (f.path.clone(), abf.data(f).unwrap_or_default().to_vec()))
+            .collect()
+    }
+
+    /// A part cleaned by ranges holds, file for file, what the one cleaned whole does: a log that tells another machine's folders,
+    /// rows of no table, and a database that keeps deleted rows (G506).
+    #[test]
+    fn a_part_cleaned_by_ranges_is_the_whole_one() {
+        let limits = DataModelLimits::default();
+        let part = crate::large::tests::random_part();
+        let info = bicraft_xpress9::inspect_datamodel(&part).unwrap();
+        let mut abf = crate::decompress_data_model(&part, &limits).unwrap();
+        // (a folder as long as the one BIcraft writes, somebody's)
+        let wide = |t: &str| t.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+        let (own, other) = (wide(OWN_FOLDER), wide(r"\\?\C:\somebody\Own"));
+        assert_eq!(own.len(), other.len());
+        let log = log_of(bicraft_abf::Abf::parse(&abf).unwrap().files()).unwrap();
+        let mut told = 0;
+        let bytes = &mut abf[log];
+        for at in 0..bytes.len().saturating_sub(own.len()) {
+            if bytes[at..].starts_with(&own) {
+                bytes[at..at + other.len()].copy_from_slice(&other);
+                told += 1;
+            }
+        }
+        assert!(told > 0, "the log tells no folder");
+        let (lost, db) = {
+            let read = bicraft_abf::Abf::parse(&abf).unwrap();
+            let idf = read
+                .files()
+                .iter()
+                .find(|f| f.kind == bicraft_abf::FileKind::Idf)
+                .unwrap();
+            let name = idf.name().to_string();
+            let path = idf.path.replace(&name, "9.T$Gone (9).Left (9).0.idf");
+            (path, read.metadata_sqlitedb().unwrap().to_vec())
+        };
+        // (a table removed leaves its records in the free space of the pages)
+        let mut less = crate::model_from_sqlitedb(&db, None).unwrap();
+        less.tables.iter_mut().for_each(|t| t.measures.clear());
+        less.tables.iter_mut().for_each(|t| t.description = None);
+        let db = md::write_sqlitedb(&db, &less).unwrap();
+        let abf = {
+            let read = bicraft_abf::Abf::parse(&abf).unwrap();
+            let mut w = read.to_writer().unwrap();
+            w.add(&lost, vec![7u8; 5_000]).unwrap();
+            w.replace_metadata_sqlitedb(db).unwrap();
+            w.finish().unwrap()
+        };
+        let part = crate::structural::seal(&info, abf).unwrap();
+        let by_ranges = unlisted_by_ranges(&part, &limits)
+            .unwrap()
+            .expect("a file is listed nowhere");
+        let whole = unlisted_of_the_whole(&part, &limits).unwrap().unwrap();
+        assert_eq!(files_of(&by_ranges), files_of(&whole));
+        assert!(files_of(&part).iter().any(|(path, _)| *path == lost));
+        assert!(files_of(&by_ranges).iter().all(|(path, _)| *path != lost));
+        let clean = deleted_rows_by_ranges(&by_ranges, &limits)
+            .unwrap()
+            .expect("folders are told");
+        let whole = deleted_rows_of_the_whole(&by_ranges, &limits).unwrap().unwrap();
+        assert_eq!(files_of(&clean), files_of(&whole));
+        for (path, bytes) in files_of(&clean) {
+            let somebody = bytes.windows(other.len()).any(|w| w == other);
+            assert!(!somebody, "{path} tells the folder");
+        }
+        assert!(
+            deleted_rows_by_ranges(&clean, &limits).unwrap().is_none(),
+            "nothing more to clean"
+        );
+    }
+
+    /// The pieces of a backup, each with the last bytes of the one before, are the whole of it.
+    #[test]
+    fn the_pieces_of_a_backup_are_the_whole_of_it() {
+        let part = crate::large::tests::random_part();
+        let whole = crate::decompress_data_model(&part, &DataModelLimits::default()).unwrap();
+        let source = &part.as_slice();
+        let stored = StoredModel::open(source, &DataModelLimits::default()).unwrap();
+        for over in [0, 1, 300, 9_000] {
+            let mut read: Vec<u8> = Vec::new();
+            let mut each = |bytes: &[u8], again: usize| -> Result<(), String> {
+                assert!(again == over || again == read.len(), "{again} of {over}");
+                assert!(read.ends_with(&bytes[..again]));
+                read.extend_from_slice(&bytes[again..]);
+                Ok(())
+            };
+            stored.each_window(over, &mut each).unwrap().unwrap();
+            assert!(read == whole, "{over}");
+        }
+        let stopped = stored.each_window(0, &mut |_, _| Err("found".into()));
+        assert_eq!(stopped.unwrap(), Err("found".to_string()));
+    }
 
     /// A save by ranges writes, byte for byte, the part the save of the whole backup writes, in as
     /// many saves one after the other; a part that says nothing new is not written.

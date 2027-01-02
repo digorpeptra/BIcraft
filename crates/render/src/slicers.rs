@@ -156,7 +156,7 @@ fn base_text(cv: &mut Canvas, ctx: &Ctx<'_>, s: &str, f: Font, c: Rgb, x: f32, y
     )
 }
 
-/// The slicer state the snapshot gives (`docs/dev/interface.md`, "Slicer fields").
+/// The slicer state the snapshot gives (`docs/dev/viewer.md`, "Slicer fields").
 struct State {
     mode: String,
     /// The mode was given by the snapshot (else guessed from the type, data and size).

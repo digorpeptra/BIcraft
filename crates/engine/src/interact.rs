@@ -1,4 +1,4 @@
-//! Report interactions of the live viewer (`docs/dev/interface.md`, "What a reader does on a page").
+//! Report interactions of the live viewer (`docs/dev/viewer.md`, "What a reader does on a page").
 //!
 //! The viewer is a report reader: a click on a slicer item, a data point, a page tab or a button
 //! changes the *interaction state* held here, in the session, and the next snapshot shows the
@@ -1390,7 +1390,9 @@ fn interact_on(s: &Session, current: &mut Interactions, p: &Value) -> Result<Val
         // (the fields a server's model roles hide are not found)
         "sort" => {
             let named = s.named_model();
-            reader::sort(&mut next, report, named.as_ref().or(s.model.as_ref()), p)?
+            let model = named.as_ref().or(s.model.as_ref());
+            let own = crate::report_measures_bind::Own::of_reader(s, model, report);
+            reader::sort(&mut next, report, own.as_ref().map(|o| o.model()).or(model), p)?
         }
         "tree_toggle" => reader::tree_toggle(
             &mut next,
@@ -1409,7 +1411,14 @@ fn interact_on(s: &Session, current: &mut Interactions, p: &Value) -> Result<Val
         "filter" | "filter_clear" => {
             let named = s.named_model();
             let model = named.as_ref().or(s.model.as_ref());
-            reader::filter(&mut next, report, model, p, action == "filter_clear")?
+            let own = crate::report_measures_bind::Own::of_reader(s, model, report);
+            reader::filter(
+                &mut next,
+                report,
+                (model, own.as_ref()),
+                p,
+                action == "filter_clear",
+            )?
         }
         "clear_selection" => {
             let page = find_page(report, p.get("page"))?;
@@ -2185,7 +2194,7 @@ pub(crate) fn drill_filters_default(r: &Report) -> bool {
 }
 
 /// What the Edit interactions mode offers for a visual (`interactivity` in the snapshot,
-/// docs/dev/interface.md "Edit interactions"): whether it takes part (`target`: a visual with fields,
+/// docs/dev/viewer.md "Edit interactions"): whether it takes part (`target`: a visual with fields,
 /// so a source or a target), whether it can highlight (`highlight`, the same table as
 /// [`mode_of`]), and whether it is a slicer (a slicer's selection only filters or does nothing).
 pub(crate) fn interactivity(v: &Visual) -> Value {

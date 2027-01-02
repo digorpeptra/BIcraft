@@ -26,6 +26,13 @@ impl Rng {
         Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
     }
 
+    /// A generator of an input's own, for what is drawn while it is read: the same when the input is replayed.
+    pub fn of(input: &[u8]) -> Self {
+        Rng::new(input.iter().fold(0xcbf2_9ce4_8422_2325, |h: u64, b| {
+            (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3)
+        }))
+    }
+
     pub fn next(&mut self) -> u64 {
         let mut x = self.0;
         x ^= x << 13;
@@ -194,18 +201,35 @@ fn watchdog(target: &str, watch: &Watch) {
 /// slowest input is slower than [`SLOW_INPUT`]; the offending input is saved under the temp dir.
 /// `BICRAFT_FUZZ_SMOKE_ITERS` overrides `iters`.
 pub fn run(target: &str, seeds: &[Vec<u8>], dict: &[&[u8]], iters: usize, exercise: impl Fn(&[u8])) {
+    let max_len = seeds.iter().map(Vec::len).max().unwrap_or(0) * 2 + 64;
+    let change = |rng: &mut Rng| {
+        let mut data = seeds[rng.below(seeds.len())].clone();
+        mutate(rng, seeds, dict, &mut data, max_len);
+        data
+    };
+    run_made(target, seeds, iters, change, exercise);
+}
+
+/// [`run`] on inputs that `make` gives, for a reader whose format is reached by changes of its own. Returns how many
+/// inputs it made: none when one saved input is replayed.
+pub fn run_made(
+    target: &str,
+    seeds: &[Vec<u8>],
+    iters: usize,
+    make: impl Fn(&mut Rng) -> Vec<u8>,
+    exercise: impl Fn(&[u8]),
+) -> usize {
     assert!(!seeds.is_empty(), "{target}: no seeds");
     dump_seeds(target, seeds);
     // `BICRAFT_FUZZ_REPLAY=<file>` runs one saved input (a reproducer) and nothing else.
     if let Some(path) = bicraft_env::var_os("BICRAFT_FUZZ_REPLAY") {
         exercise(&std::fs::read(path).unwrap());
-        return;
+        return 0;
     }
     let iters = bicraft_env::var("BICRAFT_FUZZ_SMOKE_ITERS")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(iters);
-    let max_len = seeds.iter().map(Vec::len).max().unwrap_or(0) * 2 + 64;
     let watch = Arc::new(Watch {
         progress: AtomicU64::new(0),
         done: AtomicBool::new(false),
@@ -222,11 +246,7 @@ pub fn run(target: &str, seeds: &[Vec<u8>], dict: &[&[u8]], iters: usize, exerci
     for i in 0..seeds.len() + iters {
         let input = match seeds.get(i) {
             Some(seed) => seed.clone(),
-            None => {
-                let mut data = seeds[rng.below(seeds.len())].clone();
-                mutate(&mut rng, seeds, dict, &mut data, max_len);
-                data
-            }
+            None => make(&mut rng),
         };
         if let Ok(mut slot) = watch.input.lock() {
             slot.clone_from(&input);
@@ -262,6 +282,28 @@ pub fn run(target: &str, seeds: &[Vec<u8>], dict: &[&[u8]], iters: usize, exerci
         let path = save(target, "slow", &slowest.1);
         panic!("{target}: one input {e}; saved to {}", path.display());
     }
+    iters
+}
+
+/// One of `seeds` with 1 to `most` bytes set at random, every other time cut: the changes that keep the rest of a binary file
+/// where it was.
+pub fn bytes_set(rng: &mut Rng, seeds: &[Vec<u8>], most: usize) -> Vec<u8> {
+    let mut data = seeds[rng.below(seeds.len())].clone();
+    for _ in 0..1 + rng.below(most) {
+        let at = rng.below(data.len());
+        if let Some(b) = data.get_mut(at) {
+            *b = rng.next() as u8;
+        }
+    }
+    if rng.below(2) == 0 {
+        data.truncate(rng.below(data.len() + 1));
+    }
+    data
+}
+
+/// Fewer than `most` bytes drawn at random.
+pub fn random(rng: &mut Rng, most: usize) -> Vec<u8> {
+    (0..rng.below(most)).map(|_| rng.next() as u8).collect()
 }
 
 /// Runs inputs made to be long, once each, under the budget of [`run`] ([`SLOW_INPUT`]): a time

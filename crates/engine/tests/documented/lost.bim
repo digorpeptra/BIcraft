@@ -1,0 +1,140 @@
+{
+ "name": "lost",
+ "compatibilityLevel": 1605,
+ "model": {
+  "culture": "en-US",
+  "discourageImplicitMeasures": true,
+  "tables": [
+   {
+    "name": "Family",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "Id",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Id]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Name",
+      "dataType": "string",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Name]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Family",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"Id\", INTEGER, \"Name\", STRING, {{1, \"Bikes\"}, {2, \"Parts\"}})"
+      }
+     }
+    ]
+   },
+   {
+    "name": "Product",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "Id",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Id]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Family",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Family]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Product",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"Id\", INTEGER, \"Family\", INTEGER, {{1, 1}, {2, 2}, {3, 9}})"
+      }
+     }
+    ]
+   },
+   {
+    "name": "Sales",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "Product",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Product]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Status",
+      "dataType": "string",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Status]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Qty",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Qty]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Sales",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"Product\", INTEGER, \"Status\", STRING, \"Qty\", INTEGER, {{1, \"Open\", 1}, {2, \"Late\", 10}, {9, \"Lost\", 100}, {BLANK(), BLANK(), 1000}, {3, \"Open\", 10000}})"
+      }
+     }
+    ]
+   }
+  ],
+  "relationships": [
+   {
+    "name": "sold",
+    "fromTable": "Sales",
+    "fromColumn": "Product",
+    "toTable": "Product",
+    "toColumn": "Id",
+    "crossFilteringBehavior": "bothDirections",
+    "securityFilteringBehavior": "bothDirections"
+   },
+   {
+    "name": "kind",
+    "fromTable": "Product",
+    "fromColumn": "Family",
+    "toTable": "Family",
+    "toColumn": "Id",
+    "crossFilteringBehavior": "bothDirections",
+    "securityFilteringBehavior": "bothDirections"
+   }
+  ],
+  "roles": [
+   {
+    "name": "Lost",
+    "modelPermission": "read",
+    "tablePermissions": [
+     {
+      "name": "Sales",
+      "filterExpression": "Sales[Status] = \"Lost\""
+     }
+    ]
+   }
+  ]
+ }
+}

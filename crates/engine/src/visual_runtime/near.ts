@@ -53,7 +53,8 @@ export class NearReader {
     /** Each plot's categories, in the order of x, found once. */
     private readonly stops: (Stop[] | undefined)[] = [];
     private shown: Stop | null = null;
-    private mark: Element | null = null;
+    /** The drawing of the marks, over the visual's own: one laid in it would have the lines of thousands of points painted again at each move. */
+    private layer: Element | null = null;
 
     constructor(private readonly near: Near, private readonly container: Element) {}
 
@@ -86,10 +87,10 @@ export class NearReader {
 
     /** Takes the marks away. */
     public clear(): void {
-        if (this.mark && this.mark.parentNode) {
-            this.mark.parentNode.removeChild(this.mark);
+        if (this.layer && this.layer.parentNode) {
+            this.layer.parentNode.removeChild(this.layer);
         }
-        this.mark = this.shown = null;
+        this.layer = this.shown = null;
     }
 
     private nearest(p: number, x: number): Stop | null {
@@ -144,22 +145,32 @@ export class NearReader {
         if (this.shown === stop) {
             return;
         }
-        this.clear();
         const { area, points } = this.near.plots[p];
         const el = (name: string, attrs: { [k: string]: any }) => {
             const e = document.createElementNS(SVG, name);
             Object.keys(attrs).forEach((k) => e.setAttribute(k, String(attrs[k])));
             return e;
         };
-        const g = el("g", { "pointer-events": "none", "aria-hidden": "true" });
+        const g = el("g", {});
         g.appendChild(el("line", { x1: stop.x, x2: stop.x, y1: area[1], y2: area[1] + area[3], stroke: this.near.guide, "stroke-width": 1 }));
         for (const i of stop.of) {
             if (points[i].y >= area[1] - 0.5 && points[i].y <= area[1] + area[3] + 0.5) {
                 g.appendChild(el("circle", { cx: stop.x, cy: points[i].y, r: 4.5, fill: points[i].color }));
             }
         }
-        this.container.appendChild(g);
-        this.mark = g;
+        if (!this.layer || !this.layer.parentNode) {
+            const [w, h] = this.near.size;
+            // (it follows the visual's drawing, and is drawn up over it, whatever places the two)
+            this.layer = el("svg", { width: w, height: h, "pointer-events": "none", "aria-hidden": "true", style: `display: block; position: relative; margin-top: -${h}px; pointer-events: none; will-change: transform` });
+            const parent = this.container.parentNode;
+            if (parent) {
+                parent.insertBefore(this.layer, this.container.nextSibling);
+            }
+        }
+        while (this.layer.firstChild) {
+            this.layer.removeChild(this.layer.firstChild);
+        }
+        this.layer.appendChild(g);
         this.shown = stop;
     }
 }

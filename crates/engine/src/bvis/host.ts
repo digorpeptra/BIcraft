@@ -30,7 +30,7 @@ import { joinNames, word } from "./runtime/strings";
 import { TooltipItem, tooltipText } from "./runtime/tooltips";
 import { Unchanged } from "./runtime/unchanged";
 
-/** Most primitives drawn. */
+/** Most marks drawn: the layout says how many more there are. */
 const MAX_PRIMS = 20000;
 
 export interface Role {
@@ -49,7 +49,7 @@ export interface Def {
     /** The role whose column gives the selection ids. */
     idRole: string;
     layout(d: Data, o: any, w: number, h: number, out: Out): Prim[];
-    tooltip(d: Data, u: Unit, locale: string): TooltipItem[];
+    tooltip(d: Data, u: Unit, locale: string, o?: any): TooltipItem[];
     /** The rows whose selection ids select a unit (all of them, or one row of a category value). */
     idRows(u: Unit): number[];
     cards(o: any, locale: string): Card[];
@@ -252,7 +252,7 @@ export class BVisual implements IVisual {
         const data = dataOf(dataView, this.locale);
         const out: Out = { units: [], hits: [] };
         const outline: { [p: number]: boolean } = {};
-        const prims = turn(layoutSaid(this.def.layout, data, Object.assign({}, this.options, { $theme: theme, $legendFirst: this.legend.first, $first: this.scroll.first }), w, h, out), this.options, this.locale, w, out);
+        const prims = turn(layoutSaid(this.def.layout, data, Object.assign({}, this.options, { $theme: theme, $most: MAX_PRIMS, $legendFirst: this.legend.first, $first: this.scroll.first }), w, h, out), this.options, this.locale, w, out);
         this.frame.told(out.zones);
         if (prims.length === 0) {
             this.sheet.none();
@@ -265,8 +265,12 @@ export class BVisual implements IVisual {
         const shape = svgOf(w, h, this.sheet.name);
         lookSvg(shape, motionAllowed(lookOf(this.options.style, theme).motion, contrast !== null), freshData(options), prims.length, rtl);
         const drawn: (Shape | null)[] = [];
-        for (let i = 0; i < prims.length && i < MAX_PRIMS; i++) {
+        for (let i = 0; i < prims.length; i++) {
             const p = prims[i];
+            if (p.left) {
+                drawn.push(null);
+                continue;
+            }
             const q = contrast && !outline[i] ? contrastPrim(p, contrast) : p;
             const el = outline[i] ? element(q, true, contrast) : decorate(shape, q, element(q, false, contrast));
             drawn.push(el);
@@ -288,8 +292,8 @@ export class BVisual implements IVisual {
             container: shape,
             targets,
             ids: this.ids(data, out.units),
-            tooltip: (u: number) => (u >= 0 && u < out.units.length ? this.def.tooltip(data, out.units[u], this.locale) : []),
-            label: (u: number) => (u >= 0 && u < out.units.length ? tooltipText(this.def.tooltip(data, out.units[u], this.locale)) : ""),
+            tooltip: (u: number) => (u >= 0 && u < out.units.length ? this.def.tooltip(data, out.units[u], this.locale, this.options) : []),
+            label: (u: number) => (u >= 0 && u < out.units.length ? tooltipText(this.def.tooltip(data, out.units[u], this.locale, this.options)) : ""),
             contrast,
             rtl,
         };

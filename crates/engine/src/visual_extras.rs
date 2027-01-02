@@ -11,7 +11,7 @@
 //! (`visual_props.rs`, `report.apply`), handled by [`parse`] / [`apply`] / [`extract`]:
 //!
 //! - `axes`: `{x?, y?, y2?}`, each `{show?, title?: bool|"text", title_text?, min?, max?,
-//!   start_at_zero?: true, scale?: linear|log, gridlines?: bool|{show?, color?, width?, style?},
+//!   min_measure?, max_measure? (a measure for the start or the end, instead of `min` or `max`), start_at_zero?: true, scale?: linear|log, gridlines?: bool|{show?, color?, width?, style?},
 //!   display_units?: auto|none|thousands|millions|billions|trillions, precision?, font_size?,
 //!   color?, invert?, type?: categorical|continuous (x: `axisType`)}` or `null` (removes that
 //!   axis' formatting). `x` is `categoryAxis`, `y` `valueAxis`, `y2` the secondary value axis
@@ -891,7 +891,7 @@ fn extract_axis(v: &Visual, axis: &str) -> Option<Value> {
         out.insert("max".into(), json!(n));
     }
     for (base, key) in [("start", "min_measure"), ("end", "max_measure")] {
-        let f = bicraft_report::query::field_ref(get(base).and_then(|p| p.get("expr")));
+        let f = crate::preview::own::named(get(base).and_then(|p| p.get("expr")));
         if matches!(f, FieldRef::Measure { .. }) {
             out.insert(key.into(), json!(field_text(&f)));
         }
@@ -1723,7 +1723,7 @@ fn decode_line(object: &str, entry: &Value, ctx: &Ctx<'_>) -> Option<Value> {
                 Some(_) => return None,
                 // a value bound to a measure, which the viewer evaluates in the visual's filters
                 None => {
-                    let f = bicraft_report::query::field_ref(value.get("expr"));
+                    let f = crate::preview::own::named(value.get("expr"));
                     if !matches!(f, FieldRef::Measure { .. }) {
                         return None;
                     }

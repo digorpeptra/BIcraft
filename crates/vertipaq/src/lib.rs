@@ -84,7 +84,7 @@ pub use idf::{FIRST_DATA_ID, NULL_DATA_ID, decode_data_ids, split_idf};
 pub use idfmeta::{ColumnMeta, SegmentMeta, parse_idfmeta};
 pub use joined::JoinedColumn;
 pub use later::{KeptRows, OverLeast, PARTS};
-pub use numpool::{NumberKind, NumberPool};
+pub use numpool::{NumberKind, NumberPool, WHOLE};
 pub use rowids::{row_ids, wanted as wanted_of_rows};
 pub use some::{NumberPlaces, ReadSome, some_values};
 pub use stored::{

@@ -1,4 +1,4 @@
-//! Report-deried aggregations, engine half (`docs/dev/engine.md`, "Which aggregations are chosen"): the
+//! Report-deried aggregations, engine half (`docs/dev/kept-results.md`, "Which aggregations are chosen"): the
 //! requirements read from the report ([`crate::aggs_derive`]) mapped onto each fact table, the
 //! aggregations chosen under the size rule and built from the data, and the planner that answers
 //! a grouped scan of the storage engine ([`Engine::compute_with`]) from the smallest aggregation
@@ -250,7 +250,7 @@ fn whens_of(distinct: &[(ColId, Option<ColId>)]) -> BTreeSet<(ColId, ColId)> {
 
 /// Whether an aggregated column keeps its rows per code: asked for (`MEDIAN`, `STDEV`, `VAR`), or
 /// a column of real numbers (no exact sums: the storage engine sums them from a histogram when
-/// it fits, `docs/dev/engine.md`).
+/// it fits, `docs/dev/kept-results.md`).
 fn wants_hist(spread: &BTreeSet<ColId>, c: ColId, reals: bool, exact_sums: bool) -> bool {
     spread.contains(&c) || !exact_sums && reals
 }

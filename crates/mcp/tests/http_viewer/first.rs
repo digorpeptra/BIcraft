@@ -1,4 +1,4 @@
-//! The first page on a phone (`GET api/first`, docs/dev/interface.md, "The first page on a phone"): drawn for the
+//! The first page on a phone (`GET api/first`, docs/dev/browser-app.md, "The first page on a phone"): drawn for the
 //! reader who asks, from what
 //! their own roles let them see, and given to nobody else.
 

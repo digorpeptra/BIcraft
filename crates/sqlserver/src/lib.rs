@@ -969,6 +969,13 @@ impl Source for SqlSource {
         Ok(whole.map(|c| c.name).collect())
     }
 
+    fn cents(&mut self, path: &[String]) -> Result<Vec<String>, ConnectError> {
+        let name = self.table(path)?;
+        let columns = self.table_columns(&name)?;
+        let cents = columns.into_iter().filter(|c| c.ty.is_cents());
+        Ok(cents.map(|c| c.name).collect())
+    }
+
     fn fetch(&mut self, q: &RemoteQuery, max_rows: usize) -> Result<RemoteRows, ConnectError> {
         if q.table.is_empty() && !(self.fold && !NativeQuery::plain(q)) {
             let Some(native) = self.query.clone() else {

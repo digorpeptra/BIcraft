@@ -1,5 +1,5 @@
 //! Data preview for the live viewer (M8.2): a small evaluated result per visual
-//! (`visual.data` in `docs/dev/interface.md`, "The rows of a visual").
+//! (`visual.data` in `docs/dev/viewer.md`, "The rows of a visual").
 //!
 //! For each visual: group by the bound columns, aggregate the bound aggregations, and evaluate
 //! the bound measures when their expression is a simple aggregation of a column (`SUM`,
@@ -142,6 +142,8 @@ mod analytics;
 mod axis_order;
 #[path = "preview_of_all.rs"]
 pub(crate) mod of_all;
+#[path = "preview_places.rs"]
+pub(crate) mod places;
 #[path = "preview_said.rs"]
 pub(crate) mod said;
 #[path = "preview_scatter.rs"]
@@ -181,7 +183,7 @@ pub(crate) use general::most_rows;
 pub(crate) use general::pieces::cased;
 pub(crate) use general::query::{DATA_UNAVAILABLE, NOT_VALID, OVER_BUDGET, dax_evaluate, dax_evaluate_text};
 pub(crate) use general::stack::ample;
-pub(crate) use general::structural::{EvalTable, StructEval};
+pub(crate) use general::structural::{ComputedCols, EvalTable, StructEval};
 pub(crate) use stored::{Given, View, keeps_rows, loaded_not_held, not_held};
 
 use std::borrow::Cow;
@@ -223,6 +225,9 @@ const MAX_DEPTH: usize = 48;
 /// engine scans the decoded codes, not the backup; 8 GiB holds a fact of several hundred million
 /// rows).
 pub(crate) const MAX_BACKUP_BYTES: usize = if usize::BITS > 32 { 8 << 30 } else { usize::MAX };
+/// The same for a backup read where it is, a block at a time: what a question reads of it is bounded, not its
+/// size. A file that declares more is not one that a save ever wrote.
+pub(crate) const RANGED_BACKUP_BYTES: usize = if usize::BITS > 32 { 1 << 40 } else { usize::MAX };
 /// Largest table (rows) the storage engine reads for the viewer's visuals, as for `dax.evaluate`
 /// (codes and row numbers are 32-bit); memory is bounded by the session's memory limit
 /// (`docs/dev/memory-and-files.md`, "Memory limits"), not by a row count.
@@ -268,6 +273,9 @@ pub(crate) struct PreviewLimits {
     pub utc_offset: f64,
 }
 
+/// Most members of its columns a matrix draws.
+const MATRIX_COLUMNS: usize = bicraft_render::MAX_MATRIX_COLUMNS;
+
 impl PreviewLimits {
     /// The limits of visual `v`: one of BIcraft's own reads as many rows as Power BI gives it
     /// (its counts and shares are of them all, and it says what it leaves out:
@@ -279,10 +287,15 @@ impl PreviewLimits {
         let own = match kind {
             Some(t) if t.eq_ignore_ascii_case("kpi") => bicraft_render::cuts::MAX_ROWS,
             // (a scatter chart's heat map, its sample and its averages are made from every row)
-            _ if scatter::asked(v).is_some() || of_all::asked(v).is_some() => {
+            // (and the sample of a map from every place)
+            _ if scatter::asked(v).is_some() || of_all::asked(v).is_some() || places::kind(v).is_some() => {
                 crate::visual_rows::whole_rows()
             }
             _ if scatter::is_classic(v) => scatter::volume(v),
+            // (a matrix without rows has a row for each of its columns: as many as it draws)
+            Some("pivotTable") if !v.fields.iter().any(|b| b.role.eq_ignore_ascii_case("Rows")) => {
+                MATRIX_COLUMNS
+            }
             t => t.and_then(crate::builtin_visuals::find).map_or(0, |b| b.rows),
         };
         PreviewLimits {
@@ -749,6 +762,8 @@ struct State {
     in_query: bool,
     /// Bytes of the relationships' code maps counted in `kept_res` before it.
     rels_kept: usize,
+    /// Bytes of the blocks of the file kept for the next column ([`store::VertipaqStore::blocks_bytes`]), counted with them too.
+    blocks_kept: usize,
     /// Bytes of the numbers by row of imported columns counted in `kept_res`.
     rows_imported: usize,
     /// A fork's columns inherited from the main state (`preview_fork.rs`); `None` on the main state.
@@ -835,6 +850,9 @@ struct State {
     axis_ends: Vec<(&'static str, f64)>,
     /// Rows of a scatter chart asked for in place of those it draws, and all of them once given.
     scatter_want: Option<scatter::Want>,
+    /// The values of the visual evaluated are not all there yet: which of its points are drawn is chosen later
+    /// ([`scatter::chosen_later`]).
+    scatter_later: bool,
     scatter_rows: Option<columns::ColumnRows>,
     /// The groups that the measure filters of the visual being evaluated keep, as a condition on its columns.
     kept_groups: Option<filters::Cond>,
@@ -945,6 +963,8 @@ pub(crate) const RANGED_FROM: usize = 2 << 20;
 thread_local! {
     /// Tests lower [`RANGED_FROM`], so small files take the path of the large ones.
     static RANGED_MIN: std::cell::Cell<usize> = const { std::cell::Cell::new(RANGED_FROM) };
+    /// Tests lower what [`may_hold`] says, so small files are read as those over 4 GiB.
+    pub(crate) static HELD_MOST: std::cell::Cell<u64> = const { std::cell::Cell::new(bicraft_opc::MAX_PART_BYTES) };
 }
 
 /// Tests: opens files of `min` bytes and more by ranges on this thread.
@@ -969,6 +989,15 @@ pub(crate) fn left_in_file_from() -> u64 {
     ranged_from() as u64
 }
 
+/// Whether `part` may be held in memory, or decompressed, whole: a larger one is read where it is, by blocks.
+pub(crate) fn may_hold(part: &bicraft_opc::Part) -> bool {
+    #[cfg(test)]
+    let most = HELD_MOST.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let most = bicraft_opc::MAX_PART_BYTES;
+    part.len() <= most
+}
+
 /// A store that keeps the large `DataModel` `part` compressed, in the package file when it was left
 /// there, and decompresses what is read from it, and the backup's `metadata.sqlitedb`; `None`: the
 /// part is decompressed whole. `home`: where the session keeps which files were checked, for one that answers from it.
@@ -976,7 +1005,7 @@ pub(crate) fn open_ranged(part: &bicraft_opc::Part, home: Option<&Home>) -> Opti
     if part.len() < ranged_from() as u64 {
         return None;
     }
-    VertipaqStore::open_ranged(part, MAX_BACKUP_BYTES, home).ok()
+    VertipaqStore::open_ranged(part, RANGED_BACKUP_BYTES, home).ok()
 }
 
 /// The store of the `DataModel` `part`: compressed where it is when it is large, else decompressed
@@ -1630,7 +1659,7 @@ pub(crate) fn set_aggregation_config(s: &Session, config: general::storage::aggs
     s.preview.lock().aggs_config = config;
 }
 
-/// `dax.aggregations`: the report-derived aggregations (`docs/dev/engine.md`, "When they are built and dropped"):
+/// `dax.aggregations`: the report-derived aggregations (`docs/dev/kept-results.md`, "When they are built and dropped"):
 /// turns them on or off for the session, builds them now, and reports what was derived and built.
 pub(crate) fn dax_aggregations(s: &Session, p: &Value) -> Result<Value, String> {
     crate::params::allow(p, &["enabled", "build"])?;
@@ -1962,11 +1991,13 @@ impl State {
             self.literal_inputs = Some(inputs);
             self.keep_same_tables(s);
             // (the language is one of them)
+            let culture = s.model.as_ref().and_then(|m| m.culture.as_deref());
+            let keys = bicraft_vertipaq::system::TextStorage::for_culture(culture.unwrap_or("en-US"), false);
             for c in self.columns.values().flatten() {
-                c.derived.leave_language();
+                c.derived.leave_language(keys);
             }
             for t in self.literal.values().filter_map(|(_, t)| t.as_ref().ok()) {
-                t.ready().for_each(|c| c.derived.leave_language());
+                t.ready().for_each(|c| c.derived.leave_language(keys));
             }
             self.checked.clear();
             self.dq_ok.clear();
@@ -2464,9 +2495,14 @@ impl State {
                 None => self.imported_rows_bytes(),
                 Some(_) => 0,
             };
+            self.blocks_kept = match (&self.store, &self.inherited) {
+                (Some(Ok(store)), None) => store.blocks_bytes(),
+                _ => 0,
+            };
         }
         columns
             .saturating_add(self.rels_kept)
+            .saturating_add(self.blocks_kept)
             .saturating_add(self.rows_imported)
     }
 
@@ -2490,6 +2526,15 @@ impl State {
         self.rows_kept.clear();
         if rows >= want {
             return rows;
+        }
+        // (the blocks of the file that wait for the next column are decompressed again)
+        let blocks = std::mem::take(&mut self.blocks_kept);
+        if blocks > 0
+            && let Some(Ok(store)) = &self.store
+        {
+            store.let_blocks_go();
+            self.kept_res
+                .shrink_to(self.kept_res.bytes().saturating_sub(blocks));
         }
         // (and the numbers by row of imported columns, which are made beside those by code)
         for c in self.ready_literals().filter(|c| c.derived.rows_bytes() > 0) {
@@ -2741,9 +2786,30 @@ impl Themed {
     }
 
     /// Its part of the key of the data of `v`.
-    fn key(&self, v: &Visual) -> [u8; 3] {
-        let (rows, columns) = crate::theme::totals_shown(v, self.0.as_ref());
-        [rows, columns, self.0.as_ref().is_some_and(|t| t.fluent2)].map(u8::from)
+    fn key(&self, v: &Visual) -> ThemeKey {
+        let theme = self.0.as_ref();
+        let (rows, columns) = crate::theme::totals_shown(v, theme);
+        let [rows, columns, fluent2] = [rows, columns, theme.is_some_and(|t| t.fluent2)].map(u8::from);
+        let [a, b, c, d] = scatter::theme_volume(v, theme).unwrap_or(0).to_le_bytes();
+        [rows, columns, fluent2, a, b, c, d]
+    }
+
+    /// `v` as it is evaluated: at its drill level ([`at_drill_level`]), and a scatter chart with the number of points the
+    /// theme sets; `None`: as it is.
+    fn evaluated(&self, v: &Visual) -> Option<Visual> {
+        let drilled = at_drill_level(v);
+        scatter::with_theme(drilled.as_ref().unwrap_or(v), self.0.as_ref()).or(drilled)
+    }
+}
+
+/// What [`Themed::key`] gives.
+type ThemeKey = [u8; 7];
+
+/// [`Themed::evaluated`] under the theme of the session's report.
+fn as_evaluated(s: &Session, v: &Visual) -> Option<Visual> {
+    match scatter::is_classic(v) {
+        true => Themed::of(s).evaluated(v),
+        false => at_drill_level(v),
     }
 }
 
@@ -3095,7 +3161,7 @@ pub(crate) fn report_data(
                 }
                 answers::Ask::Mine(turn) if in_time && pause.pages.has(i, active) => {
                     // a hierarchical axis is queried at its displayed level
-                    let drilled = at_drill_level(v);
+                    let drilled = themed.evaluated(v);
                     let v = drilled.as_ref().unwrap_or(v);
                     // the Performance analyzer records the page the viewer shows, with its detail
                     let recorded = i == active && s.perf.recording();
@@ -3401,7 +3467,7 @@ pub(crate) fn visual_data(s: &Session, page: &str, v: &Visual) -> Value {
         utc_offset: filters::utc_offset(s),
     };
     let applied = filters::collect(report, pg, v, now);
-    let drilled = at_drill_level(v);
+    let drilled = as_evaluated(s, v);
     let v = drilled.as_ref().unwrap_or(v);
     let limits = limits.for_visual(v);
     evaluated(s, v, &applied, &limits)
@@ -3443,7 +3509,7 @@ pub(crate) fn shown_data(
         &clock.to_le_bytes(),
         &[evaluator_key()],
     ]);
-    let drilled = at_drill_level(v);
+    let drilled = as_evaluated(s, v);
     let v = drilled.as_ref().unwrap_or(v);
     let limits = limits.for_visual(v);
     st.answer(key, v, &applied, |st| {
@@ -3881,7 +3947,7 @@ fn matrix_table(report: &Report, v: &Visual) -> Option<Value> {
 fn whole_key(
     (generation, model_hash): (u64, u64),
     v: &Visual,
-    theme: [u8; 3],
+    theme: ThemeKey,
     table_key: &str,
     applied: &Applied,
     clock: u64,
@@ -3920,7 +3986,7 @@ fn window_key(whole_key: u64, offset: usize, rows: usize, search: Option<&str>) 
 fn kept_matrix_rows(
     st: &mut answers::Asker<'_>,
     report: &Report,
-    (v, theme): (&Visual, [u8; 3]),
+    (v, theme): (&Visual, ThemeKey),
     applied: &Applied,
     clock: u64,
     limits: &PreviewLimits,
@@ -4746,6 +4812,7 @@ fn compute(s: &Session, st: &mut State, v: &Visual, applied: &Applied, limits: &
     let first = match refused {
         true if scatter::asked(v).is_some() => Some(bicraft_render::crowd::USUAL),
         true if of_all::asked(v).is_some() => Some(bicraft_render::cuts::MAX_ROWS),
+        true if places::kind(v).is_some() => Some(bicraft_render::crowd::USUAL),
         _ => None,
     };
     if let Some(rows_per_visual) = first {
@@ -5233,8 +5300,14 @@ fn compute_data(
         || crate::visual_extras::forecast_spec(v).is_some();
     let calculated = calcs.is_some_and(viscalc::Split::has_calculations);
     // (a scatter chart is made from every row)
+    let named = places::kind(v).filter(|_| ctx.limits.rows_per_visual > places::MOST);
     let points = scatter::asked(v).is_some_and(|a| ctx.limits.rows_per_visual > a.shown)
+        || named.is_some()
         || (ctx.limits.rows_per_visual > bicraft_render::cuts::MAX_ROWS && of_all::asked(v).is_some());
+    let full_v = calcs.map_or(v, |sp| &sp.full);
+    let later =
+        scatter::asked(full_v).is_some() && (calculated || v.fields.iter().any(|b| b.show_as.is_some()));
+    ctx.st.scatter_later = later;
     let keep = match (whole && !estimated && !is_gantt(v), calculated || points) {
         (true, _) => Keep::Only,
         (false, true) => Keep::Also,
@@ -5600,6 +5673,13 @@ fn compute_data(
                     dress_calculated(&mut e.main, calculated_rules.as_ref(), sp, used_extra, &mut d);
                 }
             }
+            if keep == Keep::Also
+                && later
+                && let Some(e) = &mut every
+                && let Err(why) = scatter::chosen_later(ctx.st, full_v, &mut e.main, &mut d)
+            {
+                return status("unsupported", why);
+            }
             if keep == Keep::Only
                 && let (Some(e), Some(o)) = (&every, d.as_object_mut())
             {
@@ -5756,12 +5836,8 @@ impl Ctx<'_> {
             let mut spills = memory.spills(None);
             let opened = match &self.s.source {
                 Some(Source::Package { package, .. }) => package.get(bicraft_pbix::DATA_MODEL).map(|p| {
-                    if p.len() > bicraft_opc::MAX_PART_BYTES {
-                        return Err(format!(
-                            "the {}-byte DataModel is too large for the preview",
-                            p.len()
-                        ));
-                    }
+                    let held = may_hold(p);
+                    spills &= held;
                     match self.st.seeded.take() {
                         Some((id, Seed::Backup(abf))) if id == part_identity(p) => {
                             VertipaqStore::from_backup(abf, MAX_BACKUP_BYTES)
@@ -5773,6 +5849,11 @@ impl Ctx<'_> {
                         }
                         // under a memory budget: decompressed as a stream to a temporary file,
                         // the part read from the package file when it was left there
+                        _ if !held => Err(format!(
+                            "the {}-byte DataModel is too large to be decompressed whole, and is not written in \
+                             blocks that can be read one by one",
+                            p.len()
+                        )),
                         _ if self.st.memory.spills(Some(p.len())) => {
                             spills = true;
                             let mut open = || {
@@ -6081,6 +6162,7 @@ impl Ctx<'_> {
         let root = self.s.data_root.as_deref();
         // the rows an earlier session loaded, while nothing they came from changed (G270)
         let slot = kept::slot(self.s, self.model, t, root);
+        let mut given = None;
         let data = match slot.as_ref().and_then(|k| k.load(self.limits.table_rows)) {
             Some(rows) => Ok(Arc::new(rows)),
             None if let Some(read) =
@@ -6089,6 +6171,7 @@ impl Ctx<'_> {
                     .take((self.model, t), &self.s.privacy, root, self.limits.table_rows) =>
             {
                 let (trace, started, took) = (read.trace.clone(), read.started, read.took);
+                given = Some(read.depends_on());
                 let clock = Instant::now();
                 let data = read_table(self.model, read).map(Arc::new);
                 if let (Some(slot), Ok(rows)) = (slot, &data) {
@@ -6150,6 +6233,9 @@ impl Ctx<'_> {
             }
         }
         .map(kept::as_asked);
+        if let (Some(of), Ok(rows)) = (given, &data) {
+            self.s.read_rows.gave(&t.name, of, rows);
+        }
         if let Ok(rows) = &data {
             rows.keep_in(self.st.memory.pool(), self.st.memory.kept_class());
             if !rows.waiting.is_empty() {
@@ -6287,15 +6373,16 @@ impl Ctx<'_> {
                 limits: &limits,
             },
             expression,
+            None,
         )
         .and_then(|r| match self.s.source {
             Some(Source::Package { .. }) => crate::pbix_struct::evaluated_rows(model, t, r),
             _ => {
-                let data = crate::refresh::calculated_data(model, t, r)?;
-                let columns = |c: bicraft_data::ColumnData| (c.name, c.values);
+                let columns = crate::refresh::calculated_data(model, t, r)?;
+                let rows = columns.first().map_or(0, |(_, _, rows)| rows.len());
                 Ok((
-                    data.row_count(),
-                    data.into_columns().into_iter().map(columns).collect(),
+                    rows,
+                    columns.into_iter().map(|(name, _, rows)| (name, rows)).collect(),
                 ))
             }
         });
@@ -6315,7 +6402,7 @@ impl Ctx<'_> {
         }
         let mut columns = HashMap::new();
         for (name, values) in data {
-            columns.insert(name.to_lowercase(), Arc::new(ColData::from_kept(values)?));
+            columns.insert(name.to_lowercase(), Arc::new(ColData::of_loaded(values)?));
         }
         Ok(LiteralTable::of(rows, columns))
     }
@@ -6826,6 +6913,8 @@ struct Nth {
     exclusive: bool,
     /// `PERCENTILEX`: the same number, another name in an error.
     iterated: bool,
+    /// `MEDIANX`: a blank is 0, where another value is a number (Power BI Desktop 2.161.851.0, 2027-01-01).
+    zeros: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -8011,7 +8100,8 @@ fn eval_k(ir: &Ir, leaves: &[Out], kinds: &[Kind]) -> Result<(Out, Kind), curren
             let kind = currency::binary_kind('/', ka, kb);
             match (a, b) {
                 (_, None) | (_, Some(0.0)) => match alt {
-                    Some(x) => beside_decimal(ev(x)?, Some(kind)),
+                    // (of the type of the quotient)
+                    Some(x) => of_kind(ev(x)?, Some(kind))?,
                     None => (Out::Blank, kind),
                 },
                 (None, Some(_)) => (Out::Blank, kind),
@@ -8080,7 +8170,7 @@ fn eval_k(ir: &Ir, leaves: &[Out], kinds: &[Kind]) -> Result<(Out, Kind), curren
                     break;
                 }
             }
-            beside_decimal(taken, static_kind(ir, kinds))
+            of_kind(taken, static_kind(ir, kinds))?
         }
     })
 }
@@ -8094,6 +8184,24 @@ fn beside_decimal((o, k): (Out, Kind), of: Option<Kind>) -> (Out, Kind) {
         k
     };
     (o, k)
+}
+
+/// A result of the one type `of` that an expression gives ([`general`]'s `as_type`); `None`: it keeps its own.
+fn of_kind((o, k): (Out, Kind), of: Option<Kind>) -> Result<(Out, Kind), currency::Wrong> {
+    Ok(match (k, of) {
+        (Kind::Currency, Some(Kind::Real)) => (out_num(&o).map_or(Out::Blank, Out::Num), Kind::Real),
+        (Kind::Int | Kind::Real, Some(Kind::Currency)) => {
+            let units = match whole_of(&o) {
+                Some(n) => n.checked_mul(10_000),
+                None => out_num(&o).and_then(currency::from_f64).map(i128::from),
+            };
+            match o {
+                Out::Blank => (o, Kind::Currency),
+                _ => (amount_out(units)?, Kind::Currency),
+            }
+        }
+        _ => beside_decimal((o, k), of),
+    })
 }
 
 /// The type of `ir` whatever the row's values; `None`: they decide.
@@ -8123,51 +8231,20 @@ fn static_kind(ir: &Ir, kinds: &[Kind]) -> Option<Kind> {
             (None, k) if matches!(**a, Ir::Blank) => k,
             (a, b) => a.filter(|_| a == b),
         },
-        Ir::Coalesce(xs) => of(xs.first()?),
-    }
-}
-
-/// Whether `ir` is a Currency by its type and a value of another number type may take the place of a blank in it.
-fn stands_in(ir: &Ir, kinds: &[Kind]) -> bool {
-    fn mixed(ir: &Ir, kinds: &[Kind]) -> bool {
-        match ir {
-            Ir::Const(_) | Ir::Decimal(_) | Ir::Whole(_) | Ir::Blank | Ir::Leaf(_) => false,
-            Ir::Neg(x) => mixed(x, kinds),
-            Ir::Bin(_, a, b) | Ir::Min2(a, b) | Ir::Max2(a, b) | Ir::If(_, a, b) => {
-                mixed(a, kinds) || mixed(b, kinds)
+        Ir::Coalesce(xs) => {
+            let all = xs.iter().filter(|x| !matches!(x, Ir::Blank)).map(of);
+            let all: Vec<Option<Kind>> = all.collect();
+            if all.contains(&Some(Kind::Real)) {
+                return Some(Kind::Real);
             }
-            Ir::Divide(a, b, other) => {
-                mixed(a, kinds) || mixed(b, kinds) || other.as_ref().is_some_and(|x| mixed(x, kinds))
+            let all = all.into_iter().collect::<Option<Vec<Kind>>>()?;
+            let first = *all.first()?;
+            if all.iter().all(|k| *k == first) {
+                return Some(first);
             }
-            Ir::Coalesce(xs) => {
-                let of = |x: &Ir| static_kind(x, kinds);
-                let first = xs.first().and_then(of);
-                let other = |x: &Ir| !matches!(x, Ir::Blank) && of(x) != first;
-                xs.iter().any(|x| other(x) || mixed(x, kinds))
-            }
+            let amounts = all.iter().all(|k| matches!(k, Kind::Int | Kind::Currency));
+            amounts.then_some(Kind::Currency)
         }
-    }
-    static_kind(ir, kinds) == Some(Kind::Currency) && mixed(ir, kinds)
-}
-
-/// Whether each value of `ir` is an amount or a whole number.
-fn amounts_and_wholes(ir: &Ir, kinds: &[Kind]) -> bool {
-    let all = |x: &Ir| amounts_and_wholes(x, kinds);
-    match ir {
-        Ir::Const(x) => Kind::of_value(*x) == Kind::Int,
-        Ir::Decimal(_) | Ir::Divide(..) => false,
-        Ir::Whole(_) | Ir::Blank => true,
-        Ir::Leaf(i) => matches!(kinds.get(*i), Some(Kind::Currency | Kind::Int)),
-        Ir::Neg(x) => all(x),
-        Ir::Bin(Op::Add | Op::Sub, a, b) | Ir::Min2(a, b) | Ir::Max2(a, b) | Ir::If(_, a, b) => {
-            all(a) && all(b)
-        }
-        Ir::Bin(Op::Mul, a, b) => {
-            let whole = |x: &Ir| static_kind(x, kinds) == Some(Kind::Int);
-            all(a) && all(b) && (whole(a) || whole(b))
-        }
-        Ir::Bin(Op::Div, ..) => false,
-        Ir::Coalesce(xs) => xs.iter().all(all),
     }
 }
 
@@ -9663,13 +9740,6 @@ impl Eval<'_, '_> {
         let kind = match &value {
             // (its type where every value is blank; an error there leaves the types of its parts)
             LeafValue::Expr(_) if counts(leaf.agg) => Kind::Int,
-            // (whole numbers in place of amounts are amounts: `Engine::as_currency`)
-            LeafValue::Expr(ir) if stands_in(ir, &kinds) => {
-                if !(matches!(leaf.agg, Agg::Sum | Agg::Avg) && amounts_and_wholes(ir, &kinds)) {
-                    return unsupported("a number in place of a Currency");
-                }
-                Kind::Currency
-            }
             LeafValue::Expr(ir) => match eval_k(ir, &[], &kinds) {
                 Ok((_, kind)) => kind,
                 Err(_) => static_kind(ir, &kinds).unwrap_or(Kind::Real),
@@ -10429,7 +10499,7 @@ fn agg_of_pbir(function: &str) -> Option<Agg> {
         "CountNonNull" => Agg::Count,
         "Median" => Agg::Median,
         // Desktop 2.158's implicit "Standard deviation" / "Variance" are the population forms
-        // (checked against a visual's values, docs/dev/interface.md)
+        // (checked against a visual's values, docs/dev/viewer.md)
         "StandardDeviation" => Agg::StdDevP,
         "Variance" => Agg::VarP,
         _ => return None,
@@ -10847,10 +10917,15 @@ fn attempted<R>(ctx: &mut Ctx<'_>, make: impl FnOnce(&mut Ctx<'_>) -> Result<R, 
     made
 }
 
-/// [`general::first::first_counted`]; `None` too where there is no room for it: it is a way to do less, and the whole goes by parts,
+/// [`general::first::first_counted`], or [`general::first::first_by_value`]; `None` too where there is no room for it: it is a way to do less, and the whole goes by parts,
 /// or has its first rows made without a count.
 fn counted_first(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>) -> Result<Option<Grid>, Fail> {
-    match attempted(ctx, |ctx| general::first::first_counted(ctx, v, q)) {
+    let made = attempted(ctx, |ctx| match general::first::first_counted(ctx, v, q)? {
+        Some(made) => Ok(Some(made)),
+        // (in the order of a value that the rows bound)
+        None => general::first::first_by_value(ctx, v, q),
+    });
+    match made {
         Err(Fail::Miss(Miss::Error(why))) if rls::short_of_memory(&why) => Ok(None),
         made => made,
     }
@@ -11933,10 +12008,15 @@ fn finish_data(
         Keep::Only => ctx.limits.rows_per_visual,
         Keep::First | Keep::Also => ctx.limits.rows_per_visual.min(crate::visual_rows::written_rows()),
     };
-    let points = scatter::asked(v).filter(|_| keep == Keep::Also);
+    // (those whose places are worked out later are chosen then)
+    let later = ctx.st.scatter_later;
+    let points = scatter::asked(v).filter(|_| keep == Keep::Also && !later);
     let every = of_all::asked(v).filter(|_| keep == Keep::Also);
+    let map = places::kind(v).filter(|_| points.is_none());
     let cap = match (&points, &every) {
+        _ if later => cap.min(bicraft_render::crowd::MANY),
         (Some(_), _) => cap.min(bicraft_render::crowd::MOST),
+        (None, None) if map.is_some() => cap.min(places::MOST),
         (None, Some(_)) => cap.min(bicraft_render::cuts::MAX_ROWS),
         (None, None) => cap,
     };
@@ -12039,7 +12119,12 @@ fn finish_data(
         }
         _ => None,
     };
-    let want = ctx.st.scatter_want.take();
+    let want = match later {
+        true => None,
+        false => ctx.st.scatter_want.take(),
+    };
+    // the rows of a map were chosen from every one of them
+    let mut of_places = false;
     if let (Some(a), Some(c), true) = (&points, &mut made, skip == 0 && total == Some(held)) {
         let kept = match &want {
             Some(scatter::Want::Part(p)) => Some(p.rows(a, c).map_err(Fail::Unsupported)?),
@@ -12069,6 +12154,19 @@ fn finish_data(
             let at: Vec<u32> = rows.iter().filter_map(|r| u32::try_from(*r).ok()).collect();
             c.reorder(&at);
         }
+    }
+    if let (Some(_), None, Some(c), true) = (&map, &want, &mut made, skip == 0 && total == Some(held))
+        && let Some((f, missed)) = places::drawn(ctx.model, v, c)
+    {
+        if missed > 0 {
+            estimates.insert("missed_places".into(), json!(missed));
+        }
+        if f.told.is_object() {
+            estimates.insert(bicraft_render::crowd::KEY.into(), f.told);
+        }
+        let at: Vec<u32> = f.rows.iter().filter_map(|r| u32::try_from(*r).ok()).collect();
+        c.reorder(&at);
+        of_places = true;
     }
     if matches!(want, Some(scatter::Want::Every)) {
         ctx.st.scatter_rows = made.take();
@@ -12125,7 +12223,7 @@ fn finish_data(
     o.insert("rows".into(), first);
     // (a heat map, or a sample, is made from every row and says so)
     let told = [bicraft_render::crowd::KEY, bicraft_render::whole::KEY];
-    let truncated = truncated && !told.iter().any(|k| estimates.contains_key(*k));
+    let truncated = truncated && !of_places && !told.iter().any(|k| estimates.contains_key(*k));
     o.insert("truncated".into(), json!(truncated));
     o.insert("total_rows".into(), json!(total));
     if let Total::Over(n) = grid.total {

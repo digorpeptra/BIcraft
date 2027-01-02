@@ -18,6 +18,7 @@ use crate::canvas::{Anchor, Base, Canvas, Rgb, Text, corner_rect_path};
 use crate::chart_pack::{GRID_STYLES, dashes, styled_line};
 use crate::charts::{Bx, font};
 use crate::data::{Ctx, Dataset};
+use crate::fmt::FormatUnit;
 use crate::identity::{self, Worn};
 use crate::inks::Ink;
 use crate::legends::{Key, LegendView, Place};
@@ -1120,6 +1121,8 @@ pub struct SpecData {
     pub names: Vec<String>,
     /// The `facet` role's value of each row (empty: no small multiples).
     pub facets: Vec<Cat>,
+    /// That column's format string.
+    pub facet_format: String,
     /// The text of each value cell that is not a number (a measure returning text), by value
     /// column then row; empty when every value is a number or blank. A text mark's label shows
     /// it (G146).
@@ -1129,6 +1132,8 @@ pub struct SpecData {
     /// Each value's own format string, when its measure's is dynamic, by value column then row
     /// (empty without one).
     pub formats: Vec<Vec<Option<String>>>,
+    /// The format string of each value column.
+    pub value_formats: Vec<String>,
     /// How many rows are read, and of how many when that is known, when some are not.
     pub unread: Option<(usize, Option<usize>)>,
     /// The tags of its values that have an icon (`crate::value_icons`).
@@ -1151,8 +1156,8 @@ fn some_texts(texts: Vec<Vec<Option<String>>>) -> Vec<Vec<Option<String>>> {
 
 impl SpecData {
     /// The golden tests' form: `{categories: [text | number | {date: "2024-01-31"}], values:
-    /// [[number | null]], highlights?: [[number | null]], categoryFormat?, locale?, facets?:
-    /// [text | number | {date}], formats?: [[text | null]], unread?: {all}}`.
+    /// [[number | null]], highlights?: [[number | null]], categoryFormat?, valueFormats?: [text], locale?,
+    /// facets?: [text | number | {date}], facetFormat?, formats?: [[text | null]], unread?: {all}}`.
     pub fn from_json(v: &Value) -> SpecData {
         let len = |l: &Value| l.as_array().map_or(0, Vec::len);
         let given = v.get("values").and_then(Value::as_array).into_iter().flatten();
@@ -1242,14 +1247,40 @@ impl SpecData {
                     })
                     .unwrap_or_default(),
             ),
+            facet_format: format_of(v.get("facetFormat").and_then(Value::as_str).unwrap_or("")),
+            value_formats: v
+                .get("valueFormats")
+                .and_then(Value::as_array)
+                .map(|l| {
+                    let of = |f: &Value| format_of(f.as_str().unwrap_or(""));
+                    l.iter().take(MAX_VALUES).map(of).collect()
+                })
+                .unwrap_or_default(),
             unread: crate::cuts::unread_of(v, given, MAX_ROWS),
         }
     }
 
-    /// Value `v`, `k` at row `i`, written with its own format string; `None` without one.
+    /// Value `v`, `k` at row `i`, written with its own format string, else with its measure's; `None` without one.
     fn own_text(&self, k: usize, i: usize, v: f64) -> Option<String> {
-        let f = self.formats.get(k)?.get(i)?.as_deref()?;
-        crate::bvis::number_text(v, f, &self.lang)
+        let own = self.formats.get(k).and_then(|c| c.get(i)?.as_deref());
+        own.and_then(|f| crate::bvis::number_text(v, f, &self.lang))
+            .or_else(|| crate::bvis::number_text(v, self.format(k), &self.lang))
+    }
+
+    /// The format string of value column `k` ("": none).
+    fn format(&self, k: usize) -> &str {
+        self.value_formats.get(k).map_or("", String::as_str)
+    }
+
+    /// The unit of the measures `of`, for their axis: the one they all have, else none.
+    fn unit_of(&self, of: impl Iterator<Item = usize>) -> FormatUnit {
+        let mut all = of.map(|k| FormatUnit::of(self.format(k), &self.lang));
+        let first = all.next().unwrap_or_default();
+        if all.all(|u| u == first) {
+            first
+        } else {
+            FormatUnit::default()
+        }
     }
 
     /// The text of value `k` at row `i` when it is not a number.
@@ -1429,6 +1460,12 @@ pub(crate) fn data_of(ds: &Dataset, lang: &str) -> SpecData {
                 })
                 .collect(),
         ),
+        facet_format: format_of(facet.and_then(|c| ds.cols.get(c)).map_or("", |c| c.fmt.as_str())),
+        value_formats: vals
+            .iter()
+            .take(MAX_VALUES)
+            .map(|k| ds.cols.get(*k).map(|c| format_of(&c.fmt)).unwrap_or_default())
+            .collect(),
         unread: crate::cuts::unread_of(
             &json!({"unread": crate::cuts::unread_value(ds)}),
             ds.rows.len(),
@@ -1737,19 +1774,22 @@ fn cat_text(c: Option<&Cat>) -> String {
     }
 }
 
-/// A category as a label: a date written with the category's format string (`date_label`),
+/// A category as a label: a date or a number written with the category's format string (`date_label`),
 /// else as [`cat_text`] writes it.
 fn cat_label(d: &SpecData, i: usize) -> String {
-    let c = d.cats.get(i);
-    if let Some(Cat::Date(ms)) = c
-        && let Some(l) = crate::fmt::date_label(*ms, &d.cat_format, &d.lang)
-    {
-        return l;
-    }
-    if let Some(Cat::Num(n)) = c {
-        return local_num(&fmt_auto(*n), &d.lang);
-    }
-    cat_text(c)
+    label_in(d.cats.get(i), &d.cat_format, &d.lang)
+}
+
+/// Value `c` of a column whose format string is `f`, as a label.
+fn label_in(c: Option<&Cat>, f: &str, lang: &str) -> String {
+    let written = match c {
+        Some(Cat::Date(ms)) => crate::fmt::date_label(*ms, f, lang),
+        Some(Cat::Num(n)) => {
+            crate::bvis::number_text(*n, f, lang).or_else(|| Some(local_num(&fmt_auto(*n), lang)))
+        }
+        _ => None,
+    };
+    written.unwrap_or_else(|| cat_text(c))
 }
 
 /// [`cat_label`] with the tag of its icon.
@@ -2282,11 +2322,90 @@ pub(crate) fn domain(vals: &[f64], zero: bool, min: Option<f64>, max: Option<f64
 
 /// Whether a value axis's labels, written in full, pass the 36 px beside the plot and the padding
 /// before them: they are then written short (`10bn`).
-fn too_wide(ticks: &[f64], d: u32, lang: &str, t: &TextSet, tick: f64) -> bool {
+fn too_wide(ticks: &[String], t: &TextSet, tick: f64) -> bool {
     let room = 40.0 * t.size / tick;
-    ticks
+    ticks.iter().any(|s| est(s, t.size) > room)
+}
+
+/// `v` with `d` decimals and the unit its format says, in display units `units` (automatic from `max_abs`) unless the
+/// format counts in percent or in thousands itself.
+fn with_unit(
+    unit: &FormatUnit,
+    v: f64,
+    d: Option<u32>,
+    units: Option<f64>,
+    max_abs: f64,
+    lang: &str,
+) -> String {
+    let u = unit_of(units.filter(|_| !unit.counts()), max_abs);
+    let s = num_text(unit.count(v), d, u, lang);
+    // (without display units a number is alone but for its currency: that is how one drops `GWh`)
+    if units == Some(1.0) && unit.worded() && !unit.counts() {
+        s
+    } else {
+        unit.wrap(&s)
+    }
+}
+
+/// The labels of the ticks of value axis `y`, in the display units and decimals of its text settings `set`, with the unit
+/// of its measures; short (`10bn`) where they are too wide. `percent`: the axis of a 100 % stack.
+fn value_ticks(
+    y: &Domain,
+    set: Option<&Value>,
+    unit: &FormatUnit,
+    percent: bool,
+    lang: &str,
+    t: &TextSet,
+    tick: f64,
+) -> Vec<String> {
+    let get = |k: &str| set.and_then(|s| s.get(k));
+    let units = get("units").and_then(Value::as_f64).filter(|_| !percent);
+    let most = y.lo.abs().max(y.hi.abs());
+    let u = unit_of(units.filter(|_| !unit.counts()), most);
+    let d = get("decimals")
+        .and_then(Value::as_u64)
+        .and_then(|d| u32::try_from(d).ok())
+        .unwrap_or_else(|| tick_decimals(unit.count(y.step) / u));
+    let full = |v: &f64| {
+        let s = with_unit(unit, *v, Some(d), units, most, lang);
+        if percent { percent_text(s, lang) } else { s }
+    };
+    let all: Vec<String> = y.ticks.iter().map(full).collect();
+    if percent || get("units").is_some() || !too_wide(&all, t, tick) {
+        return all;
+    }
+    let short = |v: &f64| unit.wrap(&crate::chart_pack::compact(unit.count(*v), None, lang));
+    y.ticks.iter().map(short).collect()
+}
+
+/// The measures of the marks of one value axis, the right one or the left.
+fn measures_of(spec: &Spec, right: bool) -> impl Iterator<Item = usize> {
+    spec.marks
         .iter()
-        .any(|v| est(&num_text(*v, Some(d), 1.0, lang), t.size) > room)
+        .filter(move |m| m.right == right)
+        .flat_map(|m| [&m.y, &m.y2])
+        .filter_map(|e| match e {
+            Some(Enc::Field(Ref::Value(k))) => Some(*k),
+            _ => None,
+        })
+}
+
+/// The label of tick `v` of a linear x axis whose ticks are `step` apart: as the format of the category or of the
+/// measures it is of writes it; `None` for a part of a whole number (2017.5 on an axis of years in `0`).
+fn number_tick(spec: &Spec, data: &SpecData, v: f64, step: f64) -> Option<String> {
+    let ends = || spec.marks.iter().flat_map(|m| [&m.x, &m.x2]);
+    let of = ends().filter_map(|e| match e {
+        Some(Enc::Field(Ref::Value(k))) => Some(*k),
+        _ => None,
+    });
+    if ends().any(|e| matches!(e, Some(Enc::Field(Ref::Category))))
+        && let Some(s) = crate::chart_pack::tick_as(v, &data.cat_format, &data.lang)
+    {
+        return Some(s).filter(|s| !s.is_empty());
+    }
+    let unit = data.unit_of(of);
+    let d = tick_decimals(unit.count(step));
+    Some(unit.wrap(&local_num(&fmt_fixed(unit.count(v), d), &data.lang)))
 }
 
 /// The plot area and the scales of one layout.
@@ -2499,7 +2618,15 @@ impl Frame<'_> {
                 {
                     return Some(s);
                 }
-                Some(num_text(v, d, unit_of(units, max_abs), &self.data.lang))
+                if units.is_none() && d.is_none() {
+                    return Some(local_num(&fmt_auto(v), &self.data.lang));
+                }
+                let (lang, unit) = (&self.data.lang, self.data.unit_of(std::iter::once(k)));
+                Some(if unit.counts() && d.is_none() {
+                    crate::bvis::number_text(v, self.data.format(k), lang).unwrap_or_default()
+                } else {
+                    with_unit(&unit, v, d, units, max_abs, lang)
+                })
             }
         }
     }
@@ -3078,6 +3205,7 @@ pub(crate) fn laid_out(
         cuts.nothing(false);
     }
     let look = given.look(theme, data);
+    cuts.named(crate::pictures::MISSING, crate::pictures::missing(&look));
     let icons = icons_of(data, &look);
     // what an icon of a pictogram stands for is said under it
     if let Some(each) = icons.as_ref().map(|t| t.repeat()).filter(|n| *n > 0.0)
@@ -3575,7 +3703,8 @@ fn push_legend(
         right: w - pad,
         top: head,
         height,
-        bar: head + height - 4.0,
+        // (under the names, whose lower edge it would cross)
+        bar: head + height - look.since(1.0, 4.0),
         gap: 12.0,
         size: tl.size,
         key: key_of(items).reach(look),
@@ -3971,31 +4100,15 @@ fn layout_rows(
     }
     // axes
     if spec.y.axis {
-        let yt = spec.text.get("y");
-        let u = if percent {
-            1.0
+        // (a 100 % stack is in percent of its own)
+        let unit = if percent {
+            FormatUnit::default()
         } else {
-            unit_of(
-                yt.and_then(|t| t.get("units")).and_then(Value::as_f64),
-                f.y.lo.abs().max(f.y.hi.abs()),
-            )
+            data.unit_of(measures_of(spec, false))
         };
-        let d = yt
-            .and_then(|t| t.get("decimals"))
-            .and_then(Value::as_u64)
-            .and_then(|d| u32::try_from(d).ok())
-            .unwrap_or_else(|| tick_decimals(f.y.step / u));
-        let short = yt.is_none_or(|t| t.get("units").is_none()) && !percent;
-        let short = short && too_wide(&f.y.ticks, d, &data.lang, &ty, tick);
-        for t in f.y.ticks.iter().step_by(room::ticks(&f.y, bottom - top, ty.size)) {
-            let mut s = if short {
-                crate::chart_pack::compact(*t, None, &data.lang)
-            } else {
-                num_text(*t, Some(d), u, &data.lang)
-            };
-            if percent {
-                s = percent_text(s, &data.lang);
-            }
+        let all = value_ticks(&f.y, spec.text.get("y"), &unit, percent, &data.lang, &ty, tick);
+        let every = room::ticks(&f.y, bottom - top, ty.size);
+        for (t, s) in f.y.ticks.iter().zip(all).step_by(every) {
             out.push(styled(
                 text(left - 4.0, f.ys(*t), s, ty.size, &ty.color, "end", 0.0),
                 &ty,
@@ -4003,24 +4116,10 @@ fn layout_rows(
         }
     }
     if raxis && let Some(d2) = &y2dom {
-        let yt = spec.text.get("y");
-        let u = unit_of(
-            yt.and_then(|t| t.get("units")).and_then(Value::as_f64),
-            d2.lo.abs().max(d2.hi.abs()),
-        );
-        let d = yt
-            .and_then(|t| t.get("decimals"))
-            .and_then(Value::as_u64)
-            .and_then(|d| u32::try_from(d).ok())
-            .unwrap_or_else(|| tick_decimals(d2.step / u));
-        let short = yt.is_none_or(|t| t.get("units").is_none());
-        let short = short && too_wide(&d2.ticks, d, &data.lang, &ty, tick);
-        for t in d2.ticks.iter().step_by(room::ticks(d2, bottom - top, ty.size)) {
-            let s = if short {
-                crate::chart_pack::compact(*t, None, &data.lang)
-            } else {
-                num_text(*t, Some(d), u, &data.lang)
-            };
+        let unit = data.unit_of(measures_of(spec, true));
+        let all = value_ticks(d2, spec.text.get("y"), &unit, false, &data.lang, &ty, tick);
+        let every = room::ticks(d2, bottom - top, ty.size);
+        for (t, s) in d2.ticks.iter().zip(all).step_by(every) {
             out.push(styled(
                 text(right + 4.0, f.ys_in(d2, *t), s, ty.size, &ty.color, "start", 0.0),
                 &ty,
@@ -4053,7 +4152,6 @@ fn layout_rows(
                 }
             }
             Some(dx) => {
-                let d = tick_decimals(dx.step);
                 let mut end = f64::NEG_INFINITY;
                 for t in &dx.ticks {
                     let s = if spec.x.scale == ScaleKind::Time {
@@ -4063,7 +4161,10 @@ fn layout_rows(
                             .flatten()
                             .unwrap_or_else(|| date_text(*t, dx.step < MS_PER_DAY))
                     } else {
-                        local_num(&fmt_fixed(*t, d), &data.lang)
+                        let Some(s) = number_tick(spec, data, *t, dx.step) else {
+                            continue;
+                        };
+                        s
                     };
                     let x = inside(f.xs(*t), &s, tx.size, w);
                     let half = est(&s, tx.size) / 2.0;
@@ -4178,14 +4279,6 @@ fn give_way(spec: &mut Spec, panel: &Panel, w: f64, h: f64) -> bool {
         spec.legend_side = place;
     }
     !place.is_empty()
-}
-
-/// A small multiple's title: its `facet` value.
-fn facet_label(c: &Cat, lang: &str) -> String {
-    match c {
-        Cat::Num(n) => local_num(&fmt_auto(*n), lang),
-        c => cat_text(Some(c)),
-    }
 }
 
 /// The line saying how many small multiples of `total` are left out where at most `most` are drawn.
@@ -4394,7 +4487,7 @@ fn layout_facets(
     let panel = |p: usize| Panel {
         title: Some(
             keys.get(p)
-                .map_or_else(String::new, |k| facet_label(k, &data.lang)),
+                .map_or_else(String::new, |k| label_in(Some(k), &data.facet_format, &data.lang)),
         ),
         count: shown,
         ..shared.clone()

@@ -1,10 +1,10 @@
 //! M10.2: the user-interface language of the generated visual text (auto titles, implicit-measure
 //! names, "(Blank)", "Total", slicer "All" / "Multiple selections", …), like Power BI Desktop,
-//! which writes them in its own UI language (`docs/dev/interface.md`, "Language of the texts in a visual").
+//! which writes them in its own UI language (`docs/dev/viewer.md`, "Language of the texts in a visual").
 //!
 //! The phrases below are BIcraft's own wording per language. The English and French texts Desktop
 //! also draws on a visual (auto titles, implicit-measure names, "(Blank)", "Total", slicer
-//! texts) were compared with what Desktop shows (`docs/dev/interface.md`, "Language of the texts in a visual"); the
+//! texts) were compared with what Desktop shows (`docs/dev/viewer.md`, "Language of the texts in a visual"); the
 //! prompts (empty
 //! visual, no active filter, the open button) are BIcraft's own; the German, Spanish, Italian,
 //! Dutch, Portuguese, Japanese and Simplified Chinese ones are BIcraft's own translations of the English, not

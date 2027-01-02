@@ -167,6 +167,8 @@ pub(super) struct Views {
     readers: Mutex<HashMap<String, (Reopen, u64)>>,
     /// The browser pages of this workspace ([`super::viewer`]).
     pub(super) viewers: Mutex<HashMap<String, super::viewer::Viewer>>,
+    /// The sessions of the document views taken out of `viewers` with edits nobody saved, until they are gone.
+    pub(super) leaving: super::leaving::Leaving,
     /// The event streams each signed-in reader holds open.
     pub(super) streams: Mutex<HashMap<String, usize>>,
     /// The assets (report images) of the sessions viewers read, by source.
@@ -203,6 +205,7 @@ impl Views {
             copies: Mutex::new(Vec::new()),
             readers: Mutex::new(HashMap::new()),
             viewers: Mutex::new(HashMap::new()),
+            leaving: super::leaving::Leaving::default(),
             streams: Mutex::new(HashMap::new()),
             assets: Mutex::new(HashMap::new()),
             kept: Mutex::new(super::viewer::KeptSnapshots::default()),
@@ -605,6 +608,11 @@ impl State {
             let stop = || itself && refreshed();
             let waiting = Some(&self.metrics.readers_waiting);
             match read_from.session.read_unless(Some(left), waiting, &stop, None) {
+                // (an upload that had it meanwhile left the new file to open)
+                Ok(session) if itself && workspace.to_reopen() => {
+                    drop(session);
+                    self.reopen_first(id, &workspace)?;
+                }
                 Ok(session) => break session,
                 Err(Refused::Stopped) if !left.is_zero() => {}
                 Err(why) => return Err(refused(why, "the workspace is busy with a tool call; try again")),
@@ -628,11 +636,17 @@ impl State {
     ) -> Result<R, ViewError> {
         doc.pending.fetch_add(1, Ordering::SeqCst);
         let _queued = Queued(&doc.pending);
-        self.reopen_first(id, doc)?;
-        let session = doc
-            .session
-            .read_within(Some(READ_WAIT), Some(&self.metrics.readers_waiting))
-            .map_err(|why| refused(why, "this view is busy with a command; try again"))?;
+        let session = loop {
+            self.reopen_first(id, doc)?;
+            let session = doc
+                .session
+                .read_within(Some(READ_WAIT), Some(&self.metrics.readers_waiting))
+                .map_err(|why| refused(why, "this view is busy with a command; try again"))?;
+            // (an upload that had it meanwhile left the new file to open)
+            if !doc.to_reopen() {
+                break session;
+            }
+        };
         let _reading = self.metrics.reading();
         doc.last_used.store(self.now_ms(), Ordering::SeqCst);
         let r = f(&session);
@@ -676,12 +690,7 @@ impl State {
     /// Applies a pending reopen under the session's write side (before a read takes the read
     /// side): what a tool call does first.
     pub(super) fn reopen_first(&self, id: &str, workspace: &super::Workspace) -> Result<(), ViewError> {
-        let pending = workspace
-            .reopen
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some();
-        if pending {
+        if workspace.to_reopen() {
             let mut session = workspace
                 .session
                 .write_within(Some(READ_WAIT))
@@ -689,6 +698,8 @@ impl State {
                     "the workspace is busy with a tool call; try again",
                 ))?;
             self.apply_reopen(id, workspace, &mut session);
+            drop(session);
+            self.views(id).bump();
         }
         Ok(())
     }
@@ -718,12 +729,7 @@ impl State {
                 self.reopen_first(id, &workspace)?;
                 let entered = hold(&workspace, way, &self.metrics.readers_waiting)?;
                 // (an upload that had it meanwhile left the new file to open)
-                let pending = workspace
-                    .reopen
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .is_some();
-                if !pending || !matches!(entered, Entered::Session(_)) {
+                if !workspace.to_reopen() || !matches!(entered, Entered::Session(_)) {
                     break entered;
                 }
             };
@@ -865,30 +871,36 @@ impl State {
     }
 
     /// The pending reopen of an idle-closed (or upload-closed) workspace, applied to its fresh
-    /// session (what a tool call does first).
-    fn apply_reopen(&self, id: &str, workspace: &super::Workspace, session: &mut Session) {
-        let reopen = workspace.reopen.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(r) = reopen {
-            let ok = r.apply(session);
-            let counter = if ok {
-                &self.metrics.reopens
-            } else {
-                self.log(
-                    "warn",
-                    "reopen",
-                    &format!("workspace {id}: its file could not be reopened after an idle close"),
-                );
-                &self.metrics.reopen_failures
-            };
-            counter.fetch_add(1, Ordering::Relaxed);
-            let views = self.views(id);
-            if ok {
-                self.check_roles(id, session);
-            }
-            // the reopened file is read as it is on disk now
-            views.note(&workspace.file_seen, session, true);
-            views.bump();
-        }
+    /// session (what a tool call does first). `None`: there was none; else whether it is open.
+    pub(super) fn apply_reopen(
+        &self,
+        id: &str,
+        workspace: &super::Workspace,
+        session: &mut Session,
+    ) -> Option<bool> {
+        let reopen = workspace
+            .reopen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()?;
+        let why = reopen.apply(session).err();
+        let ok = why.is_none();
+        *workspace.not_reopened.lock().unwrap_or_else(|e| e.into_inner()) = why;
+        let counter = if ok {
+            self.check_roles(id, session);
+            &self.metrics.reopens
+        } else {
+            self.log(
+                "warn",
+                "reopen",
+                &format!("workspace {id}: its file could not be reopened after an idle close"),
+            );
+            &self.metrics.reopen_failures
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        // the reopened file is read as it is on disk now
+        self.views(id).note(&workspace.file_seen, session, true);
+        Some(ok)
     }
 
     /// The copy of `spec`'s saved file: the current one when it is fresh, else a new (empty)

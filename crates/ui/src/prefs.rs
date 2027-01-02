@@ -4,7 +4,7 @@
 //! ribbon collapsed, the tab shown). Where they are kept is the shell's
 //! ([`crate::shell::PrefsStore`]): the desktop keeps a settings file
 //! (`apps/bicraft-desktop/src/prefs.rs`), the browser keeps the UI preferences only ([`ui_only`],
-//! in `localStorage`; docs/dev/interface.md, "Browser storage"), its recent list holding workspace ids and
+//! in `localStorage`; docs/dev/browser-app.md, "Browser storage"), its recent list holding workspace ids and
 //! workspace-relative file names only, never a path of the server's disk or a URL. A missing or
 //! damaged store is an empty one.
 

@@ -1,4 +1,4 @@
-//! Data the browser app leaves out of its first download (docs/dev/interface.md, "Parts loaded when asked for"): the
+//! Data the browser app leaves out of its first download (docs/dev/browser-app.md, "Parts loaded when asked for"): the
 //! icon gallery, the templates' pictures, the interface's languages,
 //! the maps' detailed layers, the faces that stand in for Calibri and other Office fonts. A native build
 //! holds each part as it always did ([`embedded!`]); in the browser the first use of a part asks

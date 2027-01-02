@@ -181,6 +181,29 @@ impl Engine<'_, '_> {
         *rows = held.into();
     }
 
+    /// The values `i` of `rows`, made by `e` over a table of columns `scope`, as those of one column: where the results of an
+    /// `IF` are amounts and whole numbers, the whole ones are amounts (docs/formats/dax-functions.md, "One type for an
+    /// expression"; G1389).
+    fn whole_as_amounts(&mut self, rows: &mut [Vec<V>], (i, e): (usize, &Expr), scope: &[TCol], s: &Scope) {
+        if super::super::batch::own_types_kept() {
+            return;
+        }
+        if !self.has_currency {
+            return;
+        }
+        let whole = |v: &V| matches!(v, V::Whole(_) | V::Num(_)) && v.as_whole().is_some();
+        if !rows.iter().any(|r| r.get(i).is_some_and(whole)) {
+            return;
+        }
+        let ty = self.typing(s.env, true, (s.rc, Some(s.fc)), |eng| eng.type_in(e, scope));
+        if ty != Some(DataType::Decimal) {
+            return;
+        }
+        for v in rows.iter_mut().filter_map(|r| r.get_mut(i)).filter(|v| whole(v)) {
+            *v = as_type(v, DataType::Int64, DataType::Decimal);
+        }
+    }
+
     /// The table functions of this module; `None` for the others.
     pub(in crate::preview::general) fn table_function(
         &mut self,
@@ -201,11 +224,14 @@ impl Engine<'_, '_> {
                 for (n, e) in &items {
                     new.push(TCol::named(n.clone(), self.type_in(e, &scope)));
                 }
-                let mut all = scope;
+                let mut all = scope.clone();
                 all.extend(new.iter().cloned());
                 self.check_names(&all, f)?;
                 let exprs: Vec<&Expr> = items.iter().map(|(_, e)| *e).collect();
                 let mut vals = self.each_row_items(&t, &exprs, s)?;
+                for (i, e) in exprs.iter().enumerate() {
+                    self.whole_as_amounts(&mut vals, (i, e), &scope, s);
+                }
                 // a computed column holds one spelling per stored value, the first met (Desktop
                 // 2.161.732.0 wrote `IF(…, UPPER("apple"), "apple")` as `apple` after `apple`)
                 let keys = self.text_keys();
@@ -257,6 +283,9 @@ impl Engine<'_, '_> {
                 self.check_names(&cols, f)?;
                 let t = self.level_view_of(t, &exprs)?;
                 let mut rows = self.each_row_items(&t, &exprs, s)?;
+                for (i, e) in exprs.iter().enumerate() {
+                    self.whole_as_amounts(&mut rows, (i, e), &tcols, s);
+                }
                 // a computed column holds one spelling per stored value, the first met (Desktop
                 // 2.161.732.0 wrote `SWITCH(…, "apple", "Apple")` as `apple` twice)
                 let keys = self.text_keys();
@@ -874,6 +903,23 @@ impl Engine<'_, '_> {
         self.summarize_columns_eval(args, s)
     }
 
+    /// The filters of `s` under those given to a query, `filters`, as the value filter behavior of the model reads them.
+    fn given_ctx(&mut self, filters: &[&Expr], s: &Scope) -> Result<FCtx, Fail> {
+        if filters.is_empty() {
+            return Ok(s.fc.child());
+        }
+        let mut given = Vec::new();
+        let shown = std::mem::replace(&mut self.show_hidden_blank, true);
+        let told = filters
+            .iter()
+            .try_for_each(|a| self.filter_arg(a, s, false, &mut given));
+        self.show_hidden_blank = shown;
+        told?;
+        let mut fc = self.calc_ctx_with(filters, Vec::new(), s)?;
+        fc.filters.extend(self.set_as_one(&given));
+        Ok(fc)
+    }
+
     /// The rows of `SUMMARIZECOLUMNS(args)`.
     pub(in crate::preview::general) fn summarize_columns_eval(
         &mut self,
@@ -954,11 +1000,7 @@ impl Engine<'_, '_> {
                 return dax_error("NONVISUAL() filters a column that is not a group-by column");
             }
         }
-        let mut fc = if filters.len() > 1 {
-            self.calc_ctx(&filters, &scope)?
-        } else {
-            s.fc.child()
-        };
+        let mut fc = self.given_ctx(&filters.iter().flatten().collect::<Vec<_>>(), &scope)?;
         // ALLSELECTED restores the filter arguments except the NONVISUAL ones (Desktop 2.160)
         let visual_fc = if nonvisual.is_empty() || !self.shadow {
             None
@@ -969,11 +1011,7 @@ impl Engine<'_, '_> {
                 .filter(|(at, _)| !nonvisual.contains(at))
                 .map(|(_, e)| e.clone())
                 .collect();
-            Some(if visual.len() > 1 {
-                self.calc_ctx(&visual, &scope)?
-            } else {
-                s.fc.child()
-            })
+            Some(self.given_ctx(&visual.iter().flatten().collect::<Vec<_>>(), &scope)?)
         };
         let mut cols: Vec<TCol> = Vec::new();
         for c in &groups {
@@ -1028,7 +1066,7 @@ impl Engine<'_, '_> {
                 } else {
                     let mut all: Vec<&Expr> = filters.iter().flatten().collect();
                     all.extend(extra);
-                    let mut own = self.calc_ctx_with(&all, Vec::new(), &scope)?;
+                    let mut own = self.given_ctx(&all, &scope)?;
                     if shown.is_some() {
                         own.back.clone_from(&shown);
                     }
@@ -1054,10 +1092,16 @@ impl Engine<'_, '_> {
                         self.rows_behind(values, s.env, fc, &active)
                     }
                 };
+                let under = match behind {
+                    None => self.listed_under(fc, &active)?,
+                    Some(_) => None,
+                };
+                let listed = under.as_ref().unwrap_or(fc);
                 let combos = self.listing(!items.is_empty(), |eng| {
-                    eng.combos(fc, &active, super::super::Narrowed::Own, behind.as_deref())
+                    eng.combos(listed, &active, super::super::Narrowed::Own, behind.as_deref())
                 })?;
-                let combos = self.combos_together(fc, &active, combos)?;
+                let combos = self.combos_together(listed, &active, behind.as_deref(), combos)?;
+                let cuts = self.cuts(fc, &active)?;
                 let nc = combos.len();
                 for (at, combo) in combos.iter().enumerate() {
                     if at % 4096 == 0 && self.mem.on() {
@@ -1078,6 +1122,9 @@ impl Engine<'_, '_> {
                             sub.filters.push(self.codes_filter(*c, &[code])?);
                             row.push(self.value_of_code(*c, code)?);
                         }
+                    }
+                    for cut in &cuts {
+                        sub.filters.extend(self.cut_filters(cut, combo, fc)?);
                     }
                     for p in rollups.iter().flat_map(|r| &r.pairs) {
                         row.push(V::Bool(p.at.first().is_some_and(|at| rolled.contains(at))));

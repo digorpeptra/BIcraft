@@ -217,15 +217,17 @@ impl Client {
     }
 
     fn request(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Value, Refusal> {
-        self.request_while(method, path, body, &|| true)
+        self.request_while(method, path, body, false, &|| true)
     }
 
-    /// [`Client::request`], which is not tried again once `wanted` says no.
+    /// [`Client::request`], which is not tried again once `wanted` says no, nor, `once`, when the workspace may have
+    /// done what was asked: its API has no key by which it would know the same request.
     fn request_while(
         &self,
         method: Method,
         path: &str,
         body: Option<&Value>,
+        once: bool,
         wanted: &dyn Fn() -> bool,
     ) -> Result<Value, Refusal> {
         let url = format!("{}{path}", self.base);
@@ -262,14 +264,18 @@ impl Client {
             };
             let resp = match sent {
                 Ok(r) => r,
-                Err(e) if !last => {
-                    let _ = e;
+                Err(ref e)
+                    if !last
+                        && (!once
+                            || matches!(e, ureq::Error::HostNotFound | ureq::Error::ConnectionFailed)) =>
+                {
                     deadline::sleep(delay);
                     delay = delay.saturating_mul(2);
                     continue;
                 }
                 Err(e) => {
-                    let why = format!("Databricks {}: request to {url} failed: {e}", self.host);
+                    let unsure = if once { MAY_HAVE_RUN } else { "" };
+                    let why = format!("Databricks {}: request to {url} failed: {e}{unsure}", self.host);
                     return Err(net(self.redact(why)).into());
                 }
             };
@@ -341,7 +347,7 @@ impl Client {
                         ),
                     ));
                 }
-                429 | 500 | 502 | 503 | 504 if !last => {
+                429 | 500 | 502 | 503 | 504 if !last && (!once || status == 429) => {
                     let wait = retry_after
                         .map(|s| Duration::from_secs(s.min(60)))
                         .unwrap_or(delay)
@@ -350,8 +356,9 @@ impl Client {
                     delay = delay.saturating_mul(2);
                 }
                 _ => {
+                    let unsure = if once && status >= 500 { MAY_HAVE_RUN } else { "" };
                     return refused(net(format!(
-                        "Databricks {}: HTTP {status} from {path}{}",
+                        "Databricks {}: HTTP {status} from {path}{}{unsure}",
                         self.host,
                         api_message()
                     )));
@@ -383,6 +390,12 @@ impl Client {
         max_rows: usize,
         out: &mut Rows<'_, '_>,
     ) -> Result<(), ConnectError> {
+        // (a few rows at most; a second way would run it a second time)
+        if st.may_write() {
+            return self
+                .attempt(st, Way::Inline, max_rows, out)
+                .map_err(|f| self.told(f));
+        }
         let first = match self.way.load(Ordering::Relaxed) {
             _ if !self.settings.external_links => Way::Inline,
             0 => Way::Arrow,
@@ -513,12 +526,12 @@ impl Client {
     /// server waits for the statement's end (`wait_timeout`), and one started there costs as long as it runs:
     /// when the command ends meanwhile nobody waits here any more, and the statement is cancelled as soon as
     /// its id comes.
-    fn submit(self: &Arc<Self>, body: Value) -> Result<Value, Refusal> {
+    fn submit(self: &Arc<Self>, body: Value, once: bool) -> Result<Value, Refusal> {
         const PATH: &str = "/api/2.0/sql/statements/";
         let (client, late) = (Arc::clone(self), Arc::clone(self));
         deadline::asked(
             "bicraft-submit",
-            move |wanted| client.request_while(Method::Post, PATH, Some(&body), wanted),
+            move |wanted| client.request_while(Method::Post, PATH, Some(&body), once, wanted),
             move |first| {
                 if let Ok(resp) = first
                     && let Ok(id) = late.statement_id(&resp)
@@ -570,7 +583,7 @@ impl Client {
         if let Some(s) = &st.schema {
             body["schema"] = json!(s);
         }
-        let mut resp = self.submit(body)?;
+        let mut resp = self.submit(body, st.may_write())?;
         let id = self.statement_id(&resp)?;
         let until = started + self.settings.max_wait;
         let cancel = cancel_path(&id);
@@ -877,6 +890,10 @@ const NOT_THIS_WAY: &str = "not given so: ";
 fn over_inline(message: &str) -> bool {
     message.contains("Inline byte limit exceeded") || message.contains(TRUNCATED)
 }
+
+/// What is added to the error of a statement that may write, when its answer was lost.
+const MAY_HAVE_RUN: &str =
+    " (the statement may have run: BIcraft does not send again a query that may write)";
 
 /// What [`result_columns`] says of a result cut short.
 const TRUNCATED: &str = "the result was truncated (the inline result limit)";

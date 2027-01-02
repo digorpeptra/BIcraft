@@ -26,8 +26,25 @@ fn by_column(combos: &Combos, width: usize) -> Vec<Arc<Vec<u32>>> {
 }
 
 /// The frame of `n` cells, each a code of every one of `cols`, under `base`.
-fn cells_of(n: usize, base: FCtx, cols: &[ColId], codes: &[Arc<Vec<u32>>], f: &Rc<Frame>) -> Rc<Frame> {
-    // (each cell's codes are read in the frame they are of)
+pub(super) fn cells_of(
+    n: usize,
+    base: FCtx,
+    cols: &[ColId],
+    codes: &[Arc<Vec<u32>>],
+    f: &Rc<Frame>,
+) -> Rc<Frame> {
+    let (home, ctx) = cells_at(n, base, cols, codes, f);
+    Frame::new(n, Some((home, None)), Rc::new(ctx))
+}
+
+/// The frame that the cells' codes are read in, and the filters of the cells.
+fn cells_at(
+    n: usize,
+    base: FCtx,
+    cols: &[ColId],
+    codes: &[Arc<Vec<u32>>],
+    f: &Rc<Frame>,
+) -> (Rc<Frame>, Ctx) {
     let home = Frame::rooted(
         n,
         Some((Rc::clone(f), Some(Arc::new(vec![0; n])))),
@@ -51,7 +68,7 @@ fn cells_of(n: usize, base: FCtx, cols: &[ColId], codes: &[Arc<Vec<u32>>], f: &R
         links: Vec::new(),
         scope: Rc::new(cols.to_vec()),
     };
-    Frame::new(n, Some((home, None)), Rc::new(ctx))
+    (home, ctx)
 }
 
 /// The first rows asked of a grouping.
@@ -74,6 +91,8 @@ pub(super) enum Of<'x> {
     /// Those among the combinations that the filters leave of the values of these tables' columns, each by itself, which a value without
     /// a row leaves blank.
     Crossed(&'x [Filter], &'x [TabId]),
+    /// These, of which the filters, each on a column of the grouping, say nothing more.
+    These(&'x Combos, &'x [Filter]),
 }
 
 /// Most combinations crossed at once.
@@ -338,7 +357,11 @@ impl Run<'_, '_, '_> {
         let around = self.settled(f, 0)?;
         let of_error = |e: Wrong| (Rel::none(), Some(Errors::everywhere(e, 1)));
         let base = match self.cells_filters(&c.filters, &[], &around, f)? {
-            Ok(base) => base,
+            Ok(mut base) => {
+                let values = c.written.iter().map(CellItem::Expr);
+                self.eng.without_idle(&mut base, values);
+                base
+            }
             Err(e) => return Ok(of_error(e)),
         };
         // (`ALLSELECTED` goes back to the filters of the whole, none of a level's)
@@ -566,7 +589,7 @@ impl Run<'_, '_, '_> {
                 Some(&facts),
             )
         });
-        let combos = match listed.and_then(|l| self.eng.combos_together(&ctx.base, &cols, l)) {
+        let combos = match listed.and_then(|l| self.eng.combos_together(&ctx.base, &cols, Some(&facts), l)) {
             Ok(l) => l,
             Err(e) if super::super::super::storage::blocks::stops(&e) => return Err(Stop::Failed(e)),
             // (more than may be crossed)
@@ -877,9 +900,11 @@ impl Run<'_, '_, '_> {
         let all: Vec<Same> = of.iter().chain(more).cloned().collect();
         if !all.is_empty() {
             let none = (&mut Vec::new(), &mut Vec::new(), &mut Vec::new(), &mut Vec::new());
-            if let Some(e) = self.common(&all, f, &mut base, none, None)? {
+            let mut done = Vec::new();
+            if let Some(e) = self.common(&all, f, &mut base, none, Some(&mut done))? {
                 return Ok(Err(e));
             }
+            base.filters.extend(self.eng.set_as_one(&done));
         }
         Ok(Ok(base))
     }
@@ -897,8 +922,12 @@ impl Run<'_, '_, '_> {
             Err(e) => return Ok(Err(e)),
         };
         effects.retain(|e| !matches!(e, ArgEff::Back(..)));
+        let as_one = self.eng.set_as_one(&effects);
         match self.eng.with_effects(effects, back) {
-            Ok(made) => Ok(Ok(made)),
+            Ok(mut made) => {
+                made.filters.extend(as_one);
+                Ok(Ok(made))
+            }
             Err(e) => Ok(Err(carried(e)?)),
         }
     }
@@ -912,6 +941,18 @@ impl Run<'_, '_, '_> {
         first: Option<First<'_>>,
         f: &Rc<Frame>,
     ) -> Out<(Rel, Option<Errors>)> {
+        // (where a filter on several columns says more in a cell than its rows do, every cell is made)
+        let first = match first {
+            Some(asked) => {
+                let (active, _) = self.shown_groups(c, l, &base);
+                match self.cuts_for(&c.values.iter().collect::<Vec<_>>(), &base, &active)? {
+                    cuts if cuts.is_empty() => Some(asked),
+                    _ if asked.kept.is_some() => return refuse(WHOLE),
+                    _ => None,
+                }
+            }
+            None => None,
+        };
         // (a range or a part of the groups is cut already: the first of them all are looked for once)
         if let Some(first) = first.filter(|_| self.part.is_none() && !self.in_part) {
             // (by a value every row is read in any case: where the groups are added up in that reading, nothing is looked for before)
@@ -982,12 +1023,21 @@ impl Run<'_, '_, '_> {
         let (active, behind) = self.shown_groups(c, l, &base);
         let narrowed = self.listed_under(&base, &active)?;
         // (what lists the cells: the grouping's own filters, with those of the range or of the first groups that are made)
-        let mut listed = narrowed.as_ref().unwrap_or(&base).child();
+        let own = narrowed.as_ref().unwrap_or(&base);
+        let under = match behind {
+            None => self.eng.listed_under(own, &active)?,
+            Some(_) => None,
+        };
+        let mut listed = under.unwrap_or_else(|| own.child());
         if let Of::Some(filters) | Of::Crossed(filters, _) = some {
             listed.filters.extend_from_slice(filters);
         }
+        // (what a filter on several columns says in a cell is no sum of its rows, and the readings below have none of it)
+        let xs: Vec<&X> = c.values.iter().collect();
+        let cuts = self.cuts_for(&xs, &base, &active)?;
+        let first = first.filter(|_| cuts.is_empty());
         // (the first cells or all of them in one reading of the rows: some of them have a reading of their own)
-        let every = matches!(some, Of::All);
+        let every = matches!(some, Of::All) && cuts.is_empty();
         if let Some(First {
             keys,
             take,
@@ -1044,6 +1094,7 @@ impl Run<'_, '_, '_> {
                     Of::Crossed(cut, apart) => {
                         self.eng.crossed_groups((&active, apart), (&listed, cut), CROSSED)
                     }
+                    Of::These(combos, _) => Ok(Some(combos.again())),
                     _ => self
                         .eng
                         .listing(!c.values.is_empty(), |eng| {
@@ -1057,7 +1108,7 @@ impl Run<'_, '_, '_> {
                 let Some(combos) = combos? else {
                     return refuse(TOO_WIDE);
                 };
-                let combos = self.eng.combos_together(&listed, &active, combos)?;
+                let combos = (self.eng).combos_together(&listed, &active, behind.as_deref(), combos)?;
                 bicraft_env::timings::mark("query: cells listed");
                 let n = combos.len();
                 let width = active.len();
@@ -1128,16 +1179,22 @@ impl Run<'_, '_, '_> {
             links,
             scope: Rc::new(active.clone()),
         };
+        let mut ctx = ctx;
+        let beside = self.beside_groups(&cuts, &codes, &mut ctx.by, &home)?;
+        let by_parts = beside.is_none();
+        if let Some(beside) = beside {
+            beside.put(&mut ctx);
+        }
         let cells = Frame::new(n, Some((home, None)), Rc::new(ctx));
         for (agg, c, made) in sums.iter().flatten() {
             remember(&mut self.aggs, (Rc::clone(&cells), *agg, *c, made.clone()));
         }
         // (no cell: nothing is asked for)
-        if n > 0 && sums.is_none() {
+        if n > 0 && sums.is_none() && cuts.is_empty() {
             let mut base = cells.ctx.base.child();
             match some {
                 // (what is asked of the store for some cells reads their rows alone: `Run::read_for`)
-                Of::Some(filters) => base.filters.extend_from_slice(filters),
+                Of::Some(filters) | Of::These(_, filters) => base.filters.extend_from_slice(filters),
                 Of::All | Of::Crossed(..) => self.read_once(&c.values, &base, &active, &cells)?,
             }
             self.asked_together(&c.values.iter().collect::<Vec<_>>(), &base, &active)?;
@@ -1150,8 +1207,17 @@ impl Run<'_, '_, '_> {
         }
         self.level_begins(&cells, &active, &codes);
         let (mut values, mut failing) = (Vec::with_capacity(c.values.len()), None);
-        for x in &c.values {
-            let (v, err) = self.scalar(x, &cells)?.split();
+        let parted = match by_parts {
+            true => self.in_parts_cut(&xs, (&cells.ctx.base, &cuts), &active, (n, &codes), f)?,
+            false => Vec::new(),
+        };
+        let mut parted = parted.into_iter();
+        for x in xs {
+            let made = match parted.next() {
+                Some(made) => made,
+                None => self.scalar(x, &cells)?,
+            };
+            let (v, err) = made.split();
             failing = either(failing, err);
             values.push(v);
         }
@@ -1189,11 +1255,12 @@ impl Run<'_, '_, '_> {
         Ok((rel, failing.and_then(|e| Order::Same.firsts(&e, 1, |_| 0))))
     }
 
-    /// The values of `xs` in the cells `combos` of the columns `groups`, under `base`.
+    /// The values of `xs` in the cells `combos` of the columns `groups`, under `base`. `by_query`: they are those of a query, which has
+    /// given these filters.
     pub(in super::super) fn in_cells(
         &mut self,
         xs: &[&X],
-        base: FCtx,
+        (base, by_query): (FCtx, bool),
         groups: &[ColId],
         combos: &Combos,
         f: &Rc<Frame>,
@@ -1215,10 +1282,19 @@ impl Run<'_, '_, '_> {
                 },
             );
         }
-        if n > 0 {
+        let cuts = match by_query && n > 0 {
+            true => self.cuts_for(xs, &base, groups)?,
+            false => Vec::new(),
+        };
+        if n > 0 && cuts.is_empty() {
             self.asked_together(xs, &base, groups)?;
         }
-        let cells = cells_of(n, base, groups, &codes, f);
+        let (home, mut ctx) = cells_at(n, base, groups, &codes, f);
+        match self.beside_groups(&cuts, &codes, &mut ctx.by, &home)? {
+            Some(beside) => beside.put(&mut ctx),
+            None => return self.in_parts_cut(xs, (&ctx.base, &cuts), groups, (n, &codes), f),
+        }
+        let cells = Frame::new(n, Some((home, None)), Rc::new(ctx));
         self.level_begins(&cells, groups, &codes);
         xs.iter().map(|x| self.scalar(x, &cells)).collect()
     }
@@ -1235,7 +1311,7 @@ impl Run<'_, '_, '_> {
         let was = self.levels_of(xs, levels.len(), f);
         let mut made = Ok(());
         for (i, (groups, combos)) in levels.iter().enumerate() {
-            let values = self.in_cells(xs, base.child(), groups, combos, f);
+            let values = self.in_cells(xs, (base.child(), true), groups, combos, f);
             match each(self.eng, i, values) {
                 Ok(true) => {}
                 Ok(false) => break,

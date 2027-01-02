@@ -33,6 +33,8 @@ pub(crate) struct Call {
     retry: Retry,
     columns: Option<Vec<RemoteColumn>>,
     rows: Option<RemoteRows>,
+    /// What those rows lack.
+    cut: Option<String>,
 }
 
 fn limit_rows(max: usize) -> ConnectError {
@@ -59,6 +61,7 @@ impl Call {
             },
             columns: None,
             rows: None,
+            cut: None,
         }
     }
 
@@ -131,6 +134,18 @@ impl Call {
                 rows.push(row);
             }
             if self.query.truncated {
+                let got = u64::try_from(rows.len()).unwrap_or(u64::MAX);
+                self.cut = match page.total_records {
+                    Some(total) if total > got => Some(format!(
+                        "{PRODUCT} gave {got} of {total} records, as the query asks with resultTruncated: set it to \
+                         false to have them all"
+                    )),
+                    _ if page.skip_token.is_some() => Some(format!(
+                        "{PRODUCT} gave the first {got} records, as the query asks with resultTruncated: set it to \
+                         false to have them all"
+                    )),
+                    _ => None,
+                };
                 return Ok(self.keep(columns, rows));
             }
             match page.skip_token {
@@ -198,6 +213,10 @@ impl Source for Call {
 
     fn fetch(&mut self, _: &RemoteQuery, max_rows: usize) -> Result<RemoteRows, ConnectError> {
         self.read(max_rows)
+    }
+
+    fn cut(&mut self) -> Option<String> {
+        self.cut.clone()
     }
 
     fn root_is_table(&self) -> bool {

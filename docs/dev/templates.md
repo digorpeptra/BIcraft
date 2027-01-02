@@ -83,7 +83,7 @@ page in the same batch (`visual.mobile`, `visual.mobile_format`), so no `variant
 - **Titles are measures**, so they stay true under a slicer; a click on a mark filters the visuals, not the texts, as in Power BI.
 - **Fonts.** Segoe UI, drawn with the bundled Selawik. Museum and Letter to shareholders ask for Georgia for titles, drawn with the bundled Gelasio, of the same widths, where Georgia is not installed: in the app,
   in the exports and in the gallery's pictures.
-- **Percentages** in Bullet and Spec labels come from a dynamic format string ([G1406](../gaps-open.md)).
+- **Percentages** in Bullet and Spec labels follow the format string of their measure, fixed or dynamic.
 - **Dates.** City air is written to the end of the year and cut; Marathon moves by weeks, so its Sunday stays one; Letter to shareholders is a closed year and does not move. A test holds the
   totals of the pages together.
 

@@ -113,6 +113,9 @@ fn grouped(q: &RemoteQuery, g: &Grouping, table: &str, columns: &[RemoteColumn])
                 let c = find_column(columns, c)?;
                 if matches!(c.ty, RemoteType::Int8 | RemoteType::Int16 | RemoteType::Int32) {
                     format!("SUM(CAST({} AS BIGINT))", ident(&c.name))
+                } else if q.wide_sums && c.ty == RemoteType::Int64 {
+                    // a sum of `BIGINT` past one is an error
+                    format!("SUM(CAST({} AS DECIMAL(38, 0)))", ident(&c.name))
                 } else {
                     format!("SUM({})", ident(&c.name))
                 }
@@ -125,6 +128,12 @@ fn grouped(q: &RemoteQuery, g: &Grouping, table: &str, columns: &[RemoteColumn])
                 let kind = e
                     .kind(&|c| columns.iter().find(|x| x.name == c).map(|x| x.ty))
                     .ok_or("a row expression the source would not compute as the model does")?;
+                // M computes whole numbers as doubles, which overflow nothing
+                let kind = if q.wide_sums && kind == RowKind::Whole {
+                    RowKind::Double
+                } else {
+                    kind
+                };
                 let value = |c: &str, ty: RemoteType, kind: RowKind| match (kind, ty) {
                     (RowKind::Double, _) => format!("CAST({} AS DOUBLE)", ident(c)),
                     (_, RemoteType::Decimal) => ident(c),
@@ -338,6 +347,45 @@ mod tests {
         assert_eq!(
             select(&all, "T", &cols(), &[]).unwrap(),
             "SELECT SUM(CAST(\"ID\" AS BIGINT)) AS \"s\" FROM T HAVING COUNT(*) > 0"
+        );
+    }
+
+    /// M adds doubles up: a sum of whole numbers past 64 bits is a number, here and in a product.
+    #[test]
+    fn sums_past_64_bits_are_numbers() {
+        use bicraft_data::connect::{ListFn, RowExpr};
+        let id = || Box::new(RowExpr::Column("ID".into()));
+        let agg = |name: &str, function| Aggregate {
+            name: name.into(),
+            function,
+        };
+        let mut q = RemoteQuery {
+            group: Some(Grouping {
+                keys: vec![],
+                aggregates: vec![
+                    agg("s", AggFn::Sum("ID".into())),
+                    agg("p", AggFn::Row(ListFn::Sum, RowExpr::Mul(id(), id()))),
+                ],
+            }),
+            wide_sums: true,
+            ..Default::default()
+        };
+        let whole = [RemoteColumn {
+            ty: RemoteType::Int64,
+            ..cols()[0].clone()
+        }];
+        let sql = |q: &RemoteQuery| select(q, "T", &whole, &[]).unwrap();
+        let wide = sql(&q);
+        assert!(
+            wide.contains("AS DECIMAL(38, 0)") && wide.contains("AS DOUBLE"),
+            "{wide}"
+        );
+        // the model's own sums are 64-bit ones
+        q.wide_sums = false;
+        let narrow = sql(&q);
+        assert!(
+            !narrow.contains("AS DECIMAL(38, 0)") && !narrow.contains("AS DOUBLE"),
+            "{narrow}"
         );
     }
 }

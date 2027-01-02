@@ -296,9 +296,6 @@ fn refresh_file(s: &mut Session, req: Request) -> Result<Value, String> {
                 .into(),
         );
     }
-    if part.len() > bicraft_opc::MAX_PART_BYTES {
-        return Err(bicraft_pbix::Error::DataModelTooLargeToWrite(part.len()).to_string());
-    }
     let path = path.clone();
     let name = part.name.clone();
     let previous_bytes = std::fs::metadata(&path).map(|m| m.len()).ok();

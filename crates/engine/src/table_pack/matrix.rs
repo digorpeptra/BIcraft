@@ -12,6 +12,9 @@ use crate::chart_pack::{Def, GRIDLINES, Object, Prop, PropKind, Role, STYLE};
 /// The layout's module.
 pub(super) const LAYOUT: (&str, &str) = ("matrix.ts", include_str!("matrix.ts"));
 
+/// What the rule of the cells colours.
+const PAINT: &[(&str, &str)] = &[("ground", "Background"), ("text", "Text"), ("icon", "An icon")];
+
 /// The format object of the total and subtotal API's own switches: its defaults stand.
 pub(crate) const LEVELS: &str = "subtotalLevels";
 
@@ -22,7 +25,7 @@ pub(crate) const DEF: Def = Def {
     guid: GUID,
     name: "bicraftMatrix",
     display_name: "BIcraft Matrix",
-    version: "2.6.1.0",
+    version: "2.7.0.0",
     description: "Row and column members with their values where they meet, expanded and collapsed, with subtotals and headers that stay in place, read from left to right or from right to left (BIcraft, docs/formats/table-pack.md)",
     roles: &[
         Role {
@@ -132,6 +135,25 @@ pub(crate) const DEF: Def = Def {
             ],
         },
         Object {
+            name: "rules",
+            display: "Colors and icons by rule",
+            props: &[
+                switch("show", "Show", "rulesShow"),
+                Prop {
+                    name: "value",
+                    display: "Value",
+                    kind: PropKind::OneOf("Values"),
+                    key: "rulesValue",
+                },
+                choice("paint", "What is colored", PAINT, "rulesPaint"),
+                numeric("limit1", "First limit", "rulesLimit1"),
+                numeric("limit2", "Second limit", "rulesLimit2"),
+                fill("low", "Lowest color", "rulesLow"),
+                fill("middle", "Middle color", "rulesMiddle"),
+                fill("high", "Highest color", "rulesHigh"),
+            ],
+        },
+        Object {
             name: "rowLine",
             display: "Line for each row",
             props: &[
@@ -193,6 +215,8 @@ pub(super) fn capabilities(caps: &mut Value) {
     );
     caps["dataViewMappings"][0]["conditions"] =
         json!([{"Rows": most(levels), "Columns": most(levels), "Values": most(values)}]);
+    // a click on the header of a value, or of the rows, sorts by it ("Sorting options for Power BI visuals", on Learn)
+    caps["sorting"] = json!({"custom": {}});
     caps["drilldown"] = json!({"roles": ["Rows"]});
     caps["expandCollapse"] = json!({"roles": ["Rows"], "addDataViewFlags": {"defaultValue": true}});
     // the switches the API wants mapped, which no format pane shows ([`LEVELS`])

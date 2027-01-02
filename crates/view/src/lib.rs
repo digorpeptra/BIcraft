@@ -1,13 +1,13 @@
 //! L5: the live viewer page and its loopback server (no engine dependency: `bicraft-cli serve`
 //! serves the same page from the MCP HTTP endpoint, [`server_page`]). Serves an embedded web page
 //! on localhost and pushes session
-//! snapshots (docs/dev/interface.md, "The viewer server") to it as they are published.
+//! snapshots (docs/dev/viewer.md, "The viewer server") to it as they are published.
 //!
 //! The server is plain `std`: a loopback-only [`TcpListener`], one short-lived thread per
 //! connection (capped), and a tiny HTTP/1.1 `GET`-only handler. Routes:
 //!
 //! - `GET /`: the embedded single-page viewer (`page.html`, compiled in).
-//! - `GET /app/`: the browser build of the egui app (docs/dev/interface.md, "Serving", [`webui`]), with its files
+//! - `GET /app/`: the browser build of the egui app (docs/dev/browser-app.md, "Serving", [`webui`]), with its files
 //!   `/app/boot.js`, `/app/bicraft_web.js` and `/app/bicraft_web_bg.wasm` (gzip when accepted,
 //!   revalidated by entity tag); 404 in a build without it.
 //! - `GET /api/state`: the latest snapshot JSON (`null` before the first publish).
@@ -262,12 +262,14 @@ pub fn snapshot_event(snapshot: Option<&str>, revision: u64, seq: u64) -> Vec<u8
 }
 
 /// [`snapshot_event`] for a page that shows one of several documents: `behind` names the views of the
-/// others that have something new to read (a page holds one stream, the shown document's).
-pub fn snapshot_event_with(behind: &[String], revision: u64, seq: u64) -> Vec<u8> {
-    if behind.is_empty() {
-        return snapshot_event(None, revision, seq);
+/// others that have something new to read (a page holds one stream, the shown document's). `at` tells this state
+/// of the view from the others, for a page that has no stream and looks now and then whether there is something
+/// new (docs/dev/browser-app.md, "Several windows side by side"); `None`: there is, or may be.
+pub fn snapshot_event_with(behind: &[String], at: Option<&str>, revision: u64, seq: u64) -> Vec<u8> {
+    let mut data = serde_json::json!({"revision": revision, "seq": seq, "at": at});
+    if !behind.is_empty() {
+        data["behind"] = serde_json::json!(behind);
     }
-    let data = serde_json::json!({"revision": revision, "seq": seq, "behind": behind});
     format!("event: snapshot\nid: {seq}\ndata: {data}\n\n").into_bytes()
 }
 
@@ -356,6 +358,8 @@ const UNIQUE_HEADERS: &[&str] = &[
 /// A client that does not drain its socket within this time is dropped.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const KEEPALIVE: Duration = Duration::from_secs(15);
+/// How often a stream with nothing to send looks whether its page is still there.
+const STREAM_LOOK: Duration = Duration::from_secs(1);
 /// Snapshots up to this size are sent inline in the SSE event.
 const INLINE_LIMIT: usize = 1024 * 1024;
 /// Largest asset served, and the total kept for one snapshot; assets past either cap are dropped.
@@ -406,10 +410,14 @@ type Assets = Arc<HashMap<String, (&'static str, Arc<[u8]>)>>;
 struct Shared {
     /// The page as served (with the token when the open action or interactions are enabled).
     page: Arc<str>,
-    /// The browser app's page (`/app/`, docs/dev/interface.md, "Serving"), with the same tokens.
+    /// The browser app's page (`/app/`, docs/dev/browser-app.md, "Serving"), with the same tokens.
     app_page: Arc<str>,
     /// `/` serves the HTML page, not a redirect to the app ([`ViewOptions::html`]).
     html: bool,
+    /// Somebody opened the HTML page of a viewer that opens the app (`?ui=html`).
+    html_opened: AtomicBool,
+    /// The same, until the publisher was told ([`ViewHandle::html_just_opened`]).
+    html_news: AtomicBool,
     open: Option<OpenAction>,
     /// The per-run token of the POST routes (`None`: neither is enabled).
     token: Option<String>,
@@ -465,6 +473,18 @@ impl ViewHandle {
     pub fn page_url(&self) -> String {
         let app = webui::opens_app(self.shared.html, None);
         format!("{}{}", self.url(), if app { "app/" } else { "" })
+    }
+
+    /// Whether somebody looks at the HTML page, or may: it is sent the pictures of what it does not draw itself,
+    /// which the app never asks for.
+    pub fn shows_html(&self) -> bool {
+        !webui::opens_app(self.shared.html, None) || self.shared.html_opened.load(Ordering::SeqCst)
+    }
+
+    /// Whether the HTML page was opened for the first time since the last call, on a viewer that opens the app: what
+    /// was published has no pictures for it yet.
+    pub fn html_just_opened(&self) -> bool {
+        self.shared.html_news.swap(false, Ordering::SeqCst)
     }
 
     /// Publishes a new snapshot; connected pages update immediately.
@@ -820,6 +840,8 @@ pub fn start_with(addr: SocketAddr, options: ViewOptions) -> io::Result<ViewHand
         page,
         app_page,
         html: options.html,
+        html_opened: AtomicBool::new(false),
+        html_news: AtomicBool::new(false),
         open,
         token,
         interact,
@@ -922,6 +944,9 @@ fn handle_connection(mut stream: TcpStream, shared: &Shared) {
             webui::write_to_app(&mut stream, "/app/");
         }
         "/" | "/index.html" => {
+            if webui::opens_app(shared.html, None) && !shared.html_opened.swap(true, Ordering::SeqCst) {
+                shared.html_news.store(true, Ordering::SeqCst);
+            }
             let _ = write_response(
                 &mut stream,
                 Status::Ok,
@@ -1307,7 +1332,13 @@ fn serve_events(stream: &mut TcpStream, shared: &Shared) {
     let mut sent: Option<u64> = None;
     let mut last_write = Instant::now();
     loop {
-        let next = wait_next(shared, sent, last_write);
+        let Some(next) = wait_next(shared, sent, last_write, STREAM_LOOK) else {
+            // a page that let go of its stream gives its place back now, not at the second write
+            if bicraft_http::peer_closed(stream, Duration::ZERO) {
+                return;
+            }
+            continue;
+        };
         let message = match next {
             Next::Stop => return,
             Next::Keepalive => b": keepalive\n\n".to_vec(),
@@ -1323,26 +1354,29 @@ fn serve_events(stream: &mut TcpStream, shared: &Shared) {
     }
 }
 
-fn wait_next(shared: &Shared, sent: Option<u64>, last_write: Instant) -> Next {
+/// What the stream sends next; `None` when there is nothing yet after `look`.
+fn wait_next(shared: &Shared, sent: Option<u64>, last_write: Instant, look: Duration) -> Option<Next> {
+    let began = Instant::now();
     let mut latest = shared.lock();
     loop {
         if shared.stopped() {
-            return Next::Stop;
+            return Some(Next::Stop);
         }
         if sent != Some(latest.seq) {
-            return Next::Snapshot {
+            return Some(Next::Snapshot {
                 json: Arc::clone(&latest.json),
                 revision: latest.revision,
                 seq: latest.seq,
-            };
+            });
         }
         let Some(left) = KEEPALIVE
             .checked_sub(last_write.elapsed())
             .filter(|d| !d.is_zero())
         else {
-            return Next::Keepalive;
+            return Some(Next::Keepalive);
         };
-        latest = match shared.changed.wait_timeout(latest, left) {
+        let look = look.checked_sub(began.elapsed()).filter(|d| !d.is_zero())?;
+        latest = match shared.changed.wait_timeout(latest, left.min(look)) {
             Ok((guard, _)) => guard,
             Err(poisoned) => poisoned.into_inner().0,
         };

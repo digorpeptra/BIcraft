@@ -1,4 +1,4 @@
-//! Whether one column tells another (`docs/dev/engine.md`, "Facts of a column"): every row with one value of
+//! Whether one column tells another (`docs/dev/kept-results.md`, "Facts of a column"): every row with one value of
 //! the first has the same value of the second, as an id its name. What groups by both groups by the first alone.
 //!
 //! Role: infer column relationship (fast-path)

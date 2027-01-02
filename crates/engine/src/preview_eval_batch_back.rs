@@ -4,7 +4,7 @@
 //!
 //! Role: evaluate dax-expression filter
 
-use super::super::super::{ArgEff, apart};
+use super::super::super::ArgEff;
 use super::super::plan::{Keeps, Shape, keeps};
 use super::rows::Rowed;
 use super::single::whole_of;
@@ -139,6 +139,15 @@ fn partly(of: &HashSet<ColId>, named: &[&HashSet<ColId>]) -> bool {
         .any(|cols| !of.is_disjoint(cols) && !of.is_subset(cols))
 }
 
+/// Why filters are read one row at a time.
+const CELL: &str = "a filter of the cell met with another";
+
+/// Whether it says the rows of a cell, or is made of a filter that does.
+fn is_of_cell(a: &Among) -> bool {
+    let of = |p: &super::Part| matches!(p, super::Part::Among(a) if a.of_cell);
+    a.of_cell || a.parts.as_ref().is_some_and(|parts| parts.iter().any(of))
+}
+
 fn same_by(f: &By, g: &By) -> bool {
     f.col == g.col && Arc::ptr_eq(&f.codes, &g.codes)
 }
@@ -169,9 +178,13 @@ impl Run<'_, '_, '_> {
             return Ok(Whole::default());
         };
         let cut = |cols: &HashSet<ColId>| partly(cols, &named);
-        let some = named
-            .iter()
-            .any(|cols| base.filters.iter().any(|f| f.is_partly_on(cols)))
+        let of_cell = among.iter().any(is_of_cell)
+            || rowed.iter().any(|r| r.of_cell)
+            || base.filters.iter().any(|f| self.eng.is_of_cell(f));
+        let some = of_cell
+            || named
+                .iter()
+                .any(|cols| base.filters.iter().any(|f| f.is_partly_on(cols)))
             || by.iter().any(|b| b.cols.as_deref().is_some_and(cut))
             || among.iter().any(|a| cut(&a.cols))
             || rowed.iter().any(|r| cut(&r.cols));
@@ -182,8 +195,26 @@ impl Run<'_, '_, '_> {
         let backs: Vec<_> = (named.iter())
             .map(|cols| (Some(*cols), back.base.filters.as_slice()))
             .collect();
+        let filters = self.eng.whole_of_backs(base, &backs);
+        if of_cell {
+            // (what the cell says of a filter goes where that filter is given back)
+            let given = self.eng.given_back(&filters, &backs, (base, &base.filters));
+            if !given.is_empty() {
+                let mut left = Vec::with_capacity(among.len());
+                for a in among.drain(..) {
+                    let made = is_of_cell(&a) && given.made(self.eng.col_table(a.col)?, a.cols.iter());
+                    match made {
+                        true if !a.of_cell => return refuse(CELL),
+                        true => {}
+                        false => left.push(a),
+                    }
+                }
+                *among = left;
+                rowed.retain(|r| !(r.of_cell && given.made(r.table, r.cols.iter())));
+            }
+        }
         Ok(Whole {
-            filters: apart::set_apart(&mut base.filters, &backs),
+            filters,
             by: taken(by, |b| {
                 b.cols.as_deref().is_some_and(cut) && back.by.iter().any(|x| same_by(x, b))
             }),
@@ -248,10 +279,20 @@ impl Run<'_, '_, '_> {
             || ctx.by.iter().any(|b| b.cols.as_deref().is_some_and(cut))
             || ctx.among.iter().any(|a| cut(&a.cols))
             || ctx.rowed.iter().any(|r| cut(&r.cols));
-        if !some {
+        // (a table given as a filter is one on the tables its rows lead to as well)
+        let own = &ctx.base.filters;
+        let mut led = own
+            .iter()
+            .filter(|g| !self.eng.led_by(g, (&ctx.base, own), named).is_empty())
+            .peekable();
+        if !some && led.peek().is_none() {
             return Ok(false);
         }
+        let led: Vec<Filter> = led.cloned().collect();
         let back = self.back_ctx(f)?;
+        if led.iter().any(|g| back.base.filters.iter().any(|b| b.is_same(g))) {
+            return Ok(true);
+        }
         let there = |g: &Filter| g.is_partly_on(named) && back.base.filters.iter().any(|b| b.is_same(g));
         Ok(ctx.base.filters.iter().any(there)
             || ctx

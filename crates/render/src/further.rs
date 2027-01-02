@@ -5,7 +5,9 @@
 //! (its items; a hierarchy's top-level items), a matrix with row fields (its body rows), or a
 //! column, bar, combo, line or area chart or a waterfall with a breakdown (its categories; a
 //! chart split into small multiples, its multiples) whose result has more rows than the snapshot
-//! gives reads a window from a little above the reader's first item.
+//! gives reads a window from a little above the reader's first item. BIcraft's List slicer and its
+//! Card of a card per value read theirs as a slicer and a multi-row card do; a ranking ranks the
+//! rows given.
 //! Role: find row visual
 
 use std::collections::HashMap;
@@ -111,12 +113,31 @@ fn windowed(kind: &str, d: &Value) -> bool {
     }
 }
 
+/// Whether visual `v` is one of BIcraft's whose layout takes a window of its rows: its List slicer, and its Card with a
+/// card for each value of a category, unless it ranks them (`chart_pack::window`).
+fn own_windowed(v: &Value, d: &Value) -> bool {
+    let of = |k: &str| v.pointer(&format!("/chart_pack/{k}"));
+    let columns = d.get("columns").and_then(Value::as_array);
+    let mut roles = columns
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c.get("role")?.as_str());
+    match of("kind").and_then(Value::as_str) {
+        Some("slicer") => columns.is_some_and(|c| c.len() == 1),
+        Some("card") => {
+            of("options/rankShow") != Some(&Value::Bool(true))
+                && roles.any(|r| r.eq_ignore_ascii_case("category"))
+        }
+        _ => false,
+    }
+}
+
 /// Whether visual `v` of a snapshot's page (its `type`, `data` and `format`) has rows past
 /// those the snapshot gives, read in windows.
 pub fn further(v: &Value) -> Option<Further> {
     let d = v.get("data")?;
     let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
-    if d.get("status").and_then(Value::as_str) != Some("ok") || !windowed(kind, d) {
+    if d.get("status").and_then(Value::as_str) != Some("ok") || !(windowed(kind, d) || own_windowed(v, d)) {
         return None;
     }
     let given = d.get("rows").and_then(Value::as_array).map_or(0, Vec::len);

@@ -88,6 +88,8 @@ fn cols() -> Vec<Col> {
         Col::new("G", sqltype::VARGRAPH),
         Col::new("BN", sqltype::VARCHAR).ccsid(0),
         Col::new("L", sqltype::BOOLEAN),
+        Col::new("LC", sqltype::CLOB),
+        Col::new("LB", sqltype::BLOB),
     ]
 }
 
@@ -111,9 +113,11 @@ fn seeds() -> Vec<Vec<u8>> {
             t("Zoë"),
             t("00ff"),
             t("true"),
+            t("Zoë"),
+            t("00ff"),
         ],
         {
-            let mut r = vec![None; 14];
+            let mut r = vec![None; cols().len()];
             r[0] = t("1");
             r
         },
@@ -170,7 +174,7 @@ fn seeds_parse_and_decode() {
         let get = |code| &objects.iter().find(|(c, _)| *c == code).unwrap().1;
         let (ca, described) = types::sqldard(&mut Fd::new(get(cp::SQLDARD), rep)).unwrap();
         assert!(ca.is_none());
-        assert_eq!(described.len(), 14);
+        assert_eq!(described.len(), cols().len());
         let wires = types::qrydsc(get(cp::QRYDSC)).unwrap();
         let slots: Vec<Slot> = wires
             .iter()
@@ -182,10 +186,10 @@ fn seeds_parse_and_decode() {
             .collect();
         let mut fd = Fd::new(get(cp::QRYDTA), rep);
         for _ in 0..2 {
-            let Ok(Row::Values(v)) = types::row(&mut fd, &slots, 1 << 20) else {
+            let Ok(Row::Values(v) | Row::Waiting(v, _)) = types::row(&mut fd, &slots, 1 << 20) else {
                 panic!("not a row");
             };
-            assert_eq!(v.len(), 14);
+            assert_eq!(v.len(), cols().len());
         }
         assert!(matches!(types::row(&mut fd, &slots, 1 << 20), Ok(Row::End)));
         let ca = types::sqlca(&mut Fd::new(get(cp::SQLCARD), rep))

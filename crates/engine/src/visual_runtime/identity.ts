@@ -598,6 +598,11 @@ export function wider(k: Look, part: string): number {
     return k.id ? emOf(setting(k.id, part, "family", ""), setting(k.id, part, "weight", 400)) / EM : 1;
 }
 
+/** `wider` for a text whose own font is `family` ("": none). */
+export function widerIn(k: Look, part: string, family: string): number {
+    return family === "" ? wider(k, part) : emOf(family, k.id ? setting(k.id, part, "weight", 400) : 400) / EM;
+}
+
 /** The width the layouts give a letter, in parts of the text's size. */
 const EM = 0.55;
 
@@ -738,6 +743,11 @@ function shortened(l: string[], most: number, wide: (s: string) => number, room:
     return l.length > most ? l.slice(0, most - 1).concat(cutTo(l.slice(most - 1).join(" "), wide, room)) : l;
 }
 
+/** The space between the letters of a title of `asked` pixels, `spacing` then, when it is written at `size`. */
+function spacingAt(spacing: number, size: number, asked: number): number {
+    return size < asked ? r2((spacing * size) / asked) : spacing;
+}
+
 /** A visual's own title and what stands under it, as they are written on the ground from `a` to `b`. */
 class Titled {
     private readonly text: string;
@@ -773,7 +783,12 @@ class Titled {
     }
 
     private wide(s: string, size: number): number {
-        return widthUnits(s) * (size * this.em + Math.max(this.spacing, 0));
+        return widthUnits(s) * (size * this.em + Math.max(this.spaced(size), 0));
+    }
+
+    /** The space between the letters at `size`: a title written smaller than asked has them as much closer or wider apart. */
+    private spaced(size: number): number {
+        return spacingAt(this.spacing, size, this.size);
     }
 
     /** The text on lines at most `room` wide at `size`, broken between its words; null when a word is wider, which is cut instead when it is `forced`. */
@@ -784,7 +799,7 @@ class Titled {
     /** The title's size on one line `wide` pixels wide. */
     private alone(wide: number): number {
         const n = widthUnits(this.text);
-        return r2(Math.max(Math.min(this.size, (wide - n * Math.max(this.spacing, 0)) / (n * this.em)), TITLE_LEAST));
+        return r2(Math.max(Math.min(this.size, wide / (n * (this.em + Math.max(this.spacing, 0) / this.size))), TITLE_LEAST));
     }
 
     /** The size of the line under a title written at `size`. */
@@ -864,7 +879,7 @@ class Titled {
             out.push(p);
         };
         for (const l of shown) {
-            write(y + step / 2, l, size, this.ink, this.weight, this.spacing);
+            write(y + step / 2, l, size, this.ink, this.weight, this.spaced(size));
             y += step;
         }
         if (sub > 0) {
@@ -963,14 +978,17 @@ export function frameOf(k: Look, title: string, w: number, h: number, rtl: boole
     } else if (said !== "") {
         const capitals = get("title", "capitals", false);
         const s = capitals ? said.toUpperCase() : said;
-        const spacing = get("title", "spacing", 0);
         // a letter's width: a title is not cut by its last letters
         const weight = Math.floor(get("title", "weight", 700) + 0.5);
         // a monospaced font's letters are wider than most: its title is measured with them
         const em = Math.max((capitals ? 0.68 : 0.58) * (weight >= 800 ? 1.15 : 1), emOf(get("title", "family", ""), 400));
         const room = w - 2 * margin - 4;
         const n = widthUnits(s);
-        const size = r2(Math.max(Math.min(get("title", "size", 20), (room - n * Math.max(spacing, 0)) / (n * em)), 12));
+        const asked = get("title", "size", 20);
+        const given = get("title", "spacing", 0);
+        const size = r2(Math.max(Math.min(asked, room / (n * (em + Math.max(given, 0) / asked))), 12));
+        // (written smaller than asked, its letters are as much closer or wider apart)
+        const spacing = spacingAt(given, size, asked);
         const high = size * 1.2;
         if (h - top - high - 6 - margin >= LEAST) {
             const p: Prim = {

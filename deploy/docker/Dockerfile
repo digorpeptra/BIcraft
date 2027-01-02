@@ -13,6 +13,9 @@
 #   docker build -f deploy/docker/Dockerfile --build-arg BINARY_SOURCE=prebuilt \
 #     --build-context prebuilt=/path/to/folder -t bicraft:0.16.3 .
 #
+# `--build-arg PROFILE=release` builds the same program in less time (thin link-time optimization): the checks of
+# the charts do (`cargo xtask deploy kind-smoke`, `controller-smoke`). A published image keeps `dist`.
+#
 # The final image holds the binary, its licence notices (/usr/share/doc/bicraft: LICENSE-MIT,
 # LICENSE-APACHE, NOTICE, THIRD_PARTY_NOTICES.md and licenses/, as in the release archives; `bicraft
 # licenses` prints the same text) and two empty folders, nothing else: no shell, no package
@@ -30,12 +33,13 @@ FROM rust:1.100.1-alpine3.22@sha256:f7a4adc938a20534620b9dc4f109444e28f0f2e23e2c
 # AWS-LC (crate aws-lc-sys, under rustls) compiles C and assembly with the C compiler alone
 # (its cc build and prebuilt bindings: no cmake, perl or bindgen).
 RUN apk add --no-cache musl-dev gcc
-# The browser app (docs/dev/interface.md) is part of every release binary: the wasm32 target and the
+# The browser app (docs/dev/browser-app.md) is part of every release binary: the wasm32 target and the
 # wasm-bindgen CLI of exactly the version in Cargo.lock (`cargo xtask deploy check` compares them).
 ARG WASM_BINDGEN_VERSION=0.2.129
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     rustup target add wasm32-unknown-unknown && \
     cargo install wasm-bindgen-cli --version "$WASM_BINDGEN_VERSION" --locked --root /tools
+ARG PROFILE=dist
 WORKDIR /src
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
@@ -44,9 +48,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     triple="$(rustc -vV | sed -n 's/^host: //p')"; \
     BICRAFT_WEBUI_TOOLS=/tools cargo xtask webui --out /webui; \
     export BICRAFT_WEBUI_DIR=/webui BICRAFT_REQUIRE_WEBUI=1; \
-    cargo build --profile dist --locked -p bicraft-cli --bin bicraft-cli --target "$triple"; \
+    cargo build --profile "$PROFILE" --locked -p bicraft-cli --bin bicraft-cli --target "$triple"; \
     mkdir -p /out; \
-    cp "target/$triple/dist/bicraft-cli" /out/bicraft-cli
+    cp "target/$triple/$PROFILE/bicraft-cli" /out/bicraft-cli
 FROM scratch AS bin-source
 COPY --from=build-source /out/bicraft-cli /bicraft-cli
 
@@ -66,7 +70,7 @@ COPY --from=bin /bicraft-cli /layout/usr/local/bin/bicraft-cli
 # The notices the licences of the embedded third-party material require (THIRD_PARTY_NOTICES.md).
 COPY LICENSE-MIT LICENSE-APACHE NOTICE THIRD_PARTY_NOTICES.md /layout/usr/share/doc/bicraft/
 COPY licenses/ /layout/usr/share/doc/bicraft/licenses/
-# The checks: the binary runs, and it embeds the browser app (docs/dev/interface.md; a release binary
+# The checks: the binary runs, and it embeds the browser app (docs/dev/browser-app.md; a release binary
 # without it is refused, prebuilt ones too).
 RUN set -eu; \
     /layout/usr/local/bin/bicraft-cli --version; \

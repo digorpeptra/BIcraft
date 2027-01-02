@@ -34,7 +34,7 @@ desktop app and the web app show the same picture. The analysis lives in the eng
 
 ## Snapshot fields
 
-Every `keyDriversVisual` in the snapshot carries `key_influencers` ([interface.md](interface.md#custom-visuals-and-bicrafts-visuals)):
+Every `keyDriversVisual` in the snapshot carries `key_influencers` ([interface.md](viewer.md#custom-visuals-and-bicrafts-visuals)):
 
 ```json
 "key_influencers": {
@@ -75,7 +75,7 @@ How the options are read (the public theme schema `reportThemeSchema-2.157.json`
 
 ## The estimate's method (`bicraft-1`)
 
-The data comes from the preview evaluator ([interface.md](interface.md#the-rows-of-a-visual), "Data"). Each
+The data comes from the preview evaluator ([interface.md](viewer.md#the-rows-of-a-visual), "Data"). Each
 analysis step is a synthetic grouped query of the visual's fields. The report, page and visual
 filters, slicers and the reader's cross-filters apply, and relationships are followed, as for
 any visual.
@@ -134,8 +134,9 @@ query has more than 20 000 cells, the last field is dropped and the query is ret
 
 **Bounds and determinism.**
 
-- A query may return at most 20 000 rows. A field with more distinct values is not analysed
-  and a note names it.
+- A query may return at most 20 000 rows, that of a number or of a measure 1 000 000: a number is
+  cut into bins anyway, so an amount different on each row is analysed. A field with more distinct
+  values is not, and a note names it. A number of more than 20 000 values takes no part in the segments.
 - Each visual has a time budget (20 s, and the snapshot's own budget: 1 s in the live viewer,
   60 s in `report.render`). An estimate cut short is not cached: it says
   `status: "pending"`, and its finished queries are cached so a later snapshot resumes.

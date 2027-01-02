@@ -1,4 +1,4 @@
-//! A grouped scan read from a kept one instead of the table's rows (`docs/dev/engine.md`,
+//! A grouped scan read from a kept one instead of the table's rows (`docs/dev/kept-results.md`,
 //! "A kept scan that answers another question"): sales by month in one year from sales by date, by
 //! category from by product.
 //! Role: reuse aggregation (fast-path)
@@ -16,6 +16,7 @@
 //! The scan by dates has to come first: [`Engine::read_dates_first`] sees to it where a sum is shown
 //! beside its running total or its value a year before.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::{
@@ -30,20 +31,28 @@ const ROWS_PER_GROUP: usize = 2;
 /// Rows of the table for each group of a scan made by the slicers' columns, at least.
 const ROWS_PER_CHOICE: usize = 16;
 
+/// Bytes of distinct values, for each row, that the scan by the slicers' columns makes at most: it takes some three times as long as
+/// the scan of one choice, which the next clicks give back.
+const BYTES_A_ROW: usize = 8;
+
+/// Bits of distinct values put together for each row that would be read, at most, and rows for each value of a list, at least.
+const BITS_A_ROW: usize = 64;
+const ROWS_A_VALUE: usize = 8;
+
 /// Filters of a column noted for one question.
 const MOST_FILTERS: usize = 16;
 
 /// Bytes to spare under which no such scan is made.
 const LEAST_ROOM: usize = 1 << 20;
 
-/// Kept scans tried for one request.
+/// Kept scans tried for one request, of those that group by what it reads ([`Engine::telling`]).
 const MAX_TRIED: usize = 4;
 
 /// Filters made to keep the rows of several others that are known at once.
 const MAX_WIDER: usize = 8;
 
 /// A fine group's rows are not in the result.
-const DROPPED: usize = usize::MAX;
+const DROPPED: usize = scan::NO_GROUP;
 
 /// The codes of a [`Lut`], made: for a loop over them.
 #[derive(Clone, Copy)]
@@ -54,6 +63,15 @@ impl Lut {
         Coded(self.map.as_deref())
     }
 }
+
+/// The columns of a grouping, and the filters of its scan.
+type Grouping = (Vec<(ColId, Arc<Lut>)>, Vec<Filter>);
+
+/// The bytes that a scan by some columns makes.
+type Takes<'a> = dyn Fn(&[(ColId, Arc<Lut>)]) -> usize + 'a;
+
+/// A kept scan: the columns it groups by, its filters and what it holds.
+type Kept = (Vec<ColId>, Vec<u64>, Arc<Entry>);
 
 /// The filters of a column that the last question asked scans of a table under ([`Engine::by_choices`]).
 #[derive(Clone, Default)]
@@ -141,6 +159,22 @@ fn picked(acc: &Acc, from: &[usize]) -> Option<Acc> {
     })
 }
 
+/// Whether the groups of `acc` that `map` keeps are put together in less time than `n` rows are read: the distinct values of each
+/// group are as many bits as the column has values, or a list of them.
+fn light(acc: &Acc, map: &[usize], n: usize) -> bool {
+    let kept = || map.iter().enumerate().filter(|(_, to)| **to != DROPPED);
+    match acc {
+        Acc::Distinct(d) => {
+            kept().count().saturating_mul(d.words()).saturating_mul(64) <= n.saturating_mul(BITS_A_ROW)
+        }
+        Acc::Sparse(s) => {
+            let values: usize = kept().map(|(g, _)| s.group(g).len()).sum();
+            values.saturating_mul(ROWS_A_VALUE) <= n
+        }
+        _ => true,
+    }
+}
+
 /// The stride of each column of `cards` codes in the number of a group (the last varies fastest), and how
 /// many groups there are.
 fn strides(cards: &[usize]) -> Option<(Vec<usize>, usize)> {
@@ -182,7 +216,7 @@ impl Engine<'_, '_> {
         // (and those under filters known to keep more: whether they keep all that is asked for is told code by code)
         let mut known = fps.to_vec();
         known.extend(store.wider.keys().filter(|fp| !fps.contains(fp)));
-        let mut kept: Vec<(Vec<ColId>, Vec<u64>, Arc<Entry>)> = store
+        let mut kept: Vec<Kept> = store
             .entries
             .under((agg, c), &rels, &known)
             .filter(|(k, e)| {
@@ -200,12 +234,16 @@ impl Engine<'_, '_> {
                         // (the rows of each value in every group are read whole)
                         Acc::Hist(h, _) => h.counts.len().saturating_mul(ROWS_PER_GROUP) <= n,
                         Acc::Counts(k, _) => k.len().saturating_mul(ROWS_PER_GROUP) <= n,
+                        // (what is read of them is told once the groups are: [`light`])
+                        Acc::Distinct(_) | Acc::Sparse(_) => true,
                         _ => false,
                     }
             })
             .map(|(k, e)| (k.groups.clone(), k.base.clone(), Arc::clone(e)))
             .collect();
         kept.sort_by_key(|(groups, _, e)| (size(e), groups.clone()));
+        // (the scans of the other visuals and pages are more than are tried, and the smallest: those that cannot tell are passed over)
+        let kept = self.telling(kept, t, base, fps, keys)?;
         for (groups, held, fine) in kept.into_iter().take(MAX_TRIED) {
             if let Some(e) = self.refold_from((&groups, &held, &fine), (t, n), base, fps, keys)? {
                 hit();
@@ -213,6 +251,43 @@ impl Engine<'_, '_> {
             }
         }
         Ok(None)
+    }
+
+    /// Those of the scans `kept` that group by columns read through the same ones as what is asked for, `keys` and the filters of
+    /// `base` they do not have: no other may answer. (A filter by rows may be one on a key: it is looked at when the scan is read.)
+    fn telling(
+        &mut self,
+        mut kept: Vec<Kept>,
+        t: TabId,
+        base: &FCtx,
+        fps: &[u64],
+        keys: &[(ColId, Arc<Lut>)],
+    ) -> Result<Vec<Kept>, Fail> {
+        if kept.len() <= MAX_TRIED {
+            return Ok(kept);
+        }
+        let filters: Vec<(ColId, u64)> = (base.filters.iter().zip(fps))
+            .filter_map(|(f, fp)| match (&f.kind, f.cols.as_slice()) {
+                (FKind::Code(_) | FKind::Codes(_), [g]) => Some((*g, *fp)),
+                _ => None,
+            })
+            .collect();
+        // the column of `t` that each is read through
+        let mut through: HashMap<ColId, Option<ColId>> = HashMap::new();
+        let grouped = kept.iter().flat_map(|(groups, _, _)| groups.iter().copied());
+        for g in grouped.chain(filters.iter().map(|(g, _)| *g)) {
+            if let std::collections::hash_map::Entry::Vacant(e) = through.entry(g) {
+                e.insert(self.lut_unmade(base, t, g)?.map(|l| l.col));
+            }
+        }
+        let of = |g: &ColId| through.get(g).copied().flatten();
+        kept.retain(|(groups, held, _)| {
+            let reads = |c: ColId| groups.iter().any(|g| of(g) == Some(c));
+            keys.iter().all(|(_, l)| reads(l.col))
+                && (filters.iter().filter(|(_, fp)| !held.contains(fp)))
+                    .all(|(g, _)| of(g).is_some_and(reads))
+        });
+        Ok(kept)
     }
 
     /// Notes that `f`, a filter on the values of one column, was made to keep the rows of several others: a scan under it may
@@ -229,7 +304,7 @@ impl Engine<'_, '_> {
 
     /// The entry of `agg(c)` under `base` grouped by `keys`, cut from a scan made now by the columns of the slicers too,
     /// and kept: each further choice is then read from it, not from the rows. `None`: the filters
-    /// have been the same from one question to the next so far, or that scan would have too many groups. (A distinct count is not cut so.)
+    /// have been the same from one question to the next so far, or that scan would have too many groups.
     pub(super) fn by_choices(
         &mut self,
         (agg, c, d): (Agg, ColId, &ColData),
@@ -238,15 +313,83 @@ impl Engine<'_, '_> {
         fps: &[u64],
         keys: &[(ColId, Arc<Lut>)],
     ) -> Result<Option<Entry>, Fail> {
+        let distinct = matches!(agg, Agg::Distinct | Agg::DistinctNoBlank);
         let adds_up = matches!(
             agg,
-            Agg::Sum | Agg::Avg | Agg::Count | Agg::CountRows | Agg::Min | Agg::Max
+            Agg::Sum | Agg::Avg | Agg::Count | Agg::CountBlank | Agg::CountRows | Agg::Min | Agg::Max
         );
-        if !adds_up || n < super::SLICED_ROWS.get() || keys.iter().any(|(_, l)| l.numbers_rows()) {
+        if !adds_up && !distinct {
             return Ok(None);
         }
         // (the first and last values of few rows are found without the order of all the values, which that scan needs)
         if matches!(agg, Agg::Min | Agg::Max) && d.derived.get().ranks.get().is_none() {
+            return Ok(None);
+        }
+        let choices = match distinct {
+            // (a bitmap of the values for each group; where a column of the grouping is told by the value itself, each is in one
+            // group of it: lists as long as the values)
+            true => {
+                let card = Self::card_of(agg, d).max(1);
+                let most = super::dense_distinct_limit().min(n.saturating_mul(BYTES_A_ROW));
+                let bytes = |keys: &[(ColId, Arc<Lut>)]| {
+                    let others = keys.iter().filter(|(_, l)| l.col != c);
+                    let others = others.fold(1usize, |n, (_, l)| n.saturating_mul(l.card.max(1)));
+                    let bytes = match keys.iter().any(|(_, l)| l.col == c) {
+                        true => others.saturating_mul(card).saturating_mul(size_of::<u32>()),
+                        false => others.saturating_mul(card.div_ceil(8)),
+                    };
+                    if bytes > most { usize::MAX } else { bytes }
+                };
+                self.choices_of((t, n), base, fps, keys, (&bytes, true))?
+            }
+            false => {
+                let bytes = Self::bytes_of_sums(1);
+                self.choices_of((t, n), base, fps, keys, (&bytes, false))?
+            }
+        };
+        let Some((by, rest)) = choices else {
+            return Ok(None);
+        };
+        let held = (rest.iter().map(|f| self.filter_fp(f))).collect::<Result<Vec<u64>, Fail>>()?;
+        let Some(made) = self.entry_scan(agg, c, d, t, n, base, rest, &by)? else {
+            return Ok(None);
+        };
+        // (read from that one, not looked for among the others: it would have been made for nothing)
+        if made.by.is_none() && !by.iter().any(|(_, l)| l.has_ids()) {
+            let groups: Vec<ColId> = by.iter().map(|(g, _)| *g).collect();
+            if let Some(e) = self.refold_from((&groups, &held, &made), (t, n), base, fps, keys)? {
+                hit();
+                return Ok(Some(e));
+            }
+        }
+        self.refold((state_of(agg, true, true), c), (t, n), base, fps, keys)
+    }
+
+    /// The bytes of the sums, counts or ends of `columns` columns by some keys: a few numbers for each group, on each thread.
+    pub(super) fn bytes_of_sums(columns: usize) -> impl Fn(&[(ColId, Arc<Lut>)]) -> usize {
+        let state = Self::group_bytes(Agg::Sum, 0)
+            .saturating_mul(8)
+            .saturating_mul(bicraft_scan::configured_threads())
+            .saturating_mul(columns);
+        move |keys| {
+            let groups = keys.iter().map(|(_, l)| l.card.max(1));
+            groups.fold(state, usize::saturating_mul)
+        }
+    }
+
+    /// The grouping that serves each further choice of the slicers that were clicked, of those of `base`, beside `keys`, and the
+    /// filters left to its scan. `None`: no slicer was, or it would have too many groups or take, by `bytes`, more than there is
+    /// to spare. `whole`: none either where that leaves one of these slicers out, each click of which would make it again: what it
+    /// holds takes longer to make than the scan of one choice.
+    pub(super) fn choices_of(
+        &mut self,
+        (t, n): (TabId, usize),
+        base: &FCtx,
+        fps: &[u64],
+        keys: &[(ColId, Arc<Lut>)],
+        (bytes, whole): (&Takes<'_>, bool),
+    ) -> Result<Option<Grouping>, Fail> {
+        if n < super::SLICED_ROWS.get() || keys.iter().any(|(_, l)| l.numbers_rows()) {
             return Ok(None);
         }
         // (what it takes beside the scan asked for must not have the question refused)
@@ -254,14 +397,11 @@ impl Engine<'_, '_> {
         if room < LEAST_ROOM {
             return Ok(None);
         }
-        // (a few numbers for each group, on each thread)
-        let state = Self::group_bytes(agg, 0)
-            .saturating_mul(8)
-            .saturating_mul(bicraft_scan::configured_threads());
         let mut groups = keys
             .iter()
             .fold(1usize, |n, (_, l)| n.saturating_mul(l.card.max(1)));
-        let (mut by, mut rest): (Vec<(ColId, Arc<Lut>)>, Vec<Filter>) = (Vec::new(), Vec::new());
+        // (the keys, then the slicers)
+        let (mut by, mut rest): (Vec<(ColId, Arc<Lut>)>, Vec<Filter>) = (keys.to_vec(), Vec::new());
         let mut dropped = false;
         for (f, fp) in base.filters.iter().zip(fps) {
             // (a column it groups by already: the scan of all its values serves the other choices)
@@ -269,6 +409,7 @@ impl Engine<'_, '_> {
                 && keys.iter().any(|(k, _)| k == g)
                 && self.chosen_again(t, *g, *fp)?
                 && groups.saturating_mul(ROWS_PER_CHOICE) <= n
+                && bytes(keys) <= room
             {
                 dropped = true;
                 continue;
@@ -277,31 +418,34 @@ impl Engine<'_, '_> {
                 (FKind::Code(_) | FKind::Codes(_), [g]) => Some(*g),
                 _ => None,
             };
-            let free = column.filter(|g| !keys.iter().chain(&by).any(|(k, _)| k == g));
+            let free = column.filter(|g| !by.iter().any(|(k, _)| k == g));
+            let clicked = match free {
+                Some(g) => self.chosen_again(t, g, *fp)?,
+                None => false,
+            };
             let lut = match free {
-                Some(g) if self.chosen_again(t, g, *fp)? => self.group_lut(base, t, g)?.map(|l| (g, l)),
+                Some(g) if clicked => self.group_lut(base, t, g)?.map(|l| (g, l)),
                 _ => None,
             };
             let more = lut
                 .as_ref()
                 .map_or(usize::MAX, |(_, l)| groups.saturating_mul(l.card.max(1)));
-            let takes = more.saturating_mul(state);
-            match lut.filter(|_| more.saturating_mul(ROWS_PER_CHOICE) <= n && takes <= room) {
-                Some(key) => {
+            if let Some(key) = lut.filter(|_| more.saturating_mul(ROWS_PER_CHOICE) <= n) {
+                by.push(key);
+                if bytes(&by) <= room {
                     groups = more;
-                    by.push(key);
+                    continue;
                 }
-                None => rest.push(f.clone()),
+                by.pop();
             }
+            if clicked && whole {
+                return Ok(None);
+            }
+            rest.push(f.clone());
         }
-        if by.is_empty() && !dropped {
-            return Ok(None);
-        }
-        by.extend(keys.iter().cloned());
-        if self.entry_scan(agg, c, d, t, n, base, rest, &by)?.is_none() {
-            return Ok(None);
-        }
-        self.refold((state_of(agg, true, true), c), (t, n), base, fps, keys)
+        // (the slicers' columns first)
+        by.rotate_left(keys.len());
+        Ok((dropped || by.len() > keys.len()).then_some((by, rest)))
     }
 
     /// Whether scans of `t` were asked for by a question before under another filter of column `g` than `fp`.
@@ -622,6 +766,9 @@ impl Engine<'_, '_> {
             if let Some(m) = map.get_mut(from) {
                 *m = to;
             }
+        }
+        if !light(&fine.acc, &map, n) {
+            return Ok(None);
         }
         Ok(coarsen(&fine.acc, &map, coarse_n).map(|acc| Entry { cards, by: None, acc }))
     }

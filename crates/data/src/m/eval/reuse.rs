@@ -617,6 +617,7 @@ fn value(c: &Cell, made: &mut Made) -> Value {
             parameters: value(&e.parameters, made),
             code: value(&e.code, made),
             view: e.view,
+            file: None,
             described: e.described,
         })),
         Cell::List(l) => Value::list(l.iter().map(|v| value(v, made)).collect()),

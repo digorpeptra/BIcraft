@@ -1,4 +1,4 @@
-//! `PERCENTILE.INC` and `PERCENTILE.EXC` of a column of numbers by group (`docs/dev/engine.md`,
+//! `PERCENTILE.INC` and `PERCENTILE.EXC` of a column of numbers by group (`docs/dev/column-store.md`,
 //! "Rows per value, medians and percentiles"; G490): one scan gives the rows of each value in every group, as for
 //! `MEDIAN`, and
 //! each group's percentile is selected among its values, which are not sorted.
@@ -20,6 +20,7 @@ impl Nth {
             k: k.to_bits(),
             exclusive: up.ends_with("EXC"),
             iterated: up.starts_with("PERCENTILEX"),
+            zeros: up == "MEDIANX",
         }
     }
 

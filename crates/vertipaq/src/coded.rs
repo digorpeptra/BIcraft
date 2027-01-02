@@ -1110,6 +1110,18 @@ impl CodedColumn {
         }
     }
 
+    /// Makes the numbers of a column of many of one kind ([`CodedColumn::numbers`]) those of `kind`, each where it is:
+    /// the column that mapping each of them makes. `false`, and nothing is changed, where one of them is no such number,
+    /// two of them would be one, or the values are held another way.
+    pub fn turn_into(&mut self, kind: NumberKind) -> bool {
+        let done = self.values.turn_into(kind);
+        if done {
+            self.forget_indexes();
+            *self.numbers = NumberIndex::default();
+        }
+        done
+    }
+
     /// How many [`CodedColumn::distinct`] values there are, none written out.
     pub fn distinct_len(&self) -> usize {
         match &self.pool {

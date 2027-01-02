@@ -219,7 +219,16 @@ impl Dialect for Pg {
 }
 
 /// Amazon Redshift's dialect of [`sql_text`].
-struct Redshift;
+#[derive(Default)]
+struct Redshift {
+    /// The text columns in scope.
+    texts: Vec<String>,
+}
+
+/// `operand` compared case-sensitively whatever the collation of its database or column (Redshift's `COLLATE` function).
+fn case_sensitive(operand: &str) -> String {
+    format!("COLLATE({operand}, 'case_sensitive')")
+}
 
 impl Dialect for Redshift {
     fn ident(&self, name: &str) -> String {
@@ -238,8 +247,30 @@ impl Dialect for Redshift {
     /// function; it has no `COLLATE "C"` clause).
     fn operand(&self, column: &str, value: &Literal) -> String {
         match value {
-            Literal::Text(_) => format!("COLLATE({}, 'case_sensitive')", ident(column)),
+            Literal::Text(_) => case_sensitive(&ident(column)),
             _ => ident(column),
+        }
+    }
+
+    fn scope(&mut self, columns: &[RemoteColumn]) {
+        let texts = columns.iter().filter(|c| c.ty == RemoteType::Text);
+        self.texts = texts.map(|c| c.name.clone()).collect();
+    }
+
+    /// (a database or a column of `CASE_INSENSITIVE` groups `a` with `A`, and shows either)
+    fn grouped_as(&self, column: &str) -> Option<String> {
+        self.texts
+            .iter()
+            .any(|c| c == column)
+            .then(|| case_sensitive(&ident(column)))
+    }
+
+    /// (it joins them too)
+    fn joined_key(&self, key: String, ty: RemoteType) -> String {
+        if ty == RemoteType::Text {
+            case_sensitive(&key)
+        } else {
+            key
         }
     }
 }
@@ -371,13 +402,13 @@ pub fn select_redshift(
     joined: &[(String, Vec<RemoteColumn>)],
 ) -> Result<String, String> {
     sql_text::select_limit(
-        &mut Redshift,
+        &mut Redshift::default(),
         q,
         table,
         columns,
         joined,
         ("ASC NULLS FIRST", "DESC NULLS LAST"),
-        |_, g, from, all| grouped(&mut Redshift, Texts::Redshift, q, g, from, all),
+        |d, g, from, all| grouped(d, Texts::Redshift, q, g, from, all),
     )
 }
 
@@ -495,7 +526,7 @@ fn grouped<D: Dialect>(
                     let any = Literal::Text(String::new());
                     match texts {
                         Texts::Pg => operand(&c.name, &any),
-                        Texts::Redshift => Redshift.operand(&c.name, &any),
+                        Texts::Redshift => Redshift::default().operand(&c.name, &any),
                         Texts::Vertica => Vertica.operand(&c.name, &any),
                     }
                 };
@@ -506,7 +537,7 @@ fn grouped<D: Dialect>(
                 };
                 let date = |v: &Literal| match texts {
                     Texts::Pg => literal(v),
-                    Texts::Redshift => Redshift.literal(v),
+                    Texts::Redshift => Redshift::default().literal(v),
                     Texts::Vertica => Vertica.literal(v),
                 };
                 let w = RowSql {
@@ -1089,6 +1120,81 @@ mod tests {
             sql.contains("avg(CAST(") && sql.contains(" AS double precision))"),
             "{sql}"
         );
+    }
+
+    /// `NaN` is over every number there and over none for M, on either side of a comparison of two columns.
+    #[test]
+    fn two_columns_are_compared_as_numbers() {
+        let col = |name: &str| RemoteColumn {
+            name: name.into(),
+            ty: RemoteType::Double,
+            comparable: true,
+            padded_text: false,
+            binary_collation: None,
+        };
+        let sql = |op| {
+            let q = RemoteQuery {
+                filter: vec![Pred::Columns {
+                    left: "a".into(),
+                    op,
+                    right: "b".into(),
+                }],
+                ..Default::default()
+            };
+            select(&q, "t", &[col("a"), col("b")], &[]).unwrap()
+        };
+        let less = sql(CmpOp::Lt);
+        assert!(
+            less.contains("\"a\" <> 'NaN'") && less.contains("\"b\" <> 'NaN'"),
+            "{less}"
+        );
+        // (it is another than any)
+        assert!(!sql(CmpOp::Ne).contains("NaN"));
+    }
+
+    /// A Redshift whose database ignores case groups `a` with `A`, and joins them: neither does M.
+    #[test]
+    fn redshift_groups_and_joins_texts_as_they_are() {
+        use bicraft_data::connect::Aggregate;
+        let text = |name: &str| RemoteColumn {
+            name: name.into(),
+            ty: RemoteType::Text,
+            comparable: true,
+            padded_text: false,
+            binary_collation: None,
+        };
+        let q = RemoteQuery {
+            group: Some(Grouping {
+                keys: vec!["City".into()],
+                aggregates: vec![Aggregate {
+                    name: "n".into(),
+                    function: AggFn::Rows,
+                }],
+            }),
+            joins: vec![Join {
+                table: vec!["l".into()],
+                filter: vec![],
+                keys: vec![JoinKey {
+                    left: "Code".into(),
+                    right: "Land".into(),
+                    collation: None,
+                    upper: None,
+                    alias: "k".into(),
+                }],
+                columns: vec![],
+            }],
+            ..Default::default()
+        };
+        let joined = [("l".to_string(), vec![text("Land")])];
+        let sql = select_redshift(&q, "t", &[text("City"), text("Code")], &joined).unwrap();
+        for part in [
+            "SELECT COLLATE(\"City\", 'case_sensitive') AS \"City\"",
+            "GROUP BY COLLATE(\"City\", 'case_sensitive')",
+            "COLLATE(\"Code\", 'case_sensitive')",
+            "COLLATE(\"Land\", 'case_sensitive')",
+        ] {
+            assert!(sql.contains(part), "{part}: {sql}");
+        }
     }
 
     #[test]

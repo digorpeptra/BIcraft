@@ -626,9 +626,16 @@ impl<'a> Audit<'a> {
     // The stored data
     // -----------------------------------------------------------------------------------------
 
-    /// The records of a backup that the model does not account for.
-    pub(crate) fn backup(&mut self, name: &str, abf: &[u8], m: &SemanticModel) {
-        let Ok(all) = crate::redact_rows::metadata_texts(abf) else {
+    /// The records of a backup that the model does not account for: of its metadata database `db` and of its files, whose bytes
+    /// `data` reads.
+    pub(crate) fn backup(
+        &mut self,
+        name: &str,
+        (db, files): (&[u8], &[bicraft_abf::FileEntry]),
+        data: &dyn Fn(&bicraft_abf::FileEntry) -> Option<Vec<u8>>,
+        m: &SemanticModel,
+    ) {
+        let Ok(all) = crate::redact_rows::metadata_texts(db) else {
             self.doubt("data_unread", name);
             return;
         };
@@ -636,7 +643,7 @@ impl<'a> Audit<'a> {
         if let Ok(v) = serde_json::to_value(m) {
             strings(&v, &mut said, 0);
         }
-        self.backup_files(name, abf, &all);
+        self.backup_files(name, files, data, &all);
         for (table, text) in all {
             // (the least and the greatest value of a column: the rows are said to be kept, and the
             // texts that took the place of others are numbered)
@@ -659,24 +666,26 @@ impl<'a> Audit<'a> {
 
     /// The files of a backup that its database does not list, as those a deleted table leaves, and the texts
     /// of its documents.
-    fn backup_files(&mut self, name: &str, abf: &[u8], records: &[(String, String)]) {
+    fn backup_files(
+        &mut self,
+        name: &str,
+        files: &[bicraft_abf::FileEntry],
+        data: &dyn Fn(&bicraft_abf::FileEntry) -> Option<Vec<u8>>,
+        records: &[(String, String)],
+    ) {
         use bicraft_abf::FileKind as F;
-        let Ok(abf) = bicraft_abf::Abf::parse(abf) else {
-            self.doubt("data_unread", name);
-            return;
-        };
         let listed: std::collections::HashSet<&str> = records
             .iter()
             .filter_map(|(_, t)| t.rsplit(['\\', '/']).next())
             .collect();
         self.names("stored data");
-        for f in abf.files() {
+        for f in files {
             let own = f.name();
             match f.kind {
                 F::MetadataSqlite | F::CryptKey => {}
                 F::Idf | F::IdfMeta | F::Dictionary | F::HashIndex if listed.contains(own) => {}
                 F::Xml | F::Partitions | F::BackupLog | F::AdditionalLog => {
-                    let text = abf.data(f).and_then(|b| bicraft_opc::decode_text(own, b).ok());
+                    let text = data(f).and_then(|b| bicraft_opc::decode_text(own, &b).ok());
                     if !text.is_some_and(|(t, _)| self.xml_known(&t)) {
                         self.doubt("backup_text", &format!("{name}: {}", f.kind));
                     }

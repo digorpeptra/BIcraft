@@ -128,3 +128,15 @@ fn every_method_is_listed_once() {
         assert!(!what.is_empty(), "{m}");
     }
 }
+
+/// What `ui methods` tells an agent of `ui.set` is every key it takes, and no other.
+#[test]
+fn the_keys_of_ui_set_are_all_told() {
+    let told = METHODS.iter().find(|m| m.0 == "ui.set").unwrap().1;
+    let told: Vec<&str> = told
+        .trim_matches(['{', '}'])
+        .split(", ")
+        .map(|k| k.trim_end_matches('?'))
+        .collect();
+    assert_eq!(told, SET_KEYS);
+}

@@ -8,7 +8,8 @@
 //! is then evaluated over the copy of the model that holds them, each value a measure of the copy. It is one the copy
 //! answers: its columns are keys of the groups, its filters read columns only, and its values are taken apart as a visual's.
 //! So do `SUMMARIZE(table, columns, "name", value, …)`, where the table is the one its values aggregate, and `ADDCOLUMNS` of such a
-//! combination or of the values of columns, within `FILTER`, `CALCULATETABLE` and `TOPN`.
+//! combination or of the values of columns, within `FILTER`, `CALCULATETABLE` and `TOPN`. `UNION` and `GENERATE` of such tables
+//! ask for the groups of all their columns together, of which each table of the query is then a grouping ([`several`]).
 //!
 //! Any other query is evaluated over the rows, of which it reads the columns it names ([`columns`]) where no table is asked for
 //! as it is.
@@ -61,6 +62,8 @@ struct Asked {
     rows_of: Option<String>,
     /// Whether it lists the values of columns, which have a row whatever the values beside them.
     every: bool,
+    /// Whether some value is not that of the filters a row becomes ([`moved`]).
+    unmoved: bool,
 }
 
 /// The answer of `ask` to the query `q`, written `text`, over the groups it needs; `None`: it is evaluated over the rows.
@@ -103,6 +106,7 @@ pub(in crate::preview) fn answer(
     }
     let home = over.tables.first_mut()?;
     for (i, at) in asked.values.iter().enumerate() {
+        let at = with_parentheses(*at, text)?;
         let name = format!("bicraft_dq_value{i}");
         asks.push_str(text.get(done..at.start)?);
         asks.push_str(&format!("[{name}]"));
@@ -284,6 +288,31 @@ fn said(text: &str) -> Vec<(String, bool)> {
     out
 }
 
+/// The place `at` of an expression of `text` with the parentheses it needs: that of `([a] + [b]) * 2` begins after the first one.
+pub(in crate::preview) fn with_parentheses(at: Span, text: &str) -> Option<Span> {
+    let tokens = bicraft_dax::tokenize(text);
+    let first = tokens.iter().position(|t| t.span.start >= at.start)?;
+    let after = (tokens.iter().skip(first)).take_while(|t| t.span.end <= at.end && t.kind != TokenKind::Eof);
+    let after = first.checked_add(after.count())?;
+    // (those closed and not opened in it, then those opened and not closed)
+    let (mut closed, mut open) = (0usize, 0usize);
+    for t in tokens.get(first..after)? {
+        match t.kind {
+            TokenKind::LParen => open += 1,
+            TokenKind::RParen if open == 0 => closed += 1,
+            TokenKind::RParen => open -= 1,
+            _ => {}
+        }
+    }
+    let (first, last) = (first.checked_sub(closed)?, after.checked_add(open)?);
+    let (before, behind) = (tokens.get(first..first + closed)?, tokens.get(after..last)?);
+    let all = before.iter().all(|t| t.kind == TokenKind::LParen)
+        && behind.iter().all(|t| t.kind == TokenKind::RParen);
+    let start = before.first().map_or(at.start, |t| t.span.start);
+    let end = behind.last().map_or(at.end, |t| t.span.end);
+    all.then_some(Span { start, end })
+}
+
 /// What `q` asks, when it is of the shape of a visual.
 fn read(q: &Query) -> Option<Asked> {
     let [e] = q.statements.as_slice() else {
@@ -305,9 +334,16 @@ fn read(q: &Query) -> Option<Asked> {
             let mut own = out.columns.iter().take(grouped);
             own.any(|(x, c)| x.eq_ignore_ascii_case(t) && c.eq_ignore_ascii_case(name))
         }
+        // (a column of several tables has no table, and the name of the first's)
         Expr::Column {
             table: None, name, ..
-        } => out.names.iter().any(|n| n.eq_ignore_ascii_case(name)),
+        } => {
+            let mut own = out.columns.iter().take(grouped).map(|(_, c)| c);
+            out.names
+                .iter()
+                .chain(own.by_ref())
+                .any(|n| n.eq_ignore_ascii_case(name))
+        }
         _ => false,
     };
     let sorts = e.order_by.iter().all(|k| given(&k.expr));
@@ -322,9 +358,9 @@ fn table(e: &Expr, out: &mut Asked, depth: usize) -> Option<usize> {
     let args: Vec<&Expr> = args.iter().map(Option::as_ref).collect::<Option<_>>()?;
     let mut rest = args.iter().copied().peekable();
     match name.to_ascii_uppercase().as_str() {
-        "TOPN" if depth == 0 => {
+        "TOPN" if depth < MAX_WITHIN => {
             rest.next()?.constant_number()?;
-            let grouped = table(rest.next()?, out, 1)?;
+            let grouped = table(rest.next()?, out, depth.saturating_add(1))?;
             // (the columns it gives, and the order of each)
             let own = |x: &Expr| match x {
                 Expr::Column {
@@ -358,6 +394,7 @@ fn table(e: &Expr, out: &mut Asked, depth: usize) -> Option<usize> {
             }
             Some(grouped)
         }
+        "UNION" | "GENERATE" | "GENERATEALL" if depth < MAX_WITHIN => several(name, &args, out, depth),
         "SUMMARIZE" => {
             listed(e, out)?;
             let grouped = out.columns.len();
@@ -402,6 +439,77 @@ fn table(e: &Expr, out: &mut Asked, depth: usize) -> Option<usize> {
         }
         _ => None,
     }
+}
+
+/// Reads `UNION` of tables, or `GENERATE` of one for each row of another, into `out`; the number of their columns that are the
+/// model's. Each table is a grouping of the groups by the columns of all of them.
+fn several(name: &str, args: &[&Expr], out: &mut Asked, depth: usize) -> Option<usize> {
+    let union = name.eq_ignore_ascii_case("UNION");
+    if args.len() < 2 || !union && args.len() != 2 {
+        return None;
+    }
+    let mut each = Vec::with_capacity(args.len());
+    for e in args {
+        let mut one = Asked::default();
+        let grouped = match table(e, &mut one, depth.saturating_add(1)) {
+            Some(grouped) => grouped,
+            None => {
+                one = Asked::default();
+                columns_alone(e, &mut one)?
+            }
+        };
+        each.push((one, grouped));
+    }
+    let (first, others) = each.split_first()?;
+    let alike = |(x, n): &(Asked, usize)| *n == first.1 && x.names.len() == first.0.names.len();
+    // (a value is a measure once it is asked for, which takes the filters of the row around it)
+    if union && !others.iter().all(alike) || !union && others.iter().any(|(x, _)| x.unmoved) {
+        return None;
+    }
+    // (a list goes to the source where it filters every table)
+    let lists = first.0.lists.iter();
+    out.lists = lists
+        .filter(|l| union && others.iter().all(|(x, _)| x.lists.contains(l)))
+        .cloned()
+        .collect();
+    // (the columns given first)
+    let heads = each.iter().flat_map(|(x, n)| x.columns.iter().take(*n));
+    let all = heads.chain(each.iter().flat_map(|(x, _)| &x.columns));
+    for c in all {
+        if !out.columns.contains(c) {
+            out.columns.push(c.clone());
+        }
+    }
+    let grouped = match union {
+        true => first.1,
+        false => each.iter().map(|(_, n)| n).sum(),
+    };
+    let named: Vec<String> = first.0.names.clone();
+    for (x, _) in each {
+        if x.rows_of.is_some() && out.rows_of.is_some() && x.rows_of != out.rows_of {
+            return None;
+        }
+        out.rows_of = out.rows_of.take().or(x.rows_of);
+        out.every |= x.every;
+        out.unmoved |= x.unmoved;
+        out.values.extend(x.values);
+        // (a column of a union has the name that the first table gives it)
+        out.names.extend(if union { named.clone() } else { x.names });
+    }
+    (grouped <= out.columns.len()).then_some(grouped)
+}
+
+/// Reads a table of columns alone: their combinations, or their values.
+fn columns_alone(e: &Expr, out: &mut Asked) -> Option<usize> {
+    listed(e, out)?;
+    let grouped = out.columns.len();
+    let named = match e {
+        Expr::Call { name, args, .. } if name.eq_ignore_ascii_case("SUMMARIZE") => {
+            args.len() != grouped.checked_add(1)?
+        }
+        _ => false,
+    };
+    (!named).then_some(grouped)
 }
 
 /// Reads the rows `ADDCOLUMNS` takes: the combinations of columns in a table, or the values of columns.
@@ -530,7 +638,9 @@ fn values<'e>(mut rest: impl Iterator<Item = &'e Expr>, out: &mut Asked) -> Opti
             return None;
         };
         out.names.push(value.clone());
-        out.values.push(rest.next()?.span());
+        let value = rest.next()?;
+        out.unmoved |= !moved(value, 0);
+        out.values.push(value.span());
     }
     Some(())
 }
@@ -568,7 +678,7 @@ fn filter(e: &Expr, out: &mut Asked) -> Option<()> {
 }
 
 /// A constant a list may hold.
-fn constant(e: &Expr) -> Option<Val> {
+pub(in super::super) fn constant(e: &Expr) -> Option<Val> {
     match e {
         Expr::Str { value, .. } => Some(Val::Text(value.clone())),
         Expr::Bool { value, .. } => Some(Val::Bool(*value)),
@@ -662,7 +772,28 @@ mod tests {
                 "EVALUATE CALCULATETABLE(ADDCOLUMNS(CROSSJOIN(VALUES(D[a]), VALUES(D[b])), \"x\", [m]), D[c] = 1)",
                 Some((false, true)),
             ),
+            (
+                "EVALUATE UNION(SUMMARIZECOLUMNS(D[a], \"x\", [m]), ADDCOLUMNS(VALUES(D[b]), \"y\", [n])) ORDER BY [x]",
+                Some((false, true)),
+            ),
+            (
+                "EVALUATE GENERATE(SUMMARIZE(S, D[a]), TOPN(2, ADDCOLUMNS(VALUES(D[b]), \"x\", [m]), [x]))",
+                Some((true, true)),
+            ),
+            (
+                "EVALUATE GENERATE(VALUES(D[a]), ROW(\"x\", [m], \"y\", CALCULATE(SUM(S[c]))))",
+                Some((false, true)),
+            ),
             // (the sum of every row, beside each)
+            ("EVALUATE GENERATE(VALUES(D[a]), ROW(\"x\", SUM(S[c])))", None),
+            (
+                "EVALUATE UNION(SUMMARIZE(S, D[a], \"x\", [m]), SUMMARIZE(T, D[a], \"x\", [m]))",
+                None,
+            ),
+            (
+                "EVALUATE UNION(SUMMARIZE(S, D[a], \"x\", [m]), ROW(\"x\", [m]))",
+                None,
+            ),
             ("EVALUATE ADDCOLUMNS(VALUES(D[a]), \"x\", SUM(S[c]))", None),
             ("EVALUATE ADDCOLUMNS(ALL(D[a]), \"x\", [m])", None),
             (
@@ -690,6 +821,20 @@ mod tests {
         ] {
             assert_eq!(asked(q), None, "{q}");
         }
+    }
+
+    /// A list goes to the source with the groups of several tables where it filters each of them.
+    #[test]
+    fn a_list_of_one_table_of_a_union_is_not_sent() {
+        let of = |second: &str| {
+            let first = "SUMMARIZECOLUMNS(D[a], TREATAS({1}, D[b]), \"x\", [m])";
+            let q = format!("EVALUATE UNION({first}, SUMMARIZECOLUMNS(D[a], {second}\"x\", [m]))");
+            asked(&q).unwrap().lists.len()
+        };
+        assert_eq!(
+            (of("TREATAS({1}, D[b]), "), of("TREATAS({2}, D[b]), "), of("")),
+            (1, 0, 0)
+        );
     }
 
     /// A table whose rows a query gives, or compares whole, is read whole.

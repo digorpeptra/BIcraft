@@ -744,3 +744,46 @@ fn an_estimate_without_one_of_its_filters_says_so() {
     let r = s.execute("report.render", &ask).unwrap();
     assert_eq!(r["visuals_filters_ignored"], 1, "{r}");
 }
+
+/// An amount different on each of 30,000 rows is analysed as an age is, and so is a measure read on as many; the
+/// segments are made of the other fields.
+#[test]
+fn a_number_different_on_each_row_is_analysed() {
+    let mut s = Session::new();
+    let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+    run("model.new", json!({"name": "Ki"}));
+    let m = "#table(type table [Id = Int64.Type, Region = text, Amount = number, Score = number], \
+             List.Transform(List.Numbers(0, 30000), each {_, if Number.Mod(_, 3) = 0 then \"North\" else \"South\", \
+             _ + _ / 7, 0.01 * (_ + _ / 7) + Number.Mod(_ * 7919, 101) / 10 + (if Number.Mod(_, 3) = 0 then 50 else 0)}))";
+    run("table.import", json!({"name": "T", "m": m}));
+    run("column.set", json!({"table": "T", "name": "Id", "is_key": true}));
+    run(
+        "measure.add",
+        json!({"table": "T", "name": "Twice", "expression": "2 * SUM(T[Amount])"}),
+    );
+    run("report.new", json!({}));
+    let fields = json!([{"role": "Target", "field": "T[Score]"}, {"role": "ExplainBy", "field": "T[Region]"},
+        {"role": "ExplainBy", "field": "T[Amount]"}, {"role": "ExplainBy", "field": "[Twice]"}]);
+    run(
+        "visual.add",
+        json!({"page": "Page 1", "visual_type": "keyDriversVisual", "x": 0, "y": 0, "width": 900, "height": 500,
+            "fields": fields, "force": true}),
+    );
+    let k = estimate(&mut s);
+    let e = &k["estimate"];
+    assert_eq!(e["status"], "ok", "{e}");
+    assert!(e["notes"].is_null(), "nothing is left out: {}", e["notes"]);
+    assert_eq!(e["rows"], 30_000);
+    let up = |field: u64| {
+        let mut all = e["influencers"].as_array().unwrap().iter();
+        all.find(|i| i["field"] == field && i["kind"] == "up")
+            .unwrap_or_else(|| panic!("{field}: {e}"))
+    };
+    // (a hundredth of the amount, and half of that of its double)
+    for (field, slope) in [(2, 0.01), (3, 0.005)] {
+        let i = up(field);
+        let got = i["effect"].as_f64().unwrap() / i["step"].as_f64().unwrap();
+        assert!((got - slope).abs() < slope / 20.0, "{field}: {got}");
+    }
+    assert_eq!(e["segment_fields"], json!([1]), "{e}");
+}

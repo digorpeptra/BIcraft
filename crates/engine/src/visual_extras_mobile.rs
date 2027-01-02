@@ -23,6 +23,7 @@ use bicraft_render::phone::{GRID_X, GRID_Y, HEIGHT as PHONE_HEIGHT, WIDTH as PHO
 use bicraft_report::Position;
 
 use super::*;
+use crate::report_measures_bind::{Own, edited};
 use crate::visual_props::num_json;
 
 /// Most visuals one `visual.mobile` call places.
@@ -613,6 +614,7 @@ pub(crate) fn visual_mobile_format(s: &mut Session, p: &Value) -> Result<Value, 
     if !body.is_empty() {
         props.insert("format".into(), Value::Object(body));
     }
+    let own = Own::of_session(s);
     let (model, r) = parts(s)?;
     let pi = page_index(r, &page_key)?;
     let page = r.pages.get(pi).ok_or("internal: page index out of range")?;
@@ -654,7 +656,9 @@ pub(crate) fn visual_mobile_format(s: &mut Session, p: &Value) -> Result<Value, 
             }
         }
     } else {
-        changes = crate::visual_props::apply_props(&mut scratch, &Value::Object(props), model)?;
+        changes = edited(own.as_ref(), model, &mut scratch, |v, model| {
+            crate::visual_props::apply_props(v, &Value::Object(props), model)
+        })?;
         if words.is_some() {
             changes.push("mobile paragraphs".into());
         }

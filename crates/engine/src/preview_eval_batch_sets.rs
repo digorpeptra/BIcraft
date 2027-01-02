@@ -578,10 +578,14 @@ fn nth(up: &'static str, c: &Column, k: &Column, rows: &[u32], cell: usize) -> R
     let mut xs = Vec::with_capacity(rows.len());
     let (mut wholes, mut whole) = (Vec::new(), true);
     let mut past = false;
+    let mut blanks = 0usize;
     for r in rows.iter().looking() {
         let v = c.read(*r as usize)?;
         match v.as_ref() {
-            V::Blank => continue,
+            V::Blank => {
+                blanks = blanks.saturating_add(1);
+                continue;
+            }
             V::Text(_) => return Err(of_texts(up)),
             v => {
                 past |= matches!(v, V::Whole(_));
@@ -592,6 +596,11 @@ fn nth(up: &'static str, c: &Column, k: &Column, rows: &[u32], cell: usize) -> R
                 xs.extend(super::super::super::num(v)?);
             }
         }
+    }
+    // (a blank is 0 among numbers)
+    if up == "MEDIANX" && !xs.is_empty() {
+        xs.resize(xs.len().saturating_add(blanks), 0.0);
+        wholes.resize(wholes.len().saturating_add(blanks), 0);
     }
     if up == "MEDIANX" && past && whole {
         wholes.sort_unstable();

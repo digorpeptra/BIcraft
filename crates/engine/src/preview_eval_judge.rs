@@ -192,10 +192,14 @@ impl Engine<'_, '_> {
         combos: &Combos,
     ) -> Result<InCells, Fail> {
         let mut made: Vec<Values> = items.iter().map(|_| Vec::with_capacity(combos.len())).collect();
+        let cuts = self.cuts(base, groups)?;
         for cand in combos.iter() {
             let mut fc = base.child();
             for (c, code) in groups.iter().zip(cand) {
                 fc.filters.push(self.codes_filter(*c, &[*code])?);
+            }
+            for cut in &cuts {
+                fc.filters.extend(self.cut_filters(cut, cand, base)?);
             }
             for (item, made) in items.iter().zip(&mut made) {
                 let env = Env::new();
