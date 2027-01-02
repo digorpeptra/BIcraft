@@ -1119,6 +1119,7 @@ fn a_file_of_an_earlier_release_takes_new_tables() {
         "StringIndexStorageID",
         "ColumnIndexStorageID",
         "FullTextIndexStorageID",
+        "DeltaTableColumnStorageID",
     ];
     let db = database_without(&later);
     let (m, data) = grown(&read_sqlitedb(&db).unwrap());

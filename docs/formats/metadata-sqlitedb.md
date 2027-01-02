@@ -517,7 +517,7 @@ is written if there is any.
   `Table.DirectLakeIndexingBehavior`, `Column.ExpressionContext`, `Column.StringIndexingBehavior`,
   `Column.FullTextIndexingBehavior`, `ColumnStorage.StringIndexStorageID`, `.ColumnIndexStorageID`,
   `.FullTextIndexStorageID`, `Model.DefaultDirectLakeIndexingBehavior` and the three index storage tables (black-box: the
-  schema of files it saved). A new row goes without them where their value is the one every row has by default (`LATER_COLUMNS` in
+  schema of files it saved); one created with the release of January 2025 also lacks `ColumnStorage.DeltaTableColumnStorageID`. A new row goes without them where their value is the one every row has by default (`LATER_COLUMNS` in
   `write.rs`); another value is an error, as for any column the file lacks.
 
 ### Values of new rows

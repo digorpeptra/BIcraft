@@ -376,6 +376,7 @@ const LATER_COLUMNS: &[(&str, &str, i64)] = &[
     ("ColumnStorage", "StringIndexStorageID", 0),
     ("ColumnStorage", "ColumnIndexStorageID", 0),
     ("ColumnStorage", "FullTextIndexStorageID", 0),
+    ("ColumnStorage", "DeltaTableColumnStorageID", 0),
 ];
 
 /// One value per declared column. Missing columns take the declared default (else NULL);
