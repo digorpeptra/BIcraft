@@ -95,9 +95,7 @@ A `Frame` is a set of rows evaluated at once: the cells of a visual, the members
 | `Rowed` | rows of a table without a key, held as they are |
 
 A context transition adds columns of codes. `CALCULATE` changes the common part, or takes parts away: `ALL`, `REMOVEFILTERS` and `ALLEXCEPT` drop the columns they name, `KEEPFILTERS` drops none.
-A filter argument that reads no row is made once.
-The tables a row leads to are not read where an argument takes their filters away whole (`Run::taken_away`): a calculated column of a fact with `ALLEXCEPT` is computed
-before the calculated table on the one side that reads it.
+A filter argument that reads no row is made once. A table whose filters an argument takes away whole is not read (`Run::taken_away`): it may be calculated from that very column.
 
 Measures nest thousands deep, so frames do too. They are let go of one after the other, not by calls (`Drop for Frame`), and a recursive walk takes more stack through `roomy_in`
 (`preview_eval_stack.rs`). Keep both in new code. Tests: `deep_tests` in `preview_eval_batch_run.rs`.

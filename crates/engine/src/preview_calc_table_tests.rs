@@ -194,17 +194,6 @@ fn view_as_reads_the_calculated_table_as_computed_without_roles() {
 #[test]
 fn a_fact_column_does_not_need_the_calculated_table_its_rows_lead_to() {
     let mut s = loaded();
-    run(
-        &mut s,
-        "table.import",
-        json!({"name": "Places",
-               "dax": "ADDCOLUMNS(DISTINCT(Sales[Region]), \"Big\", CALCULATE(COUNTROWS(Sales), Sales[Size] = \"big\"))"}),
-    );
-    run(
-        &mut s,
-        "relationship.add",
-        json!({"from": "Sales[Region]", "to": "Places[Region]"}),
-    );
     let m = s.model.as_mut().unwrap();
     let sales = m.table_mut("Sales").unwrap();
     for (name, data_type, e) in [
@@ -226,6 +215,17 @@ fn a_fact_column_does_not_need_the_calculated_table_its_rows_lead_to() {
             ..Default::default()
         });
     }
+    run(
+        &mut s,
+        "table.import",
+        json!({"name": "Places",
+               "dax": "ADDCOLUMNS(DISTINCT(Sales[Region]), \"Big\", CALCULATE(COUNTROWS(Sales), Sales[Size] = \"big\"))"}),
+    );
+    run(
+        &mut s,
+        "relationship.add",
+        json!({"from": "Sales[Region]", "to": "Places[Region]"}),
+    );
     let q = "EVALUATE SELECTCOLUMNS(Sales, \"t\", Sales[In region]) ORDER BY [t]";
     assert_eq!(first(&mut s, q), [json!(5), json!(17), json!(17)]);
     let q = "EVALUATE SELECTCOLUMNS(FILTER(Places, Places[Big] > 0), \"t\", Places[Region] & Places[Big])";
