@@ -876,3 +876,21 @@ fn a_refresh_computes_a_fact_column_before_the_calculated_table_it_leads_to() {
         "{q}"
     );
 }
+
+/// A refresh that could not compute a column says that it is incomplete, and names the column.
+#[test]
+fn a_refresh_that_lacks_a_column_says_so() {
+    let dir = TempDir::new("engine-refresh-lacking");
+    let mut s = sales_with(&dir, &[("Plain", "int64", "Sales[Amount] + 1")]);
+    let t = s.model.as_mut().unwrap().table_mut("Sales").unwrap();
+    for c in t.columns.iter_mut().filter(|c| c.name == "Plain") {
+        c.expression = Some("Sales[Plain] + 1".into());
+    }
+    let r = run(&mut s, "model.refresh", json!({}));
+    assert_eq!(r["not_computed"][0]["column"], "Plain", "{r}");
+    let said = |w: &Value| {
+        w.as_str()
+            .is_some_and(|w| w.contains("incomplete") && w.contains("'Sales'[Plain]"))
+    };
+    assert!(r["warnings"].as_array().unwrap().iter().any(said), "{r}");
+}

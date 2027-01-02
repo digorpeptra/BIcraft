@@ -1,7 +1,8 @@
 //! `bicraft-cli refresh PATH [--allow-connector databricks]... [--table T]... [--external-links | --no-external-links]
 //! [--data-root DIR] [--backup] [--full] [--apply-refresh-policy] [--effective-date yyyy-MM-dd]
 //! [--partition NAME]...`: `model.refresh` on a PBIX file (the new rows go into its
-//! `DataModel`) or a PBIP project.
+//! `DataModel`) or a PBIP project. Exit 1 when it fails, or when a calculated table or column could
+//! not be computed (the rows are written, and the result lists it in `not_computed`).
 //!
 //! The Databricks token comes from `BICRAFT_DATABRICKS_TOKEN`, the Snowflake token from
 //! `BICRAFT_SNOWFLAKE_TOKEN` or the file `BICRAFT_SNOWFLAKE_TOKEN_FILE` names; when it is unset
@@ -122,6 +123,17 @@ pub(crate) fn refresh(args: &[String]) -> Result<u8, Failure> {
             (INVALID, hinted)
         })?;
     print_json(&v);
+    // (the rows are written, but a schedule must not take for whole what is not)
+    let lacking = v
+        .get("not_computed")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    if lacking > 0 {
+        eprintln!(
+            "bicraft: the refresh is incomplete: {lacking} calculated tables or columns were not computed"
+        );
+        return Ok(INVALID);
+    }
     Ok(OK)
 }
 

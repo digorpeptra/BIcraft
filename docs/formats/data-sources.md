@@ -3478,7 +3478,8 @@ own only.
    without `allow_connectors` says so).
 3. Calculated tables and calculated columns are evaluated by the DAX evaluator over the refreshed
    tables, in passes of at most 16; one that cannot be evaluated is listed in `not_computed` with
-   its reason and stays unavailable (the refresh still succeeds).
+   its reason and stays unavailable: the rows are written all the same, a warning says that the refresh is
+   incomplete, and `bicraft-cli refresh` exits with 1.
 4. The snapshot is written atomically (temporary file, then rename). Past 128 MiB the loaded tables wait in a temporary file
    of their own, and so does the compressed snapshot until all of it is there (G438).
 
