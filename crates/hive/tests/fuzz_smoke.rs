@@ -8,6 +8,9 @@ use bicraft_hive::cli::{self, ColumnDesc};
 use bicraft_hive::thrift::{self, Fields, Val, kind, ty};
 use bicraft_hive::types::{self, id};
 
+#[path = "../../../testsupport/smoke.rs"]
+mod smoke;
+
 fn ok() -> Val {
     Val::Struct(Fields::new().with(1, Val::I32(0)))
 }
@@ -113,22 +116,6 @@ fn exercise(data: &[u8], cols: &[RemoteColumn]) {
     }
 }
 
-/// A small deterministic generator (xorshift).
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-
-    fn below(&mut self, n: usize) -> usize {
-        (self.next() % n.max(1) as u64) as usize
-    }
-}
-
 #[test]
 fn mutated_replies_never_panic() {
     let meta = metadata_reply();
@@ -143,33 +130,30 @@ fn mutated_replies_never_panic() {
     let f = thrift::read_message(&mut fetch.as_slice(), 1 << 20).unwrap();
     let rows = types::rows(&cols, f.body.strct(0).unwrap().strct(3).unwrap()).unwrap();
     assert_eq!(rows.len(), 3);
-    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
-    for seed in [&meta, &fetch] {
-        for _ in 0..20_000 {
-            let mut d = seed.clone();
-            for _ in 0..=rng.below(4) {
-                if d.is_empty() {
-                    break;
-                }
-                let i = rng.below(d.len());
-                match rng.below(5) {
-                    0 => d[i] = rng.next() as u8,
-                    1 => d[i] ^= 1 << rng.below(8),
-                    2 => d.truncate(i),
-                    3 => d.insert(i, [0x00, 0x7F, 0xFF, ty::LIST, ty::STRUCT][rng.below(5)]),
-                    _ => {
-                        let n = rng.below(8).min(d.len() - i);
-                        d.drain(i..i + n);
-                    }
+    let seeds = [meta, fetch];
+    let change = |rng: &mut smoke::Rng| {
+        let mut d = seeds[rng.below(seeds.len())].clone();
+        for _ in 0..=rng.below(4) {
+            if d.is_empty() {
+                break;
+            }
+            let i = rng.below(d.len());
+            match rng.below(5) {
+                0 => d[i] = rng.next() as u8,
+                1 => d[i] ^= 1 << rng.below(8),
+                2 => d.truncate(i),
+                3 => d.insert(i, [0x00, 0x7F, 0xFF, ty::LIST, ty::STRUCT][rng.below(5)]),
+                _ => {
+                    let n = rng.below(8).min(d.len() - i);
+                    d.drain(i..i + n);
                 }
             }
-            exercise(&d, &cols);
         }
-    }
-    // random bytes
-    for _ in 0..5_000 {
-        let n = rng.below(64);
-        let d: Vec<u8> = (0..n).map(|_| rng.next() as u8).collect();
-        exercise(&d, &cols);
-    }
+        d
+    };
+    smoke::run_made("hive_replies", &seeds, 40_000, change, |d| exercise(d, &cols));
+    let random = |rng: &mut smoke::Rng| smoke::random(rng, 64);
+    smoke::run_made("hive_random", &[Vec::new()], 5_000, random, |d| {
+        exercise(d, &cols);
+    });
 }

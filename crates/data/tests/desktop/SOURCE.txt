@@ -1,0 +1,10 @@
+What Power BI Desktop answered, recorded as a black box. The queries, the models and the servers asked are ours and synthetic;
+no file of Desktop is kept. `source`, in each file, says the version, the date and the way; here in short.
+
+connector_navigator.json: Desktop 2.160.1233.0 (Store), 2026-12-14. The Navigator of each connector as it listed the scripted
+servers of `cargo xtask fake-serve`, and the M it wrote for the table loaded (docs/formats/desktop-connectors.md).
+m_semantics.json: Desktop 2.160.1233.0 (Store, French user interface), 2026-12-14. Small M queries in PBIX files that
+bicraft-cli wrote, refreshed and saved by Desktop, then read back. The few run-time messages of M are kept because M code
+matches on them (docs/interoperability.md, "Power Query error messages").
+shared_constants.json: Desktop 2.160.1233.0 (Store), 2026-12-13. Names and numbers of the constants of connectors, as a refresh
+of the project of `cargo xtask oracle-gen settle` gave them.

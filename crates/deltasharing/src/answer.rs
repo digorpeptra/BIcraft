@@ -88,6 +88,18 @@ fn object(body: &[u8]) -> Result<Map<String, Value>, AnswerError> {
 /// A page of a listing of shares, schemas or tables, at most `max` items.
 pub fn read_list(body: &[u8], max: usize) -> Result<Page, AnswerError> {
     let o = object(body)?;
+    if let Some(e) = o.get("errorCode").and_then(|_| read_error(body)) {
+        let parts = [e.code, e.message];
+        let said: Vec<&str> = parts
+            .iter()
+            .map(String::as_str)
+            .filter(|t| !t.is_empty())
+            .collect();
+        return Err(malformed(format!(
+            "the server answered with an error: {}",
+            said.join(": ")
+        )));
+    }
     let mut names = Vec::new();
     match o.get("items") {
         None | Some(Value::Null) => {}
@@ -507,6 +519,32 @@ fn file(f: &Value) -> Result<FileAction, AnswerError> {
     })
 }
 
+/// The last line of an answer, which has a name of its own in the Delta format and may have none in the Parquet one
+/// (*EndStreamAction* of the protocol): an error met once the answer had begun, or files that only another request gives.
+fn end(o: &Map<String, Value>) -> Result<(), AnswerError> {
+    let said = |k: &str| match o.get(k) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(t)) => Some(
+            t.chars()
+                .filter(|c| !c.is_control())
+                .take(300)
+                .collect::<String>(),
+        ),
+        // (an error that is no text is one all the same)
+        Some(v) => Some(short(&v.to_string())),
+    };
+    let error = said("errorMessage").or_else(|| said("errorCode"));
+    if let Some(m) = error {
+        return Err(malformed(format!("the server stopped the answer: {m}")));
+    }
+    if said("nextPageToken").is_some_and(|t| !t.is_empty()) {
+        return Err(AnswerError::Unsupported(
+            "the server gave the table's files in several pages, which BIcraft did not ask for and does not read".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// The newline-delimited JSON of a table's metadata or query: the `protocol` line first, the
 /// `metaData` line second, then the `file` lines. A line of another action is refused by name
 /// (change data feed, asynchronous queries); a line with no known action is skipped unless it
@@ -563,14 +601,8 @@ pub fn read_answer(body: &[u8], caps: &AnswerCaps) -> Result<Answer, AnswerError
             return Err(AnswerError::Unsupported(
                 "the server answered an asynchronous query, which BIcraft does not run".into(),
             ));
-        } else if let Some(Value::String(m)) = o.get("errorMessage") {
-            return Err(malformed(format!(
-                "the server stopped the answer: {}",
-                m.chars()
-                    .filter(|c| !c.is_control())
-                    .take(300)
-                    .collect::<String>()
-            )));
+        } else {
+            end(o.get("endStreamAction").and_then(Value::as_object).unwrap_or(&o))?;
         }
     }
     match meta {
@@ -582,6 +614,36 @@ pub fn read_answer(body: &[u8], caps: &AnswerCaps) -> Result<Answer, AnswerError
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An error told once the answer had begun, under its name or not, and files left to another page.
+    #[test]
+    fn an_answer_that_stops_on_the_way_is_no_answer() {
+        let answer = |last: &str| {
+            let schema = r#"{\"type\":\"struct\",\"fields\":[]}"#;
+            let body = format!(
+                "{{\"protocol\":{{\"minReaderVersion\":1}}}}\n{{\"metaData\":{{\"schemaString\":\"{schema}\"}}}}\n{last}"
+            );
+            read_answer(body.as_bytes(), &AnswerCaps::default())
+        };
+        for last in [
+            r#"{"errorMessage":"lost"}"#,
+            r#"{"endStreamAction":{"errorMessage":"lost"}}"#,
+            r#"{"endStreamAction":{"errorMessage":{"why":"lost"}}}"#,
+        ] {
+            let e = answer(last).unwrap_err().to_string();
+            assert!(e.contains("lost"), "{last}: {e}");
+        }
+        let more = answer(r#"{"endStreamAction":{"nextPageToken":"t"}}"#).unwrap_err();
+        assert!(more.to_string().contains("several pages"), "{more}");
+        for end in [
+            r#"{"endStreamAction":{"refreshToken":"t","nextPageToken":""}}"#,
+            r#"{"unknown":1}"#,
+        ] {
+            assert!(answer(end).is_ok(), "{end}");
+        }
+        let listed = read_list(br#"{"errorCode":"INTERNAL_ERROR","message":"lost"}"#, 10).unwrap_err();
+        assert!(listed.to_string().contains("INTERNAL_ERROR: lost"), "{listed}");
+    }
 
     #[test]
     fn schema_types() {

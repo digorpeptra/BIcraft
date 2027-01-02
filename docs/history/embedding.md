@@ -402,7 +402,7 @@ included, can still be copied from the screen.
   | `GET api/events?v=` | that the view changed, never what; ends with the token |
   | `POST api/interact?v=` (the view's token too) | the page, slicers, filters of unlocked cards, selection, drill, sort, tooltip, bookmarks, focus, a visual's rows and records, View as (narrower only); an export only as the token allows, else 403 |
   | `GET api/download/<id>?v=` (the view's token too) | the file an allowed export just made |
-  | `GET api/first?v=&w=&h=&d=` | the page drawn for a phone that opens it, then that view's snapshot ([interface.md](../dev/interface.md#the-first-page-on-a-phone)) |
+  | `GET api/first?v=&w=&h=&d=` | the page drawn for a phone that opens it, then that view's snapshot ([interface.md](../dev/browser-app.md#the-first-page-on-a-phone)) |
   | `GET api/contrast/<page>?v=`, `api/drawn/<page>?v=`, `api/asset/<id>?v=` | the page drawn for that view, an image of its snapshot |
   | `GET api/font/…` | glyphs for characters the app lacks; nothing of the report |
   | `POST api/close?v=` (the view's token too) | closes the view |

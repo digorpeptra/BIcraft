@@ -635,7 +635,7 @@ fn round_trips_through_pbip_bim_and_pbit() {
 }
 
 #[test]
-fn a_pbix_with_data_is_refused_but_previewed() {
+fn a_pbix_with_data_takes_another_server_and_keeps_its_rows() {
     let dir = temp("pbix");
     let mut s = Session::new();
     run(&mut s, "model.new", json!({"name": "P"}));
@@ -657,12 +657,18 @@ fn a_pbix_with_data_is_refused_but_previewed() {
     );
     let mut s = reopen(&path);
     let p = json!({"servers": {"dev-sql.contoso.local": "prod"}});
-    let e = fails(&mut s, "sources.rebase", p.clone());
-    assert!(e.contains("PBIP"), "{e}");
-    let mut dry = p;
+    let mut dry = p.clone();
     dry["dry_run"] = json!(true);
+    let before = m_texts(&s);
     let v = run(&mut s, "sources.rebase", dry);
     assert_eq!(v["changes"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(m_texts(&s), before);
+    let v = run(&mut s, "sources.rebase", p);
+    assert_eq!(v["rows_kept"], json!(["Budget"]), "{v}");
+    assert!(v["warnings"].to_string().contains("refresh"), "{v}");
+    run(&mut s, "file.save", json!({}));
+    assert_eq!(m_texts(&reopen(&path)), m_texts(&s));
+    assert!(m_texts(&s)[0].1.contains("\"prod\""), "{:?}", m_texts(&s));
 }
 
 #[test]

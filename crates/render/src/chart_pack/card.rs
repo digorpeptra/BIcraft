@@ -17,6 +17,7 @@ use super::{
     rows_of, text, text_in,
 };
 use crate::data::{Ctx, Dataset};
+use crate::identity::wider_in;
 use crate::look::{mix, text_w};
 use crate::own_hits::{Target, role_col, tip_line};
 use crate::spec::{Prim, dressed};
@@ -76,8 +77,8 @@ pub(crate) fn figure(input: &Value) -> Option<String> {
     ))
 }
 
-/// Lays out `{rows: [[category, value…]…], names, categoryName, formats, options, text, first}`
-/// in a `w`×`h` visual.
+/// Lays out `{rows: [[category, value…]…], names, categoryName, formats, options, text, first, window}`
+/// in a `w`×`h` visual; of a card past the rows given (`super::window_of`) only the place is there.
 pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let mut out = Out::default();
     let k = look_of(input);
@@ -98,8 +99,9 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         out.cuts.nothing(false);
         return out;
     }
+    let (offset, every) = super::window_of(input);
     let n = if cats {
-        rows.len()
+        every.unwrap_or(rows.len()).max(rows.len())
     } else {
         rows.len() * names.len()
     };
@@ -210,7 +212,12 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let from = (whole(input.get("first"), 1_000_000_000, 0) / c).min(total.saturating_sub(vis));
     let mut drawn: Vec<One> = Vec::new();
     for i in from * c..((from + vis) * c).min(n) {
-        let row = if cats { i } else { 0 };
+        // (one before the rows given has none)
+        let row = if cats {
+            i.checked_sub(offset).unwrap_or(usize::MAX)
+        } else {
+            0
+        };
         let cells = rows.get(row).copied().unwrap_or_default();
         let fields: Vec<usize> = if cats { (0..names.len()).collect() } else { vec![i] };
         let texts = fields
@@ -222,7 +229,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             .collect();
         drawn.push(One {
             row,
-            title: if cats {
+            title: if cats && row < rows.len() {
                 value_text(input, 0, cells.first(), None)
             } else {
                 String::new()
@@ -246,7 +253,21 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     let line_h = (ch - pad * if banded { 1.5 } else { 2.0 } - title_h - GAP * (lines - 1.0)) / lines;
     labels = labels && (!values || line_h >= (if own > 0.0 { own } else { 10.0 }) + ls + 4.0);
     let mut vs = own;
-    if own <= 0.0 {
+    // (the letters of an identity's font are wider than the layouts take one to be)
+    let (wv, wn) = (wider_in(&k, "values", &tl), wider_in(&k, "names", &lt));
+    if own > 0.0 {
+        // a figure cut short is another figure: it is written smaller than the size asked
+        let figures = drawn.iter().flat_map(|d| {
+            let cells = rows.get(d.row).copied().unwrap_or_default();
+            let number = move |j: &usize| cells.get(1 + j).is_some_and(Value::is_number);
+            d.fields
+                .iter()
+                .zip(&d.texts)
+                .filter(move |(j, _)| number(j))
+                .map(|(_, s)| s)
+        });
+        vs = vs.min((fw / (widest(figures) as f64 * 0.55 * wv) - 0.01).max(8.0));
+    } else {
         let long = widest(drawn.iter().flat_map(|d| d.texts.iter())) as f64;
         vs = ((line_h - if labels { ls + 4.0 } else { 0.0 }) * if k.staged() { 0.95 } else { 0.8 })
             .min(fw * if k.staged() { 0.36 } else { 0.3 })
@@ -256,8 +277,13 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 (false, false) => 32.0,
                 (false, true) => 44.0,
             });
-        vs = vs.min((fw / (long * 0.55) - 0.01).max(9.0)).max(8.0);
+        vs = vs.min((fw / (long * 0.55 * wv) - 0.01).max(9.0)).max(8.0);
     }
+    // the labels at one size, smaller before one is cut
+    let ls = drawn
+        .iter()
+        .flat_map(|d| d.fields.iter().filter_map(|j| names.get(*j)))
+        .fold(ls, |a, s| a.min(crate::room::name_size(s, ls, fw / wn)));
     let one = if values { vs } else { 0.0 }
         + match (labels, values) {
             (false, _) => 0.0,
@@ -308,6 +334,9 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             let p = clear(&k, ox, oy, cw, ch);
             outlined(if tint.is_empty() { p } else { filled(p, fill, 1.0) }, o, &k)
         });
+        if d.row >= rows.len() {
+            continue;
+        }
         if let Some(c) = &strip {
             more.push(out.prims.len());
             out.prims.push(k.accent(ox + 1.0, oy + 1.0, BAR_W, ch - 2.0, c));
@@ -352,9 +381,13 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             let x0 = ox + side + (f % per) as f64 * (fw + GAP);
             let y0 = y + (f / per) as f64 * (one + GAP);
             let (x, a) = anchored(align, x0, x0 + fw);
-            let v = if values { fit(s, vs, fw) } else { String::new() };
+            let v = if values {
+                fit(s, vs, fw / wv)
+            } else {
+                String::new()
+            };
             let l = match names.get(*j) {
-                Some(name) if labels => fit(name, ls, fw),
+                Some(name) if labels => fit(name, ls, fw / wn),
                 _ => String::new(),
             };
             let yv = y0 + if above && labels { ls + 4.0 } else { 0.0 };

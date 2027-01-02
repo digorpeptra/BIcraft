@@ -13,8 +13,8 @@ use crate::m::cols::{Cells, Col, Joined, Rows};
 use crate::m::convert;
 use crate::m::eval::{Interp, TICKS_PER_MINUTE, compare_values, row_record, values_equal};
 use crate::m::value::{
-    Column, Kind, MType, Places, Record, Res, Table, Value, Values, expr_err, missing_column, missing_field,
-    unsupported,
+    Column, Flow, Kind, MType, Places, Record, Res, Table, Value, Values, expr_err, missing_column,
+    missing_field, unsupported,
 };
 
 pub(crate) static FUNCS: &[Builtin] = &[
@@ -2369,6 +2369,20 @@ pub(crate) fn join_matched(
     make(interp, cols, rows)
 }
 
+/// The error `e` of a cell of the row `r` of `t`, with the file the row lists: *Combine files* keeps its name as
+/// `Source.Name`, and a folder lists it as `Name` beside its `Content`.
+fn of_file(e: Flow, t: &Table, r: &[Value]) -> Flow {
+    let listed = || t.index("Content").and_then(|_| t.index("Name"));
+    match (e, t.index("Source.Name").or_else(listed).and_then(|i| r.get(i))) {
+        (Flow::Err(e), Some(Value::Text(name))) if e.file.is_none() => {
+            let mut e = (*e).clone();
+            e.file = Some(Rc::clone(name));
+            Flow::Err(Rc::new(e))
+        }
+        (e, _) => e,
+    }
+}
+
 fn expand_table_column(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let t = tbl(arg(a, 0))?.clone();
     let c = index_of(&t, text(arg(a, 1))?)?;
@@ -2404,7 +2418,8 @@ fn expand_table_column(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let mut rows = Vec::new();
     for r in &t.rows {
         interp.tick(1)?;
-        let cell = r.get(c).cloned().unwrap_or(Value::Null).check()?;
+        let cell = r.get(c).cloned().unwrap_or(Value::Null).check();
+        let cell = cell.map_err(|e| of_file(e, &t, r))?;
         // a table a connector reads when it is used (an OData navigation column)
         let cell = crate::m::remote::force_value(interp, cell)?;
         let push = |rows: &mut Vec<Vec<Value>>, vals: Vec<Value>| {
@@ -2474,7 +2489,8 @@ fn expand_record_column(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let mut rows = Vec::with_capacity(t.rows.len());
     for r in &t.rows {
         interp.tick(1)?;
-        let cell = r.get(c).cloned().unwrap_or(Value::Null).check()?;
+        let cell = r.get(c).cloned().unwrap_or(Value::Null).check();
+        let cell = cell.map_err(|e| of_file(e, &t, r))?;
         // a record a connector reads when it is used (an OData navigation column)
         let cell = interp.read(cell)?;
         let vals: Vec<Value> = match &cell {
@@ -2513,7 +2529,8 @@ fn expand_list_column(interp: &mut Interp, a: &[Value]) -> Res<Value> {
     let mut rows = Vec::new();
     for r in &t.rows {
         interp.tick(1)?;
-        let cell = r.get(c).cloned().unwrap_or(Value::Null).check()?;
+        let cell = r.get(c).cloned().unwrap_or(Value::Null).check();
+        let cell = cell.map_err(|e| of_file(e, &t, r))?;
         // a table is the list of its rows
         let cell = match crate::m::remote::force_value(interp, cell)? {
             Value::Table(nt) => {

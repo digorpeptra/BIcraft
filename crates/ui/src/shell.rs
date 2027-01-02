@@ -199,7 +199,7 @@ pub struct Shell {
     pub max_docs: usize,
     /// A workspace file opens in a document tab of its own ([`crate::source::Origin::Workspace`]),
     /// whose source is a private view on the server with a session of its own on that file (the
-    /// browser on `bicraft-cli serve`, docs/dev/interface.md, "Document tabs in the browser"): the tabs work side by
+    /// browser on `bicraft-cli serve`, docs/dev/browser-app.md, "Document tabs in the browser"): the tabs work side by
     /// side,
     /// as the desktop's. Off: a workspace file opens in the server tab's own session (the desktop
     /// connected to a server).

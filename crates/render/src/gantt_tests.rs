@@ -109,6 +109,44 @@ fn lum((r, g, b): (u8, u8, u8)) -> u32 {
     u32::from(r) + u32::from(g) + u32::from(b)
 }
 
+/// As Desktop draws it: a line where a year begins whatever the gridlines, a summed column headed by its own name,
+/// and its numbers at the left of their column.
+#[test]
+fn years_are_parted_and_a_summed_column_keeps_its_name() {
+    let mut v = visual(
+        json!({"axis": {"gridline_show": false, "auto_scale": false, "primary_unit": "month"}}),
+        json!({}),
+    );
+    v["fields"][5] =
+        json!({"role": "Columns", "kind": "aggregation", "table": "T", "name": "Pct", "function": "Sum"});
+    v["data"]["columns"][5] =
+        json!({"name": "Sum of Pct", "role": "Columns", "kind": "aggregation", "data_type": "double"});
+    for (r, n) in [(0, 7.0), (1, 12.0), (2, 31.0), (3, 45.0)] {
+        v["data"]["rows"][r][5] = json!(n);
+    }
+    v["data"]["rows"][3][3] = json!("2026-06-30");
+    let img = run(&page(v.clone()));
+    let at = |t: &str| {
+        img.texts
+            .iter()
+            .find(|r| r.text.split('.').next() == Some(t))
+            .unwrap_or_else(|| panic!("no {t}"))
+            .x
+    };
+    assert!((at("Pct") - at("31")).abs() < 1.5 && (at("7") - at("45")).abs() < 1.5);
+    // the line is the one place of the row's foot darker than its neighbours
+    let l = lay(&v);
+    let x = 5.0 + l.x_of(serial("2026-01-01"));
+    let y = 5.0 + l.header_h + 4.5 * l.row_h;
+    let dark = |x: f32| lum(px(&img, x, y));
+    assert!(
+        dark(x).min(dark(x - 1.0)) + 20 < dark(x - 5.0),
+        "{} {}",
+        dark(x),
+        dark(x - 5.0)
+    );
+}
+
 #[test]
 fn lines_follow_the_categories_and_the_time_line_is_scaled() {
     let l = lay(&visual(json!({}), json!({})));
@@ -784,7 +822,10 @@ fn run_today(s: &Value, today: Option<f64>) -> PageImage {
 
 #[test]
 fn the_readers_today_is_a_line_across_the_rows_named_in_the_header() {
-    let v = visual(json!({"axis": {"gridline_show": false}}), json!({}));
+    let v = visual(
+        json!({"axis": {"gridline_show": false, "auto_scale": false, "primary_unit": "month"}}),
+        json!({}),
+    );
     let l = lay(&v);
     let s = page(v);
     let today = serial("2025-02-20");

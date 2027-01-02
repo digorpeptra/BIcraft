@@ -323,7 +323,7 @@ impl Run<'_, '_, '_> {
             }
             for (i, s) in shapes.iter_mut().enumerate() {
                 let number = |k: usize| match made.get(k).map(|c| c.get(i)).as_deref() {
-                    Some(V::Num(x)) if (0.0..1.0e9).contains(x) => Some(*x as u32),
+                    Some(V::Num(x)) if (0.0..1.0e9).contains(x) => Some(pieces::nearest(*x) as u32),
                     _ => None,
                 };
                 let first = if made.is_empty() { Some(1) } else { number(0) };

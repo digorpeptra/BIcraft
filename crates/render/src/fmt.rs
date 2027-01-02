@@ -1332,6 +1332,17 @@ impl FormatUnit {
         }
     }
 
+    /// Whether the format counts otherwise than the number: in percent, in thousands. Display units do not go with it.
+    pub fn counts(&self) -> bool {
+        self.percent || self.thousands > 0
+    }
+
+    /// Whether its unit is a word (`GWh`).
+    pub fn worded(&self) -> bool {
+        let letters = |u: &str| u.chars().any(char::is_alphabetic);
+        letters(&self.before) || letters(&self.after)
+    }
+
     /// `v` as the format counts it: in percent, in thousands.
     pub fn count(&self, v: f64) -> f64 {
         let v = if self.percent { v * 100.0 } else { v };
@@ -1369,8 +1380,7 @@ impl FormatUnit {
         }
         let s = unit_text(t, v, most, lang, String::new());
         // (without display units the number is alone but for its currency: that is how one drops `GWh`)
-        let letters = |u: &str| u.chars().any(char::is_alphabetic);
-        let alone = t.units == Some(1.0) && (letters(&self.before) || letters(&self.after));
+        let alone = t.units == Some(1.0) && self.worded();
         if alone || self.thousands > 0 {
             s
         } else {

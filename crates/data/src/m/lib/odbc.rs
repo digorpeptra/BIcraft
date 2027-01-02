@@ -18,17 +18,18 @@
 use std::borrow::Cow;
 use std::rc::Rc;
 
-use bicraft_sqlite::{Affinity, ColumnInfo, Database, Error as SqlError, Generated, TableInfo};
+use bicraft_sqlite::{Affinity, ColumnInfo, Database, Error as SqlError, Generated, Log, TableInfo};
 
 use crate::m::local_sql::ast::TableRef;
 use crate::m::local_sql::collate::Coll;
 use crate::m::local_sql::exec::{
     Catalog, ColMeta, Fam, Found, Rel, RowsOf, TableKey, ViewDef, query_table, to_table, view_table,
 };
+use crate::m::local_sql::store::Store;
 use crate::m::local_sql::val::{self, Val};
 use crate::m::local_sql::{Dialect, parse, parse_view};
 
-use super::files::{database_companion, database_contents, file_to_stream};
+use super::files::{database_companion, database_file, file_to_stream, unread};
 use super::generated;
 use super::misc::binary;
 use super::table::{col, make, make_rows};
@@ -242,38 +243,20 @@ fn check_options(function: &str, v: &Value, allowed: &[&str]) -> Res<()> {
 /// The database at `path`, with its WAL's committed frames applied.
 fn open(interp: &mut crate::m::eval::Interp, path: &str) -> Res<Database> {
     let (full, _) = file_to_stream(interp, path)?;
-    let bytes = binary(&database_contents(interp, path)?)?;
-    if !bytes.starts_with(b"SQLite format 3\0") {
-        return err("DataFormat.Error", format!("'{path}' is not a SQLite database."));
-    }
+    let file = database_file(interp, path)?;
+    let start = match file.get(0, 20).or_else(|e| unread(path, e))? {
+        Some(s) if s.starts_with(b"SQLite format 3\0") => s.to_vec(),
+        _ => return err("DataFormat.Error", format!("'{path}' is not a SQLite database.")),
+    };
     // read and write versions 2: a WAL-mode database (fileformat2 §1.3.3)
-    let wal_mode = bytes.get(18) == Some(&2) || bytes.get(19) == Some(&2);
-    let mut image = Rc::try_unwrap(bytes).unwrap_or_else(|b| (*b).clone());
-    if wal_mode {
-        let mut wal = full.clone().into_os_string();
-        wal.push("-wal");
-        let wal = std::path::PathBuf::from(wal);
-        // stamped even when missing, so a WAL that appears later is not hidden by the cache
-        interp.mark_source(crate::stamp::SourceKind::File, &wal);
-        if std::fs::metadata(&wal).is_ok_and(|m| m.is_file() && m.len() > 0) {
-            let shown = wal.to_string_lossy().to_string();
-            let log = binary(&database_companion(interp, &shown)?)?;
-            image = match bicraft_sqlite::apply_wal(&image, &log) {
-                Ok(i) => i,
-                Err(e) => {
-                    return err(
-                        "DataFormat.Error",
-                        format!("The write-ahead log '{shown}' is {e}."),
-                    );
-                }
-            };
-        }
-    }
-    if !wal_mode {
-        image = roll_back(interp, &full, image)?;
-    }
-    match Database::open(image) {
+    let wal_mode = start.get(18) == Some(&2) || start.get(19) == Some(&2);
+    let log = match wal_mode {
+        true => write_ahead(interp, &full, file.len())?,
+        false => roll_back(interp, &full, file.len())?,
+    };
+    match Database::open_paged(file, log) {
         Ok(db) => Ok(db),
+        Err(SqlError::Io(e)) => unread(path, e),
         Err(e) => err(
             "DataFormat.Error",
             format!("'{path}' is not a readable SQLite database: {e}."),
@@ -281,31 +264,57 @@ fn open(interp: &mut crate::m::eval::Interp, path: &str) -> Res<Database> {
     }
 }
 
-/// The database image without the changes of a transaction that never committed, when its
-/// `-journal` still stands next to the file (SQLite undoes it the next time it opens the file).
-fn roll_back(interp: &mut crate::m::eval::Interp, full: &std::path::Path, image: Vec<u8>) -> Res<Vec<u8>> {
-    let mut journal = full.as_os_str().to_owned();
-    journal.push("-journal");
-    let journal = std::path::PathBuf::from(journal);
-    // stamped even when missing, so a journal that appears later is not hidden by the cache
-    interp.mark_source(crate::stamp::SourceKind::File, &journal);
-    if !std::fs::metadata(&journal).is_ok_and(|m| m.is_file() && m.len() > 0) {
-        return Ok(image);
+/// The file beside the database `full` whose name ends in `end`, when it holds something: its path as shown, and its bytes.
+fn beside(
+    interp: &mut crate::m::eval::Interp,
+    full: &std::path::Path,
+    end: &str,
+) -> Res<Option<(String, Vec<u8>)>> {
+    let mut path = full.as_os_str().to_owned();
+    path.push(end);
+    let path = std::path::PathBuf::from(path);
+    // stamped even when missing, so one that appears later is not hidden by the cache
+    interp.mark_source(crate::stamp::SourceKind::File, &path);
+    if !std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() > 0) {
+        return Ok(None);
     }
-    let shown = journal.to_string_lossy().to_string();
+    let shown = path.to_string_lossy().to_string();
     let bytes = binary(&database_companion(interp, &shown)?)?;
-    match bicraft_sqlite::apply_journal(&image, &bytes) {
-        Ok(None) => Ok(image),
-        Ok(Some(image)) => Ok(image),
-        Err(e @ SqlError::Unsupported(_)) => err(
+    Ok(Some((
+        shown,
+        Rc::try_unwrap(bytes).unwrap_or_else(|b| (*b).clone()),
+    )))
+}
+
+/// The committed frames of the write-ahead log beside a database of `len` bytes.
+fn write_ahead(interp: &mut crate::m::eval::Interp, full: &std::path::Path, len: u64) -> Res<Option<Log>> {
+    let Some((shown, bytes)) = beside(interp, full, "-wal")? else {
+        return Ok(None);
+    };
+    Log::wal(len, bytes).or_else(|e| {
+        err(
+            "DataFormat.Error",
+            format!("The write-ahead log '{shown}' is {e}."),
+        )
+    })
+}
+
+/// What undoes a transaction that never committed, when its `-journal` still stands next to the database of `len` bytes
+/// (SQLite undoes it the next time it opens the file).
+fn roll_back(interp: &mut crate::m::eval::Interp, full: &std::path::Path, len: u64) -> Res<Option<Log>> {
+    let Some((shown, bytes)) = beside(interp, full, "-journal")? else {
+        return Ok(None);
+    };
+    Log::journal(len, bytes).or_else(|e| match e {
+        e @ SqlError::Unsupported(_) => err(
             "DataSource.Error",
             format!("BIcraft does not undo '{shown}': {e}. Open the database in SQLite once, then refresh."),
         ),
-        Err(e) => err(
+        e => err(
             "DataFormat.Error",
             format!("The rollback journal '{shown}' is {e}."),
         ),
-    }
+    })
 }
 
 /// The M type of a column, from its declared type (docs/formats/sqlite.md, *Types*): INTEGER
@@ -352,7 +361,7 @@ fn affinity_letter(a: Affinity) -> char {
 
 fn read_err<T>(table: &str, e: SqlError) -> Res<T> {
     match e {
-        e @ (SqlError::Unsupported(_) | SqlError::Schema { .. }) => err(
+        e @ (SqlError::Unsupported(_) | SqlError::Schema { .. } | SqlError::Io(_)) => err(
             "DataSource.Error",
             format!("BIcraft does not read the SQLite table `{table}`: {e}."),
         ),
@@ -425,12 +434,12 @@ fn sql_rows<'d>(
 fn read_rel(interp: &mut crate::m::eval::Interp, db: &Database, name: &str) -> Res<Rel> {
     let (columns, rows_iter) = table_rows(db, name)?;
     let width = columns.len();
-    let mut rows = Vec::new();
+    let mut rows = Store::new(width);
     for row in sql_rows(name, width, rows_iter) {
         let row = row?;
         interp.check_rows(rows.len().saturating_add(1))?;
         interp.tick(width.max(1) as u64)?;
-        rows.push(row);
+        rows.push(&row);
     }
     let rel = Rel {
         cols: metas(&columns),
@@ -449,6 +458,7 @@ pub(in crate::m) fn computed_rows(
     rows: Vec<Vec<Val>>,
 ) -> Res<Rel> {
     let cols = metas(&info.columns);
+    let rows = Store::of(cols.len(), rows);
     compute(interp, info, Rel { cols, rows })
 }
 

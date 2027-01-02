@@ -1,12 +1,13 @@
 //! What the documents of one page do that nobody looks at: a page behind another lets go of its event stream and
 //! reads its document again when it is seen, a file in a tab behind is read again once somebody else saved it, and
-//! a tab whose view a server lost, with its unsaved edits, opens the file again and offers them (G649).
+//! a tab whose view a server lost, with its unsaved edits, opens the file again and offers them (G649); what its
+//! person does meanwhile waits for the file, or says that it was not done (G1441).
 
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::editors::{APP, Line, serve};
+use super::editors::{APP, CUT, Line, OPENS_LATE, THERE, mcp, serve};
 use super::embedding::http;
 use super::{Page, TempDir, Which, driven, free_port};
 
@@ -95,6 +96,11 @@ impl Hand {
 
     /// The view of the document of file `name`.
     fn view(&self, name: &str) -> String {
+        self.view_if_any(name)
+            .unwrap_or_else(|| panic!("no document {name}"))
+    }
+
+    fn view_if_any(&self, name: &str) -> Option<String> {
         let headers = format!("X-Bicraft-Control: {}\r\n", self.token);
         let (_, _, text) = http(&self.at, "GET", "/w/ws1/view/api/control", &headers, "");
         let v: Value = serde_json::from_str(&text).unwrap();
@@ -108,10 +114,7 @@ impl Hand {
             .iter()
             .flat_map(|p| p["docs"].as_array().cloned().unwrap_or_default());
         let doc = docs.find(|d| d.to_string().contains(name));
-        doc.unwrap_or_else(|| panic!("no document {name}: {text}"))["view"]
-            .as_str()
-            .unwrap()
-            .to_string()
+        Some(doc?["view"].as_str().unwrap().to_string())
     }
 }
 
@@ -229,4 +232,104 @@ pub fn documents_nobody_looks_at(which: Which) {
         }
         page.listen(Duration::from_millis(300));
     }
+}
+
+/// A page whose network was cut longer than the server keeps its view opens the file again once it is back. Until it
+/// is open, an edit, an undo or a save of its tab went to the session the workspace shares, which had no file, or
+/// another one (G1441). Each now waits for the file; one that would save it without the edits the view held is not done,
+/// and says so.
+pub fn what_is_done_while_a_file_opens_again(which: Which) {
+    let Some(exe) = driven(which) else {
+        return;
+    };
+    let tmp = TempDir::new("browser-opens-again");
+    let root = tmp.path().join("root");
+    for name in ["mine.pbip", "other.pbip"] {
+        let folder = name.trim_end_matches(".pbip");
+        file(&root.join("ws1").join(folder).join(name));
+    }
+    let listen = format!("127.0.0.1:{}", free_port());
+    let line = Line::new(&listen, "ada");
+    let at = format!("http://{}", line.at);
+    let (control, recovery) = (tmp.path().join("control.json"), tmp.path().join("recovery"));
+    let Some((_server, token)) = serve(
+        &root,
+        &listen,
+        &control,
+        &recovery,
+        std::slice::from_ref(&at),
+        &["--view-idle", "2"],
+    ) else {
+        return;
+    };
+    // the workspace's session has another file open
+    let workspace = |command: &str, params: Value| {
+        mcp(
+            &listen,
+            "ada",
+            "run_command",
+            json!({"command": command, "params": params}),
+        )
+    };
+    workspace("file.open", json!({"path": "other/other.pbip"}));
+    let mut page = exe.open(&tmp.path().join("profile"), &format!("{at}{APP}"));
+    let me = Hand {
+        at: line.at.clone(),
+        token,
+    };
+    me.does("app.open", json!({"path": "mine/mine.pbip"}));
+    me.rests();
+    // the tab's view goes while the network is cut; the page asks for another, which waits
+    let loses_its_view = || {
+        let (view, late) = (me.view("mine.pbip"), line.late());
+        line.becomes(CUT);
+        let start = Instant::now();
+        while me.view_if_any("mine.pbip").as_ref() == Some(&view) {
+            assert!(start.elapsed() < Duration::from_secs(90), "the view stays");
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        line.turns(OPENS_LATE);
+        while line.late() == late {
+            assert!(start.elapsed() < Duration::from_secs(120), "never opened again");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let does = |id: &str, params: Value| me.does("command", json!({"command": id, "params": params}));
+    let measure = |name: &str| json!({"table": "Own", "name": name, "expression": "2"});
+    let saved = || {
+        let folder = root.join("ws1").join("mine").join("mine.SemanticModel");
+        let tables = folder.join("definition").join("tables").join("Own.tmdl");
+        std::fs::read_to_string(tables).unwrap()
+    };
+    let others = || workspace("model.summary", json!({})).to_string();
+
+    // nothing unsaved: what is asked meanwhile is done on the file once it is there
+    loses_its_view();
+    std::thread::scope(|s| {
+        let asked = s.spawn(|| does("measure.add", measure("Meanwhile")));
+        page.listen(Duration::from_secs(1));
+        assert!(!others().contains("Meanwhile"), "the edit went to another file");
+        line.turns(THERE);
+        asked.join().unwrap();
+    });
+    me.rests();
+    does("file.save", json!({}));
+    me.rests();
+    assert!(saved().contains("Meanwhile"), "{}", saved());
+    assert!(!others().contains("Meanwhile"));
+
+    // edits that are not saved: a save is not done without them, and says it
+    does("measure.add", measure("Unsaved"));
+    me.rests();
+    loses_its_view();
+    std::thread::scope(|s| {
+        let asked = s.spawn(|| me.ask("command", &json!({"command": "file.save", "params": {}})));
+        page.listen(Duration::from_secs(1));
+        line.turns(THERE);
+        let said = format!("{:?}", asked.join().unwrap());
+        assert!(said.contains("recover the edits"), "{said}");
+    });
+    page.eval("document.querySelector('#bicraft_words_window button')?.click()");
+    page.until("document.getElementById('bicraft_words').textContent.includes('Recover unsaved changes')");
+    assert!(!saved().contains("Unsaved"));
 }

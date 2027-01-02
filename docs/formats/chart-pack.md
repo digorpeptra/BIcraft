@@ -365,6 +365,8 @@ Since 2026-12-30 (G1219), in every preset:
 - **Minimal follows the theme**: `high` is the theme's first colour and `low` its tint, as in Modern (without a theme, the
   earlier blues); its legend is 12 px under the last days, right-aligned to them, no longer at the foot of the visual.
 - The legend has its place under a grid narrower than itself too.
+- **Limits of the author** (`legend.limit1`, `legend.limit2`, since 2.7.0.0): up to two values marked on the scale by a stroke, each with its figure, in every style, with the stripes, in a column at one side and
+  in a zone of its own. One that is not between the lowest and the highest value has no place on the scale and is not drawn.
 
 **The year as stripes** (`range.stripes`, layout key `stripes`, off by default, G1218, 2026-12-30; One stripe per day, Une
 rayure par jour; `crates/render/src/chart_pack/calendar_stripes.rs`, `stripes` in `calendar.ts`):
@@ -771,7 +773,8 @@ other map product was looked at or copied.
   outline is the borders that only one of its regions has. Whole hundredths of a degree, five bits a letter (as source maps do), and the names as they are matched. The text is 3.4 MB and packs to 1.7 MB:
   the towns 715 KB of it, the postal codes 380 KB, names and borders of regions 300 KB and 230 KB, the 1:110m countries 27 KB. The renderer reads the same whole numbers, so both draw the same.
 - **Places**: as the native map ([maps.md](maps.md#which-place-a-name-means)): `map_places.ts` is the twin of `places.rs`. In which regions each town and region lies is worked out when the text is written, so the visual needs no
-  test of a point in an outline. GeoNames' smaller towns and the [postal codes](maps.md#smaller-towns-and-postal-codes) are carried too, the codes read at the first text that may be one. The legend beside a location settles namesakes when it holds countries or states. Locations on no place are counted and named under the map
+  test of a point in an outline. GeoNames' smaller towns and the [postal codes](maps.md#smaller-towns-and-postal-codes) are carried too, the codes read at the first text that may be one. They are texts of their own in `map_data.ts`, in letters of one byte (a wider one is `~` and its code): a browser reads those in half the time. A town is looked for in its text, and the names are indexed
+  from the twenty-fifth on. The legend beside a location settles namesakes when it holds countries or states. Locations on no place are counted and named under the map
   (three names, ten in `report.render`'s note), as are those that could be another place, those several places have, and a department's number without its country.
 - **Outlines of one's own** (`map.outlines`, a text `shape_map.set_map` writes from a TopoJSON or GeoJSON file in longitudes and latitudes; `map_outlines.rs`, read by `map_own.rs` and its twin `map_own.ts`): `[[names, longitude, latitude, letters], …]`, in thousandths of a degree, the
   letters of each outer ring as those of the borders above. The points go on the finest grid that leaves 60,000 of them and 600 KB at most: neighbours keep one border. A location is then one of these areas, by any of its names without case or accent, or is not found; the areas are drawn over the

@@ -1,5 +1,5 @@
 //! `x IN list` in the condition of a `FILTER` over a model table, written as comparisons
-//! (`docs/dev/engine.md`, "Conditions on one column"; G643).
+//! (`docs/dev/column-store.md`, "Conditions on one column"; G643).
 //! Role: convert dax-expression row
 //!
 //! `FILTER(Entry, VALUE(LEFT(Entry[Debit] & "", 1)) IN D)`, `D` a variable that holds a table, or

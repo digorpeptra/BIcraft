@@ -183,6 +183,9 @@ the same shell for the ALP and ALPRD reader.
 - localsql-queries10.sql and localsql-answers10.json (written by hand and recorded on 2026-12-31 by DuckDB
   1.5.6, the package `duckdb` on PyPI, MIT licence, each row as an object, over localsql.duckdb): UNION BY
   NAME, * REPLACE, * RENAME, and the names DuckDB prints for windows, subqueries and NOT.
+- localsql-queries11.sql and localsql-answers11.json (written by hand and recorded on 2027-01-01 by DuckDB
+  1.5.6, the package `duckdb` on PyPI, MIT licence, each row as an object, over localsql.duckdb): parts of
+  dates, pieces of texts, MEDIAN, LIKE ... ESCAPE and WITH RECURSIVE.
 - make-generated.sql, generated.duckdb.gz, generated2.duckdb.gz and generated.csv (2026-12-31): the statements,
   written by hand, the files DuckDB 1.5.6 and 2.0.1 (packages on PyPI) wrote from them, and the rows both
   answer: a generated column of each kind of expression.

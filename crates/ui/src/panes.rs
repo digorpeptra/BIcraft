@@ -92,6 +92,9 @@ pub const COMMANDS: &[&str] = &[
     "table.remove",
     "column.remove",
     "measure.remove",
+    // those of a measure the report keeps
+    "report_measure.set",
+    "report_measure.remove",
     // the Data pane's Add to filters, Add to drillthrough and a table's Edit query (G166)
     "visual.filter",
     "page.filter",
@@ -213,6 +216,7 @@ impl DataTrees {
             && self.show_hidden == show_hidden;
         if !fresh {
             let measures_only = measures_only(snap.get("model"));
+            let own = report_measures(snap);
             let mut tables: Vec<(usize, String, Vec<Node>)> = arr(snap.pointer("/model/tables"))
                 .iter()
                 .take(MAX_ITEMS)
@@ -221,7 +225,7 @@ impl DataTrees {
                     (
                         i,
                         s(tv, "name").unwrap_or_default(),
-                        table_tree(tv, show_hidden, measures_only),
+                        table_tree(tv, &own, show_hidden, measures_only),
                     )
                 })
                 .collect();
@@ -310,6 +314,29 @@ pub struct Field {
     pub category: Option<String>,
     /// The model discourages implicit measures: the column takes no total of its own.
     pub measures_only: bool,
+    /// A measure kept in the report (`report_measure.add`), not in the model.
+    pub of_report: bool,
+}
+
+/// The measures the report of snapshot `snap` keeps, that none of the model's hides: table, name, hidden.
+pub(crate) fn report_measures(snap: &Value) -> Vec<(String, String, bool)> {
+    let own = arr(snap.pointer("/report/measures"));
+    if own.is_empty() {
+        return Vec::new();
+    }
+    let of_model: std::collections::HashSet<String> = arr(snap.pointer("/model/tables"))
+        .iter()
+        .flat_map(|t| arr(t.get("measures")))
+        .filter_map(|m| s(m, "name").map(|n| n.to_lowercase()))
+        .collect();
+    own.iter()
+        .take(MAX_ITEMS)
+        .filter_map(|m| {
+            let name = s(m, "name").filter(|n| !of_model.contains(&n.to_lowercase()))?;
+            let hidden = m.get("hidden").and_then(Value::as_bool) == Some(true);
+            Some((s(m, "table")?, name, hidden))
+        })
+        .collect()
 }
 
 /// A field bound to a visual, dragged out of its well.
@@ -1553,8 +1580,14 @@ fn measures_only(model: Option<&Value>) -> bool {
     model.and_then(|m| m.get("discourage_implicit_measures")) == Some(&Value::Bool(true))
 }
 
-/// A snapshot table's field tree (hidden objects only with `show_hidden`; `measures_only`: [`measures_only`]).
-fn table_tree(t: &Value, show_hidden: bool, measures_only: bool) -> Vec<Node> {
+/// A snapshot table's field tree, with those of the measures of the report (`own`) that are on it (hidden objects only with
+/// `show_hidden`; `measures_only`: [`measures_only`]).
+fn table_tree(
+    t: &Value,
+    own: &[(String, String, bool)],
+    show_hidden: bool,
+    measures_only: bool,
+) -> Vec<Node> {
     let table = s(t, "name").unwrap_or_default();
     let mut nodes = Vec::new();
     let hidden = |v: &Value| v.get("hidden").and_then(Value::as_bool) == Some(true);
@@ -1574,6 +1607,7 @@ fn table_tree(t: &Value, show_hidden: bool, measures_only: bool) -> Vec<Node> {
             summarize: s(c, "summarize_by"),
             category: s(c, "data_category"),
             measures_only,
+            of_report: false,
         };
         place(
             &mut nodes,
@@ -1596,12 +1630,31 @@ fn table_tree(t: &Value, show_hidden: bool, measures_only: bool) -> Vec<Node> {
             summarize: None,
             category: None,
             measures_only,
+            of_report: false,
         };
         place(
             &mut nodes,
             m.get("display_folder").and_then(Value::as_str),
             Node::Field(f, hidden(m)),
         );
+    }
+    for (_, name, hidden) in own.iter().filter(|(t, ..)| t.eq_ignore_ascii_case(&table)) {
+        if *hidden && !show_hidden {
+            continue;
+        }
+        tree_work(1);
+        let f = Field {
+            text: measure_text(name),
+            table: table.clone(),
+            name: name.clone(),
+            measure: true,
+            numeric: true,
+            summarize: None,
+            category: None,
+            measures_only,
+            of_report: true,
+        };
+        nodes.push(Node::Field(f, *hidden));
     }
     let col_info = |name: &str| {
         arr(t.get("columns"))
@@ -1632,6 +1685,7 @@ fn table_tree(t: &Value, show_hidden: bool, measures_only: bool) -> Vec<Node> {
                     summarize: info.as_ref().and_then(|c| s(c, "summarize_by")),
                     category: info.as_ref().and_then(|c| s(c, "data_category")),
                     measures_only,
+                    of_report: false,
                 })
             })
             .collect();
@@ -1749,7 +1803,7 @@ fn all_keys(snap: &Value, show_hidden: bool) -> BTreeSet<String> {
     for tv in arr(snap.pointer("/model/tables")).iter().take(MAX_ITEMS) {
         let table = s(tv, "name").unwrap_or_default();
         out.insert(format!("t:{table}"));
-        tree_keys(&table_tree(tv, show_hidden, false), 1, &table, &mut out);
+        tree_keys(&table_tree(tv, &[], show_hidden, false), 1, &table, &mut out);
     }
     out
 }
@@ -2366,13 +2420,17 @@ fn field_row(
     } else {
         crate::formula::Kind::Column
     };
-    if resp.clicked() {
+    if resp.clicked() && !f.of_report {
         crate::formula::pick(ui.ctx(), kind, Some(&f.table), &f.name, false);
     }
     if resp.clicked() && can {
         acts.push(Act::Toggle(f.clone()));
     }
     crate::keyboard::context_menu(&resp, |ui| {
+        if f.of_report {
+            report_measure_menu(ui, f, cx, states, acts);
+            return;
+        }
         crate::formula::menu_entry(ui, kind, &f.table, &f.name);
         let base = json!({"table": f.table, "name": f.name});
         let (rename, set, remove) = if f.measure {
@@ -2456,6 +2514,23 @@ fn field_row(
             acts.push(Act::Extra(x));
         }
     });
+}
+
+/// The menu of a measure the report keeps: its own commands, the model's know nothing of it.
+fn report_measure_menu(
+    ui: &mut Ui,
+    f: &Field,
+    cx: &DataCx,
+    states: &[(&'static str, Result<(), String>)],
+    acts: &mut Vec<Act>,
+) {
+    let of = json!({"table": f.table, "name": f.name});
+    let rows = [
+        ("report_measure.set", of.clone(), None),
+        ("report_measure.remove", of, None),
+    ];
+    menu_rows(ui, cx.lang, states, acts, &rows);
+    add_to_menus(ui, f, cx, states, acts);
 }
 
 /// What a table's menu depends on.
@@ -4364,6 +4439,7 @@ mod tests {
             summarize: summarize.map(str::to_string),
             category: None,
             measures_only: false,
+            of_report: false,
         }
     }
 
@@ -4377,6 +4453,7 @@ mod tests {
             summarize: None,
             category: None,
             measures_only: false,
+            of_report: false,
         }
     }
 
@@ -4477,7 +4554,7 @@ mod tests {
             {"name": "h", "data_type": "string", "hidden": true}],
             "measures": [{"name": "Total", "display_folder": "Money"}],
             "hierarchy_levels": [{"name": "H", "levels": [{"name": "L", "column": "b"}]}]});
-        let tree = table_tree(&t, false, false);
+        let tree = table_tree(&t, &[], false, false);
         let names: Vec<(u8, String)> = tree.iter().map(Node::sort_key).collect();
         assert_eq!(
             names,
@@ -4489,14 +4566,14 @@ mod tests {
         };
         assert!(matches!(kids.first(), Some(Node::Folder(n, _)) if n == "Raw"));
         assert!(tree.iter().any(|n| n.matches("total")));
-        assert_eq!(table_tree(&t, true, false).len(), 4);
+        assert_eq!(table_tree(&t, &[], true, false).len(), 4);
         // hostile input: nothing breaks
         for bad in [
             json!(null),
             json!({"columns": 3}),
             json!({"name": 1, "hierarchy_levels": [{}]}),
         ] {
-            let _ = table_tree(&bad, true, false);
+            let _ = table_tree(&bad, &[], true, false);
         }
     }
 

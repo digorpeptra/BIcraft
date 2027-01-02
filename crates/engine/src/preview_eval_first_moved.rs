@@ -6,8 +6,11 @@
 //!
 //! - The columns of the days' table come from its members, the others from the rows: a row of day `d` is a combination of each
 //!   member whose cell shows `d` or is shifted to it ([`Shift`]).
-//! - Only where the days are one table of the grouping, each with a date of its own, that no other filter of the visual reaches,
-//!   and where nothing else that a `CALCULATE` replaces is filtered or grouped by: the rows are those of the cells then.
+//! - Only where the days are one table of the grouping, each with a date of its own, and where no filter of the visual is on what a
+//!   `CALCULATE` replaces: the rows are those of the cells then. A filter of another table that reaches the days is to be one of each
+//!   value's too.
+//! - A condition on a column of the facts that is shown, the only one of theirs (`Sales[Channel] = "Web"`), gives its value to each of
+//!   the few values of that column: the rows are listed without it, and each combination is made for all of them.
 
 use bicraft_dax::ast::Expr;
 
@@ -21,6 +24,9 @@ const MOST_DAYS: usize = 50_000_000;
 const AT_ONCE: (usize, usize) = (256, 4_000_000);
 /// Most combinations made at once of the rows of some values: 16 bytes each while they are told apart.
 const MOST_MADE: usize = crate::preview::limit(8_000_000, 35_000);
+
+/// Most values of a column shown that a condition of a value replaces.
+const MOST_SHOWN: usize = 256;
 
 /// The members of the days' table that read each day.
 pub(super) struct Moved {
@@ -36,6 +42,10 @@ pub(super) struct Moved {
     readers: Vec<u32>,
     /// The filters of the visual but those on the days.
     base: FCtx,
+    /// The column of the facts that conditions of the values replace, its place in the grouping, and its values.
+    shown: Option<(ColId, usize, Vec<u32>)>,
+    /// What tells the filters that reach the days from another table: each value is to keep them.
+    through: Vec<u64>,
 }
 
 /// The columns of the days that `shift` moves, those of the first argument of each of its functions of days.
@@ -58,7 +68,7 @@ impl Moved {
         (facts, shifts, of_cell): (TabId, Vec<Shift>, bool),
     ) -> Result<Option<Moved>, Fail> {
         // the days: one table, one column with a value of its own on each row
-        let mut key = None;
+        let (mut key, mut replaced) = (None, None);
         for shift in &shifts {
             for days in moves(shift) {
                 let Some(c) = eng.plain_column_id(days) else {
@@ -74,8 +84,14 @@ impl Moved {
                 key = Some(c);
             }
             let filtered = |c: &ColId| base.filters.iter().any(|f| f.cols.contains(c));
-            if shift.replaced.iter().any(|c| groups.contains(c) || filtered(c)) {
+            if shift.replaced.iter().any(filtered) {
                 return Ok(None);
+            }
+            for c in shift.replaced.iter().filter(|c| groups.contains(c)) {
+                if replaced.is_some_and(|r| r != *c) {
+                    return Ok(None);
+                }
+                replaced = Some(*c);
             }
         }
         let Some(key) = key else {
@@ -86,7 +102,26 @@ impl Moved {
         if days == facts || eng.col(key)?.values.present() != rows {
             return Ok(None);
         }
+        let shown = match replaced {
+            Some(c) => {
+                let mut of_facts = 0usize;
+                for g in groups {
+                    of_facts = of_facts.saturating_add(usize::from(eng.col_table(*g)? == facts));
+                }
+                let at = groups.iter().position(|g| *g == c);
+                let (Some(at), 1, true) = (at, of_facts, eng.col_table(c)? == facts) else {
+                    return Ok(None);
+                };
+                let values = eng.listing(true, |eng| eng.combos(base, &[c], Narrowed::Own, None))?;
+                if values.len() > MOST_SHOWN {
+                    return Ok(None);
+                }
+                Some((c, at, values.iter().flatten().copied().collect()))
+            }
+            None => None,
+        };
         let reach = eng.reach(base, days)?;
+        let mut through = Vec::new();
         let mut others = FCtx {
             filters: Vec::with_capacity(base.filters.len()),
             ..base.child()
@@ -96,7 +131,7 @@ impl Moved {
                 continue;
             }
             if reach.get(f.table).copied().unwrap_or(true) {
-                return Ok(None);
+                through.push(eng.filter_fp(f)?);
             }
             others.filters.push(f.clone());
         }
@@ -123,7 +158,9 @@ impl Moved {
         }
         let columns: Vec<ColId> = own.iter().filter_map(|i| groups.get(*i).copied()).collect();
         let most = std::mem::replace(&mut eng.max_candidates, MOST_DAYS);
-        let members = eng.listing(true, |eng| eng.combos(base, &columns, Narrowed::Own, None));
+        let under = eng.listed_under(base, groups)?;
+        let listed = under.as_ref().unwrap_or(base);
+        let members = eng.listing(true, |eng| eng.combos(listed, &columns, Narrowed::Own, None));
         eng.max_candidates = most;
         let members = members?;
         if members.len().saturating_mul(rows) > MOST_DAYS {
@@ -138,6 +175,8 @@ impl Moved {
             starts: Vec::new(),
             readers: Vec::new(),
             base: others,
+            shown,
+            through,
         };
         Ok(moved
             .read(eng, base, (&columns, &shifts, of_cell))?
@@ -185,6 +224,15 @@ impl Moved {
             read.extend(members.into_iter().zip(cells).filter(|_| of_cell));
             for (member, fc) in &read {
                 let member = *member;
+                for fp in &self.through {
+                    let mut kept = false;
+                    for f in &fc.filters {
+                        kept = kept || eng.filter_fp(f)? == *fp;
+                    }
+                    if !kept {
+                        return Ok(false);
+                    }
+                }
                 let mask = eng.mask(fc, self.days)?;
                 eng.tick(rows)?;
                 pairs.extend(
@@ -227,7 +275,8 @@ impl Moved {
 
     /// How many combinations a row makes, on the whole.
     pub(super) fn each(&self) -> usize {
-        self.readers.len() / self.starts.len().max(1)
+        let values = self.shown.as_ref().map_or(1, |(.., values)| values.len().max(1));
+        (self.readers.len() / self.starts.len().max(1)).saturating_mul(values)
     }
 
     /// The rows that each value of the column `c` of the days reads, by its code: the first year has none of the year before it.
@@ -276,8 +325,15 @@ impl Moved {
         // the members asked for, and the days they read
         let mut wanted = vec![true; self.members.len()];
         let mut fc = self.base.child();
+        // (each combination of the others is made for each of these)
+        let mut shown = self.shown.clone();
         if let Some((c, codes)) = first {
             match self.place_of(groups, c) {
+                None if shown.as_ref().is_some_and(|(x, ..)| *x == c) => {
+                    if let Some((.., values)) = &mut shown {
+                        values.retain(|v| codes.contains(v));
+                    }
+                }
                 Some(at) => {
                     let asked: std::collections::HashSet<u32> = codes.iter().copied().collect();
                     for (i, wanted) in wanted.iter_mut().enumerate() {
@@ -306,7 +362,10 @@ impl Moved {
         }
         fc.filters.push(eng.codes_filter(self.key, &read)?);
         // the other columns of the rows, with the day of each
-        let places: Vec<usize> = (0..width).filter(|i| !self.own.contains(i)).collect();
+        let at_shown = shown.as_ref().map(|(_, at, _)| *at);
+        let places: Vec<usize> = (0..width)
+            .filter(|i| !self.own.contains(i) && Some(*i) != at_shown)
+            .collect();
         let mut columns: Vec<ColId> = places.iter().filter_map(|i| groups.get(*i).copied()).collect();
         columns.push(self.key);
         // (each member that the rows lead to is one of the visual's: what filters its table filters them)
@@ -320,7 +379,8 @@ impl Moved {
             let day = codes_of(&rows, i).last().copied().unwrap_or(0);
             made = made.saturating_add(each.get(day as usize).copied().unwrap_or(0));
         }
-        if made > MOST_MADE || rows.len() > MOST_MADE {
+        let times = shown.as_ref().map_or(1, |(.., values)| values.len());
+        if made.saturating_mul(times) > MOST_MADE || rows.len() > MOST_MADE {
             return Ok(None);
         }
         eng.tick(made)?;
@@ -351,9 +411,10 @@ impl Moved {
         }
         cells.sort_unstable();
         cells.dedup();
-        let bytes = Combos::bytes_for(width, cells.len());
+        let all = cells.len().saturating_mul(times);
+        let bytes = Combos::bytes_for(width, all);
         let held = eng.charge_bytes(&what, bytes)?;
-        let mut out = Combos::with_capacity(width, cells.len());
+        let mut out = Combos::with_capacity(width, all);
         let mut codes = vec![0u32; width];
         for (row, member) in cells {
             for (at, code) in places.iter().zip(others(row)) {
@@ -366,7 +427,16 @@ impl Moved {
                     *slot = *code;
                 }
             }
-            out.push(&codes);
+            let Some((_, at, values)) = &shown else {
+                out.push(&codes);
+                continue;
+            };
+            for value in values {
+                if let Some(slot) = codes.get_mut(*at) {
+                    *slot = *value;
+                }
+                out.push(&codes);
+            }
         }
         Ok(Some(out.charged(held)))
     }

@@ -30,7 +30,7 @@ pub const SPEC_GUID: &str = "bicraftSpecVisual7F3A9C2E5B1D4E6F8A0C2B4D";
 /// Its name in the Visualizations pane.
 pub const SPEC_DISPLAY_NAME: &str = "BIcraft Spec";
 /// Its version; raised with every change of its TypeScript.
-pub const SPEC_PACKAGE_VERSION: &str = "2.6.1.0";
+pub const SPEC_PACKAGE_VERSION: &str = "2.7.0.0";
 /// The data roles and their capabilities.json names.
 pub const CATEGORY_ROLE: &str = "category";
 pub const VALUES_ROLE: &str = "values";
@@ -373,6 +373,116 @@ pub(crate) fn default_spec(v: &mut Visual) -> Result<Option<&'static str>, Strin
     Ok(Some(kind))
 }
 
+/// What spec `text` states of the settings a report's base theme gives every visual, as the format pane's own
+/// settings: `(object, property, literal)`. Power BI hands the theme's to the visual as if the report had set them, over
+/// the spec; said in the visual too, the spec's win (docs/formats/visual-identity.md "Over the base theme").
+fn stated(text: &str) -> Vec<(&'static str, &'static str, Value)> {
+    use crate::rich::{bool_lit, color_lit, num_lit, text_lit};
+    let Ok((spec, _)) = spec::parse_text(text) else {
+        return Vec::new();
+    };
+    let words = |at: &str| spec.pointer(at).and_then(Value::as_str);
+    let color = |at: &str| {
+        words(at)
+            .filter(|c| bicraft_render::bvis::is_color(c))
+            .map(color_lit)
+    };
+    let flag = |at: &str| spec.pointer(at).and_then(Value::as_bool).map(bool_lit);
+    let place = match words("/legendPosition") {
+        Some("top") => Some("Top"),
+        Some("bottom") => Some("Bottom"),
+        Some("left") => Some("Left"),
+        Some("right") => Some("Right"),
+        _ => None,
+    };
+    [
+        ("legend", "position", place.map(text_lit)),
+        ("legend", "showTitle", flag("/legendTitle/show")),
+        ("valueAxis", "gridlineColor", color("/grid/color")),
+        ("valueAxis", "gridlineStyle", words("/grid/style").map(text_lit)),
+        ("valueAxis", "labelColor", color("/text/y/color")),
+        ("valueAxis", "showAxisTitle", flag("/text/yTitle/show")),
+        ("categoryAxis", "labelColor", color("/text/x/color")),
+        ("categoryAxis", "showAxisTitle", flag("/text/xTitle/show")),
+        (
+            "plotArea",
+            "transparency",
+            spec.pointer("/plotArea/transparency")
+                .and_then(Value::as_f64)
+                .map(num_lit),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(object, prop, x)| Some((object, prop, x?)))
+    .collect()
+}
+
+/// Says in visual `v` what its spec [`stated`], where the visual says nothing itself; what the spec `before` had said
+/// goes. Whether the visual changed.
+fn say_spec(v: &mut Visual, before: Option<&str>) -> Result<bool, String> {
+    let now = spec_text(v).map(|t| stated(&t)).unwrap_or_default();
+    let mut changed = false;
+    for (object, prop, x) in before.map(stated).unwrap_or_default() {
+        if now.contains(&(object, prop, x.clone())) || chart_prop(v, object, prop) != Some(&x) {
+            continue;
+        }
+        crate::rich::plain_props(crate::rich::object_list(v, "objects", object)?)?.shift_remove(prop);
+        drop_empty(v, object);
+        changed = true;
+    }
+    for (object, prop, x) in now {
+        if chart_prop(v, object, prop).is_none() {
+            crate::rich::plain_props(crate::rich::object_list(v, "objects", object)?)?.insert(prop.into(), x);
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
+/// Property `prop` of the visual's own `object`, as it is written.
+fn chart_prop<'a>(v: &'a Visual, object: &str, prop: &str) -> Option<&'a Value> {
+    crate::chart_pack::prop_value(v, object, prop)
+}
+
+/// Takes `object` out of the visual's settings when nothing is left in it.
+fn drop_empty(v: &mut Visual, object: &str) {
+    let Some(objects) = v.visual_extra.get_mut("objects").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let Some(list) = objects.get_mut(object).and_then(Value::as_array_mut) else {
+        return;
+    };
+    list.retain(|e| {
+        let empty = e
+            .get("properties")
+            .and_then(Value::as_object)
+            .is_some_and(Map::is_empty);
+        !(empty && e.get("selector").is_none_or(Value::is_null))
+    });
+    if list.is_empty() {
+        objects.shift_remove(object);
+    }
+}
+
+/// [`say_spec`] on every Spec visual of the report, for those made before 0.16.4; the names of those changed.
+pub(crate) fn say_all(s: &mut Session) -> Result<Vec<String>, String> {
+    let (_, r) = parts(s)?;
+    let mut out = Vec::new();
+    for v in r.pages.iter_mut().flat_map(|p| &mut p.visuals) {
+        let is_spec = v
+            .visual_type
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case(SPEC_GUID));
+        if is_spec && say_spec(v, None)? {
+            out.push(v.name.clone());
+        }
+    }
+    if !out.is_empty() {
+        s.report_dirty = true;
+    }
+    Ok(out)
+}
+
 /// `visual.set_spec {page, visual, spec}`.
 pub(crate) fn visual_set_spec(s: &mut Session, p: &Value) -> Result<Value, String> {
     allow(p, &["page", "visual", "spec"])?;
@@ -443,9 +553,11 @@ pub(crate) fn visual_set_spec(s: &mut Session, p: &Value) -> Result<Value, Strin
         v.visual_type = Some(SPEC_GUID.into());
         v.fields = fields;
     }
+    let before = spec_text(v);
     let list = crate::rich::object_list(v, "objects", "spec")?;
     let props = crate::rich::plain_props(list)?;
     props.insert("json".into(), crate::rich::text_lit(&compact));
+    say_spec(v, before.as_deref())?;
     let values = v
         .fields
         .iter()

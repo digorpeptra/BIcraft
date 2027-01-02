@@ -134,6 +134,8 @@ aggregated as sum, average, minimum of a text column, a count and an `ISINSCOPE`
 | `columnWidth` entries with a `metadata` selector (with `customColumnWidth` or not) | not applied |
 | `columnPanel.width` narrower than the columns | the columns cut at it, a horizontal scroll bar under the list |
 | none of these | 200 px columns, the list as wide as all of them, headers at 12 pt |
+| a summed column without a name of its own | headed by the column's ("Pct"), its numbers at the left |
+| a time line by days or months over several years | a line across the rows where each year begins |
 | no `sortDefinition` | categories in their order, tasks by name A to Z |
 | `sortDefinition` on the start | tasks earliest first |
 
@@ -248,8 +250,7 @@ choices**, not compared with Desktop's drawing pixel for pixel.
   `relativeHeight` and of a progress above 1, the auto-scale's day threshold, and the label
   formats of auto-scaled days are BIcraft's reading.
 - Desktop names month labels in its UI language ("janv." in French); BIcraft uses the model's
-  culture. Desktop draws lines at year boundaries across the rows, and headers an implicit
-  aggregation as the bare column name ("Pct") and left-aligns numbers; BIcraft does neither.
+  culture.
 - Whether Desktop draws a today line, and how, was not observed (the today line above is
   BIcraft's own). The Format pane offers no custom dash arrays (`gridlineDashArray`,
   `dividerDashArray`).

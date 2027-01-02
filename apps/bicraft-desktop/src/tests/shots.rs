@@ -20,6 +20,19 @@ fn save(h: &mut Harness<'_, App>, dir: &Option<PathBuf>, name: &str) {
     pm.save_png(dir.join(format!("{name}.png"))).unwrap();
 }
 
+fn copy_folder(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let to = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_folder(&entry.path(), &to);
+        } else {
+            std::fs::copy(entry.path(), to).unwrap();
+        }
+    }
+}
+
 /// The Model tab's diagram: English light, French, dark, a table and a measure selected.
 #[test]
 fn model_screenshots() {
@@ -247,17 +260,22 @@ fn side_by_side_with_the_browser() {
     use bicraft_ui::theme::Brightness;
     let shots = bicraft_env::var_os("BICRAFT_DESKTOP_SHOTS").map(PathBuf::from);
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    for (file, name) in [
+    // (opened as copies: the window keeps a folder beside what it opens)
+    let dir = Temp::new("side-by-side");
+    for (folder, file, name) in [
         (
-            "crates/engine/tests/fixtures/layout-oracle/visuals/legacy/visuals.pbip",
+            "crates/engine/tests/fixtures/layout-oracle/visuals/legacy",
+            "visuals.pbip",
             "visuals",
         ),
-        ("crates/engine/tests/dax_queries/model.bim", "bim"),
+        ("crates/engine/tests/dax_queries", "model.bim", "bim"),
     ] {
+        let opened = dir.path().join(name);
+        copy_folder(&root.join(folder), &opened);
         for (theme, b) in [("light", Brightness::Light), ("dark", Brightness::Dark)] {
             let mut app = crate::app("fr-FR", None).with_sync_render();
             app.set_theme(b);
-            app.open_path(&root.join(file));
+            app.open_path(&opened.join(file));
             let mut h = Harness::builder()
                 .with_size(egui::vec2(1366.0, 775.0))
                 .wgpu()

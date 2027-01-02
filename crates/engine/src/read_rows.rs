@@ -8,7 +8,8 @@
 //! read a connector or the clock, of a file modified just before (its time may not tell another change), in
 //! server mode, or past a share of the memory limit; they give way when something else needs the memory. A
 //! save takes those of the tables it writes, but for large ones after the largest that would take much of the memory left. A command that opens, saves or
-//! refreshes forgets the others. A query evaluated whole (a sort, a pivot) gives its rows once it ends: they are kept too.
+//! refreshes forgets the others. Once a question took the rows of a table, a save takes them from what that question made of them, as long
+//! as it is there and under the same conditions: the file is not read again. A query evaluated whole (a sort, a pivot) gives its rows once it ends: they are kept too.
 //!
 //! The rows of a table that cannot be held are told by the import, once, with what is missing: a question about
 //! that table then has the same answer without reading the files again.
@@ -26,8 +27,8 @@ use bicraft_mem::{Class, Evictor, Pool, Reservation};
 use bicraft_model::{DataType, SemanticModel, Table};
 use bicraft_vertipaq::{CodedColumn, GrowingColumn};
 
-use crate::pbix_struct::{GrowingCols, append_rows};
-use crate::preview::store::literal_key;
+use crate::pbix_struct::{Cols, GrowingCols, append_rows};
+use crate::preview::store::{LiteralTable, literal_key};
 
 /// The bytes of the rows kept at most, of all tables: three quarters of the memory limit, a question about them
 /// holding as many and working in the rest; without one, half of the machine's memory.
@@ -121,8 +122,16 @@ pub(crate) struct ReadRows {
     /// They are asked to give way when the memory limit is reached.
     registered: AtomicBool,
     refused: Mutex<Refusals>,
+    given: Mutex<HashMap<String, Given>>,
     /// Those no file nor query gives again without asking their source.
     pub fetched: crate::fetched::Fetched,
+}
+
+/// The rows that a question took of a table: what they depend on, as [`Read`] says it, and the table it made of them.
+struct Given {
+    key: u64,
+    trace: Trace,
+    table: Weak<LiteralTable>,
 }
 
 /// The tables that cannot be held, by name, with what each depended on ([`key`]) and what it read.
@@ -352,8 +361,54 @@ impl ReadRows {
         bicraft_mem::give_back();
     }
 
+    /// Whether a save may take rows from here.
+    pub fn has_some(&self) -> bool {
+        let given = self.given.lock().unwrap_or_else(PoisonError::into_inner);
+        !self.is_empty() || given.values().any(|g| g.table.strong_count() > 0)
+    }
+
+    /// The rows of the table `name`, which depend on `of`, are in `table` now.
+    pub fn gave(&self, name: &str, (key, trace): (u64, Trace), table: &Arc<LiteralTable>) {
+        let table = Arc::downgrade(table);
+        let mut given = self.given.lock().unwrap_or_else(PoisonError::into_inner);
+        given.insert(name.to_string(), Given { key, trace, table });
+    }
+
+    /// The rows of the table `t` of `model` that a question took, numbered as loading the table numbers them, if loading it with these
+    /// options gives them still and `pool` has room for them once more.
+    pub fn taken(
+        &self,
+        (model, t): (&SemanticModel, &Table),
+        privacy: &crate::source_settings::UserPrivacy,
+        root: Option<&Path>,
+        pool: &'static Pool,
+    ) -> Option<(usize, Cols)> {
+        let table = {
+            let given = self.given.lock().unwrap_or_else(PoisonError::into_inner);
+            let given = given.get(&t.name)?;
+            let same = key(model, t, privacy, root) == Some(given.key) && unchanged(&given.trace, None);
+            given.table.upgrade().filter(|_| same)?
+        };
+        let mut held = pool.empty(Class::Query);
+        held.try_grow(table.held_bytes()).ok()?;
+        let own = t
+            .columns
+            .iter()
+            .filter(|c| c.expression.is_none() && !c.is_row_number());
+        let mut columns = Cols::new();
+        for c in own {
+            let column = table.waiting.get(&c.name.to_lowercase())?.stored_again()?;
+            (column.len() == table.rows).then_some(())?;
+            columns.push((c.name.clone(), column));
+        }
+        #[cfg(test)]
+        TAKEN.with(|n| n.set(n.get().saturating_add(1)));
+        Some((table.rows, columns))
+    }
+
     /// Forgets every row.
     pub fn clear(&self) {
+        self.given.lock().unwrap_or_else(PoisonError::into_inner).clear();
         self.refusals(HashMap::clear);
         let kept = self.with(std::mem::take);
         if !kept.is_empty() {
@@ -520,6 +575,11 @@ impl ReadRows {
 }
 
 impl Read {
+    /// What the rows depend on.
+    pub fn depends_on(&self) -> (u64, Trace) {
+        (self.key, self.trace.clone())
+    }
+
     /// Its columns, no longer counted here.
     /// The rows, and what counts them in the memory limit, to be held as long as they are.
     pub fn into_counted(self) -> (GrowingCols, Reservation, &'static Pool) {
@@ -530,6 +590,12 @@ impl Read {
         drop(self.held);
         self.columns
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The tables whose rows a save took from a question, on this thread.
+    static TAKEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]

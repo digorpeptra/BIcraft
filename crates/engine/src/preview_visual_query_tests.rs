@@ -20,6 +20,8 @@ mod live;
 mod long;
 #[path = "preview_visual_query_models_tests.rs"]
 mod models;
+#[path = "preview_visual_query_one_tests.rs"]
+mod one;
 
 /// Columns a visual groups by.
 const GROUPS: [&[&str]; 7] = [

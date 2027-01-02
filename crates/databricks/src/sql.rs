@@ -34,6 +34,27 @@ impl Statement {
         }
     }
 
+    /// Whether running it twice could change something twice: a query written by hand that is not seen to only read.
+    pub(crate) fn may_write(&self) -> bool {
+        if self.catalog.is_none() {
+            return false;
+        }
+        let text = self
+            .sql
+            .lines()
+            .map(|l| l.split_once("--").map_or(l, |(before, _)| before));
+        let text = text.collect::<Vec<_>>().join(" ").to_ascii_uppercase();
+        let mut words = text
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .filter(|w| !w.is_empty());
+        let reads = [
+            "SELECT", "WITH", "VALUES", "TABLE", "FROM", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "LIST",
+        ];
+        // (a `WITH` or a `FROM` may end in one of the others)
+        !words.next().is_some_and(|w| reads.contains(&w))
+            || words.any(|w| ["INSERT", "UPDATE", "DELETE", "MERGE"].contains(&w))
+    }
+
     /// `Value.NativeQuery`'s statement: the query as written, in the catalog (and schema) of
     /// `path`, its parameters a record whose fields fill its `:name` markers (a number whole up
     /// to 2^53 as `BIGINT`, another as `DOUBLE`, a text as `STRING`, a logical as `BOOLEAN`).
@@ -365,6 +386,22 @@ mod tests {
         assert!(Statement::native("q", &path, &Arg::List(vec![Arg::Number(1.0)])).is_err());
         let odd = Arg::Record(vec![("a-b".into(), Arg::Number(1.0))]);
         assert!(Statement::native("q", &path, &odd).is_err());
+        let writes = |sql: &str| Statement::native(sql, &path, &Arg::Null).unwrap().may_write();
+        for sql in [
+            "INSERT INTO t VALUES (1)",
+            "with a as (select 1) insert into t select * from a",
+            "-- select\nCALL p()",
+            "",
+        ] {
+            assert!(writes(sql), "{sql}");
+        }
+        for sql in [
+            "select * from t",
+            "-- delete\n(SELECT 1)",
+            "WITH a AS (SELECT 1) SELECT * FROM a",
+        ] {
+            assert!(!writes(sql), "{sql}");
+        }
     }
 
     /// [`select`] of a query without row expressions.

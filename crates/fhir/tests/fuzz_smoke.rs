@@ -1,7 +1,7 @@
 //! Fuzz smoke test: mutated FHIR answers (search Bundles with their entries and links,
 //! CapabilityStatements with their search parameters, StructureDefinitions, OperationOutcome
 //! error bodies) must give `Err` or rows, never a panic, a
-//! hang or an unbounded allocation. The cargo-fuzz target is not written yet (docs/dev/checks.md, "The smoke tests").
+//! hang or an unbounded allocation. The cargo-fuzz target is `fuzz/fuzz_targets/fhir_answers.rs` (docs/dev/checks.md, "The smoke tests").
 
 /// The readers over one input: a Bundle of at most 10 000 resources turned into rows (nested
 /// tables read), untyped and over the typed columns of [`DEFINITION`], a CapabilityStatement's

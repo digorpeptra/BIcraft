@@ -86,6 +86,8 @@ pub struct Account {
     pub gzip: bool,
     /// The first requests answered HTTP 429.
     pub throttle_first: usize,
+    /// Hang up without an answer to this many statements, which were run.
+    pub lose_first: usize,
     /// `WHERE` clause (as written) + `|` + bind values joined by `|` → the row indexes it keeps.
     pub filtered: HashMap<String, Vec<usize>>,
     /// Statements that never finish (always HTTP 202).
@@ -184,7 +186,7 @@ impl FakeServer {
     pub fn statements(&self) -> Vec<String> {
         self.requests()
             .iter()
-            .filter(|r| r.method == "POST" && r.path == "/api/v2/statements")
+            .filter(|r| r.method == "POST" && r.path.split('?').next() == Some("/api/v2/statements"))
             .filter_map(|r| {
                 r.json()
                     .get("statement")
@@ -232,6 +234,13 @@ fn serve(conn: TcpStream, requests: &Mutex<Vec<Req>>, state: &Mutex<State>) {
         body: String::from_utf8_lossy(&body).into_owned(),
     };
     requests.lock().unwrap().push(req.clone());
+    if req.method == "POST" && req.path.split('?').next() == Some("/api/v2/statements") {
+        let mut st = state.lock().unwrap();
+        if st.acct.lose_first > 0 {
+            st.acct.lose_first -= 1;
+            return;
+        }
+    }
     let (status, extra, body) = respond(&req, state);
     let reason = match status {
         200 => "OK",
@@ -413,7 +422,22 @@ fn run_sql(acct: &Account, sql: &str, binds: &[String]) -> (Cols, Vec<Vec<Value>
             format!("SQL compilation error:\nObject '{name}' does not exist or not authorized."),
         ))
     };
-    if sql == "SHOW DATABASES" {
+    // a page of a listing, of 10,000 names at most, as the service gives them
+    let (shown, paged) = sql.split_once(" LIMIT ").unwrap_or((sql, "10000"));
+    let (most, from) = paged.split_once(" FROM ").unwrap_or((paged, ""));
+    let from = from.trim_matches('\'').replace("''", "'").replace("\\\\", "\\");
+    let most = most.parse::<usize>().unwrap_or(0).min(10_000);
+    let page = |names: Vec<String>| -> Vec<String> {
+        let at = match from.as_str() {
+            "" => 0,
+            from => names
+                .iter()
+                .position(|n| n.starts_with(from))
+                .map_or(names.len(), |i| i + 1),
+        };
+        names.into_iter().skip(at).take(most).collect()
+    };
+    if shown == "SHOW DATABASES" {
         let mut dbs: Vec<String> = acct
             .tables
             .keys()
@@ -423,13 +447,14 @@ fn run_sql(acct: &Account, sql: &str, binds: &[String]) -> (Cols, Vec<Vec<Value>
         dbs.dedup();
         return (
             vec![col("created_on", "timestamp_ltz"), col("name", "text")],
-            dbs.into_iter()
+            page(dbs)
+                .into_iter()
                 .map(|d| vec![json!("1767620710.000000000"), json!(d)])
                 .collect(),
             None,
         );
     }
-    if let Some(d) = sql.strip_prefix("SHOW SCHEMAS IN DATABASE ") {
+    if let Some(d) = shown.strip_prefix("SHOW SCHEMAS IN DATABASE ") {
         let d = ident_path(d);
         let mut s: Vec<String> = acct
             .tables
@@ -443,7 +468,8 @@ fn run_sql(acct: &Account, sql: &str, binds: &[String]) -> (Cols, Vec<Vec<Value>
         s.dedup();
         return (
             vec![col("created_on", "timestamp_ltz"), col("name", "text")],
-            s.into_iter()
+            page(s)
+                .into_iter()
                 .map(|x| vec![json!("1767620710.000000000"), json!(x)])
                 .collect(),
             None,

@@ -62,7 +62,7 @@ pub fn score(d: &Rgb, o: &Rgb) -> Scores {
                 k += 1;
             }
         }
-        (k > 0).then(|| sum / k as f64)
+        (k > 0).then_some(sum / k as f64)
     };
     Scores {
         sim,

@@ -26,6 +26,17 @@ impl Session {
     pub fn follows_its_file(&self) -> bool {
         self.disk.is_some() && self.source.is_some()
     }
+
+    /// The state of the open file when another program changed it since the session read or wrote it
+    /// (`file.take_changes` brings that in); `None`: it is as it was, or cannot be told.
+    pub fn changed_by_another_program(&self) -> Option<u64> {
+        let (seen, source) = (self.disk.as_ref()?, self.source.as_ref()?);
+        if disk::differs(Some(seen), source) != Ok(true) {
+            return None;
+        }
+        let path = crate::commands::source_path(source);
+        Some(crate::watch::fingerprint(&crate::watch::watch_roots(path, self)))
+    }
 }
 
 /// `keep`: whose version of what both sides changed stays, for all of it (`"mine"`, `"theirs"`) or for each

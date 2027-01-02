@@ -805,7 +805,7 @@ pub(crate) fn model_refresh(s: &mut Session, p: &Value) -> Result<Value, String>
         }
     }
     let r = refresh_tables(s, p, schema);
-    let r = match (r, saved) {
+    let mut r = match (r, saved) {
         (Ok(mut v), _) => {
             if let Some(x) = schema_out {
                 v["schema"] = x;
@@ -820,7 +820,7 @@ pub(crate) fn model_refresh(s: &mut Session, p: &Value) -> Result<Value, String>
     };
     // no autodetect after load here: Desktop 2.160.1233.0's refresh adds no relationship, even
     // with the option on; Get data's Load and Close & Apply do (editor_settings.rs)
-    if r.is_ok() {
+    if let Ok(out) = &mut r {
         // the folder allowed for this refresh stays allowed, as the one of an import
         if let Ok(Some(Some(root))) = crate::datasrc::data_root_param(p) {
             s.data_root = Some(root);
@@ -828,6 +828,14 @@ pub(crate) fn model_refresh(s: &mut Session, p: &Value) -> Result<Value, String>
         crate::direct_query::read_again(s);
         // the report's aggregations are built over the new data while the session is idle
         s.preview.refreshed();
+        // the icons a column gives to a visual's values
+        let (changed, said) = crate::value_icons::read_again(s);
+        if changed > 0 {
+            out["icons"] = json!(changed);
+        }
+        if let Some(w) = out.get_mut("warnings").and_then(Value::as_array_mut) {
+            w.extend(said.into_iter().map(Value::String));
+        }
     }
     r
 }

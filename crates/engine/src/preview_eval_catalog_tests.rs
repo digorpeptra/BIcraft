@@ -15,10 +15,6 @@ use crate::Session;
 /// Functions refused, and why (`docs/formats/dax-functions.md`, "Functions refused").
 pub(super) const REFUSED: &[(&str, &str)] = &[
     (
-        "AMORDEGRC",
-        "its page does not say how the amounts of its periods are rounded",
-    ),
-    (
         "APPROXIMATEDISTINCTCOUNT",
         "the engine sends it to a DirectQuery source, and refuses it elsewhere",
     ),
@@ -780,7 +776,6 @@ const APART: &[(&str, &str)] = &[
     ("USERNAME/none", "no user in the test"),
     ("USEROBJECTID/none", "refused"),
     ("USERPRINCIPALNAME/none", "no user in the test"),
-    ("XNPV/min", "the first row is not the first date"),
 ];
 
 /// The calls of the signature corpus (`crates/dax/tests/oracle/signatures.json`: the shortest and the

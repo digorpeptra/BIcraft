@@ -7,7 +7,7 @@
 //! Power BI computes this visual with its own models, which BIcraft neither knows nor reproduces:
 //! the estimate is never presented as Power BI's result (the renderer badges it).
 //!
-//! Bounded: at most [`MAX_FIELDS`] explain-by fields, [`FIELD_ROWS`] rows per query, three fields
+//! Bounded: at most [`MAX_FIELDS`] explain-by fields, [`FIELD_ROWS`] rows per query ([`NUMBER_ROWS`] for a number), three fields
 //! in the segments' joint query, a time budget per visual ([`VISUAL_BUDGET`]) and the snapshot's
 //! budget; an estimate is cached only when it is complete.
 
@@ -33,6 +33,9 @@ pub(crate) const VISUAL_TYPE: &str = "keyDriversVisual";
 pub(crate) const MAX_FIELDS: usize = 12;
 /// Rows one query may return (distinct values of a field, or joint cells).
 pub(crate) const FIELD_ROWS: usize = 20_000;
+/// Rows the query of a numeric field or of a measure may return: its values are cut into bins of equal counts, so
+/// a price or an amount different on each row tells as much as an age.
+const NUMBER_ROWS: usize = 1_000_000;
 /// Fields of the top segments' joint query.
 const SEGMENT_FIELDS: usize = 3;
 /// Influencers returned.
@@ -292,8 +295,8 @@ fn none(status: &str, reason: impl Into<String>) -> Value {
     json!({"status": status, "reason": reason.into()})
 }
 
-/// One synthetic grouped query through the preview evaluator: `groups` then `values`. `Err` is
-/// the reason it gave no rows.
+/// One synthetic grouped query through the preview evaluator: `groups` then `values`, at most `most` rows (past
+/// [`FIELD_ROWS`], read from the columns they are held in). `Err` is the reason it gave no rows.
 #[allow(clippy::too_many_arguments)]
 fn query(
     s: &Session,
@@ -304,6 +307,7 @@ fn query(
     base: u64,
     groups: &[FieldRef],
     values: &[FieldRef],
+    most: usize,
 ) -> Result<(Vec<Vec<Value>>, bool), String> {
     let mut fields: Vec<FieldBinding> = groups
         .iter()
@@ -332,7 +336,7 @@ fn query(
         extra: Default::default(),
     };
     let lim = PreviewLimits {
-        rows_per_visual: FIELD_ROWS,
+        rows_per_visual: most,
         top_rows: false,
         offset: 0,
         ..*limits
@@ -341,9 +345,18 @@ fn query(
     let key = hash_of(&[
         &base.to_le_bytes(),
         &serde_json::to_vec(&sv.fields).unwrap_or_default(),
+        &most.to_le_bytes(),
     ]);
+    let mut held = None;
     let d = match st.results.get(key) {
         Some(d) => Value::clone(&d),
+        None if most > FIELD_ROWS => {
+            st.whole = true;
+            let d = compute_values(s, st, &sv, applied, &lim);
+            st.whole = false;
+            held = st.every.take().map(|e| e.main.rows);
+            d
+        }
         None => {
             let d = compute_values(s, st, &sv, applied, &lim);
             if d.get("status").and_then(Value::as_str) == Some("ok") {
@@ -359,11 +372,18 @@ fn query(
             .unwrap_or("the data could not be evaluated");
         return Err(reason.to_string());
     }
-    let rows = d
-        .get("rows")
-        .and_then(Value::as_array)
-        .map(|r| r.iter().filter_map(|x| x.as_array().cloned()).collect::<Vec<_>>())
-        .unwrap_or_default();
+    let rows = match &held {
+        Some(c) => {
+            let columns = groups.len().saturating_add(values.len());
+            let row = |i: usize| (0..columns).map(|f| c.value(i, f)).collect();
+            (0..c.len().min(most)).map(row).collect()
+        }
+        None => d
+            .get("rows")
+            .and_then(Value::as_array)
+            .map(|r| r.iter().filter_map(|x| x.as_array().cloned()).collect::<Vec<_>>())
+            .unwrap_or_default(),
+    };
     let truncated = d.get("truncated").and_then(Value::as_bool).unwrap_or(false);
     Ok((rows, truncated))
 }
@@ -470,7 +490,7 @@ impl Read {
 /// row's target cell) pairs. A numeric target reads (Expand by…) → [target, measure]; a
 /// categorical one joins the measure per Expand by row with the class counts per (Expand by…,
 /// class), so each row of the target's table counts once, valued with its Expand by row's
-/// measure. `Ok(None)`: a query had more than [`FIELD_ROWS`] rows.
+/// measure. `Ok(None)`: a query had more than [`NUMBER_ROWS`] rows.
 #[allow(clippy::too_many_arguments)]
 fn measure_cells(
     s: &Session,
@@ -496,6 +516,7 @@ fn measure_cells(
                 base,
                 details,
                 &[value.clone(), x.clone()],
+                NUMBER_ROWS,
             )?;
             if truncated {
                 return Ok(None);
@@ -509,8 +530,17 @@ fn measure_cells(
         }
         Read::Class { column, count } => {
             let d = details.len();
-            let (mrows, truncated) =
-                query(s, st, v, applied, limits, base, details, std::slice::from_ref(x))?;
+            let (mrows, truncated) = query(
+                s,
+                st,
+                v,
+                applied,
+                limits,
+                base,
+                details,
+                std::slice::from_ref(x),
+                NUMBER_ROWS,
+            )?;
             if truncated {
                 return Ok(None);
             }
@@ -531,6 +561,7 @@ fn measure_cells(
                 base,
                 &groups,
                 std::slice::from_ref(count),
+                NUMBER_ROWS,
             )?;
             if truncated {
                 return Ok(None);
@@ -703,6 +734,7 @@ fn estimate(
             base,
             std::slice::from_ref(column),
             std::slice::from_ref(count),
+            FIELD_ROWS,
         ) {
             Ok(r) => r,
             Err(e) => return Ok(none("unavailable", e)),
@@ -738,8 +770,9 @@ fn estimate(
 
     // one query per explain-by field
     let mut analysed: Vec<(usize, bool, stats::FieldResult, Vec<Value>)> = Vec::new();
-    // Explain by measures (evaluated per Expand by row): not in the segments' joint query
-    let mut measures: Vec<usize> = Vec::new();
+    // not in the segments' joint query: Explain by measures (evaluated per Expand by row), and numbers of too many
+    // values
+    let mut alone: Vec<usize> = Vec::new();
     let mut overall = Cell::default();
     for (n, i) in spec.explain_by.iter().enumerate() {
         if n >= MAX_FIELDS {
@@ -774,10 +807,10 @@ fn estimate(
                     }
                     let fc = FieldCells::Numbers(nums);
                     analysed.push((*i, true, stats::analyse_field(*i, &fc, spec.goal), Vec::new()));
-                    measures.push(*i);
+                    alone.push(*i);
                 }
                 Ok(None) => {
-                    notes.push(format!("field {i}: more than {FIELD_ROWS} rows, not analyzed"));
+                    notes.push(format!("field {i}: more than {NUMBER_ROWS} rows, not analyzed"));
                     short = short.or(notes.last().cloned());
                 }
                 Err(e) => {
@@ -794,6 +827,7 @@ fn estimate(
             continue;
         };
         let numeric = is_numeric_type(&data_type_name(model, table, column));
+        let most = if numeric { NUMBER_ROWS } else { FIELD_ROWS };
         let rows = match query(
             s,
             st,
@@ -803,9 +837,10 @@ fn estimate(
             base,
             &read.groups(std::slice::from_ref(&x)),
             &read.values(),
+            most,
         ) {
             Ok((_, true)) => {
-                notes.push(format!("field {i}: more than {FIELD_ROWS} rows, not analyzed"));
+                notes.push(format!("field {i}: more than {most} rows, not analyzed"));
                 short = short.or(notes.last().cloned());
                 continue;
             }
@@ -816,6 +851,10 @@ fn estimate(
                 continue;
             }
         };
+        if rows.len() > FIELD_ROWS {
+            // (its joint cells with others would be too many as well)
+            alone.push(*i);
+        }
         let cells = read.cells(&rows, 1, &class);
         let total = cells.iter().fold(Cell::default(), |a, (_, c)| a.merge(c));
         if total.n > overall.n {
@@ -853,7 +892,7 @@ fn estimate(
     // top segments: the strongest fields first, then the others in order
     let mut seg_fields: Vec<usize> = Vec::new();
     for f in ranked.iter().map(|r| r.field).chain(analysed.iter().map(|a| a.0)) {
-        if !seg_fields.contains(&f) && !measures.contains(&f) && seg_fields.len() < SEGMENT_FIELDS {
+        if !seg_fields.contains(&f) && !alone.contains(&f) && seg_fields.len() < SEGMENT_FIELDS {
             seg_fields.push(f);
         }
     }
@@ -877,6 +916,7 @@ fn estimate(
             base,
             &read.groups(&xs),
             &read.values(),
+            FIELD_ROWS,
         ) {
             Ok((rows, false)) => {
                 let numeric: Vec<bool> = seg_fields

@@ -234,9 +234,10 @@ pub fn select(
         |d, g, from, all| grouped(d, q, g, from, all),
     )?;
     Ok(match q.limit {
-        Some(0) if q.group.is_none() => format!("SELECT * FROM ({sql}) AS `bicraft_none` WHERE 1 = 0"),
-        Some(n) if q.group.is_none() => format!("{sql} LIMIT {n}"),
-        _ => sql,
+        Some(0) => format!("SELECT * FROM ({sql}) AS `bicraft_none` WHERE 1 = 0"),
+        // (the groups without a condition or a sort are cut where they are made)
+        Some(n) => format!("{sql} LIMIT {n}"),
+        None => sql,
     })
 }
 
@@ -600,5 +601,47 @@ mod tests {
              LEFT JOIN (SELECT `cid` AS `bicraft_join0_key0`, `name` AS `cname` FROM `s`.`c`) AS `bicraft_join0` \
              ON `id` = `bicraft_join0_key0` GROUP BY `cname`"
         );
+    }
+
+    /// The groups are filtered, sorted and cut where they are made: a sum of doubles that is no number passes no
+    /// "more than", as in M.
+    #[test]
+    fn groups_are_filtered_and_cut_at_the_source() {
+        let columns = [col("city", RemoteType::Text), col("x", RemoteType::Double)];
+        let q = RemoteQuery {
+            group: Some(Grouping {
+                keys: vec!["city".into()],
+                aggregates: vec![Aggregate {
+                    name: "s".into(),
+                    function: AggFn::Sum("x".into()),
+                }],
+            }),
+            having: vec![Pred::Compare {
+                column: "s".into(),
+                op: CmpOp::Ge,
+                value: Literal::Int(5),
+            }],
+            sort: vec![SortKey {
+                column: "s".into(),
+                descending: true,
+            }],
+            limit: Some(3),
+            ..Default::default()
+        };
+        for (flavor, number) in [
+            (Flavor::Spark, "NOT isnan(`s`)"),
+            (Flavor::Impala, "NOT is_nan(`s`)"),
+            (Flavor::HiveLlap, "NOT CAST(`s` AS STRING) = 'NaN'"),
+        ] {
+            let sql = select(flavor, &q, "t", &columns, &[]).unwrap();
+            let (groups, after) = sql.split_once(") AS `bicraft_groups`").unwrap();
+            assert!(groups.ends_with("GROUP BY `city`"), "{sql}");
+            assert!(
+                after.starts_with(&format!(" WHERE (`s` >= 5 AND {number}) ORDER BY ")),
+                "{sql}"
+            );
+            assert!(after.ends_with(" LIMIT 3") && after.contains("DESC"), "{sql}");
+            assert_eq!(sql.matches("LIMIT").count(), 1, "{sql}");
+        }
     }
 }

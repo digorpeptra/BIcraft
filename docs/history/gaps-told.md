@@ -5513,7 +5513,7 @@ Met while composing the showcase; each would be a general setting.
 - **Histogram.** Past 200 classes it widens them and says so, but the wider classes no longer fall on the steps of the data, which draws false peaks. `crates/render/src/bvis_histogram.rs`.
 - **Calendar Heatmap, thresholds.** The legend goes from the lowest to the highest value; a limit of the reader's (20 and 45 µg in `city-air`) cannot be marked on it. `crates/render/src/chart_pack/calendar.rs`.
 - **Histogram, durations.** The axis writes decimal numbers: 3.5 for 3 h 30 in `marathon`, which says so beside it. `crates/render/src/bvis_histogram.rs`.
-- **Fonts: done (2026-12-31).** Georgia has a stand-in of its widths, Gelasio (G101), and the reports have room for it ([G1449](../gaps-open.md#g1449-the-ready-made-reports-in-the-fonts-they-name-what-is-left-2027-01-01)).
+- **Fonts: done (2026-12-31).** Georgia has a stand-in of its widths, Gelasio (G101), and the reports have room for it ([G1449](gaps-done.md#g1449-the-ready-made-reports-in-the-fonts-they-name-what-is-left-2027-01-01-closed-2027-01-01)).
 - **Effort.** S each. **Priority.** P3.
 
 ### G1372. Two saves at the same moment, the wrong words (2026-12-31)
@@ -6963,7 +6963,7 @@ value and one text per row, not the reading. The same pattern remains in the sib
 
 ### G1448. Generated files and files of other programs: what only Desktop can settle (2026-12-31)
 
-- **What.** Two lots of 2026-12-23 had their last commits left on their branches ([G1447](../gaps-open.md#g1447-commits-left-on-their-branches-after-a-join-what-each-holds-2026-12-31)): models and reports generated from a seed, written in every format and read back equal (G480), and files as other programs write them (G494). What they could not settle without Power BI Desktop was written there only.
+- **What.** Two lots of 2026-12-23 had their last commits left on their branches ([G1447](gaps-done.md#g1447-commits-left-on-their-branches-after-a-join-what-each-holds-2026-12-31-closed-2027-01-02)): models and reports generated from a seed, written in every format and read back equal (G480), and files as other programs write them (G494). What they could not settle without Power BI Desktop was written there only.
 - **To ask Desktop**, with small synthetic files:
   - A TMDL project that holds values BIcraft does not know, written `key = <JSON>`, and names that differ by letter case only.
   - `0001-01-01`, which .NET and Go write for no date, and any date before year 100, typed `date`, `datetime` or `datetimezone` from a CSV, a JSON and a Parquet file: what a refresh loads.

@@ -4,12 +4,8 @@
 
 use bicraft_access::{Caps, Database};
 
-fn xorshift(state: &mut u64) -> u64 {
-    *state ^= *state << 13;
-    *state ^= *state >> 7;
-    *state ^= *state << 17;
-    *state
-}
+#[path = "../../../testsupport/smoke.rs"]
+mod smoke;
 
 fn fixture(name: &str) -> Vec<u8> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -47,62 +43,59 @@ fn read_all(data: &[u8]) {
 #[test]
 fn random_inputs_never_panic() {
     let header = fixture("items.mdb")[..PAGE].to_vec();
-    let mut state = 0x2545_F491_4F6C_DD1Du64;
-    for pages in 0..12 {
-        for _ in 0..40 {
-            let random: Vec<u8> = (0..pages * PAGE + (xorshift(&mut state) % 64) as usize)
-                .map(|_| (xorshift(&mut state) >> 24) as u8)
-                .collect();
-            bicraft_access::fuzz(&random);
-            // behind a real header, so the catalog and pages are read
-            let mut data = header.clone();
-            data.extend_from_slice(&random);
-            read_all(&data);
-            bicraft_access::fuzz(&data);
-        }
-    }
+    let pages = |rng: &mut smoke::Rng| {
+        let len = rng.below(12) * PAGE + rng.below(64);
+        // every other time behind a real header, so the catalog and pages are read
+        let head: &[u8] = if rng.below(2) == 0 { &[] } else { &header };
+        let mut data = head.to_vec();
+        data.extend((0..len).map(|_| rng.next() as u8));
+        data
+    };
+    smoke::run_made("access_random", &[Vec::new()], 960, pages, |data| {
+        read_all(data);
+        bicraft_access::fuzz(data);
+    });
 }
 
 #[test]
 fn mutated_files_never_panic() {
-    let mut state = 0x9E37_79B9_7F4A_7C15u64;
-    for name in ["items.mdb", "items.accdb"] {
+    let seeds = ["items.mdb", "items.accdb"].map(|name| {
         let good = fixture(name);
         assert!(Database::open(&good, &Caps::default()).is_ok());
-        // the pages the reader reads: data, table definitions, usage maps
-        let read_pages: Vec<usize> = (1..good.len() / PAGE)
+        good
+    });
+    // the pages the reader reads: data, table definitions, usage maps
+    let read_pages = seeds.each_ref().map(|good| -> Vec<usize> {
+        (1..good.len() / PAGE)
             .filter(|p| matches!(good[p * PAGE], 1 | 2 | 5))
-            .collect();
-        for _ in 0..2000 {
-            let mut bytes = good.clone();
-            for _ in 0..1 + xorshift(&mut state) % 4 {
-                let page = read_pages[(xorshift(&mut state) as usize) % read_pages.len()];
-                // half the changes in a page's first 512 bytes: its header, row locations and
-                // column descriptors
-                let span = if xorshift(&mut state).is_multiple_of(2) {
-                    512
-                } else {
-                    PAGE
-                };
-                let at = page * PAGE + (xorshift(&mut state) as usize) % span;
-                bytes[at] = (xorshift(&mut state) >> 40) as u8;
-            }
-            let cut = (xorshift(&mut state) as usize) % (bytes.len() + 1);
-            for input in [&bytes[..], &bytes[..cut]] {
-                read_all(input);
-            }
+            .collect()
+    });
+    let change = |rng: &mut smoke::Rng| {
+        let file = rng.below(seeds.len());
+        let mut bytes = seeds[file].clone();
+        for _ in 0..1 + rng.below(4) {
+            let page = read_pages[file][rng.below(read_pages[file].len())];
+            // half the changes in a page's first 512 bytes: its header, row locations and
+            // column descriptors
+            let span = if rng.below(2) == 0 { 512 } else { PAGE };
+            bytes[page * PAGE + rng.below(span)] = rng.next() as u8;
         }
-    }
+        if rng.below(2) == 0 {
+            bytes.truncate(rng.below(bytes.len() + 1));
+        }
+        bytes
+    };
+    smoke::run_made("access_read", &seeds, 8_000, change, read_all);
 }
 
 /// A byte of a data page to change: mostly inside a row (its null mask, its fixed part, any of
 /// its bytes), so rows keep their place and their values change.
-fn row_byte(page: &[u8], state: &mut u64) -> usize {
+fn row_byte(page: &[u8], rng: &mut smoke::Rng) -> usize {
     let count = u16::from_le_bytes([page[12], page[13]]) as usize;
-    if count == 0 || xorshift(state).is_multiple_of(8) {
-        return (xorshift(state) as usize) % PAGE;
+    if count == 0 || rng.below(8) == 0 {
+        return rng.below(PAGE);
     }
-    let r = (xorshift(state) as usize) % count;
+    let r = rng.below(count);
     let loc = |i: usize| (u16::from_le_bytes([page[14 + 2 * i], page[15 + 2 * i]]) & 0x1FFF) as usize;
     let start = loc(r);
     let end = if r == 0 { PAGE } else { loc(r - 1) };
@@ -110,10 +103,10 @@ fn row_byte(page: &[u8], state: &mut u64) -> usize {
         return start.min(PAGE - 1);
     }
     let len = end - start;
-    match xorshift(state) % 3 {
+    match rng.below(3) {
         0 => end - 1,
-        1 => start + (xorshift(state) as usize) % len.min(24),
-        _ => start + (xorshift(state) as usize) % len,
+        1 => start + rng.below(len.min(24)),
+        _ => start + rng.below(len),
     }
 }
 
@@ -121,7 +114,6 @@ fn row_byte(page: &[u8], state: &mut u64) -> usize {
 /// lengths): listing, rebuilding the SQL and running every saved query never panics.
 #[test]
 fn hostile_saved_query_rows_never_panic() {
-    let mut state = 0xD1B5_4A32_D192_ED03u64;
     for name in ["items.mdb", "items.accdb"] {
         let good = fixture(name);
         // MSysQueries' definition: the table definition page naming its columns `Attribute` and
@@ -146,18 +138,22 @@ fn hostile_saved_query_rows_never_panic() {
         let objects = db.objects().unwrap();
         let big = objects.iter().find(|o| o.name == "BigItems").unwrap();
         assert!(db.read(big).is_ok() && db.query_sql(big).is_ok(), "{name}");
-        for _ in 0..600 {
+        let change = |rng: &mut smoke::Rng| {
             let mut bytes = good.clone();
-            for _ in 0..1 + xorshift(&mut state) % 4 {
-                let page = rows[(xorshift(&mut state) as usize) % rows.len()];
-                let at = page * PAGE + row_byte(&good[page * PAGE..(page + 1) * PAGE], &mut state);
-                bytes[at] = (xorshift(&mut state) >> 40) as u8;
+            for _ in 0..1 + rng.below(4) {
+                let page = rows[rng.below(rows.len())];
+                let at = page * PAGE + row_byte(&good[page * PAGE..(page + 1) * PAGE], rng);
+                bytes[at] = rng.next() as u8;
             }
-            let Ok(db) = Database::open(&bytes, &caps()) else {
-                continue;
+            bytes
+        };
+        let target = format!("access_queries_{}", name.replace('.', "_"));
+        smoke::run_made(&target, std::slice::from_ref(&good), 600, change, |bytes| {
+            let Ok(db) = Database::open(bytes, &caps()) else {
+                return;
             };
             let Ok(objects) = db.objects() else {
-                continue;
+                return;
             };
             for o in &objects {
                 let _ = db.query_sql(o);
@@ -166,6 +162,6 @@ fn hostile_saved_query_rows_never_panic() {
                     assert!(t.rows.iter().all(|r| r.len() == t.columns.len()));
                 }
             }
-        }
+        });
     }
 }

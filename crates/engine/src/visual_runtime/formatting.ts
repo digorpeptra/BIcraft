@@ -217,7 +217,8 @@ function drawingCards(locale: string, k: Look, lost: string[]): Card[] {
             const icon = section === "icons" ? iconSetting(k, key) : undefined;
             const v = icon !== undefined ? icon : setting(isZone(section) ? k.zones : k.id, section, key, undefined);
             if (section === "bars" && key === "round") {
-                return slice("Slider", object, key, L(name), v === undefined ? 0 : v, { options: { minValue: { type: 0, value: 0 }, maxValue: { type: 1, value: 100 }, unitSymbol: "%" } });
+                // (Power BI writes the unit of a slider after its name)
+                return slice("Slider", object, key, L(name).replace(/\s*[(（]\s*%\s*[)）]$/, ""), v === undefined ? 0 : v, { options: { minValue: { type: 0, value: 0 }, maxValue: { type: 1, value: 100 }, unitSymbol: "%" } });
             }
             if (Array.isArray(kind)) {
                 return typeof kind[0] === "number"
@@ -231,7 +232,7 @@ function drawingCards(locale: string, k: Look, lost: string[]): Card[] {
             return kind === "flag" ? toggle(object, key, L(name), v === true) : kind === "family" ? slice("FontPicker", object, key, L(name), v || "") : textInput(object, key, L(name), v || "");
         });
         const name = L(SECTIONS[section]);
-        const title = lost.some((part) => section === part + "Zone") ? word(locale, "{0} (not enough room)", name) : name;
+        const title = lost.some((part) => section === part + "Zone") ? word(locale, "{0} (not enough room)", name) : section === "legendZone" && lost.indexOf("noLegend") >= 0 ? word(locale, "{0} (no legend is drawn)", name) : name;
         return card(object, title, [group(`${object}_group`, title, rows)]);
     });
 }

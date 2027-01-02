@@ -1950,3 +1950,43 @@ fn geometries_read_as_the_text_duckdb_gives() {
         }
     }
 }
+
+/// A file read from the disk block by block gives the tables it gives held in memory, its errors too.
+#[test]
+fn a_file_on_the_disk_gives_what_it_gives_in_memory() {
+    let dir = bicraft_env::scratch::Scratch::new("duckdb-disk").unwrap();
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let mut rows = 0;
+    for entry in std::fs::read_dir(fixtures).unwrap() {
+        let file = entry.unwrap().file_name().into_string().unwrap();
+        if !file.ends_with(".duckdb.gz") {
+            continue;
+        }
+        let held = gunzip(&file);
+        let path = dir.path().join("file");
+        std::fs::write(&path, &held).unwrap();
+        let disk = Database::open_paged(bicraft_env::paged::Paged::open(&path).unwrap());
+        let (disk, held) = match (disk, Database::open(held)) {
+            (Ok(d), Ok(h)) => (d, h),
+            (d, h) => {
+                assert_eq!(
+                    d.err().unwrap().to_string(),
+                    h.err().unwrap().to_string(),
+                    "{file}"
+                );
+                continue;
+            }
+        };
+        for t in held.tables() {
+            let all: Vec<usize> = (0..t.columns.len()).collect();
+            let of = |db: &Database| match db.rows(t, &all) {
+                Ok(rows) => rows.map(|r| format!("{r:?}")).collect(),
+                Err(e) => vec![e.to_string()],
+            };
+            let got = of(&disk);
+            rows += got.len();
+            assert!(got == of(&held), "{file}: {}", t.name);
+        }
+    }
+    assert!(rows > 10_000, "{rows}");
+}

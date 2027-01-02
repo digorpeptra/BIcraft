@@ -750,23 +750,36 @@ fn parse_data_type(name: &str) -> Result<DataType, String> {
 /// The data type of calculated column `expression` of `table`, as its DAX gives it (text when
 /// the type depends on the rows).
 fn inferred_type(s: &Session, table: &str, expression: &str) -> DataType {
+    let of = s
+        .model
+        .as_ref()
+        .and_then(|m| scalar_type(m, Some(table), expression));
+    of.unwrap_or(DataType::String)
+}
+
+/// The data type of `expression` over the rows of `table`, as its DAX gives it; `None`: it depends on the rows.
+pub(crate) fn scalar_type(m: &SemanticModel, table: Option<&str>, expression: &str) -> Option<DataType> {
     use bicraft_dax::types::{ScalarType, ValueType};
     let v = bicraft_dax::validate_as(
         expression,
         &Context {
-            model: s.model.as_ref(),
-            table: Some(table),
+            model: Some(m),
+            table,
         },
         bicraft_dax::ExprKind::CalculatedColumn,
     );
-    match v.result_type {
-        Some(ValueType::Scalar(ScalarType::Integer)) => DataType::Int64,
-        Some(ValueType::Scalar(ScalarType::Decimal)) => DataType::Double,
-        Some(ValueType::Scalar(ScalarType::Currency)) => DataType::Decimal,
-        Some(ValueType::Scalar(ScalarType::Boolean)) => DataType::Boolean,
-        Some(ValueType::Scalar(ScalarType::DateTime)) => DataType::DateTime,
-        _ => DataType::String,
-    }
+    let Some(ValueType::Scalar(of)) = v.result_type else {
+        return None;
+    };
+    Some(match of {
+        ScalarType::Integer => DataType::Int64,
+        ScalarType::Decimal => DataType::Double,
+        ScalarType::Currency => DataType::Decimal,
+        ScalarType::Boolean => DataType::Boolean,
+        ScalarType::DateTime => DataType::DateTime,
+        ScalarType::String => DataType::String,
+        ScalarType::Variant => return None,
+    })
 }
 
 const SUMMARIZE_BY: &[&str] = &[

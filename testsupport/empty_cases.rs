@@ -1,7 +1,7 @@
 //! Every visual in every case that leaves it little or nothing to draw: no field, a field that is
 //! gone, no row, only blanks, one row, values all zero, negative or past any number, ten thousand
 //! items, a refused question, objects a role hides. Each as a visual of the snapshot
-//! (docs/dev/interface.md, "Data states, and why there are no values"), for the renderer's tests
+//! (docs/dev/viewer.md, "Data states, and why there are no values"), for the renderer's tests
 //! (`crates/render/src/empty_box_tests.rs`) and
 //! the HTML viewer's (`crates/view/tests/page.rs`).
 

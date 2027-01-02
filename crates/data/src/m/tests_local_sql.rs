@@ -104,8 +104,8 @@ fn statements_and_views_by_column_are_their_rows() {
         &o,
         &format!("Odbc.DataSource({c}, []){{[Name = \"renamed\"]}}[Data]"),
     );
-    // the caps are the rows'
-    for (rows, steps) in [(20, u64::MAX), (usize::MAX, 900), (usize::MAX, 4_000)] {
+    // the caps are the rows', but that a cell read into a column is not a step
+    for (rows, steps) in [(20, u64::MAX), (usize::MAX, 100)] {
         let mut o = o.clone();
         (o.limits.max_rows, o.limits.max_steps) = (rows, steps);
         as_by_rows(&o, &format!("Odbc.Query({c}, \"SELECT id FROM people\")"));
@@ -229,6 +229,27 @@ const SQLITE_QUERIES: &[&str] = &[
     "SELECT id FROM people ORDER BY age DESC NULLS FIRST, id",
     "SELECT id, age FROM people ORDER BY 2 DESC, 1 LIMIT 3 OFFSET 1",
     "SELECT id FROM people ORDER BY id LIMIT -1 OFFSET 4",
+    "SELECT id FROM people ORDER BY id LIMIT 1, 2",
+    "SELECT id FROM people ORDER BY id LIMIT 4, -1",
+    "SELECT id, julianday('2024-01-05 10:00:00.250', '+' || id || ' days') AS j, unixepoch('1969-12-31 23:59:59', '-1 hour') AS u, unixepoch(1.5) IS NULL AS n FROM people WHERE id < 1 ORDER BY id",
+    "SELECT julianday('2024-01-05') AS a, julianday('2024-01-05 18:30:15.125') AS b, julianday('1500-02-28', 'start of month') AS c, julianday('nope') AS d, julianday(NULL) AS e, julianday('12:00') - julianday('06:00') AS f",
+    "SELECT unixepoch('2024-01-05 18:30:15.9') AS a, unixepoch('1969-12-31 23:59:58.5') AS b, unixepoch('nope') AS c, unixepoch(86400, 'unixepoch', '+1 day') AS d",
+    "SELECT total(age) AS a, total(score) AS b, total(city) AS c, total(NULL) AS d, total(id) FILTER (WHERE id > 99) AS e, total(DISTINCT age) AS f FROM people",
+    "SELECT total(n) AS t, typeof(total(n)) AS k FROM big",
+    "SELECT city, total(age) AS t, typeof(total(age)) AS k FROM people GROUP BY city ORDER BY total(age), city",
+    "SELECT id, total(age) OVER (ORDER BY id ROWS 1 PRECEDING) AS t FROM people ORDER BY id",
+    "SELECT printf('%d|%5d|%-5d|%05d|%+d|% d|%,d|%i', 42, 42, 42, -42, 42, 42, 1234567, '12abc') AS a, format('%s-%s', name, age) AS b, printf('%.2f|%8.3f|%-8.1f|%08.2f|%f', score, price, score, -3.14159, age) AS c, printf('%5s|%-5s|%.2s|', 'ab', 'ab', 'abcdef') AS d, printf('%x|%X|%4x|%%', 255, 255, 10) AS e, printf('%d %s', 1) AS f, printf(NULL, 1) AS g FROM people WHERE id IN (1, 2, 4) ORDER BY id",
+    "SELECT printf('%.2f', 2.675) AS a, printf('%.0f', 0.5) AS b, printf('%.0f', 2.5) AS c, printf('%.1f', -0.04) AS d, printf('%.3f', 1e15) AS e, printf('%.2f', 999.995) AS f, printf('%d', 3.99) AS g, printf('%d', -3.99) AS h, printf('%.10f', 0.1) AS i, printf('%.2f', 'x') AS j, printf('%.2f', 1234567.891) AS k, printf('%.20f', 0.1) AS l, printf('%d', 1e300) AS m, printf('%,d', -1234) AS n, printf('%+.1f', 2) AS o, printf('%x', -1) AS p, printf('%.3f', 0.0005) AS q, printf('%.2f', 1e-9) AS r, printf('%.1f', 0.05) AS s, printf('%.1f', 1e22) AS t",
+    "SELECT id, note LIKE '%!%%' ESCAPE '!' AS p, note NOT LIKE '%y!_z' ESCAPE '!' AS u, 'aB' LIKE 'A!b' ESCAPE '!' AS a, 'a!' LIKE 'a!!' ESCAPE '!' AS b, 'a' LIKE 'a!' ESCAPE '!' AS c, 'ab' LIKE 'a!' ESCAPE '!' AS d, 'xb' LIKE 'x%' ESCAPE 'X' AS e FROM orders ORDER BY id",
+    "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 5) SELECT * FROM t",
+    "WITH t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t LIMIT 3, 4) SELECT n, n * 2 AS d FROM t",
+    "WITH RECURSIVE t(a, b) AS (SELECT 0, 1 UNION SELECT (a + 1) % 4, 1.0 FROM t) SELECT * FROM t ORDER BY a",
+    "WITH RECURSIVE m(id, top, lvl) AS (SELECT id, name, 0 FROM people WHERE id < 3 UNION ALL SELECT p.id, m.top, lvl + 1 FROM people p JOIN m ON p.id = m.id + 2) SELECT * FROM m ORDER BY lvl, id",
+    "WITH RECURSIVE m(id, lvl) AS (SELECT id, 0 FROM people WHERE id > 99 UNION ALL SELECT id, lvl + 1 FROM m), n AS (SELECT count(*) AS c FROM m) SELECT * FROM n",
+    "WITH RECURSIVE d(x) AS (SELECT '2024-01-30' UNION ALL SELECT date(x, '+1 day') FROM d WHERE x < '2024-02-02') SELECT d.x, count(p.id) AS n FROM d LEFT JOIN people p ON p.id = strftime('%d', d.x) + 0 GROUP BY d.x ORDER BY 1",
+    "WITH RECURSIVE w(s) AS (SELECT 'ab' COLLATE NOCASE UNION SELECT upper(s) FROM w) SELECT * FROM w",
+    "SELECT id, (WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 4) SELECT sum(n) FROM t WHERE n <= people.id) AS s FROM people ORDER BY id",
+    "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT 7 UNION ALL SELECT n + 1 FROM t WHERE n < 9 AND n <> 3) SELECT * FROM t ORDER BY n",
     "SELECT id FROM people ORDER BY id LIMIT 2",
     "SELECT o.id AS oid, p.name FROM orders o JOIN people p ON p.id = o.person ORDER BY o.id",
     "SELECT o.id AS oid, p.name FROM orders o LEFT JOIN people p ON p.id = o.person ORDER BY o.id",
@@ -607,6 +628,247 @@ fn sqlite_statements_give_what_sqlite_gives() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// Joins written in each way, groups, sorts and limits, drawn over values of every storage class, give what SQLite gives,
+/// by the index of an equality or pair by pair, a table read as it passes or held.
+#[test]
+fn drawn_joins_groups_and_limits_are_sqlites() {
+    use super::tests_fastexcel::Rng;
+    let (_dir, o, path) = sqlite_setup("mq-localsql-drawn");
+    let con = rusqlite::Connection::open(&path).unwrap();
+    let mut rng = Rng(20_270_101);
+    con.execute_batch(
+        "CREATE TABLE l (i INT, t TEXT, n NUMERIC, r REAL, x, c TEXT COLLATE NOCASE);
+         CREATE TABLE m (i INT, t TEXT, n NUMERIC, r REAL, x, c TEXT COLLATE NOCASE);",
+    )
+    .unwrap();
+    const VALUES: &[&str] = &[
+        "NULL",
+        "0",
+        "1",
+        "2",
+        "3",
+        "-1",
+        "1.0",
+        "2.5",
+        "'1'",
+        "'2'",
+        "'a'",
+        "'A'",
+        "'b '",
+        "'b'",
+        "x'61'",
+        "9007199254740993",
+        "9007199254740992.0",
+        "''",
+        "'1.0'",
+    ];
+    for table in ["l", "m"] {
+        for _ in 0..40 {
+            let row: Vec<&str> = (0..6).map(|_| rng.pick(VALUES)).collect();
+            con.execute(&format!("INSERT INTO {table} VALUES ({})", row.join(", ")), [])
+                .unwrap();
+        }
+    }
+    const COLUMNS: &[&str] = &["i", "t", "n", "r", "x", "c"];
+    let mut rows = 0;
+    for _ in 0..300 {
+        let (a, b) = (rng.pick(COLUMNS), rng.pick(COLUMNS));
+        let equal = match rng.below(6) {
+            0 => format!("m.{b} = l.{a}"),
+            1 => format!("l.{a} = m.{b} AND l.i >= m.i"),
+            2 => format!("l.{a} + 1 = m.{b} * 1 AND m.t IS NOT NULL"),
+            3 => format!("l.{a} = m.{b} COLLATE RTRIM"),
+            4 => format!("l.n + 1 = m.n OR l.{a} = m.{b}"),
+            _ => format!("l.{a} = m.{b} AND l.{b} = m.{b}"),
+        };
+        let from = match rng.below(6) {
+            0 => format!("l, m WHERE {equal}"),
+            1 => format!("l LEFT JOIN m ON {equal}"),
+            2 => format!("l LEFT JOIN m ON {equal} WHERE m.i IS NULL OR l.i = m.i"),
+            3 => format!("l RIGHT JOIN m ON {equal}"),
+            4 => format!("l FULL JOIN m ON {equal} WHERE l.{a} = m.{b} OR l.i IS NULL"),
+            _ => format!("l JOIN m ON {equal}"),
+        };
+        // (equal values may be written differently: 1 and 1.0, two cases of a text)
+        let told = |c: &str| format!("typeof({c}), {c} COLLATE BINARY");
+        let shown = [
+            "l.rowid",
+            "m.rowid",
+            &format!("l.{a}"),
+            &format!("m.{b}"),
+            "l.x",
+            "m.c",
+        ]
+        .map(told);
+        let all = format!("1, 2, 3, 4, 5, 6, {}", shown.join(", "));
+        let limit = format!("LIMIT {} OFFSET {}", rng.below(30), rng.below(4));
+        let sql = match rng.below(4) {
+            0 => format!("SELECT l.rowid, m.rowid, l.{a}, m.{b}, l.x, m.c FROM {from} ORDER BY {all}"),
+            1 => {
+                format!("SELECT l.rowid, m.rowid, l.{a}, m.{b}, l.x, m.c FROM {from} ORDER BY {all} {limit}")
+            }
+            2 => format!(
+                "SELECT {a}, count(*), count({b}), min({b}), max(t) FROM m GROUP BY {a} ORDER BY 1 {limit}"
+            ),
+            _ => format!(
+                "SELECT {a}, rowid FROM l WHERE {b} IS NOT NULL ORDER BY {a} DESC, rowid, {}, {} {limit}",
+                told(a),
+                told("x")
+            ),
+        };
+        let sql = sql
+            .replace("l.rowid", "l.n")
+            .replace("m.rowid", "m.n")
+            .replace(", rowid", ", r, t, x, n, i");
+        let wanted = sqlite_answer(&con, &sql).1;
+        let mut by_rows = o.clone();
+        by_rows.by_rows = true;
+        for o in [&o, &by_rows] {
+            let got = match bicraft_sqlite(o, &path, &sql) {
+                Ok(r) => r.rows,
+                // a group whose equal values are written differently is refused, not guessed
+                Err(e) if e.contains("written differently") => continue,
+                Err(e) => panic!("{sql}: {e}"),
+            };
+            let got: Vec<Vec<String>> = got
+                .iter()
+                .map(|r| r.iter().map(bicraft_sqlite_cell).collect())
+                .collect();
+            assert_eq!(got, wanted, "{sql}");
+            rows += got.len();
+        }
+    }
+    assert!(rows > 1_000, "{rows} rows");
+}
+
+/// Joins of three tables, sorts, `DISTINCT`, window functions and set operators, drawn over values of every storage class
+/// and texts of several lengths, give what SQLite gives.
+#[test]
+fn drawn_sorts_windows_and_different_rows_are_sqlites() {
+    use super::tests_fastexcel::Rng;
+    let (_dir, o, path) = sqlite_setup("mq-localsql-held");
+    let con = rusqlite::Connection::open(&path).unwrap();
+    let mut rng = Rng(20_270_102);
+    let columns = "id INTEGER PRIMARY KEY, i INT, t TEXT, r REAL, x, c TEXT COLLATE NOCASE";
+    for table in ["l", "m", "n"] {
+        con.execute(&format!("CREATE TABLE {table} ({columns})"), [])
+            .unwrap();
+        for id in 0..120 {
+            let text = |rng: &mut Rng| {
+                let long = "abcdefgh ".repeat(rng.below(3));
+                format!("'{long}{}'", rng.pick(&["", "a", "A", "b ", "é", "1"]))
+            };
+            let i = rng.below(12);
+            let any = match rng.below(5) {
+                0 => "NULL".to_string(),
+                1 => i.to_string(),
+                2 => format!("{i}.5"),
+                3 => "x'6162'".into(),
+                _ => text(&mut rng),
+            };
+            let (t, c) = (text(&mut rng), text(&mut rng));
+            let i = if i == 0 { "NULL".into() } else { i.to_string() };
+            let row = format!("{id}, {i}, {t}, {}, {any}, {c}", rng.below(30) as f64 / 4.0);
+            con.execute(&format!("INSERT INTO {table} VALUES ({row})"), [])
+                .unwrap();
+        }
+    }
+    const COLUMNS: &[&str] = &["i", "t", "r", "x", "c"];
+    let mut rows = 0;
+    for _ in 0..300 {
+        let (a, b, c) = (rng.pick(COLUMNS), rng.pick(COLUMNS), rng.pick(COLUMNS));
+        let way = rng.pick(&["", "DESC", "NULLS LAST", "DESC NULLS FIRST"]);
+        let join = |rng: &mut Rng| rng.pick(&["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"]);
+        let sql = match rng.below(8) {
+            6 => format!(
+                "SELECT id, {c} {} (SELECT {b} FROM m WHERE id % 5 < {}) AS f FROM l WHERE id < 40 OR {a} IN \
+                 (SELECT {b} FROM n WHERE i > 3 AND id < 30) ORDER BY id",
+                rng.pick(&["IN", "NOT IN"]),
+                rng.below(4)
+            ),
+            0 => format!("SELECT id, {a}, {b} FROM l ORDER BY {a} {way}, {b}, id"),
+            // the first of equal rows, in the order of the table
+            1 => format!("SELECT DISTINCT {a}, {b} FROM l"),
+            2 => format!("SELECT DISTINCT {a} FROM l LIMIT {}", 1 + rng.below(9)),
+            3 => format!(
+                "SELECT id, row_number() OVER (PARTITION BY {a} ORDER BY {b} {way}, id) AS n, \
+                 rank() OVER (PARTITION BY {c} ORDER BY {b}) AS k, \
+                 lag({c}) OVER (ORDER BY {a}, id) AS p, count({a}) OVER (PARTITION BY {b}) AS q, \
+                 max({a}) OVER (PARTITION BY i + 1 ORDER BY id ROWS 2 PRECEDING) AS w \
+                 FROM l WHERE r > 1 ORDER BY id"
+            ),
+            4 => {
+                let op = rng.pick(&["UNION", "INTERSECT", "EXCEPT", "UNION ALL"]);
+                format!("SELECT i, r FROM l {op} SELECT i, r FROM m ORDER BY 1 {way}, 2")
+            }
+            5 => format!(
+                "SELECT l.id, m.id, n.id, n.{c} FROM l {} m ON l.{a} = m.{a} AND m.id % 3 = 0 \
+                 {} n ON n.id = m.id + 1 AND n.i <= l.i ORDER BY 1, 2, 3",
+                join(&mut rng),
+                join(&mut rng)
+            ),
+            _ => format!(
+                "SELECT l.id, n.id, m.{b} FROM l {} n ON l.id = n.id - 60, m WHERE m.id = l.i ORDER BY 1, 2, 3",
+                rng.pick(&["JOIN", "LEFT JOIN"])
+            ),
+        };
+        let wanted = sqlite_answer(&con, &sql).1;
+        let mut by_rows = o.clone();
+        by_rows.by_rows = true;
+        for o in [&o, &by_rows] {
+            let got = bicraft_sqlite(o, &path, &sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let got = got
+                .rows
+                .iter()
+                .map(|r| r.iter().map(bicraft_sqlite_cell).collect());
+            assert_eq!(got.collect::<Vec<Vec<String>>>(), wanted, "{sql}");
+            rows += wanted.len();
+        }
+    }
+    assert!(rows > 10_000, "{rows} rows");
+}
+
+/// What a statement costs follows the rows it reads and gives, not their product, and a limit stops the reading.
+#[test]
+fn joins_and_limits_cost_their_rows() {
+    let (_dir, mut o, path) = sqlite_setup("mq-localsql-cost");
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE a (k INT, v INT); CREATE TABLE b (k INT, w INT);
+             WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 3000)
+             INSERT INTO a SELECT i, i * 2 FROM r;
+             INSERT INTO b SELECT k, v + 1 FROM a;",
+        )
+        .unwrap();
+    o.limits.max_steps = 100_000;
+    for (sql, rows) in [
+        ("SELECT a.v, b.w FROM a JOIN b ON a.k = b.k", 3000),
+        ("SELECT a.v, b.w FROM a LEFT JOIN b USING (k)", 3000),
+        ("SELECT a.v, b.w FROM a, b WHERE b.k = a.k AND a.v > 10", 2995),
+        (
+            "SELECT a.v, c.w FROM a, b, b AS c WHERE b.k = a.k AND c.k = b.k + 1",
+            2999,
+        ),
+        ("SELECT v FROM a WHERE k NOT IN (SELECT w FROM b)", 1501),
+    ] {
+        assert_eq!(bicraft_sqlite(&o, &path, sql).unwrap().rows.len(), rows, "{sql}");
+    }
+    o.limits.max_steps = 5_000;
+    let first = bicraft_sqlite(&o, &path, "SELECT v FROM a WHERE k > 5 LIMIT 3 OFFSET 2").unwrap();
+    let first: Vec<String> = first.rows.iter().map(|r| bicraft_sqlite_cell(&r[0])).collect();
+    assert_eq!(first, ["integer 16", "integer 18", "integer 20"]);
+    // and that of the first table of a join, whose other tables are held, or of rows to tell apart
+    for sql in [
+        "SELECT DISTINCT v FROM a LIMIT 3",
+        "SELECT a.v, c.n FROM a JOIN (SELECT 1 AS n) c ON a.k > c.n LIMIT 3",
+        "SELECT a.v FROM a LEFT JOIN (SELECT 1 AS n) c ON a.k = c.n LIMIT 3",
+    ] {
+        o.limits.max_steps = 500;
+        assert_eq!(bicraft_sqlite(&o, &path, sql).unwrap().rows.len(), 3, "{sql}");
+    }
+}
+
 #[test]
 fn sqlite_views_load_in_the_navigator_and_odbc_query_runs_statements() {
     let (_dir, o, path) = sqlite_setup("mq-localsql-sqlite-m");
@@ -643,13 +905,47 @@ fn sqlite_views_load_in_the_navigator_and_odbc_query_runs_statements() {
     );
 }
 
+/// A query that names itself and never ends stops at the rows or the steps a query may take.
+#[test]
+fn a_recursion_without_end_is_stopped() {
+    let (_dir, mut o, path) = sqlite_setup("mq-localsql-endless");
+    let c = sources::text_literal(&navigate::sqlite_connection(path.to_str().unwrap()));
+    let t = |last: &str| {
+        let sql = format!("WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL {last}) SELECT count(*) AS n FROM t");
+        format!("Table.RowCount(Odbc.Query({c}, {}))", sources::text_literal(&sql))
+    };
+    let endless = t("SELECT n FROM t");
+    for (rows, steps) in [(1_000, u64::MAX), (usize::MAX, 50_000)] {
+        o.limits.max_rows = rows;
+        o.limits.max_steps = steps;
+        assert!(
+            evaluate_with(&endless, &o, true).is_err(),
+            "{rows} rows, {steps} steps"
+        );
+        eq(&o, &t("SELECT n + 1 FROM t WHERE n < 900"), "1");
+    }
+}
+
 #[test]
 fn sqlite_constructs_outside_the_subset_are_refused_by_name() {
     let (_dir, o, path) = sqlite_setup("mq-localsql-sqlite-refused");
     for (sql, named) in [
         (
-            "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 3) SELECT * FROM t",
-            "WITH RECURSIVE",
+            "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT max(n) + 1 FROM t WHERE n < 3) SELECT * FROM t",
+            "an aggregate",
+        ),
+        (
+            "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT a.n + 1 FROM t a JOIN t b ON a.n = b.n) SELECT * FROM t",
+            "more than once",
+        ),
+        (
+            "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT 2 WHERE 3 NOT IN (SELECT n FROM t)) SELECT * FROM t",
+            "in a subquery",
+        ),
+        (
+            "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT p.id FROM people p LEFT JOIN t ON t.n = p.id) \
+             SELECT * FROM t",
+            "outer join",
         ),
         ("WITH t AS (SELECT * FROM t) SELECT * FROM t", "names itself"),
         (
@@ -742,8 +1038,13 @@ fn sqlite_constructs_outside_the_subset_are_refused_by_name() {
             "written differently",
         ),
         ("SELECT name FROM people WHERE name GLOB 'A*'", "GLOB"),
-        ("SELECT total(age) AS t FROM people", "TOTAL()"),
-        ("SELECT id FROM people LIMIT 1, 2", "LIMIT"),
+        ("SELECT median(age) AS t FROM people", "MEDIAN()"),
+        ("SELECT printf('%e', 1.5) AS t", "%e"),
+        ("SELECT printf('%*d', 5, 1) AS t", "%*"),
+        ("SELECT julianday('now') AS t", "'now'"),
+        ("SELECT unixepoch() AS t", "UNIXEPOCH() without"),
+        ("SELECT 'a' LIKE 'b' ESCAPE 'xy' AS t", "ESCAPE 'xy'"),
+        ("SELECT 'a' LIKE 'b' ESCAPE lower('X') AS t", "ESCAPE with"),
         ("SELECT 1; SELECT 2", "statement"),
         ("SELECT score || 'x' AS s FROM people", "REAL"),
         ("SELECT length(misc) AS n FROM people", "REAL"),
@@ -805,7 +1106,7 @@ fn sqlite_statements_stay_within_the_caps() {
     let deepest = chain(super::local_sql::MAX_TREE_DEPTH);
     let r = bicraft_sqlite(&o, &path, &deepest).unwrap();
     assert_eq!(
-        bicraft_sqlite_cell(&r.rows[1][0]),
+        bicraft_sqlite_cell(&r.rows.get(1, 0)),
         format!("integer {}", 2 * super::local_sql::MAX_TREE_DEPTH)
     );
 }
@@ -827,7 +1128,7 @@ fn sqlite_subqueries_with_and_windows_stay_within_the_caps() {
     assert!(e.contains("steps"), "{e}");
     o.limits.max_steps = 500_000_000;
     let r = bicraft_sqlite(&o, &path, wide).unwrap();
-    assert_eq!(bicraft_sqlite_cell(&r.rows[0][0]), "integer 216");
+    assert_eq!(bicraft_sqlite_cell(&r.rows.get(0, 0)), "integer 216");
     // a chain of WITH queries, each naming the one before, stops at the nesting bound
     let chain = |n: usize| {
         let mut sql = String::from("WITH c0 AS (SELECT 1 AS x)");
@@ -837,13 +1138,13 @@ fn sqlite_subqueries_with_and_windows_stay_within_the_caps() {
         format!("{sql} SELECT x FROM c{}", n - 1)
     };
     let r = bicraft_sqlite(&o, &path, &chain(20)).unwrap();
-    assert_eq!(bicraft_sqlite_cell(&r.rows[0][0]), "integer 20");
+    assert_eq!(bicraft_sqlite_cell(&r.rows.get(0, 0)), "integer 20");
     let e = bicraft_sqlite(&o, &path, &chain(200)).unwrap_err();
     assert!(e.contains("nested"), "{e}");
     // subqueries nested past the parser's depth are an error, not a stack overflow
     let nest = |n: usize| format!("SELECT {}1{} AS x", "(SELECT ".repeat(n), ")".repeat(n));
     let r = bicraft_sqlite(&o, &path, &nest(10)).unwrap();
-    assert_eq!(bicraft_sqlite_cell(&r.rows[0][0]), "integer 1");
+    assert_eq!(bicraft_sqlite_cell(&r.rows.get(0, 0)), "integer 1");
     let e = bicraft_sqlite(&o, &path, &nest(500)).unwrap_err();
     assert!(e.contains("nested"), "{e}");
     // a chain of operators inside a subquery counts toward its expression's depth
@@ -939,7 +1240,8 @@ fn duck_matches(v: &Val, json: &serde_json::Value, ty: &str) -> bool {
 /// (`localsql-answers7.json`), and decimals of several scales in an aggregate with `ROUND`'s extremes
 /// (`localsql-answers8.json`), and `RIGHT`, `FULL` and `NATURAL` joins with named windows and `GROUPS`
 /// (`localsql-answers9.json`), and `UNION BY NAME`, `REPLACE`, `RENAME`, and the names of windows and subqueries
-/// (`localsql-answers10.json`).
+/// (`localsql-answers10.json`), and the parts of dates, the pieces of texts, `MEDIAN`, `LIKE … ESCAPE` and
+/// `WITH RECURSIVE` (`localsql-answers11.json`).
 fn duck_answers() -> Vec<serde_json::Value> {
     let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../duckdb/tests/fixtures");
     let mut all = Vec::new();
@@ -954,6 +1256,7 @@ fn duck_answers() -> Vec<serde_json::Value> {
         ("localsql-answers8.json", 0),
         ("localsql-answers9.json", 0),
         ("localsql-answers10.json", 0),
+        ("localsql-answers11.json", 0),
     ] {
         let text = std::fs::read_to_string(fixtures.join(file)).unwrap();
         let answers: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap();
@@ -1129,9 +1432,33 @@ fn duckdb_constructs_outside_the_subset_are_refused_by_name() {
             "POSITIONAL JOIN",
         ),
         (
-            "WITH RECURSIVE t AS (SELECT 1 AS n) SELECT * FROM t",
+            "WITH RECURSIVE t(n) AS (SELECT 1.5 UNION ALL SELECT n * 2 FROM t WHERE n < 9) SELECT * FROM t",
+            "DECIMAL then DECIMAL",
+        ),
+        (
+            "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n * 2.5 FROM t WHERE n < 50) SELECT * FROM t",
+            "recursive WITH",
+        ),
+        (
+            "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT max(n) FROM t) SELECT * FROM t",
+            "an aggregate",
+        ),
+        (
+            "WITH t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 9) SELECT * FROM t",
+            "names itself",
+        ),
+        (
+            "SELECT (WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 4) SELECT sum(n) FROM t)",
             "WITH RECURSIVE",
         ),
+        ("SELECT median(name) AS m FROM people", "MEDIAN of VARCHAR"),
+        ("SELECT median(id) OVER () AS m FROM people", "MEDIAN()"),
+        ("SELECT total(id) AS m FROM people", "TOTAL()"),
+        (
+            "SELECT date_part(name, born) AS m FROM people",
+            "DATE_PART() of a part",
+        ),
+        ("SELECT hour(active) AS m FROM people", "HOUR() of BOOLEAN"),
         (
             "SELECT id, sum(score) OVER (ORDER BY id) AS s FROM people",
             "SUM() of DOUBLE values over a window",
