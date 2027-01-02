@@ -10,6 +10,10 @@ files.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A PBIX of an earlier Power BI Desktop is refreshed in place**, as those of Desktop for Report Server of January 2026 and January 2025: it was refused with "table `Column` has no column `ExpressionContext`" (or `DeltaTableColumnStorageID`), its schema being older than the one BIcraft writes.
+
 ## [0.16.3] - 2027-01-02
 
 ### Fixed

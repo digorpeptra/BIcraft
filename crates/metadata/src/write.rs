@@ -365,11 +365,30 @@ impl<'a> SqliteRows<'a> {
     }
 }
 
+/// The columns later releases of Desktop added, each with the value that says nothing of its row: a file of an earlier one
+/// (Power BI Desktop for Report Server, January 2026) has no place for them, and that value is not missed there. Any
+/// other value is.
+const LATER_COLUMNS: &[(&str, &str, i64)] = &[
+    ("Table", "DirectLakeIndexingBehavior", 3),
+    ("Column", "ExpressionContext", 1),
+    ("Column", "StringIndexingBehavior", 1),
+    ("Column", "FullTextIndexingBehavior", 0),
+    ("ColumnStorage", "StringIndexStorageID", 0),
+    ("ColumnStorage", "ColumnIndexStorageID", 0),
+    ("ColumnStorage", "FullTextIndexStorageID", 0),
+    ("ColumnStorage", "DeltaTableColumnStorageID", 0),
+];
+
 /// One value per declared column. Missing columns take the declared default (else NULL);
-/// non-NULL values for undeclared columns are an error.
+/// non-NULL values for undeclared columns are an error, but those [`LATER_COLUMNS`] gives.
 fn values(table: &TableInfo, r: &MetaRow) -> Result<Vec<Value>, Error> {
     for (k, v) in r {
-        if *v != MetaValue::Null && table.column_index(k).is_none() {
+        let later = || {
+            let same =
+                |(t, c, n): &(&str, &str, i64)| table.name == *t && k == c && *v == MetaValue::Integer(*n);
+            LATER_COLUMNS.iter().any(same)
+        };
+        if *v != MetaValue::Null && table.column_index(k).is_none() && !later() {
             return Err(Error::Invalid(format!(
                 "table `{}` has no column `{k}` to store a value in",
                 table.name
