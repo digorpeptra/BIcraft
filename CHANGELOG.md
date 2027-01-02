@@ -10,6 +10,16 @@ files.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A calculated table on the one side of a relationship may read calculated columns of the many side**: with `ALL` or `ALLEXCEPT` in these columns, both were said to depend on themselves, and a refresh left them, and the measures that read them, without values.
+- **A calculated column may free some columns of its own table**, as in `CALCULATE(SUM(Sales[Amount]), Sales[Region] = "North")`: it was said to depend on itself, and so was one with `ALL` of its table beside such a filter.
+- **A calculated column declared as text takes the whole numbers of its formula**, as `MONTH(Sales[Day])`, written as text like in Power BI: a refresh was refused with "the number 12 does not fit a column of type string".
+
+### Changed
+
+- **A refresh that could not compute a calculated table or column says that it is incomplete**, in its warnings, and `bicraft-cli refresh` then exits with 1: a schedule took it for a whole one.
+
 ## [0.16.3] - 2027-01-02
 
 ### Fixed

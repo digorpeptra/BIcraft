@@ -167,7 +167,8 @@ saved read back.
 
 BIcraft's evaluator stores a calculated column's numbers as dates when the column is date/time
 (`preview_eval_rows.rs` `as_declared`), as the engine does for Desktop's day and time bins,
-whose DAX returns serial numbers.
+whose DAX returns serial numbers. In a column of texts a whole number is its digits, as Power BI Desktop for Report
+Server stored `MONTH` and `WEEKNUM` in such columns (black-box: every row of a file it saved).
 
 ## Desktop answers (2026-12-01, Power BI Desktop 2.160.1151.0, Store edition)
 

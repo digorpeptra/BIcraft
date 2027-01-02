@@ -877,6 +877,21 @@ fn a_refresh_computes_a_fact_column_before_the_calculated_table_it_leads_to() {
     );
 }
 
+/// A calculated column declared as text holds the whole numbers its formula gives, written as text.
+#[test]
+fn a_text_column_takes_the_whole_numbers_of_its_formula() {
+    let dir = TempDir::new("engine-refresh-number-as-text");
+    let mut s = sales_with(&dir, &[("Twice", "string", "Sales[Amount] * 2")]);
+    let r = run(&mut s, "model.refresh", json!({}));
+    assert_eq!(r["not_computed"], json!([]), "{r}");
+    let q = eval(
+        &mut s,
+        "EVALUATE ROW(\"kept\", COUNTROWS(FILTER(Sales, Sales[Twice] = FORMAT(Sales[Amount] * 2, \"0\"))), \"all\", COUNTROWS(Sales))",
+    );
+    let row = &q["results"][0]["rows"][0];
+    assert_eq!(row["[kept]"], row["[all]"], "{q}");
+}
+
 /// A refresh that could not compute a column says that it is incomplete, and names the column.
 #[test]
 fn a_refresh_that_lacks_a_column_says_so() {

@@ -103,6 +103,14 @@ fn coerce_and_infer() {
     );
     let (v, _) = coerce(vec![CellValue::Real(2.5)], DataType::Decimal).unwrap();
     assert_eq!(v, vec![CellValue::Decimal(25_000)]);
+    // a number beside a text is no text
+    assert!(
+        coerce(
+            vec![CellValue::Int(1), CellValue::Text("a".into())],
+            DataType::String
+        )
+        .is_err()
+    );
 }
 
 /// A column that is of its type already is given as it is, whatever its type is called; one that is not is converted.
