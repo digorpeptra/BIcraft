@@ -23,6 +23,7 @@ pub const PART_HEADER: usize = 16;
 /// Message types of a request segment.
 pub mod message {
     pub const EXECUTE_DIRECT: u8 = 2;
+    pub const READ_LOB: u8 = 16;
     pub const AUTHENTICATE: u8 = 65;
     pub const CONNECT: u8 = 66;
     pub const CLOSE_RESULT_SET: u8 = 69;
@@ -44,6 +45,8 @@ pub mod part {
     pub const ERROR: u8 = 6;
     pub const ROWS_AFFECTED: u8 = 12;
     pub const RESULT_SET_ID: u8 = 13;
+    pub const READ_LOB_REQUEST: u8 = 17;
+    pub const READ_LOB_REPLY: u8 = 18;
     pub const AUTHENTICATION: u8 = 33;
     pub const CLIENT_ID: u8 = 35;
     pub const CONNECT_OPTIONS: u8 = 42;
@@ -66,6 +69,7 @@ pub mod function {
     pub const SELECT: u16 = 5;
     pub const FETCH: u16 = 10;
     pub const CONNECT: u16 = 14;
+    pub const READ_LOB: u16 = 16;
     pub const DISCONNECT: u16 = 18;
     pub const CLOSE_CURSOR: u16 = 19;
 }

@@ -161,7 +161,7 @@ pub(crate) fn sqlite_typeof(v: &Val) -> &'static str {
 // ---------------------------------------------------------------------------------------------
 // Calendar parts shared by both dialects
 
-const MONTHS: [&str; 12] = [
+pub(super) const MONTHS: [&str; 12] = [
     "January",
     "February",
     "March",
@@ -175,7 +175,7 @@ const MONTHS: [&str; 12] = [
     "November",
     "December",
 ];
-const DAYS: [&str; 7] = [
+pub(super) const DAYS: [&str; 7] = [
     "Sunday",
     "Monday",
     "Tuesday",
@@ -187,31 +187,31 @@ const DAYS: [&str; 7] = [
 
 /// A moment's calendar parts: the day (days since 1970) and the time of day in microseconds.
 #[derive(Clone, Copy)]
-struct Moment {
-    days: i64,
-    us: i64,
+pub(super) struct Moment {
+    pub(super) days: i64,
+    pub(super) us: i64,
 }
 
 impl Moment {
-    fn ymd(self) -> (i64, i64, i64) {
+    pub(super) fn ymd(self) -> (i64, i64, i64) {
         civil_from_days(self.days)
     }
     /// 0 = Sunday … 6 = Saturday (1970-01-01 was a Thursday).
-    fn weekday(self) -> i64 {
+    pub(super) fn weekday(self) -> i64 {
         (self.days + 4).rem_euclid(7)
     }
     /// Day of the year, 0-based.
-    fn yday0(self) -> i64 {
+    pub(super) fn yday0(self) -> i64 {
         let (y, m, d) = self.ymd();
         day_of_year(y, m, d) - 1
     }
-    fn hms(self) -> (i64, i64, i64, i64) {
+    pub(super) fn hms(self) -> (i64, i64, i64, i64) {
         let s = self.us.div_euclid(1_000_000);
         (s / 3600, s / 60 % 60, s % 60, self.us.rem_euclid(1_000_000))
     }
 }
 
-fn name_of<'a>(list: &[&'a str], i: i64) -> &'a str {
+pub(super) fn name_of<'a>(list: &[&'a str], i: i64) -> &'a str {
     usize::try_from(i)
         .ok()
         .and_then(|i| list.get(i))
@@ -490,7 +490,7 @@ pub(crate) fn sqlite_strftime(fmt: &str, ms: i64) -> VRes<String> {
 
 const US_PER_DAY: i64 = 86_400_000_000;
 
-fn duck_moment(v: &Val) -> VRes<Option<Moment>> {
+pub(super) fn duck_moment(v: &Val) -> VRes<Option<Moment>> {
     Ok(Some(match v {
         Val::Null => return Ok(None),
         Val::Date(d) => Moment {

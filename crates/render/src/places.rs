@@ -71,6 +71,11 @@ impl Place {
     }
 
     /// Where its bubble goes (longitude, latitude).
+    /// Whether a filled map fills it: a continent, a country, a region.
+    pub fn is_area(self) -> bool {
+        !matches!(self, Place::City(_) | Place::Postal(_))
+    }
+
     pub fn point(self) -> Option<(f64, f64)> {
         match self {
             Place::Country(i) => regions().nations.get(i).map(|n| n.label),
@@ -200,6 +205,16 @@ pub struct Answer {
     pub place: Result<Place, Miss>,
     /// Another place has the same name: the reader should check this one.
     pub guessed: bool,
+}
+
+/// Whether a field of data role `role` is a level of a map's locations.
+pub fn is_level(role: &str) -> bool {
+    crate::data::role_class(role) == crate::data::Rc::Cat
+}
+
+/// Whether a field of data role `role` is a map's legend.
+pub fn is_legend(role: &str) -> bool {
+    crate::data::role_class(role) == crate::data::Rc::Leg
 }
 
 /// What stands beside a location: the continent, the country and the region it is in.

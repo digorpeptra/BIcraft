@@ -7,7 +7,7 @@
 import powerbi from "powerbi-visuals-api";
 import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructorOptions;
 import IVisual = powerbi.extensibility.visual.IVisual;
-import { Point, PackVisual, RoleColumn, categoriesOf, formatsOf, idOf, outlineOptions, roleColumn, rowsOf } from "./base";
+import { Point, PackVisual, RoleColumn, categoriesOf, formatsOf, idOf, idsOf, outlineOptions, roleColumn, rowsOf } from "./base";
 import { Hit, Out, cellText, optNum } from "./kit";
 import { joinSpellings } from "./spellings";
 import { TextShown } from "./runtime/textsettings";
@@ -189,9 +189,7 @@ export class Visual extends PackVisual implements IVisual {
         // the host gives one identity per row (source and destination), so a link or a node is
         // all its rows
         const idCols = [source, destination].concat(this.cols.slice(3));
-        const ids = rows.map((r) => idOf(this.host, idCols, r)).filter((id) => id !== undefined);
-        const id = ids.length === 0 ? undefined : ids.length === 1 ? ids[0] : ids;
-        return { id, tip };
+        return { id: idsOf(this.host, idCols, rows), tip };
     }
 
     protected textShown(text: any, k: Look): { [part: string]: TextShown } {

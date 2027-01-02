@@ -3,9 +3,12 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use bicraft_env::paged::Paged;
+
 use crate::blocks::Blocks;
 use crate::btree::{PageSource, RowLayout, Rows};
-use crate::header::Header;
+use crate::changes::{Image, Log};
+use crate::header::{HEADER_LEN, Header};
 use crate::record::{Row, Value};
 use crate::schema::{TableInfo, TableKind};
 use crate::{Error, Result};
@@ -23,10 +26,10 @@ pub struct SchemaEntry {
     pub sql: String,
 }
 
-/// A read-only SQLite database held in memory.
+/// A read-only SQLite database, held in memory or read from its file page by page.
 #[derive(Debug, Clone)]
 pub struct Database {
-    bytes: Vec<u8>,
+    image: Image,
     header: Header,
     schema: Vec<SchemaEntry>,
     tables: Vec<TableInfo>,
@@ -44,9 +47,17 @@ const SCHEMA_COLUMNS: [&str; 5] = ["type", "name", "tbl_name", "rootpage", "sql"
 impl Database {
     /// Open a database image, taking ownership of the bytes.
     pub fn open(bytes: Vec<u8>) -> Result<Self> {
-        let header = Header::parse(&bytes)?;
+        Self::open_paged(bytes.into(), None)
+    }
+
+    /// Open the database whose file is `file`, with the changes of the log beside it. Of a file on the disk, the pages
+    /// of the schema are read now, and those of a table when its rows are.
+    pub fn open_paged(file: Paged, log: Option<Log>) -> Result<Self> {
+        let image = Image::new(file, log);
+        let header = Header::parse(&image.start(HEADER_LEN)?, image.len())?;
+        let image = image.of_pages(header.page_size)?;
         let mut db = Self {
-            bytes,
+            image,
             header,
             schema: Vec::new(),
             tables: Vec::new(),
@@ -183,14 +194,14 @@ impl Database {
         rows.then_some(content.root_page)
     }
 
-    /// The raw database image.
-    pub(crate) fn bytes(&self) -> &[u8] {
-        &self.bytes
+    /// The first bytes of the image: its header.
+    pub(crate) fn header_bytes(&self) -> Vec<u8> {
+        self.image.start(HEADER_LEN).unwrap_or_default()
     }
 
     pub(crate) fn source(&self) -> PageSource<'_> {
         PageSource {
-            bytes: &self.bytes,
+            image: &self.image,
             page_size: self.header.page_size,
             usable_size: self.header.usable_size,
             page_count: self.header.page_count,

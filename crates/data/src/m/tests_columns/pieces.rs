@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::m::eval::pieces::{Halt, stream};
+use crate::privacy::{Level, SourceLevel};
 
 /// What a query gives as a table, or the error that stops it.
 fn whole(query: &str, opts: &SourceOptions) -> (Result<String, String>, String) {
@@ -17,7 +18,7 @@ fn whole(query: &str, opts: &SourceOptions) -> (Result<String, String>, String) 
                 show_table(&t, &mut out);
                 (Ok(out), loaded_as(to_chunk(&t, true, false)))
             }
-            Err(e) => (Err(format!("{e:?}")), format!("{e:?}")),
+            Err(e) => (Err(unnamed(&e)), unnamed(&e)),
         })
     })
     .unwrap()
@@ -292,6 +293,74 @@ fn source(r: &mut Rng, dir: &std::path::Path, width: usize, name: &str) -> Strin
     }
 }
 
+const LEVELS: &[Option<Level>] = &[
+    None,
+    Some(Level::None),
+    Some(Level::Public),
+    Some(Level::Organizational),
+    Some(Level::Private),
+];
+
+fn level_of(file: &std::path::Path, level: Level) -> SourceLevel {
+    let source = crate::privacy::normalize("file", file.to_str().unwrap());
+    let kind = "file".into();
+    SourceLevel { kind, source, level }
+}
+
+/// Files of two places, without a level or with one each, are read in pieces when no step gives the data of one to the
+/// other, or their levels let it; else the evaluator refuses them, as it did.
+#[test]
+fn files_of_two_places_are_read_in_pieces() {
+    let dir = TempDir::new("pieces-places");
+    let rows: String = (0..400).map(|i| format!("{i},{}\n", i % 7)).collect();
+    for place in ["one", "two"] {
+        std::fs::create_dir_all(dir.join(place)).unwrap();
+        std::fs::write(dir.join(place).join("t.csv"), format!("Id,Key\n{rows}")).unwrap();
+    }
+    let path = |place: &str| dir.join(place).join("t.csv").to_str().unwrap().to_string();
+    let read = |path: &str| format!("Table.PromoteHeaders(Csv.Document(File.Contents(\"{path}\")))");
+    // (`//tmp/…`, or `\\?\C:\…` on Windows, is the file, and of another place than `/tmp/…` or `C:\…`, as on another drive)
+    let before = if cfg!(windows) { r"\\?\" } else { "/" };
+    let other = format!("{before}{}", path("two"));
+    let apart = |two: &str, last: &str| {
+        let (one, two) = (read(&path("one")), read(two));
+        format!("let A = {one}, B = {two} in {last}")
+    };
+    let both = "Table.Combine({A, B})";
+    let merged = "Table.ExpandTableColumn(Table.NestedJoin(A, {\"Id\"}, B, {\"Id\"}, \"N\"), \"N\", {\"Key\"}, {\"K\"})";
+    let of = |levels: [Option<Level>; 2]| {
+        let mut opts = SourceOptions {
+            file_roots: vec![dir.to_path_buf()],
+            ..SourceOptions::default()
+        };
+        opts.privacy.enforce = true;
+        let levels = ["one", "two"].iter().zip(levels);
+        let set = levels.filter_map(|(p, l)| l.map(|l| level_of(&dir.join(p), l)));
+        opts.privacy.levels = set.collect();
+        opts
+    };
+    let (none, both_org) = (of([None, None]), of([Some(Level::Organizational); 2]));
+    for last in [both, merged] {
+        for (query, opts) in [
+            (apart(&other, last), &none),
+            (apart(&path("two"), last), &both_org),
+            (apart(&path("two"), last), &of([Some(Level::Public); 2])),
+        ] {
+            match compared(&query, opts) {
+                Ok(Some((pieces, true))) if pieces > 1 => {}
+                e => panic!("{e:?}: {query} {:?}", opts.privacy),
+            }
+        }
+    }
+    let one_step = format!("Table.Combine({{{}, {}}})", read(&path("one")), read(&other));
+    let private = of([Some(Level::Private), Some(Level::Organizational)]);
+    for (query, opts) in [(one_step, &none), (apart(&path("two"), both), &private)] {
+        let refused = whole(&query, opts).1;
+        assert!(refused.contains("Formula.Firewall"), "{refused}");
+        assert_eq!(loaded(&query, opts).0, refused);
+    }
+}
+
 #[test]
 fn files_read_in_pieces_give_the_evaluators_table() {
     // `SEEDS=5000` for a longer look, from `SEED=…` on
@@ -321,6 +390,17 @@ fn files_read_in_pieces_give_the_evaluators_table() {
         opts.file_roots = vec![dir.path().to_path_buf()];
         // as in the app: the files are one source's
         opts.privacy.enforce = r.chance(50);
+        // or of two, whose levels let them be used together or not
+        if r.chance(40) {
+            let levels = ["a", "b"].map(|name| (name, LEVELS[r.below(LEVELS.len())]));
+            for (name, level) in levels.iter().filter_map(|(n, l)| l.map(|l| (n, l))) {
+                for end in ["", ".csv", "0.csv", "1.csv", "2.csv", "3.csv"] {
+                    opts.privacy
+                        .levels
+                        .push(level_of(&dir.join(format!("{name}{end}")), level));
+                }
+            }
+        }
         // a step holds all its rows, or few of them and the others wait in a file
         opts.limits.held_bytes = [usize::MAX, usize::MAX, 1, 1500, 6000][r.below(5)];
         all += 1;
@@ -390,6 +470,20 @@ fn an_error_in_one_file_is_told_with_its_name() {
     let e = load_m_chunks(&combined(strict), &opts, &mut |_| Ok(())).unwrap_err();
     assert_eq!(e.to_string().matches("part2.csv").count(), 1, "{e}");
     assert!(e.to_string().contains("a short file"), "{e}");
+    // by the evaluator too, to the person and not to M
+    let mut whole = opts.clone();
+    whole.by_rows = true;
+    let e = load_m_with(&combined(strict), &whole).unwrap_err().to_string();
+    assert!(e.ends_with("a short file (file: part2.csv)"), "{e}");
+    let told = format!(
+        "#table({{\"M\"}}, {{{{(try Table.RowCount({}))[Error][Message]}}}})",
+        combined(strict)
+    );
+    let t = load_m_with(&told, &whole).unwrap();
+    assert_eq!(
+        format!("{:?}", t.column("M").unwrap().values),
+        "[Text(\"a short file\")]"
+    );
     folder(dir.path(), 6, Some("Id,Key\nnone,2\n"));
     let plain = "Table.PromoteHeaders(Csv.Document(p))";
     let mut errors = Vec::new();
@@ -451,6 +545,136 @@ fn a_file_larger_than_what_may_be_held_is_read_in_pieces() {
     let wanted = load_m_with(&sorted, &opts).unwrap();
     opts.limits.max_bytes = 20_000;
     assert_eq!(load_m_with(&sorted, &opts).unwrap(), wanted);
+}
+
+/// One file of a folder larger than the evaluator may hold, whichever it is, is read in pieces through *Combine files*,
+/// its name beside each row; the preview of a sort too. What only the evaluator reads is refused as before.
+#[test]
+fn a_large_file_of_a_folder_is_read_in_pieces() {
+    for large in [0, 1, 3] {
+        let dir = TempDir::new("pieces-folder-large");
+        let opts = folder(dir.path(), 4, None);
+        let rows: String = (0..3000).map(|i| format!("{},{}\n", 1000 + i, i % 7)).collect();
+        std::fs::write(
+            dir.path().join(format!("in/part{large}.csv")),
+            format!("Id,Key\n{rows}"),
+        )
+        .unwrap();
+        let mut small = opts.clone();
+        small.limits.max_bytes = 9_000;
+        let typed = "let S = Csv.Document(p, [Delimiter=\",\", Columns=2, Encoding=65001]), \
+                     H = Table.PromoteHeaders(S, [PromoteAllScalars=true]), \
+                     T = Table.TransformColumnTypes(H, {{\"Id\", Int64.Type}}) in T";
+        for read in ["Table.PromoteHeaders(Csv.Document(p))", typed] {
+            let query = combined(read);
+            let wanted = whole(&query, &opts).1;
+            assert!(wanted.starts_with("3120 rows"), "{wanted:.60}");
+            assert!(whole(&query, &small).0.is_err(), "the evaluator holds it");
+            assert_eq!(loaded(&query, &small), (wanted, true), "{large}: {read}");
+        }
+        let desktop = combined(typed)
+            .replace(
+                "{\"Id\", \"Key\"})",
+                "Table.ColumnNames(Read(Listed{0}[Content])))",
+            )
+            .replace("Read = (p) =>", "Read = (p as binary) =>");
+        assert_eq!(
+            loaded(&desktop, &small),
+            (whole(&desktop, &opts).1, true),
+            "{large}: names read"
+        );
+        let sorted = format!(
+            "Table.FirstN(Table.Sort({}, {{{{\"Id\", Order.Descending}}}}), 5)",
+            combined(typed)
+        );
+        assert_eq!(
+            load_m_with(&sorted, &small).unwrap(),
+            load_m_with(&sorted, &opts).unwrap()
+        );
+        let held =
+            combined("let T = Table.PromoteHeaders(Csv.Document(p)) in Table.FirstN(T, Table.RowCount(T))");
+        let e = load_m_with(&held, &small).unwrap_err().to_string();
+        assert!(e.contains("9000 bytes"), "{e}");
+    }
+}
+
+/// A Parquet file too small to be worth reading in pieces is, when most of its columns are read by no step.
+#[test]
+fn the_unread_columns_of_a_small_parquet_file_are_left_out() {
+    let dir = TempDir::new("pieces-narrow");
+    let bytes = parquet(&mut Rng(7), 6, 80);
+    std::fs::write(dir.join("t.parquet"), bytes).unwrap();
+    let opts = SourceOptions {
+        file_roots: vec![dir.to_path_buf()],
+        ..SourceOptions::default()
+    };
+    for (step, left_out) in [
+        ("T", false),
+        ("Table.SelectColumns(T, {\"c1\", \"c4\"})", true),
+        ("Table.RemoveColumns(T, {\"c1\"})", false),
+        ("Table.Group(T, {\"c1\"}, {{\"n\", Table.RowCount}})", true),
+        (
+            "Table.SelectColumns(Table.SelectRows(T, each [c0] <> null and [c2] <> null), {\"c1\", \"c4\"})",
+            false,
+        ),
+    ] {
+        let query = format!("let T = Parquet.Document(File.Contents(\"t.parquet\")) in {step}");
+        let (q, o) = (query.clone(), opts.clone());
+        let planned = on_eval_thread(move || {
+            let (main, shared) = parsed(&q, &o)?;
+            let mut interp = eval::Interp::new(&o, shared);
+            Ok(eval::pieces::worth_it(&main, &mut interp, u64::MAX))
+        });
+        assert_eq!(planned.unwrap(), left_out, "{step}");
+        assert!(matches!(compared(&query, &opts), Ok(Some((_, true)))), "{step}");
+    }
+}
+
+/// A file of fixed width goes through the steps in pieces, as the Navigator writes them, in every code page of one byte a
+/// character, and however large it is.
+#[test]
+fn a_file_of_fixed_width_is_read_in_pieces() {
+    let dir = TempDir::new("pieces-fixed");
+    let mut opts = SourceOptions {
+        file_roots: vec![dir.to_path_buf()],
+        ..SourceOptions::default()
+    };
+    let names = ["Ann", "Zo\"e", "Bob \"B\"", "", "Łuk"];
+    for (page, l) in [
+        (65001, "Ł".as_bytes()),
+        (1250, b"\xA3"),
+        (850, b"\x9D"),
+        (1252, b"L"),
+    ] {
+        for (style, end) in [("None", "\n"), ("None", "\r\n"), ("Csv", "\n")] {
+            let mut bytes = b"Id  Name    Amount".to_vec();
+            bytes.extend_from_slice(end.as_bytes());
+            for i in 0..2000 {
+                let name = names[i % names.len()];
+                let line = format!("{i:04}{name:<8}{:>6}{end}", i * 7 % 1000);
+                let parts: Vec<&[u8]> = line.split('Ł').map(str::as_bytes).collect();
+                bytes.extend_from_slice(&parts.join(l));
+            }
+            std::fs::write(dir.join("fixed.txt"), bytes).unwrap();
+            let query = format!(
+                "let Source = Csv.Document(File.Contents(\"fixed.txt\"), [Delimiter={{0, 4, 12}}, Columns=3, \
+                 Encoding={page}, QuoteStyle=QuoteStyle.{style}]), \
+                 Trimmed = Table.TransformColumns(Source, {{{{\"Column1\", Text.Trim, type text}}, \
+                 {{\"Column2\", Text.Trim, type text}}, {{\"Column3\", Text.Trim, type text}}}}), \
+                 Promoted = Table.PromoteHeaders(Trimmed, [PromoteAllScalars=true]) in \
+                 Table.TransformColumnTypes(Promoted, {{{{\"Id\", Int64.Type}}}})"
+            );
+            match compared(&query, &opts) {
+                Ok(Some((pieces, true))) if pieces > 1 => {}
+                other => panic!("{page} {style}: {other:?}"),
+            }
+            let wanted = whole(&query, &opts).1;
+            opts.limits.max_bytes = 9_000;
+            assert!(whole(&query, &opts).0.is_err(), "the evaluator holds it");
+            assert_eq!(loaded(&query, &opts), (wanted, true), "{page} {style}");
+            opts.limits = crate::Limits::default();
+        }
+    }
 }
 
 /// The names of a step's columns are read from a few of its rows, and headers promoted under rows skipped are

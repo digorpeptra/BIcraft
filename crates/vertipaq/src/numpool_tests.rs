@@ -136,3 +136,63 @@ fn a_column_of_many_numbers_is_the_one_of_cells() {
         "{pooled}, {mixed}, {joined}"
     );
 }
+
+/// Numbers made those of another kind where they are: the column of each row's own, which takes more rows after; one
+/// that holds another number, or two that would be one, stays as it was.
+#[test]
+fn numbers_turned_into_another_kind_are_those_of_the_rows() {
+    let real = |x: f64| CellValue::Real(x);
+    let whole: Vec<CellValue> = (0..300).map(|i| real(f64::from(i * 7 % 211) - 40.0)).collect();
+    let with = |more: &[CellValue]| [&whole[..], &[CellValue::Null], more, &whole[..9]].concat();
+    let ints: Vec<CellValue> = (0..300).map(|i| CellValue::Int(i * 5 % 199 - 30)).collect();
+    let past = [&ints[..], &[CellValue::Int((1 << 53) + 1)]].concat();
+    let to_int = |v: &CellValue| match v {
+        CellValue::Real(x) => CellValue::Int(*x as i64),
+        v => v.clone(),
+    };
+    let to_real = |v: &CellValue| match v {
+        CellValue::Int(n) => CellValue::Real(*n as f64),
+        v => v.clone(),
+    };
+    let to_date = |v: &CellValue| match v {
+        CellValue::Real(x) => CellValue::DateTime(*x),
+        v => v.clone(),
+    };
+    type Each<'f> = &'f dyn Fn(&CellValue) -> CellValue;
+    let cases: [(Vec<CellValue>, NumberKind, Option<Each<'_>>); 8] = [
+        (with(&[]), NumberKind::Int, Some(&to_int)),
+        (with(&[real(0.5)]), NumberKind::Int, None),
+        (with(&[real(9.1e15)]), NumberKind::Int, None),
+        (with(&[real(-0.0)]), NumberKind::Int, None),
+        (
+            with(&[real(0.5), real(f64::NAN)]),
+            NumberKind::DateTime,
+            Some(&to_date),
+        ),
+        (with(&[]), NumberKind::Decimal, None),
+        (ints, NumberKind::Real, Some(&to_real)),
+        (past, NumberKind::Real, None),
+    ];
+    for (rows, kind, each) in cases {
+        let mut column = CodedColumn::from_slice(&rows).unwrap();
+        assert!(column.numbers().is_some());
+        assert_eq!(column.turn_into(kind), each.is_some(), "{kind:?}");
+        let mut want: Vec<CellValue> = match each {
+            Some(each) => rows.iter().map(each).collect(),
+            None => rows,
+        };
+        let bits = |v: &[CellValue]| v.iter().map(bits_and_kind).collect::<Vec<_>>();
+        assert_eq!(bits(&column.to_vec()), bits(&want), "{kind:?}");
+        let more: Vec<CellValue> = want
+            .iter()
+            .rev()
+            .cloned()
+            .chain([CellValue::Int(77_777)])
+            .collect();
+        column.extend(more.iter().cloned()).unwrap();
+        want.extend(more);
+        let again = CodedColumn::from_slice(&want).unwrap();
+        assert_eq!(bits(&column.to_vec()), bits(&want), "{kind:?}");
+        assert_eq!(column.distinct_len(), again.distinct_len(), "{kind:?}");
+    }
+}

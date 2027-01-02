@@ -4992,3 +4992,30 @@ changes (halves joined as codes, what is not reserved counted); the sessions of 
 - **Each command by itself**, two cores, 30 M rows under 1 GB: a load 6.9 s and 817 MB, a save 0.6 s and 185 MB, a calculated column 1.5 s and 715 MB, a refresh 5.3 s and 757 MB, a PDF 2.2 s and 860 MB; a load peaks at 1,217 MB under 2 GB, 911 in 0.15.2.
 - **A whole session under 1 GB** does what 10 M rows ask, but for a column and a table of as many values. With 30 M rows it is refused the table by three columns and the save of a calculated column, which 0.15.2 did (6.0 and 8.2 s), and one step was still killed ([G1068](gaps-done.md#g1068-the-new-engine-on-a-small-computer-2026-12-29-closed-2027-01-01)).
 - **The window does not freeze.** The desktop app on a virtual screen, two cores, 4 and 2 GB, 10 and 30 M rows (`small_window.py`): while a report opens, a page is shown, a slicer clicked and a long table asked, the longest wait between two frames is 89 ms (102 in 0.15.2). The report of 30 M rows is there after 5.2 s instead of 18.2 under 4 GB, and 6.3 instead of 9.5 under 2.
+
+## A calculated table and a calculated column of many rows (2027-01-02)
+
+Lot `large-work-little-memory` (G438, G506). Release build without link-time optimisation, 4 cores, 16 GB, one run each; BIcraft's own time and peak of resident memory, before and after. Synthetic tables of 5 million rows and five columns: numbers that repeat, texts, nearly all different values.
+
+| `T = SELECTCOLUMNS(…)` of every row, then saved | Before | After | The same table loaded |
+|---|--:|--:|--:|
+| numbers, `.pbix` | 5.0 s, 1,420 MB | 1.0 s, 484 MB | 0.5 to 0.9 s, 434 to 448 MB |
+| texts, `.pbix` | 11.5 s, 2,029 MB | 3.5 s, 616 MB | 1.5 to 2.4 s, 891 to 931 MB |
+| nearly all different, `.pbix` | 15.7 s, 2,437 MB | 9.2 s, 1,808 MB | 4.5 to 5.8 s, 1,607 to 1,708 MB |
+| numbers, project | 6.4 s, 1,448 MB | 1.9 s, 467 MB | 0.7 s, 297 MB |
+| texts, project | 18.7 s, 2,272 MB | 6.0 s, 688 MB | 2.2 s, 730 MB |
+| nearly all different, project | 20.8 s, 3,333 MB | 10.2 s, 1,829 MB | 2.8 to 3.4 s, 680 MB |
+
+Distinct counts, sums and first rows are the same in the files of both builds. In a project, the loaded table is refreshed alone.
+
+30 million rows (`cargo xtask small-machine gen --long 30000000`), a column added and saved, under a limit of memory:
+
+| Column | Before | After |
+|---|---|---|
+| a decimal number of two columns | refused at 3 and 4 GB; 18.0 s, 2,853 MB at 6 GB | 8.4 to 9.4 s, 2,450 MB at 3 GB; refused by name from 1 to 2.8 GB |
+| a text of two columns | ended by the system at 3 and 8 GB, refused at 4 | 17 s, 2,070 to 2,190 MB at 3 GB, done at 2.8; refused by name from 1 to 2.5 GB |
+| a whole number | refused at 3 and 4 GB; 14.9 s at 8 GB | 7.6 to 11 s, 1,510 MB from 2 GB on; refused by name at 1 GB |
+
+A calculated table of these rows and of that column was refused at 3, 4 and 8 GB. At 3 GB it now takes 14 s and 2,760 MB for numbers, 24 s and 2,220 MB for texts, 14 s and 1,820 MB for whole numbers; refused by name below. Nothing was ended by the system at 1, 2, 2.5 and 3 GB.
+
+A redacted copy: 10 million rows of a star schema from 800 MB on, 495 MB at most (501 before); 30 million rows of two columns from 600 MB on (800 before); 1.5 million long texts from 1,900 MB on. None ended by the system at 14 limits.

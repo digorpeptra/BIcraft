@@ -1697,7 +1697,7 @@ failed on 2026-12-27.
 
 ### On by default: what no suite had run (2026-12-29)
 
-Branch `claude/switched-on-checked` on `lead-merge-1225c`, Linux, 4 cores. What it corrected and what is left: [G1040](../gaps-open.md#g1040-the-engine-on-by-default-run-where-no-suite-had-run-it-what-is-left-2026-12-29).
+Branch `claude/switched-on-checked` on `lead-merge-1225c`, Linux, 4 cores. What it corrected and what is left: [G1040](gaps-done.md#g1040-the-engine-on-by-default-run-where-no-suite-had-run-it-what-is-left-2026-12-29-closed-2027-01-02).
 
 **The suites of `bicraft-engine`, `bicraft-engine-tests` and `bicraft-mcp`**, by the threads of a scan (`BICRAFT_SCAN_THREADS`). The three that failed did so on any number of threads: tests that branches merged on the same day had left asking the wrong engine (two), or expecting an error that [G820](gaps-done.md#g820-a-product-whose-total-is-past-a-currency-2026-12-25-closed-2026-12-28) answers.
 

@@ -21,6 +21,7 @@ import { sinCos } from "./arcs";
 import { Cells, GAP, GridOut, groups, put } from "./multiples";
 import { formatNumber } from "./runtime/format";
 import { rowColorIn } from "./runtime/fills";
+import { widerIn } from "./runtime/identity";
 
 /** Most sparkline points drawn as dots (each a data point); beyond, only the latest. */
 export const MAX_DOTS = 60;
@@ -113,6 +114,8 @@ interface G {
     st: TextOpts;
     rt: TextOpts;
     vsOwn: number | null;
+    /** How much wider the value's font is than the layouts take a letter to be. */
+    wide: number;
     minText: string;
     maxText: string;
     /** The variance line ("" without a target or previous value) and its ink. */
@@ -355,6 +358,7 @@ function prepare(input: any, k: Look, keep: number[], same: Shared | null): G | 
         valText: !shownOr(tl, true) ? "" : new FormatUnit(f, lang).label(tl, val, Math.abs(val), fmtNum(val, f, lang)),
         tl,
         vsOwn: tl.set.size > 0 ? tl.set.size : null,
+        wide: widerIn(k, "values", tl.set.family),
         minText: fmtNum(min, scaleF, lang),
         maxText: fmtNum(max, scaleF, lang),
         varText,
@@ -552,7 +556,7 @@ function arcStyle(out: Out, k: Look, g: G, input: any, trend: boolean, w: number
         // texts when they are in its way, to the band, at the value
         const boxes: number[][] = [];
         if (s !== "") {
-            const sw = broad(s, vs) / 2;
+            const sw = Math.max(broad(s, vs), est(s, vs) * g.wide) / 2;
             boxes.push([cx - sw, vy - vs / 2, cx + sw, vy + vs / 2]);
         }
         if (pick !== null) {
@@ -612,7 +616,7 @@ function bulletStyle(out: Out, k: Look, g: G, input: any, trend: boolean, w: num
         out.hits.push(valueHit(g, p.length));
         p.push(dressed(textW(PAD + 2, hy, s, vs, k.label, "start", 0, 700), g.tl));
     }
-    const room = w - 2 * PAD - est(s, vs) - 12;
+    const room = w - 2 * PAD - est(s, vs) * g.wide - 12;
     const v = wholeVariance(g, k.name, room);
     if (v !== "") {
         p.push(textW(w - PAD - 2, hy, v, k.name, g.varInk, "end", 0, 600));
@@ -764,7 +768,7 @@ function zoneStyle(out: Out, k: Look, g: G, input: any, w: number, h: number): v
     const vs = wholeSize(g, Math.min(Math.max(h * 0.16, 14), 30), inner * 0.6);
     const s = wholeText(g, vs, inner * 0.6);
     let y = PAD + vs + 4;
-    const wide = est(s, vs);
+    const wide = est(s, vs) * g.wide;
     const hy = PAD + vs / 2 + 2;
     if (s !== "") {
         out.hits.push(valueHit(g, p.length));
@@ -898,15 +902,13 @@ function wholeVariance(g: G, size: number, room: number): string {
 
 /** The value where it is whole in `room` pixels at `size`, else nothing. */
 function wholeText(g: G, size: number, room: number): string {
-    return est(g.valText, size) <= room ? g.valText : "";
+    return est(g.valText, size) * g.wide <= room ? g.valText : "";
 }
 
-/** The size the value is written at: the one set, else `size`, less when it takes more than `room` pixels (a number cut short is another number). */
-function wholeSize(g: G, size: number, room: number): number {
-    if (g.vsOwn !== null) {
-        return g.vsOwn;
-    }
-    const wide = est(g.valText, size);
+/** The size the value is written at: the one set, else `def`, less when it takes more than `room` pixels (a number cut short is another number). */
+function wholeSize(g: G, def: number, room: number): number {
+    const size = g.vsOwn !== null ? g.vsOwn : def;
+    const wide = est(g.valText, size) * g.wide;
     if (wide <= room || room <= 0) {
         return size;
     }

@@ -1,0 +1,11 @@
+calendar.bim, weekly.bim, bidi.bim: synthetic models, ours: calendars of several kinds, a balance by week, and
+../window_functions/model.bim with a relationship that filters both ways. The queries whose `model` is `win` are asked
+of ../window_functions/model.bim itself, a synthetic model of ours too.
+
+queries.json: 1,080 DAX queries, ours, each with its model.
+
+expected.json: the columns and rows Microsoft's Analysis Services engine returned for each. The file says with which
+version (`engine`: that of Power BI Desktop 2.160.1151.0, locale 1033) and when (`recorded`: 2026-12-03).
+Black box only: our file in, the engine's answers out; no engine message is kept, a refused question has `error` alone.
+How the answers are compared: docs/dev/dax-oracle.md.
+Read by `leftovers_oracle_matches_the_engine`, crates/engine/tests/model/dax_query_tests.rs.

@@ -2330,6 +2330,7 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
         let top = t0 + reserve;
         let y = |x: f64| bb - low - tk.f(x) * (bb - low - top);
         let every_t = axes::tick_every(bb - top - low, tk.ticks.len(), vpx);
+        crate::plot_ground::draw(cv, ctx, f, (l, top, r - l, bb - top));
         for (k, t) in tk.ticks.iter().enumerate() {
             // no gridlines with both axes hidden (Desktop 2.160.1151.0)
             if f.y.gridlines && !edge {
@@ -2692,8 +2693,7 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
                     .iter()
                     .map(|t| ctx.in_font(&f.x.font, || tw(ctx, &t.1, cpx)))
                     .fold(0.0f32, f32::max),
-                None => cd
-                    .cats
+                None => names
                     .iter()
                     .take(400)
                     .map(|c| ctx.in_font(&f.x.font, || tw(ctx, c, cpx)))
@@ -2704,7 +2704,12 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
             0.0
         };
         let more = if fluent2_bars(ctx) { BAR_NAMES_MORE } else { 0.0 };
-        let l = y_tw + if f.x.show { cw + more + 9.5 } else { 2.0 };
+        // the columns of the outer levels, left of the names of the innermost one
+        let beside = by_level.as_ref().filter(|_| f.x.show && ta.is_none());
+        let most = b.w * f.x.max_margin.unwrap_or(axes::MAX_MARGIN);
+        let outer = beside.map_or_else(Vec::new, |t| ctx.in_font(&f.x.font, || t.columns(ctx, cpx, most)));
+        let outer_w: f32 = outer.iter().sum();
+        let l = y_tw + outer_w + if f.x.show { cw + more + 9.5 } else { 2.0 };
         let scroll = if bands.scrolls() { axes::SCROLL } else { 0.0 };
         let bar_h = cluster(bands.bar, m, ctx).0;
         // with the value axis hidden Desktop 2.161 keeps the text's width only, so the label of a
@@ -2791,6 +2796,7 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
             place_legend(cv, ctx, f, &items(ser), &cd.legend_name, b);
         }
         let x = |v: f64| l + low + tk.f(v) * (xr - l - low);
+        crate::plot_ground::draw(cv, ctx, f, (l, t0, xr - l, bb - t0));
         let every_t = (((tl
             .iter()
             .map(|t| ctx.in_font(&f.y.font, || tw(ctx, t, vpx)))
@@ -3051,7 +3057,7 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
                 let t = ctx.in_font(&f.x.font, || {
                     fit(
                         ctx,
-                        cd.cats.get(i).map(String::as_str).unwrap_or(""),
+                        names.get(i).map(String::as_str).unwrap_or(""),
                         (cw - 4.0).max(cpx),
                         cpx,
                     )
@@ -3060,6 +3066,13 @@ pub fn bar_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o
                     tx(cv, ctx, l - 9.5, t0 + bands.mid(i), &t, cpx, ccolor, Anchor::End)
                 });
                 i += every;
+            }
+            if let Some(t) = beside {
+                let of = (bands.step, cpx, ccolor);
+                let at = (y_tw + outer_w, l, outer.as_slice());
+                ctx.in_font(&f.x.font, || {
+                    t.draw_beside(cv, ctx, &bands.shown(), of, &|i| t0 + bands.mid(i), at);
+                });
             }
         }
         if bands.scrolls() {
@@ -3706,6 +3719,7 @@ fn lines_in(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, o: Lin
     };
     let vcolor = f.y.color.unwrap_or(ctx.muted);
     let every_t = axes::tick_every(bb - top_l, tk_l.ticks.len(), vpx);
+    crate::plot_ground::draw(cv, ctx, f, (l, t0, r - l, bb - t0));
     for (k, t) in tk_l.ticks.iter().enumerate() {
         if f.y.gridlines {
             let (gc, gw, gd) = grid_of(&f.y, ctx);
@@ -4648,7 +4662,12 @@ pub fn waterfall_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<
                 bhi = bhi.max(run);
             }
             None => {
-                steps.push((c.clone(), run, run + x, x, WaterfallStep::Change, i));
+                // (the categories not given are one step, so that the total is theirs too)
+                let kind = match cd.rest == Some(i) {
+                    true => WaterfallStep::Other,
+                    false => WaterfallStep::Change,
+                };
+                steps.push((c.clone(), run, run + x, x, kind, i));
                 run += x;
             }
         }
@@ -4690,7 +4709,7 @@ pub fn waterfall_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<
             (ctx.t("total", "Total"), whole),
         ];
         // a breakdown's legend also lists Other, with or without an Other step
-        if broken {
+        if broken || cd.rest.is_some() {
             items.push((ctx.t("other", "Other"), rest));
         }
         items
@@ -4844,6 +4863,7 @@ pub fn waterfall_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<
         place_legend(cv, ctx, f, items, "", b);
     }
     let y = |x: f64| bb - tk.f(x) * (bb - t0);
+    crate::plot_ground::draw(cv, ctx, f, (l, t0, r - l, bb - t0));
     for (k, t) in tk.ticks.iter().enumerate() {
         if f.y.gridlines {
             let (gc, gw, gd) = grid_of(&f.y, ctx);
@@ -5234,6 +5254,7 @@ pub fn scatter_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
     };
     let xf = |x: f64| l + tkx.f(x) * (r - l);
     let yf = |y: f64| bb - tky.f(y) * (bb - t0);
+    crate::plot_ground::draw(cv, ctx, f, (l, t0, r - l, bb - t0));
     for (k, t) in tky.ticks.iter().enumerate() {
         if f.y.gridlines {
             let (gc, gw, gd) = grid_of(&f.y, ctx);
@@ -5354,10 +5375,11 @@ pub fn scatter_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
         // (the cells name the legend's values in the order of the points, the legend in its own)
         let names = crate::heat::legend_of(ds).iter().map(|l| leg_at.get(&key_of(l)));
         let inks: Vec<(String, Rgb)> = names.filter_map(|i| its.get(*i?).cloned()).collect();
+        let past = crowd.map(|c| crate::heat::past_ends(c, f));
         let plot = crate::heat::Plot {
             x: &xf,
             y: &yf,
-            ends: ([tkx.lo, tkx.hi], [tky.lo, tky.hi]),
+            past: &|x, y| past.as_ref().is_some_and(|p| p(x, y)),
             columns: (xi, yi),
         };
         crate::heat::cells(cv, ds, h, &plot, (one_color, &inks), ctx);

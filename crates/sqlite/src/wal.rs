@@ -10,8 +10,9 @@
 //! takes the size of the last commit. A WAL with a bad header or no valid commit changes nothing,
 //! as in SQLite.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 
+use crate::changes::Changes;
 use crate::{Result, corrupt};
 
 const WAL_HEADER: usize = 32;
@@ -46,6 +47,14 @@ fn checksum(big_endian: bool, data: &[u8], mut s: (u32, u32)) -> (u32, u32) {
 /// is not a power of two from 512 to 65536, or whose commit claims more pages than the database
 /// and the log hold together, is [`crate::Error::Corrupt`].
 pub fn apply_wal(db: &[u8], wal: &[u8]) -> Result<Vec<u8>> {
+    Ok(match committed(db.len() as u64, wal)? {
+        Some(c) => c.applied(db, wal),
+        None => db.to_vec(),
+    })
+}
+
+/// The pages the committed frames of `wal` change in a database of `db_len` bytes; `None` when there is no such frame.
+pub(crate) fn committed(db_len: u64, wal: &[u8]) -> Result<Option<Changes>> {
     let (Some(magic), Some(page_size), Some(salt1), Some(salt2), Some(c1), Some(c2)) = (
         u32_at(wal, 0),
         u32_at(wal, 8),
@@ -54,16 +63,16 @@ pub fn apply_wal(db: &[u8], wal: &[u8]) -> Result<Vec<u8>> {
         u32_at(wal, 24),
         u32_at(wal, 28),
     ) else {
-        return Ok(db.to_vec());
+        return Ok(None);
     };
     let big_endian = match magic {
         MAGIC_BE => true,
         MAGIC_LE => false,
-        _ => return Ok(db.to_vec()),
+        _ => return Ok(None),
     };
     let start = checksum(big_endian, wal.get(..24).unwrap_or_default(), (0, 0));
     if start != (c1, c2) {
-        return Ok(db.to_vec());
+        return Ok(None);
     }
     if !(512..=65536).contains(&page_size) || !page_size.is_power_of_two() {
         return Err(corrupt(format!("WAL page size {page_size}")));
@@ -71,7 +80,7 @@ pub fn apply_wal(db: &[u8], wal: &[u8]) -> Result<Vec<u8>> {
     let page = page_size as usize;
     let frame_len = FRAME_HEADER + page;
     // page number -> offset of the page's bytes in the WAL, committed frames only
-    let mut committed: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut committed: HashMap<u32, usize> = HashMap::new();
     let mut pending: Vec<(u32, usize)> = Vec::new();
     let mut size: Option<u32> = None;
     let mut sum = start;
@@ -102,27 +111,20 @@ pub fn apply_wal(db: &[u8], wal: &[u8]) -> Result<Vec<u8>> {
         }
         at += frame_len;
     }
-    let Some(pages) = size else {
-        return Ok(db.to_vec());
+    let Some(count) = size else {
+        return Ok(None);
     };
-    let len = (pages as usize)
-        .checked_mul(page)
-        .filter(|&n| n <= db.len().saturating_add(wal.len()))
-        .ok_or_else(|| corrupt(format!("the WAL commits {pages} pages, more than the files hold")))?;
-    let mut out = db.get(..len.min(db.len())).unwrap_or_default().to_vec();
-    out.resize(len, 0);
-    for (pgno, from) in committed {
-        let Some((to, to_end)) = (pgno as usize - 1)
-            .checked_mul(page)
-            .and_then(|to| Some((to, to.checked_add(page)?)))
-        else {
-            continue;
-        };
-        if let (Some(dst), Some(src)) = (out.get_mut(to..to_end), wal.get(from..from + page)) {
-            dst.copy_from_slice(src);
-        }
+    let len = u64::from(count) * u64::from(page_size);
+    if len > db_len.saturating_add(wal.len() as u64) {
+        return Err(corrupt(format!(
+            "the WAL commits {count} pages, more than the files hold"
+        )));
     }
-    Ok(out)
+    Ok(Some(Changes {
+        page,
+        pages: committed,
+        len,
+    }))
 }
 
 #[cfg(test)]

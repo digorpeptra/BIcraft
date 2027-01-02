@@ -228,14 +228,16 @@ for the first role, two for the last). **Now** it brings what it asks, the keys 
 | `Customer[Segment] IN {"S1", "S2"}` (20,000 clients, more than a statement names) | 1,324,614 | 28,782 | 69,752 | 432,952 | 5 | 4.4 | 0.4 | 2.8 |
 | `LEFT(Sales[Channel], 1) = "W"` | 575,475 | 8,782 | 40,677 | 179,609 | 8 | 2.2 | 0.4 | 1.6 |
 | `Sales[Price] > 19.5` (a double) | 1,350,414 | 8,777 | 96,794 | 976,009 | 4 | 5.2 | 0.5 | 3.2 |
+| `ROUND([Turnover] / 1000, 0) > 1200` on the products (2027-01-02, 79 visuals) | 1,358,177 | 20,027 | 80,799 | 653,278 | 3 | 2.7 | 0.9 | 3.8 |
+| `SUMX(VALUES(Calendar[Year]), [Turnover]) > 2000000` on the products (the same) | 1,364,021 | 30,294 | 69,663 | 271,773 | 3 | 2.7 | 0.8 | 2.6 |
 
 A visual read as rows here brings those of the columns it reads that its filters keep, not the table's: the source would send about as many groups as rows, mostly under the roles that keep few
 sales. The two errors of `Calendar[Year]` are the shipped quantities: a measure may not activate a relationship to a table that a role restricts, and every row is still read to say so.
 The clients of last year are the most rows of most roles, as without one.
 
-The values are those of the rows kept, for each of the twelve roles and each visual, on a small shop of 200,000 sales (`BICRAFT_DQ_VISUALS_CHECK=1`).
+The values are those of the rows kept, for each of the fourteen roles and each visual, on a small shop of 200,000 sales (`BICRAFT_DQ_VISUALS_CHECK=1`).
 
 ```sh
-BICRAFT_DQ_VISUALS_ROLE=category cargo test -p bicraft-engine --lib visuals_ask_for_their_groups -- --nocapture   # the twelve names are SHOP_ROLES
+BICRAFT_DQ_VISUALS_ROLE=category cargo test -p bicraft-engine --lib visuals_ask_for_their_groups -- --nocapture   # the names are SHOP_ROLES
 BICRAFT_DQ_VISUALS_OVER_ROWS=1 BICRAFT_DQ_VISUALS_ROLE=category …                                                 # as before
 ```

@@ -328,6 +328,7 @@ impl Connector for SalesforceConnector {
             client,
             reports: function == REPORTS,
             listing: None,
+            cut: None,
             columns: HashMap::new(),
         }))
     }
@@ -340,6 +341,8 @@ struct SfSource {
     reports: bool,
     /// The objects (name, name) or reports (name, id) listed.
     listing: Option<Vec<(String, String)>>,
+    /// What the last report read lacks.
+    cut: Option<String>,
     /// An object's fields or a report's (keys, columns), by navigation name.
     columns: HashMap<String, Vec<RemoteColumn>>,
 }
@@ -534,12 +537,14 @@ impl SfSource {
             row(&wanted, r)?;
             Ok(true)
         };
+        self.cut = None;
         if self.reports {
             let name = self.name(&q.table)?.to_string();
             let id = self.report_id(&name)?;
             let run = self.client.report_run(&id)?;
             let (_, cols) = reply::report_columns(&run)?;
             let rows = reply::report_rows(&run, &cols, max_rows)?;
+            let cut = reply::report_cut(&run, &name, rows.len());
             let index: Vec<usize> = read
                 .iter()
                 .map(|c| cols.iter().position(|x| x.name == c.name))
@@ -559,6 +564,8 @@ impl SfSource {
                     break;
                 }
             }
+            // (the rows that the query asks for came all the same)
+            self.cut = cut.filter(|_| kept < keep);
         } else {
             let object = self.name(&q.table)?.to_string();
             if read.is_empty() {
@@ -620,6 +627,10 @@ impl Source for SfSource {
             Ok(())
         })?;
         Ok(RemoteRows { columns, rows })
+    }
+
+    fn cut(&mut self) -> Option<String> {
+        self.cut.clone()
     }
 
     fn fetch_chunked(

@@ -1,4 +1,4 @@
-//! Theme and formatting for the live-viewer snapshot (M8.2, `docs/dev/interface.md`, "Formatting keys for the
+//! Theme and formatting for the live-viewer snapshot (M8.2, `docs/dev/viewer.md`, "Formatting keys for the
 //! renderer").
 //!
 //! Role: convert theme colour
@@ -744,6 +744,75 @@ pub(crate) fn swatch(r: &Report, id: i64) -> Option<String> {
     )
 }
 
+/// `v`, one of BIcraft's visuals `b`, with the settings Power BI Desktop gives it from the report's theme: each property
+/// its capabilities declare that the theme's general styles or those of its type set, where the visual sets nothing
+/// itself (docs/formats/visual-identity.md "Over the base theme"). `None` when the theme gives it nothing. The
+/// identity's own objects are read from the theme by [`crate::identity::of_visual`]; a size comes as a text, which our
+/// visuals leave aside.
+pub(crate) fn with_styles(
+    v: &Visual,
+    b: &crate::builtin_visuals::BuiltinVisual,
+    theme: Option<&Theme>,
+) -> Option<Visual> {
+    let t = theme?;
+    let declared = b.objects()?;
+    let base = t.styles.first().filter(|_| t.fluent2).map(fluent2::passed);
+    let styles = base.iter().chain(t.styles.iter().skip(usize::from(t.fluent2)));
+    let mut given: Map<String, Value> = Map::new();
+    for styles in styles {
+        for key in ["*", b.guid] {
+            let of_type = styles
+                .get(key)
+                .and_then(|s| s.get("*"))
+                .and_then(Value::as_object);
+            for (object, entries) in of_type.into_iter().flatten().take(500) {
+                let Some(known) = declared.get(object).and_then(|o| o.get("properties")) else {
+                    continue;
+                };
+                if crate::identity::is_own_object(object) {
+                    continue;
+                }
+                let Some(entry) = entries.get(0) else { continue };
+                for (name, _) in entry.as_object().into_iter().flatten().take(200) {
+                    if known.get(name).is_none() || name.to_ascii_lowercase().ends_with("fontsize") {
+                        continue;
+                    }
+                    let lit = match prop(entry, name, true, theme) {
+                        Some(Prop::Bool(x)) => crate::rich::bool_lit(x),
+                        Some(Prop::Num(x)) => crate::rich::num_lit(x),
+                        Some(Prop::Text(x)) => crate::rich::text_lit(&x),
+                        Some(Prop::Color(c)) => crate::rich::color_lit(&c),
+                        None => continue,
+                    };
+                    let props = given.entry(object.clone()).or_insert_with(|| json!({}));
+                    if let Some(props) = props.as_object_mut() {
+                        props.insert(name.clone(), lit);
+                    }
+                }
+            }
+        }
+    }
+    if given.is_empty() {
+        return None;
+    }
+    let mut out = v.clone();
+    for (object, props) in &given {
+        // (an object that is not written as one is left as it is)
+        let Ok(list) = crate::rich::object_list(&mut out, "objects", object) else {
+            continue;
+        };
+        let Ok(own) = crate::rich::plain_props(list) else {
+            continue;
+        };
+        for (name, lit) in props.as_object().into_iter().flatten() {
+            if !own.contains_key(name) {
+                own.insert(name.clone(), lit.clone());
+            }
+        }
+    }
+    Some(out)
+}
+
 /// `objects` with each theme colour (`{"expr": {"ThemeDataColor": …}}`, as Power BI Desktop saves
 /// a colour picked from the theme's swatches) replaced by its `'#RRGGBB'` literal under `theme`,
 /// for readers that take literals only (BIcraft's own visuals); `None` when it holds none.
@@ -1033,6 +1102,7 @@ pub(crate) fn visual_format(v: &Visual, theme: Option<&Theme>) -> Value {
                 ("color", &["fontColor"]),
                 ("background", &["background"]),
                 ("alignment", &["alignment"]),
+                ("wrap", &["titleWrap"]),
                 ("font_family", &["fontFamily"]),
                 ("bold", &["bold"]),
                 ("italic", &["italic"]),
@@ -1091,6 +1161,7 @@ pub(crate) fn visual_format(v: &Visual, theme: Option<&Theme>) -> Value {
                 ("font_size", &["fontSize"]),
                 ("color", &["fontColor"]),
                 ("alignment", &["alignment"]),
+                ("wrap", &["titleWrap"]),
                 ("font_family", &["fontFamily"]),
                 ("bold", &["bold"]),
                 ("italic", &["italic"]),
@@ -1296,8 +1367,29 @@ pub(crate) fn page_wallpaper(p: &Page, theme: Option<&Theme>) -> (Option<String>
     (color, transparency)
 }
 
+/// The transparency of a page's own colour where neither the page nor a theme file says one, under a Fluent 2 base
+/// theme: Power BI Desktop 2.161.851.0 showed `#1F1F1F` as `#3B3B3B`, an eighth of white (2027-01-01, G1500).
+const UNSAID_PAGE_TRANSPARENCY: f64 = 12.5;
+
 /// The page background transparency (0–100), when the page or the theme sets one.
 pub(crate) fn page_background_transparency(p: &Page, theme: Option<&Theme>) -> Option<f64> {
+    if let Some(t) = theme.filter(|t| t.fluent2) {
+        let entries = page_entries(p, theme, "background");
+        let own = entries.iter().find(|(_, from_theme)| !from_theme);
+        let colored = own.is_some_and(|(e, _)| {
+            let has = |k: &str| e.get("properties").is_some_and(|p| p.get(k).is_some());
+            has("color") && !has("image")
+        });
+        // (the first styles are BIcraft's measure of the base theme, for the base theme's own colour)
+        let measured = t.styles.first().and_then(|s| s.pointer("/page/*/background/0"));
+        let said = entries
+            .iter()
+            .filter(|(e, _)| !measured.is_some_and(|m| std::ptr::eq(m, *e)))
+            .any(|(e, from_theme)| prop(e, "transparency", *from_theme, theme).is_some());
+        if colored && !said {
+            return Some(UNSAID_PAGE_TRANSPARENCY);
+        }
+    }
     match last_prop(&page_entries(p, theme, "background"), "transparency", theme) {
         Some(Prop::Num(x)) => Some(x.clamp(0.0, 100.0)),
         _ => None,
@@ -1335,6 +1427,15 @@ pub(crate) fn entry_value(
     theme: Option<&Theme>,
 ) -> Option<Value> {
     prop(entry, name, from_theme, theme).map(|p| prop_json(&p))
+}
+
+/// What the theme's styles for the visuals of type `ty` alone say of `object`, the last theme's.
+pub(crate) fn type_entry<'a>(theme: Option<&'a Theme>, ty: &str, object: &str) -> Option<&'a Value> {
+    theme?
+        .styles
+        .iter()
+        .rev()
+        .find_map(|s| s.get(ty)?.get("*")?.get(object)?.get(0))
 }
 
 /// Style sources of visual object `object`, lowest priority first (see `sources`).

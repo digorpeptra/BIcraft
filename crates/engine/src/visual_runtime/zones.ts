@@ -224,6 +224,10 @@ export function arrange<T extends Drawing>(k: Look, turned: boolean, first: numb
         area = cut(area, notice.top ? "Top" : "Bottom", notice.row)[1];
     }
     const key = lay("key", area[2], area[3]).key || null;
+    if (!key && z.legendZone) {
+        // (the names stand at the ends of the lines, or beside the parts, or it is switched off)
+        lose("noLegend");
+    }
     const pass: Pass = key ? "chart" : "alone";
     const num = (section: string, name: string): number | null => setting(z, section, name, null);
     const inset = Math.min(num("chartZone", "margin") || 0, area[2] / 6, area[3] / 6);

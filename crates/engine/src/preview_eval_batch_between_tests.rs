@@ -438,6 +438,32 @@ fn members_that_tie_with_the_last_come_along() {
     }
 }
 
+/// Rows between limits chosen under filters of `CALCULATETABLE` are iterated under the filters around it: a measure of theirs is
+/// that of the product shown, not of the one the rows were chosen under, whatever there are of rows and cells.
+#[test]
+fn a_measure_of_rows_between_limits_is_under_the_filters_around() {
+    let mut s = members_of(300, 40);
+    let limits = "FILTER(ALL(T[k]), T[k] <= c)";
+    for x in [
+        format!("SUMX(CALCULATETABLE({limits}, ALL(T[q])), [M])"),
+        format!("SUMX(CALCULATETABLE({limits}, T[q] = 9), [M])"),
+        format!("SUMX(CALCULATETABLE({limits}, ALL(T[q])), [M] - m)"),
+        format!("SUMX(CALCULATETABLE({limits}, ALL(T[q])), COUNTROWS(VALUES(T[q])))"),
+        format!("MAXX(CALCULATETABLE(TOPN(3, {limits}, T[k], DESC), ALL(T[q])), [M])"),
+        format!("SUMX(TOPN(3, CALCULATETABLE({limits}, ALL(T[q])), T[k], DESC), [M])"),
+        "SUMX(CALCULATETABLE(WINDOW(-9, REL, 0, REL, ALL(T[k]), ORDERBY(T[k])), ALL(T[q])), [M])".to_string(),
+        format!("VAR rows = CALCULATETABLE({limits}, ALL(T[q])) RETURN SUMX(rows, [M])"),
+    ] {
+        let q = format!(
+            "EVALUATE CALCULATETABLE(ADDCOLUMNS(ALL(T[k]), \"a\", VAR c = T[k] VAR m = [M] RETURN {x}), T[q] < 20)"
+        );
+        let (got, why) = by_blocks(&mut s, &q);
+        assert_eq!(why, None, "{q}");
+        let want = reference(&mut s, &q);
+        assert!(as_the_reference(&want, &got, false), "{q}\n  {want:?}\n  {got:?}");
+    }
+}
+
 /// The work of a rank among all the members, and of a sum of those between two limits, grows as the members and not as their pairs:
 /// the rows a question visits tell, whatever the machine.
 #[test]

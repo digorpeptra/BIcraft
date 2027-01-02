@@ -145,6 +145,30 @@ pub(crate) fn doc(classes: &Map<String, Value>, title: Option<&str>) -> Value {
     doc
 }
 
+/// What the base theme gives BIcraft's own visuals, as a `visualStyles` document: the settings Power BI Desktop
+/// 2.161.851.0 handed them in reports of ours (G1490, docs/formats/visual-identity.md "Over the base theme"). `styles`
+/// is [`doc`]'s, which has the colours; its legend's colour was not handed, and the sizes came as texts, which the
+/// visuals leave aside.
+pub(crate) fn passed(styles: &Value) -> Value {
+    let of = |object: &str, prop: &str| {
+        styles
+            .pointer(&format!("/*/*/{object}/0/{prop}"))
+            .cloned()
+            .unwrap_or_default()
+    };
+    json!({"*": {"*": {
+        "categoryAxis": [{"labelColor": of("categoryAxis", "labelColor"), "showAxisTitle": false}],
+        "valueAxis": [{
+            "labelColor": of("valueAxis", "labelColor"),
+            "gridlineColor": of("valueAxis", "gridlineColor"),
+            "gridlineStyle": "solid",
+            "showAxisTitle": false,
+        }],
+        "legend": [{"position": "Bottom", "showTitle": false}],
+        "plotArea": [{"transparency": 0}],
+    }}})
+}
+
 /// The measured styles of charts, part-of-whole visuals, matrices, shapes, buttons, text boxes
 /// and page navigators (`visualStyles` entries by visual type).
 fn visual_styles() -> Value {

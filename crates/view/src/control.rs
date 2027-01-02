@@ -389,23 +389,24 @@ impl Relay {
         let mine = |i: &Item| i.page.as_deref() == key;
         let mut last = Instant::now();
         loop {
+            // a page that let go of its stream gives its place back now, not at the second write
+            if stream.peer_closed(Duration::ZERO) {
+                return;
+            }
             let next = {
                 let mut q = lock(&self.queue);
-                loop {
-                    if stopped() {
-                        return;
+                if stopped() {
+                    return;
+                }
+                let left = KEEPALIVE.checked_sub(last.elapsed()).filter(|d| !d.is_zero());
+                match (q.iter().position(mine), left) {
+                    (Some(at), _) => q.remove(at),
+                    (None, None) => None,
+                    (None, Some(left)) => {
+                        // (what `stopped` looks at does not wake the stream)
+                        drop(self.changed.wait_timeout(q, left.min(STOP_POLL)));
+                        continue;
                     }
-                    if let Some(at) = q.iter().position(mine) {
-                        break q.remove(at);
-                    }
-                    let Some(left) = KEEPALIVE.checked_sub(last.elapsed()).filter(|d| !d.is_zero()) else {
-                        break None;
-                    };
-                    // (what `stopped` looks at does not wake the stream)
-                    q = match self.changed.wait_timeout(q, left.min(STOP_POLL)) {
-                        Ok((g, _)) => g,
-                        Err(p) => p.into_inner().0,
-                    };
                 }
             };
             // a page that went without a word (a closed tab) leaves the request to another one

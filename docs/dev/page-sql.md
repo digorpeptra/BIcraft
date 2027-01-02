@@ -1,6 +1,6 @@
 # What a page shows, compared with SQL
 
-The comparisons of [dax-oracle.md](dax-oracle.md) and [engine.md](engine.md#tests-of-the-store) test DAX and
+The comparisons of [dax-oracle.md](dax-oracle.md) and [engine.md](column-store.md#tests-of-the-store) test DAX and
 Power Query. A page adds steps of its own: the members it lists, its totals, its orders, top N and value filters,
 percentages, visual calculations, slicers and clicks. This comparison works each page out a second time, by SQL
 written from what the visual means, and asks for the same numbers in the same order.
@@ -50,7 +50,7 @@ The kinds written last are drawn after the others, by numbers of their own (`LAT
 | A filter reaches the many sides, never up a one-way relationship; a table it does not reach keeps its value | rule 18 |
 | A total is the value in the visual's filters without its fields, not the sum of the rows | Microsoft Learn, totals of measures |
 | A blank is 0, or an empty date, in a comparison; `in` tells a blank from 0; `is not` keeps blanks | Microsoft Learn, `BLANK`, `IN` |
-| Top N keeps the ties of the last place and never a blank | [interface.md](interface.md#the-rows-of-a-visual), Top N |
+| Top N keeps the ties of the last place and never a blank | [interface.md](viewer.md#the-rows-of-a-visual), Top N |
 | A slicer lists `VALUES(column)` under the other slicers, the blank member included | rule 3 |
 | A chart sorted by a value orders its categories by the value of each one whole, whatever its legend | Microsoft Learn, "Change how a chart is sorted" |
 | Ties of a sort follow the other fields, ascending; blanks come before every value ascending | [render.md](render.md#category-order), "Category order" |

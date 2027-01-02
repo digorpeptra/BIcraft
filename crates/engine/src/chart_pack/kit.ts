@@ -7,13 +7,13 @@
 "use strict";
 
 import { FormatUnit, compact, GRID_STYLES, TextOpts, dashes, dateText, dressed, fmtAuto, fmtFixed, localNum, paneText, parseIso, percentText, r2, shownOr, styledLine, textOpts, unitText } from "./spec";
-import { Cut, MAX_ROWS, laidOver, sayCuts, sayEmpty, unplaced, unread, whyEmpty, withRows } from "./runtime/cuts";
+import { Cut, MAX_ROWS, laidOver, sayCuts, sayEmpty, unplaced, unread, whyEmpty, withImages, withMarks, withRows, leaveMarks } from "./runtime/cuts";
 import { LEGEND_GAP, Look, clipTo, gridOf, lookFlat, mix, widthUnits, minimal, swatch } from "./runtime/style";
 import { rowColorIn } from "./runtime/fills";
 import { ACCENT_RULE, Row, rowsDrawn, standOut } from "./runtime/identity";
 import { owned } from "./runtime/marks";
 import { Kept, mirror, shift, turned } from "./runtime/direction";
-import { dateLabel, formatNumber } from "./runtime/format";
+import { dateLabel, formatNumber, numberText } from "./runtime/format";
 import { Ink } from "./runtime/contrast";
 import { PLACES, aside, placed, sideLegend, sideWidth } from "./runtime/side_legend";
 import { settle } from "./runtime/readable";
@@ -95,7 +95,7 @@ export function said<T extends Out>(input: any, w: number, h: number, max: numbe
     // Scatter+ names the points it draws, of how many, in its own note
     const own = max !== MAX_ROWS && rows !== null && rows.length > 1;
     // (the line is not worth the data it would take the room of)
-    const over = (given: any) => laidOver((room) => zoned(given, k, w, h, room, lay), h, (o: T) => withRows(o.cuts, own ? null : rows), (o: T) => o.hits, zone);
+    const over = (given: any) => laidOver((room) => zoned(given, k, w, h, room, lay), h, (o: T) => withMarks(withImages(withRows(o.cuts, own ? null : rows), k), o.prims, input && input.$most), (o: T) => o.hits, zone);
     let l = over(input);
     const icons = iconsIn(input, k);
     if (icons) {
@@ -105,6 +105,7 @@ export function said<T extends Out>(input: any, w: number, h: number, max: numbe
         // a name goes before its icon does
         l = keepsNames(icons, x.out.prims, l.out.prims) ? x : l;
     }
+    leaveMarks(l.out.prims, input && input.$most);
     l.out.said = { cuts: l.cuts, h, bare: !!bare };
     return l.out;
 }
@@ -199,7 +200,7 @@ export function drawSaid(input: any, out: Out, w: number): void {
     const given = input ? input.rows || input.body : null;
     const items = Array.isArray(given) ? given.length : 0;
     // (a matrix's headers are not its data)
-    const none = unplaced(out.cuts, out.hits.some((x) => x.part !== "col"), items, w, h);
+    const none = unplaced(out.cuts, out.hits.some((x) => x.part !== "col" && x.part !== "corner"), items, w, h);
     if (why !== null || none) {
         out.prims.length = 0;
         out.hits.length = 0;
@@ -344,8 +345,12 @@ export function cellLabel(input: any, k: number, v: any): string {
     if (typeof v === "string") {
         return tagged(input ? input.$icons : null, v, cellText(v));
     }
-    // a number with the culture's marks (`1,5` in French)
-    return typeof v === "number" ? localNum(cellText(v), langOf(input)) : cellText(v);
+    if (typeof v !== "number") {
+        return cellText(v);
+    }
+    const s = isFinite(v) ? numberText(v, f, langOf(input)) : null;
+    // a number without a format with the culture's marks (`1,5` in French)
+    return s !== null ? s : localNum(cellText(v), langOf(input));
 }
 
 /** The format string of cell `k` of row `row` when its measure's is dynamic: the input's `own`, one list of a format string per row for each such cell of the rows, else null (chart_pack.rs `own_format`). */
@@ -357,8 +362,13 @@ export function ownFormat(input: any, k: number, row: number): string | null {
 
 /** What the format string of cell `k` says of the numbers written short or on an axis. */
 export function unitIn(input: any, k: number): FormatUnit {
+    return new FormatUnit(formatIn(input, k), langOf(input));
+}
+
+/** The format string of cell `k` of the input's rows ("": none; chart_pack.rs `format_in`). */
+export function formatIn(input: any, k: number): string {
     const f = input && Array.isArray(input.formats) ? input.formats[k] : "";
-    return new FormatUnit(typeof f === "string" ? f : "", langOf(input));
+    return typeof f === "string" ? f : "";
 }
 
 /** `v`, cell `k` of row `row`, written with its own format string (`ownFormat`), null without one. */
@@ -445,6 +455,9 @@ function asciiLower(s: string): string {
 
 /** `named` as `texts` spell them: a name that is one of them itself, else the first of them that the model's language `lang` takes for the same value (`spellingKey`), else the name. */
 export function respelled(named: string[], texts: string[], lang: string): string[] {
+    if (named.length === 0) {
+        return named;
+    }
     const all = new Set<string>(texts);
     if (named.every((n) => all.has(n))) {
         return named;

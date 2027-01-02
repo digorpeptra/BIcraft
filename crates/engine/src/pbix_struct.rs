@@ -39,7 +39,7 @@ use bicraft_pbix::structural::{
     TableValues,
 };
 use bicraft_scan::pool::Looking as _;
-use bicraft_vertipaq::{CellValue, CodedColumn, GrowingColumn, JoinedColumn};
+use bicraft_vertipaq::{CellRef, CellValue, CodedColumn, GrowingColumn, JoinedColumn, WHOLE};
 use serde_json::{Map, Value, json};
 
 use crate::Session;
@@ -47,8 +47,8 @@ use crate::commands::model;
 use crate::desktop_defaults::default_summarize;
 use crate::edit::{check_name, new_guid};
 use crate::params::{allow, opt_bool, opt_str, str_param};
-use crate::preview::StructEval;
 use crate::preview::store::{StoredPart, model_table};
+use crate::preview::{ComputedCols, StructEval};
 use crate::query_diagnostics::{Diagnostics, For};
 use crate::read_rows::Reading;
 use crate::storage_mode::DIRECT;
@@ -112,9 +112,6 @@ pub(crate) fn written_part(
     model: &SemanticModel,
     ld: &Load<'_>,
 ) -> Result<FileBytes, String> {
-    if part.len() > bicraft_opc::MAX_PART_BYTES {
-        return Err(bicraft_pbix::Error::DataModelTooLargeToWrite(part.len()).to_string());
-    }
     let pool = ld.pool.unwrap_or_else(bicraft_mem::global);
     let stored = StoredPart::of(part);
     let (memory, editor) = WriteMemory::open(pool, part, &stored).map_err(unwritten)?;
@@ -905,12 +902,11 @@ pub(crate) fn gather(
                         name,
                         expression,
                         replaced,
-                    } => match (std::time::Instant::now(), ev.table(&expression)) {
+                    } => match (std::time::Instant::now(), ev.table_to_store(&expression)) {
                         (t0, Ok(result)) => {
                             progressed = true;
                             let (rows, cols) =
                                 calculated_table(&mut m, &name, result.columns, &result.sources)
-                                    .and_then(|(rows, cols)| Ok((rows, coded(cols)?)))
                                     .map_err(|e| refused(&[format!("calculated table '{name}': {e}")]))?;
                             let cols = stored_cols(&m, false, cols)?;
                             ld.admit(&name, rows, &cols)?;
@@ -952,7 +948,7 @@ pub(crate) fn gather(
                             .and_then(|t| t.columns.iter().find(|c| c.name == column))
                             .map_or(DataType::Unknown, |c| c.data_type);
                         let result = ev
-                            .column(&table, &expression)
+                            .column_of(&table, &expression, data_type)
                             .and_then(|v| stored_coded(&m, false, coerce_coded(v, data_type)?));
                         match result {
                             Ok(values) => {
@@ -1841,6 +1837,14 @@ fn literal_data(
             cols.iter_mut().for_each(|(_, c)| c.shrink_to_fit());
             return Ok(Some((rows, stored_cols(m, true, cols)?, Vec::new())));
         }
+        // (or as a question holds them since)
+        if let Some((read, privacy)) = ld.read
+            && let Some((rows, mut cols)) =
+                read.taken((m, t), privacy, root, ld.pool.unwrap_or_else(bicraft_mem::global))
+        {
+            cols.iter_mut().for_each(|(_, c)| c.shrink_to_fit());
+            return Ok(Some((rows, stored_cols(m, true, cols)?, Vec::new())));
+        }
         let opts = ld.options(m, &t.name, expr, limits);
         let (rows, cols) = load_m_or_empty((t, None), m, expr, &opts, ld).map_err(|e| match e {
             LoadError::Source(
@@ -1856,12 +1860,12 @@ fn literal_data(
         return Ok(Some((rows, stored_cols(m, true, cols)?, Vec::new())));
     }
     let literal = bicraft_data::dax::load_dax(expr, &limits);
-    let result: Vec<(String, Option<DataType>, Vec<CellValue>)> = match literal {
+    let result: ComputedCols = match literal {
         Ok(data) => data
             .into_columns()
             .into_iter()
-            .map(|c| (c.name, Some(c.data_type), c.values))
-            .collect(),
+            .map(|c| Ok((c.name, Some(c.data_type), coded_column(c.values)?)))
+            .collect::<Result<ComputedCols, String>>()?,
         Err(e @ (bicraft_data::Error::UnsupportedSource(_) | bicraft_data::Error::ExternalSource(_)))
             if source == "m" =>
         {
@@ -1883,7 +1887,7 @@ fn literal_data(
         return Err("the table declares no columns".into());
     }
     let (rows, cols) = calculated_table(m, &t.name, result, &[])?;
-    Ok(Some((rows, stored_cols(m, false, coded(cols)?)?, Vec::new())))
+    Ok(Some((rows, stored_cols(m, false, cols)?, Vec::new())))
 }
 
 /// What a refresh of the tables `loaded` names says of the binary columns `m` declares there: a
@@ -2079,10 +2083,10 @@ fn chunk_at(
             .map_err(|e| e.to_string())?
             .into_columns()
             .into_iter()
-            .map(|c| (c.name, Some(c.data_type), c.values))
-            .collect();
+            .map(|c| Ok((c.name, Some(c.data_type), coded_column(c.values)?)))
+            .collect::<Result<_, String>>()?;
         let (n, cols) = calculated_table_at(m, name, result, &[], first_row)?;
-        return Ok((n, cols.into_iter().map(|(n, v)| (n, Values::Cells(v))).collect()));
+        return Ok((n, cols.into_iter().map(|(n, v)| (n, Values::Coded(v))).collect()));
     }
     // A chunk's cells fit its column types, so `normalize` leaves them as they are.
     let conformed = bicraft_data::conform_chunk(chunk, &data_cols).map_err(|e| match e {
@@ -2436,9 +2440,9 @@ fn ranges_data(
 fn calculated_table(
     m: &mut SemanticModel,
     name: &str,
-    result: Vec<(String, Option<DataType>, Vec<CellValue>)>,
+    result: ComputedCols,
     sources: &[Option<String>],
-) -> Result<(usize, RawCols), String> {
+) -> Result<(usize, Cols), String> {
     calculated_table_at(m, name, result, sources, 0)
 }
 
@@ -2447,10 +2451,10 @@ fn calculated_table(
 fn calculated_table_at(
     m: &mut SemanticModel,
     name: &str,
-    result: Vec<(String, Option<DataType>, Vec<CellValue>)>,
+    result: ComputedCols,
     sources: &[Option<String>],
     first_row: usize,
-) -> Result<(usize, RawCols), String> {
+) -> Result<(usize, Cols), String> {
     let rows = result.first().map_or(0, |c| c.2.len());
     if rows > MAX_ROWS {
         return Err(format!("more than {MAX_ROWS} rows"));
@@ -2467,7 +2471,7 @@ fn calculated_table_at(
         let mut columns = Vec::new();
         let mut cols = Vec::new();
         for (i, (cname, dt, values)) in result.into_iter().enumerate() {
-            let (values, data_type) = coerce(values, dt.unwrap_or(DataType::Unknown))?;
+            let (values, data_type) = coerce_typed(values, dt.unwrap_or(DataType::Unknown))?;
             // As the engine writes it: the lineage column, else the column's own name.
             let source = sources
                 .get(i)
@@ -2509,7 +2513,7 @@ pub(crate) fn evaluated_rows(
     m: &SemanticModel,
     t: &Table,
     result: crate::preview::EvalTable,
-) -> Result<(usize, RawCols), String> {
+) -> Result<(usize, Cols), String> {
     let data_cols: Vec<Column> = t
         .columns
         .iter()
@@ -2517,20 +2521,16 @@ pub(crate) fn evaluated_rows(
         .cloned()
         .collect();
     let (rows, cols) = declared_rows(data_cols, result.columns, &result.sources, 0)?;
-    let cols = cols
-        .into_iter()
-        .map(|(n, v)| (n, crate::datasrc::stored_values(m, false, &v)))
-        .collect();
-    Ok((rows, cols))
+    Ok((rows, stored_cols(m, false, cols)?))
 }
 
 /// The computed columns `result` as the declared `data_cols` take them.
 fn declared_rows(
     mut data_cols: Vec<Column>,
-    result: Vec<(String, Option<DataType>, Vec<CellValue>)>,
+    result: ComputedCols,
     sources: &[Option<String>],
     first_row: usize,
-) -> Result<(usize, RawCols), String> {
+) -> Result<(usize, Cols), String> {
     // A declared column whose `sourceColumn` is a result column's lineage (`Table[Column]`)
     // reads that column, whatever its name (`Table_Column` for an unnamed `SELECTCOLUMNS`).
     for c in &mut data_cols {
@@ -2543,21 +2543,12 @@ fn declared_rows(
             c.source_column = Some(format!("[{cname}]"));
         }
     }
-    let table_data = TableData::new(
-        result
-            .into_iter()
-            .map(|(cname, dt, values)| {
-                let data_type = dt.unwrap_or_else(|| infer_type(&values));
-                bicraft_data::ColumnData {
-                    name: cname,
-                    data_type,
-                    values: values.into_iter().map(|v| normalize(v, data_type)).collect(),
-                }
-            })
-            .collect(),
-    )
-    .map_err(|e| e.to_string())?;
-    let conformed = bicraft_data::conform(table_data, &data_cols).map_err(|e| match e {
+    let typed = result.into_iter().map(|(cname, dt, values)| {
+        let data_type = dt.unwrap_or_else(|| infer_type(&values));
+        Ok((cname, data_type, normalized(values, data_type)?))
+    });
+    let typed = typed.collect::<Result<Vec<_>, String>>()?;
+    let cols = conformed(typed, &data_cols).map_err(|e| match e {
         bicraft_data::Error::Value { row, column, message } => bicraft_data::Error::Value {
             row: row.saturating_add(first_row),
             column,
@@ -2566,30 +2557,60 @@ fn declared_rows(
         .to_string(),
         e => e.to_string(),
     })?;
-    let rows = conformed.row_count();
-    let cols = conformed
-        .into_columns()
-        .into_iter()
-        .map(|c| (c.name, c.values))
-        .collect();
-    Ok((rows, cols))
+    let rows = cols.first().map_or(0, |(_, _, rows)| rows.len());
+    Ok((
+        rows,
+        cols.into_iter().map(|(name, _, rows)| (name, rows)).collect(),
+    ))
+}
+
+/// The columns `cols` as the declared columns `to` take them ([`bicraft_data::conform_chunk`]), each of its values
+/// converted once.
+pub(crate) fn conformed(
+    cols: Vec<(String, DataType, CodedColumn)>,
+    to: &[Column],
+) -> Result<Vec<(String, DataType, CodedColumn)>, bicraft_data::Error> {
+    let column = |(name, data_type, rows)| bicraft_data::ChunkColumn {
+        name,
+        data_type,
+        values: Values::Coded(rows),
+    };
+    let chunk = Chunk::new(cols.into_iter().map(column).collect())?;
+    let conformed = bicraft_data::conform_chunk(chunk, to)?.into_columns();
+    let coded = |c: bicraft_data::ChunkColumn| {
+        let rows = match c.values {
+            Values::Coded(rows) => rows,
+            other => {
+                let mut rows = CodedColumn::default();
+                other.append_to(&mut rows)?;
+                rows
+            }
+        };
+        Ok((c.name, c.data_type, rows))
+    };
+    conformed.into_iter().map(coded).collect()
 }
 
 /// The type of evaluated values without lineage: integers, numbers, text, …; blank-only → whole
 /// number (as the engine types `ADDCOLUMNS(T, "X", BLANK())`, Desktop 2.158).
-fn infer_type(values: &[CellValue]) -> DataType {
+fn infer_type(values: &CodedColumn) -> DataType {
+    let of = |v: CellRef<'_>| {
+        Some(match v {
+            CellRef::Null => return None,
+            CellRef::Int(_) => DataType::Int64,
+            CellRef::Real(x) if x.fract() == 0.0 && x.abs() < WHOLE => DataType::Int64,
+            CellRef::Real(_) => DataType::Double,
+            CellRef::Decimal(_) => DataType::Decimal,
+            CellRef::DateTime(_) => DataType::DateTime,
+            CellRef::Bool(_) => DataType::Boolean,
+            CellRef::Text(_) => DataType::String,
+        })
+    };
+    if values.pool().is_some() {
+        return DataType::String;
+    }
     let mut t: Option<DataType> = None;
-    for v in values {
-        let this = match v {
-            CellValue::Null => continue,
-            CellValue::Int(_) => DataType::Int64,
-            CellValue::Real(x) if x.fract() == 0.0 && x.abs() < 9.0e15 => DataType::Int64,
-            CellValue::Real(_) => DataType::Double,
-            CellValue::Decimal(_) => DataType::Decimal,
-            CellValue::DateTime(_) => DataType::DateTime,
-            CellValue::Bool(_) => DataType::Boolean,
-            CellValue::Text(_) => DataType::String,
-        };
+    for this in values.values().filter_map(of) {
         t = Some(match (t, this) {
             (None, x) => x,
             (Some(a), b) if a == b => a,
@@ -2603,21 +2624,19 @@ fn infer_type(values: &[CellValue]) -> DataType {
 }
 
 /// A value in the representation of `t` when it converts exactly; unchanged otherwise.
-fn normalize(v: CellValue, t: DataType) -> CellValue {
+pub(crate) fn normalize<'v>(v: CellRef<'v>, t: DataType) -> CellRef<'v> {
     match (t, v) {
-        (DataType::Int64, CellValue::Real(x)) if x.fract() == 0.0 && x.abs() < 9.0e15 => {
-            CellValue::Int(x as i64)
+        (DataType::Int64, CellRef::Real(x)) if x.fract() == 0.0 && x.abs() < WHOLE => CellRef::Int(x as i64),
+        (DataType::Double, CellRef::Int(n)) => CellRef::Real(n as f64),
+        (DataType::Double, CellRef::Decimal(n)) => CellRef::Real(n as f64 / 10_000.0),
+        (DataType::Decimal, CellRef::Int(n)) => {
+            n.checked_mul(10_000).map_or(CellRef::Int(n), CellRef::Decimal)
         }
-        (DataType::Double, CellValue::Int(n)) => CellValue::Real(n as f64),
-        (DataType::Double, CellValue::Decimal(n)) => CellValue::Real(n as f64 / 10_000.0),
-        (DataType::Decimal, CellValue::Int(n)) => n
-            .checked_mul(10_000)
-            .map_or(CellValue::Int(n), CellValue::Decimal),
-        (DataType::Decimal, CellValue::Real(x)) if (x * 10_000.0).abs() < 9.0e18 => {
-            CellValue::Decimal((x * 10_000.0).round() as i64)
+        (DataType::Decimal, CellRef::Real(x)) if (x * 10_000.0).abs() < 9.0e18 => {
+            CellRef::Decimal((x * 10_000.0).round() as i64)
         }
-        (DataType::DateTime, CellValue::Real(x)) => CellValue::DateTime(x),
-        (DataType::Boolean, CellValue::Int(n @ (0 | 1))) => CellValue::Bool(n == 1),
+        (DataType::DateTime, CellRef::Real(x)) => CellRef::DateTime(x),
+        (DataType::Boolean, CellRef::Int(n @ (0 | 1))) => CellRef::Bool(n == 1),
         (_, v) => v,
     }
 }
@@ -2627,13 +2646,61 @@ fn is_storable(t: DataType) -> bool {
     !matches!(t, DataType::Variant | DataType::Binary | DataType::Unknown)
 }
 
-/// Evaluated values converted to the column type (`Unknown`: inferred). Values that do not
-/// convert exactly are an error.
-pub(crate) fn coerce(values: Vec<CellValue>, t: DataType) -> Result<(Vec<CellValue>, DataType), String> {
-    let t = if t == DataType::Unknown {
-        infer_type(&values)
-    } else {
-        t
+/// Whether `v` is stored as it is in a column of type `t`.
+fn is_stored_as(v: CellRef<'_>, t: DataType) -> bool {
+    matches!(
+        (t, v),
+        (_, CellRef::Null)
+            | (DataType::Int64, CellRef::Int(_))
+            | (DataType::Double, CellRef::Real(_))
+            | (DataType::Decimal, CellRef::Decimal(_))
+            | (DataType::DateTime, CellRef::DateTime(_))
+            | (DataType::Boolean, CellRef::Bool(_))
+            | (DataType::String, CellRef::Text(_))
+    )
+}
+
+/// The values, each as [`normalize`] makes it. The numbers of a column of many are converted where they are when they can
+/// be, else numbered again as a load numbers its own: a list of them would take three times what the column does.
+fn normalized(mut values: CodedColumn, t: DataType) -> Result<CodedColumn, String> {
+    use bicraft_vertipaq::NumberKind;
+    let kind = match t {
+        DataType::Int64 => Some(NumberKind::Int),
+        DataType::Double => Some(NumberKind::Real),
+        DataType::Decimal => Some(NumberKind::Decimal),
+        DataType::DateTime => Some(NumberKind::DateTime),
+        _ => None,
+    };
+    let many = values.numbers().is_some();
+    if values.pool().is_some() || (many && kind.is_none_or(|kind| values.turn_into(kind))) {
+        return Ok(values);
+    }
+    if !many {
+        // (converted beside themselves, then numbered again)
+        bicraft_mem::fits_in_fact(values.heap_bytes().saturating_mul(2))
+            .map_err(|e| format!("its values do not fit in memory: {e}"))?;
+        let of = |v: &CellValue| CellValue::from(normalize(v.into(), t));
+        let made = values.map_distinct(|d| d.iter().map(of).collect());
+        return made.map_err(|e| e.to_string());
+    }
+    let mut made = crate::computed_rows::ComputedRows::new(bicraft_mem::global());
+    for code in values.codes() {
+        made.push(normalize(values.value(code).unwrap_or(CellRef::Null), t))?;
+    }
+    made.finish()
+}
+
+/// Evaluated values converted to the column type: its values are in the order the rows first have them, so the first one that
+/// does not convert exactly, an error, is the first row's.
+fn coerce_coded(values: CodedColumn, t: DataType) -> Result<CodedColumn, String> {
+    coerce_typed(values, t).map(|(values, _)| values)
+}
+
+/// [`coerce_coded`], with the type of the values (`Unknown`: inferred).
+pub(crate) fn coerce_typed(values: CodedColumn, t: DataType) -> Result<(CodedColumn, DataType), String> {
+    let t = match t {
+        DataType::Unknown => infer_type(&values),
+        t => t,
     };
     if !is_storable(t) {
         return Err(format!(
@@ -2641,90 +2708,24 @@ pub(crate) fn coerce(values: Vec<CellValue>, t: DataType) -> Result<(Vec<CellVal
             t.as_tmsl().unwrap_or("unknown")
         ));
     }
-    let mut out = Vec::with_capacity(values.len());
-    for (i, v) in values.into_iter().enumerate() {
-        let v = normalize(v, t);
-        let ok = matches!(
-            (t, &v),
-            (_, CellValue::Null)
-                | (DataType::Int64, CellValue::Int(_))
-                | (DataType::Double, CellValue::Real(_))
-                | (DataType::Decimal, CellValue::Decimal(_))
-                | (DataType::DateTime, CellValue::DateTime(_))
-                | (DataType::Boolean, CellValue::Bool(_))
-                | (DataType::String, CellValue::Text(_))
-        );
-        if !ok {
-            return Err(format!(
-                "row {}: {}",
-                i.saturating_add(1),
-                bicraft_data::misfit(&v, t)
-            ));
-        }
-        out.push(v);
-    }
-    Ok((out, t))
-}
-
-/// [`coerce`] of a coded column: its distinct values are in the order the rows first have them, so
-/// the first one that does not fit is the first row's.
-fn coerce_coded(values: CodedColumn, t: DataType) -> Result<CodedColumn, String> {
-    if is_of(&values, t) {
-        return Ok(values);
-    }
-    coerce_typed(&values, t).map(|(values, _)| values)
-}
-
-/// Whether [`coerce_typed`] would give `values` as they are, told without making a list of them: that of a column of
-/// numbers nearly all different, copied three times, takes a gigabyte for ten million rows.
-fn is_of(values: &CodedColumn, t: DataType) -> bool {
-    use bicraft_vertipaq::CellRef;
-    // (all are whole: it may be a column of whole numbers)
-    let mut fraction = false;
-    let own = values.values().all(|v| match (t, v) {
-        (_, CellRef::Null)
-        | (DataType::Int64, CellRef::Int(_))
-        | (DataType::Double, CellRef::Real(_))
-        | (DataType::Decimal, CellRef::Decimal(_))
-        | (DataType::DateTime, CellRef::DateTime(_))
-        | (DataType::Boolean, CellRef::Bool(_)) => true,
-        (DataType::Unknown, CellRef::Real(x)) => {
-            fraction |= x.fract() != 0.0;
-            true
-        }
-        _ => false,
-    });
-    own && (t != DataType::Unknown || fraction)
-}
-
-/// [`coerce_coded`], with the type of the values.
-pub(crate) fn coerce_typed(values: &CodedColumn, t: DataType) -> Result<(CodedColumn, DataType), String> {
-    let t = match t {
-        DataType::Unknown => infer_type(values.distinct()),
-        t => t,
+    let values = normalized(values, t)?;
+    // (those of a pool, or of many numbers, are of one kind)
+    let looked_at = match values.pool().is_some() || values.numbers().is_some() {
+        true => 2,
+        false => values.distinct_len(),
     };
-    // (converted beside themselves, then numbered again)
-    bicraft_mem::fits_in_fact(values.heap_bytes().saturating_mul(2))
-        .map_err(|e| format!("its values do not fit in memory: {e}"))?;
-    let mut failed = None;
-    let out = values.map_distinct(|d| {
-        d.iter()
-            .enumerate()
-            .map(|(code, v)| match coerce(vec![v.clone()], t) {
-                Ok((one, _)) => one.into_iter().next().unwrap_or(CellValue::Null),
-                Err(e) => {
-                    let row = u32::try_from(code).ok().and_then(|c| values.first_row(c));
-                    failed.get_or_insert((row, e));
-                    CellValue::Null
-                }
-            })
-            .collect()
-    });
-    match failed {
-        // (`coerce` was given one row)
-        Some((Some(row), e)) => Err(e.replacen("row 1:", &format!("row {}:", row.saturating_add(1)), 1)),
-        Some((None, e)) => Err(e),
-        None => Ok((out.map_err(|e| e.to_string())?, t)),
+    let misfit = values
+        .values()
+        .take(looked_at)
+        .position(|v| !is_stored_as(v, t))
+        .and_then(|code| u32::try_from(code).ok());
+    match misfit {
+        Some(code) => {
+            let row = values.first_row(code).unwrap_or(0).saturating_add(1);
+            let v = CellValue::from(values.value(code).unwrap_or(CellRef::Null));
+            Err(format!("row {row}: {}", bicraft_data::misfit(&v, t)))
+        }
+        None => Ok((values, t)),
     }
 }
 
@@ -2917,15 +2918,17 @@ fn import_source(
         }
         _ => {
             let dax = str_param(p, "dax")?.to_string();
-            let (data, sources) = match bicraft_data::dax::load_dax(&dax, &limits) {
-                Ok(data) => (data, Vec::new()),
+            let (data, rows, sources) = match bicraft_data::dax::load_dax(&dax, &limits) {
+                Ok(data) => {
+                    let rows = data.row_count();
+                    (data, rows, Vec::new())
+                }
                 // Beyond literal tables: the DAX evaluator over the model and its data.
                 Err(bicraft_data::Error::UnsupportedSource(_)) => {
                     eval_dax_table(s, stored, model, &dax, root).map_err(|e| format!("dax: {e}"))?
                 }
                 Err(e) => return Err(format!("dax: {e}")),
             };
-            let rows = data.row_count();
             Ok(Imported {
                 sources,
                 ..Imported::query(data, rows, partition("calculated", dax), Vec::new())
@@ -2937,30 +2940,32 @@ fn import_source(
 /// A calculated table expression evaluated by the DAX evaluator in an empty filter context,
 /// over `stored` (the open file's data), the rows a project keeps and the tables bicraft can load (M queries, literal
 /// tables); column types come from lineage, else from the values. Beside each column, the model column it
-/// comes from (`Table[Column]`), when it has one.
+/// comes from (`Table[Column]`), when it has one. No row is given: a save computes them again.
 fn eval_dax_table(
     s: &Session,
     stored: Option<&[u8]>,
     model: &SemanticModel,
     dax: &str,
     root: Option<&Path>,
-) -> Result<(TableData, Vec<Option<String>>), String> {
+) -> Result<(TableData, usize, Vec<Option<String>>), String> {
     let mut ev = StructEval::new(stored, model.clone(), MAX_ROWS);
     ev.set_data_root(root.map(Path::to_path_buf));
     let _held = crate::newest_rows::provide(s, model, &mut ev)?;
     let result = ev.table(dax)?;
     let mut columns = Vec::with_capacity(result.columns.len());
+    let mut rows = 0;
     for (name, data_type, values) in result.columns {
-        let (values, data_type) = coerce(values, data_type.unwrap_or(DataType::Unknown))
+        let (values, data_type) = coerce_typed(values, data_type.unwrap_or(DataType::Unknown))
             .map_err(|e| format!("column `{name}`: {e}"))?;
+        rows = values.len();
         columns.push(bicraft_data::ColumnData {
             name,
             data_type,
-            values: crate::datasrc::stored_values(model, false, &values),
+            values: Vec::new(),
         });
     }
     let data = TableData::new(columns).map_err(|e| e.to_string())?;
-    Ok((data, result.sources))
+    Ok((data, rows, result.sources))
 }
 
 /// Declares the columns of the calculated table `name` from its expression evaluated now, as a

@@ -14,6 +14,13 @@ pub const POLL: Duration = Duration::from_millis(150);
 /// How long the files must stay unchanged before they are re-read (editors and Desktop write
 /// projects file by file).
 pub const SETTLE: Duration = Duration::from_millis(300);
+/// The same for a project that is still being written: its files were seen in several states, or others came
+/// just before. A slow checkout or a cloud client leaves pauses between two files.
+const SLOW_SETTLE: Duration = Duration::from_millis(1500);
+/// How long after a change was taken in the next one is the rest of it.
+const SAME_WRITE: Duration = Duration::from_secs(5);
+/// The same while Git writes the folder (`index.lock`); a lock left by a Git that was stopped only delays.
+const GIT_SETTLE: Duration = Duration::from_secs(10);
 /// How often they are checked once nothing was asked of the session nor changed for [`QUIET`], and
 /// at the least however long a check takes.
 pub const QUIET_POLL: Duration = Duration::from_secs(1);
@@ -184,15 +191,50 @@ fn waiting(page: &serde_json::Value) -> usize {
     visuals.into_iter().flatten().filter(waits).count()
 }
 
+/// The lock Git holds while it changes the files around `path`: `.git/index.lock` of the closest repository, or of
+/// the worktree a `.git` file names.
+fn git_lock(path: &Path) -> Option<PathBuf> {
+    let path = std::path::absolute(path).ok()?;
+    let git = path
+        .ancestors()
+        .map(|dir| dir.join(".git"))
+        .find(|git| git.exists())?;
+    if git.is_dir() {
+        return Some(git.join("index.lock"));
+    }
+    const MOST: u64 = 4096;
+    let small = std::fs::metadata(&git).is_ok_and(|m| m.len() <= MOST);
+    let text = small.then(|| std::fs::read_to_string(&git).ok()).flatten()?;
+    let dir = text.strip_prefix("gitdir:")?.trim();
+    Some(git.parent()?.join(dir).join("index.lock"))
+}
+
+/// A change not taken in yet.
+#[derive(Debug)]
+struct Pending {
+    /// The files as last seen.
+    seen: u64,
+    since: Instant,
+    /// Whether they were seen in another state since the change began.
+    moving: bool,
+}
+
 /// Waits for the watched files to change and settle: call [`Watcher::poll`] every
 /// [`Watcher::wait`];
-/// it answers `true` once a change has stayed the same for [`SETTLE`]. What it compares with is the
+/// it answers `true` once a change has stayed the same for [`SETTLE`], longer for a project that is written
+/// slowly or by Git. What it compares with is the
 /// state of the files before they were read, so a change made while they are read is one too.
 #[derive(Debug)]
 pub struct Watcher {
     roots: Vec<PathBuf>,
     loaded: u64,
-    pending: Option<(u64, Instant)>,
+    pending: Option<Pending>,
+    /// Several files make what is watched.
+    project: bool,
+    /// See [`git_lock`].
+    git: Option<PathBuf>,
+    /// When a change was last taken in.
+    taken: Option<Instant>,
     /// When the session was last used or its files changed ([`Watcher::used`]).
     used: Instant,
     /// How long the last check took.
@@ -206,9 +248,12 @@ impl Watcher {
         let roots = watch_roots(path, session);
         let loaded = fingerprint(&roots);
         Watcher {
+            project: roots.len() > 1 || path.is_dir(),
+            git: git_lock(path),
             roots,
             loaded,
             pending: None,
+            taken: None,
             used: Instant::now(),
             took: Duration::ZERO,
         }
@@ -243,20 +288,37 @@ impl Watcher {
             return false;
         }
         self.used = start;
-        match self.pending {
-            Some((seen, since)) if seen == now => {
-                let settled = since.elapsed() >= SETTLE;
+        match &self.pending {
+            Some(p) if p.seen == now => {
+                let settled = p.since.elapsed() >= self.settle(p.moving);
                 if settled {
                     self.loaded = now;
                     self.pending = None;
+                    self.taken = Some(Instant::now());
                 }
                 settled
             }
-            _ => {
-                self.pending = Some((now, Instant::now()));
+            other => {
+                self.pending = Some(Pending {
+                    seen: now,
+                    since: Instant::now(),
+                    moving: other.is_some(),
+                });
                 false
             }
         }
+    }
+
+    /// How long the files are to stay as they are before they are read. `moving`: they were seen in several states.
+    fn settle(&self, moving: bool) -> Duration {
+        if !self.project {
+            return SETTLE;
+        }
+        if self.git.as_deref().is_some_and(Path::exists) {
+            return GIT_SETTLE;
+        }
+        let goes_on = self.taken.is_some_and(|t| t.elapsed() < SAME_WRITE);
+        if moving || goes_on { SLOW_SETTLE } else { SETTLE }
     }
 
     /// Before a read [`Watcher::poll`] did not ask for: the files as they are now are those read.
@@ -268,7 +330,9 @@ impl Watcher {
     /// After a read: watch what `session` has open now.
     pub fn reloaded(&mut self, path: &Path, session: &Session) {
         if watch_roots(path, session) != self.roots {
+            let taken = self.taken;
             *self = Watcher::new(path, session);
+            self.taken = taken;
         }
     }
 }
@@ -332,12 +396,83 @@ mod tests {
         assert!(!w.poll());
         std::fs::write(&f, "{  }").unwrap();
         assert!(!w.poll(), "the first sight of a change waits for it to settle");
-        w.pending = w
-            .pending
-            .map(|(h, t)| (h, t.checked_sub(SETTLE * 2).unwrap_or(t)));
+        waited(&mut w, SETTLE);
         assert!(w.poll());
         w.reloaded(&f, &s);
         assert!(!w.poll());
+    }
+
+    /// As if the files had stayed as they are for `long` more.
+    fn waited(w: &mut Watcher, long: Duration) {
+        if let Some(p) = &mut w.pending {
+            p.since = p.since.checked_sub(long).unwrap_or(p.since);
+        }
+    }
+
+    /// A project that comes file by file, with pauses, is taken in once it is whole (G684).
+    #[test]
+    fn a_project_written_slowly_comes_in_whole() {
+        let d = temp("slowly");
+        let model = d.join("M.SemanticModel/definition");
+        std::fs::create_dir_all(&model).unwrap();
+        std::fs::write(d.join("M.pbip"), "{}").unwrap();
+        let mut w = Watcher::new(&d.join("M.pbip"), &Session::new());
+        let write = |n: usize| std::fs::write(model.join(format!("t{n}.tmdl")), "table T\n").unwrap();
+        write(0);
+        assert!(!w.poll());
+        write(1);
+        assert!(!w.poll());
+        waited(&mut w, SETTLE);
+        assert!(!w.poll(), "two states were seen: another may come");
+        waited(&mut w, SLOW_SETTLE);
+        assert!(w.poll());
+        // the rest after a pause longer than that one
+        write(2);
+        assert!(!w.poll());
+        waited(&mut w, SETTLE);
+        assert!(!w.poll(), "the same write goes on");
+        waited(&mut w, SLOW_SETTLE);
+        assert!(w.poll());
+        // one change, later, is taken in at once
+        w.taken = None;
+        write(3);
+        assert!(!w.poll());
+        waited(&mut w, SETTLE);
+        assert!(w.poll());
+    }
+
+    /// Nothing of a checkout is taken in while Git holds its lock, in a repository or in one of its worktrees; a
+    /// lock that stays does not stop it for ever.
+    #[test]
+    fn a_checkout_is_waited_for() {
+        let d = temp("checkout");
+        let (repo, tree) = (d.join("repo"), d.join("tree"));
+        let own = repo.join(".git/worktrees/tree");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(tree.join(".git"), "gitdir: ../repo/.git/worktrees/tree\n").unwrap();
+        for (root, lock) in [
+            (&repo, repo.join(".git/index.lock")),
+            (&tree, own.join("index.lock")),
+        ] {
+            std::fs::create_dir_all(root.join("M.SemanticModel")).unwrap();
+            std::fs::write(root.join("M.pbip"), "{}").unwrap();
+            let mut w = Watcher::new(&root.join("M.pbip"), &Session::new());
+            let changed = |w: &mut Watcher, text: &str| {
+                std::fs::write(root.join("M.SemanticModel/model.bim"), text).unwrap();
+                assert!(!w.poll());
+                waited(w, SLOW_SETTLE);
+            };
+            std::fs::write(&lock, "").unwrap();
+            changed(&mut w, "{}");
+            assert!(!w.poll(), "{}", root.display());
+            std::fs::remove_file(&lock).unwrap();
+            assert!(w.poll());
+            std::fs::write(&lock, "").unwrap();
+            changed(&mut w, "{  }");
+            waited(&mut w, GIT_SETTLE);
+            assert!(w.poll(), "a lock nobody takes away");
+        }
     }
 
     #[test]

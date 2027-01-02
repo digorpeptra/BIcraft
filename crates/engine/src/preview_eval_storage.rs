@@ -1,4 +1,4 @@
-//! The storage engine side of the evaluator (`docs/dev/engine.md`, "Asking the store"): what the formula engine
+//! The storage engine side of the evaluator (`docs/dev/column-store.md`, "Asking the store"): what the formula engine
 //! ([`super`]) asks of the decoded columns, answered by the kernels of `bicraft-scan` over
 //! dictionary codes, in parallel, and kept in a data cache.
 //!
@@ -21,7 +21,7 @@
 //!
 //! Every result is the one the reference path (each filter context scanned on its own) gives;
 //! where an aggregation cannot be split exactly or a cache would not fit, the reference path runs.
-//! Sums of doubles are exact (`docs/dev/engine.md`, "Sums of doubles").
+//! Sums of doubles are exact (`docs/dev/column-store.md`, "Sums of doubles").
 
 use bicraft_env::seams::Seam;
 use bicraft_model::NameCase;
@@ -146,6 +146,15 @@ fn dense_distinct_limit() -> usize {
         MAX_DENSE_DISTINCT_BYTES
     }
 }
+/// Fewest bytes of bitmaps that [`sparse_bitmaps`] looks at: fewer are soon cleared and counted.
+const SPARSE_BITMAPS: Seam = crate::preview::seam("storage::SPARSE_BITMAPS", 1 << 20, 64);
+
+/// Whether the distinct counts of `rows` rows take less time and memory as lists than in `bytes` of bitmaps, of which each is cleared
+/// and counted, whatever the rows.
+fn sparse_bitmaps(bytes: usize, rows: usize) -> bool {
+    bytes >= SPARSE_BITMAPS.get() && bytes > rows.saturating_mul(PAIR_BYTES)
+}
+
 /// Rows of a compressed column read at once by a loop over all of them.
 const READ_ROWS: usize = 2048;
 
@@ -1742,6 +1751,8 @@ impl Engine<'_, '_> {
                         p.masks.push(Arc::new(m));
                     }
                 }
+                // (the filters that it is are there)
+                FKind::AsOne(_) => {}
                 FKind::Cond(k) => {
                     p.blank = false;
                     p.masks.push(self.cond_mask(k)?);
@@ -3046,6 +3057,22 @@ impl Engine<'_, '_> {
                     (l.to, &l.hops, &l.cols).hash(&mut lh);
                     lh.finish()
                 });
+                fp.hash(&mut h);
+                None
+            }
+            FKind::AsOne(k) => {
+                9u8.hash(&mut h);
+                let fp = match k.fp.get() {
+                    Some(fp) => *fp,
+                    None => {
+                        let mut all = std::collections::hash_map::DefaultHasher::new();
+                        for f in k.filters() {
+                            self.filter_fp(f)?.hash(&mut all);
+                        }
+                        let fp = all.finish();
+                        *k.fp.once(|| fp)
+                    }
+                };
                 fp.hash(&mut h);
                 None
             }
@@ -4432,6 +4459,25 @@ impl Engine<'_, '_> {
         for f in &base {
             fps.push(self.filter_fp(f)?);
         }
+        // (slicers that are clicked: the scan that their next choices are read from, of all these columns too)
+        let base_fc = FCtx {
+            filters: base,
+            rels: fc.rels.clone(),
+            applied: fc.applied.clone(),
+            memo: Default::default(),
+            untold: Vec::new(),
+            back: None,
+            visual: false,
+        };
+        let bytes = Self::bytes_of_sums(wanted.len());
+        if let Some((by, rest)) = self.choices_of((t, n), &base_fc, &fps, &keys, (&bytes, false))? {
+            let groups: Vec<ColId> = by.iter().map(|(g, _)| *g).collect();
+            let under = FCtx {
+                filters: rest,
+                ..base_fc
+            };
+            return self.prefetch_sums_scan(aggs, &under, &groups);
+        }
         fps.sort_unstable();
         // the columns to sum: compressed, Currency or whole numbers, read by id
         struct Col {
@@ -4445,7 +4491,7 @@ impl Engine<'_, '_> {
         let mut cols: Vec<Col> = Vec::new();
         for (agg, c) in wanted {
             // (a sum and an average are read from one state)
-            let agg = state_of(agg, !keys.is_empty(), !base.is_empty());
+            let agg = state_of(agg, !keys.is_empty(), !base_fc.filters.is_empty());
             if cols.iter().any(|col| (col.agg, col.c) == (agg, c)) {
                 continue;
             }
@@ -4502,15 +4548,6 @@ impl Engine<'_, '_> {
         if cols.len() < 2 {
             return Ok(());
         }
-        let base_fc = FCtx {
-            filters: base,
-            rels: fc.rels.clone(),
-            applied: fc.applied.clone(),
-            memo: Default::default(),
-            untold: Vec::new(),
-            back: None,
-            visual: false,
-        };
         let p = self.pred(&base_fc, t)?.unwrap_or_else(|| PredSet::all(n));
         // (each is read from the few rows known: [`KnownRows`])
         let columns = cols.len().saturating_add(keys.len());
@@ -5949,7 +5986,7 @@ impl Engine<'_, '_> {
 
     /// Reserves `bytes` for `what` if the query's memory cap leaves room for them; `None`: it does
     /// not, and the caller has another way.
-    fn room_for(&mut self, what: &dyn Fn() -> String, bytes: usize) -> Option<super::mem::Charge> {
+    pub(super) fn room_for(&mut self, what: &dyn Fn() -> String, bytes: usize) -> Option<super::mem::Charge> {
         let (refused, wanted) = (self.mem.refused, self.mem.wanted);
         let held = self.charge_bytes(what, bytes).ok();
         if held.is_none() {
@@ -6233,9 +6270,11 @@ impl Engine<'_, '_> {
                 if groups
                     .checked_mul(card.max(1).div_ceil(64))
                     .and_then(|w| w.checked_mul(8))
-                    .is_none_or(|b| b > dense_distinct_limit()) =>
+                    .is_none_or(|b| {
+                        b > dense_distinct_limit() || (range.is_none() && sparse_bitmaps(b, n))
+                    }) =>
             {
-                // too many groups for a bitmap each: the values each holds, sorted
+                // too many groups for a bitmap each, or too few rows for so many bits: the values each holds, sorted
                 let _pairs = self.charge_bytes(
                     &move || format!("the distinct values of {groups} groups"),
                     n.saturating_mul(PAIR_BYTES),

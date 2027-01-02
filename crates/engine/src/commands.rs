@@ -1269,7 +1269,8 @@ pub static COMMANDS: &[Command] = &[
                  column stays data_type double and filters as #duration)}], rows: [[values]] (a time \
                  without a date, 08:30:00; a datetimezone with its offset, 2024-01-31T08:30:00+02:00; a \
                  loaded table keeps no offset), \
-                 row_count, truncated, scalar, sort, connectors, kept_steps: [the query's steps read \
+                 row_count, truncated, cut?: [what a service left out of its answers, such as the rows of a Salesforce \
+                 report past 2,000], scalar, sort, connectors, kept_steps: [the query's steps read \
                  from kept tables], evaluated_steps: [the steps evaluated, in full or for their first \
                  rows], elapsed_ms}",
         run: |s, p| crate::query_preview::query_preview(s, p),
@@ -4646,9 +4647,10 @@ pub static COMMANDS: &[Command] = &[
                  anything. Returns {dry_run, changed, changes: [{object, function, role, form, before, \
                  after, span, m_before, m_after, relative_to?}], parameters: [{name, before, after, \
                  m_before, m_after}], added_parameter, unchanged: [{object, function, role, reason}], \
-                 warnings, reloaded?}. On a PBIX that stores data, tables that read files are loaded again from \
-                 where the paths lead now (`reloaded`: as query.apply answers), and nothing changes when one is not \
-                 found; other sources are refused there (dry_run works)",
+                 warnings, reloaded?, rows_kept?}. On a PBIX that stores data, tables that read files are loaded \
+                 again from where the paths lead now (`reloaded`: as query.apply answers), and nothing changes when \
+                 one is not found. An edit reads no database: where a table moved reads one, each table keeps its \
+                 rows (`rows_kept`, its names), said to be older than the model until a model.refresh",
         run: crate::sources::sources_rebase,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
@@ -5971,7 +5973,7 @@ pub static COMMANDS: &[Command] = &[
     Command {
         id: "view.interact",
         label: "Act on the report as a reader in the live viewer: click slicer items, select data points (cross-filtering), change page, click buttons",
-        params: "{action: \"page\" {page} | \"back\" | \"slicer_toggle\" {page, visual, value | path: [values, top level first] (a slicer of several fields), ctrl?, on? (the item is shown ticked), whole? (with ctrl: the level of the item above it that the click leaves ticked or clear as a whole)} | \"slicer_open\" {page, visual, path, open: bool} (the items under one of a slicer of several fields, shown or not) | \"slicer_select_all\" {page, visual} | \"slicer_set\" {page, visual, values: [] (of a slicer of several fields, paths: [[2024], [2024, \"Jan\"]] is 2024 without Jan), inverted?} | \"slicer_clear\" {page, visual} | \"slicer_range\" {page, visual, from?, to?} (numbers, or ISO dates for a date column; null: open) | \"slicer_text\" {page, visual, text} | \"slicer_relative\" {page, visual, range: last|next|this, duration, period: days|weeks|calendar weeks|months|calendar months|years|calendar years} | \"select\" {page, visual, point: [{c, v}] (data column, value) | null, points?: [[{c, v}]] (several points selected together, point their first), ctrl?, measure?: the data column of the value clicked (a matrix cell: its bookmark names only that measure; a step of BIcraft Waterfall+ beside other measures: that step alone is selected, the other visuals are given its point only, and point [] is the measure alone, which filters nothing)} | \"clear_selection\" {page} | \"clear_slicers\" {page} | \"apply_slicers\" {page} | \"slicer_apply\" {page, visual} (a slicer's own Apply button, with query reduction's isSlicerSelectionsButtonEnabled: its pending selection and its synced copies' become the applied ones) | \"button\" {page, visual, destination? (a conditional (fx) destination: the page, bookmark or URL the snapshot evaluated, interaction.button.destination; refused for a fixed one)} (the button's visualLink: PageNavigation, Back, ApplyAllSlicers, ClearAllSlicers, Drillthrough, WebUrl, Bookmark; a drillthrough button needs one selected data point, interaction.button.enabled) | \"bookmark\" {bookmark} (name or display name; in this view only: its page unless suppressActiveSection, its hidden and shown visuals unless suppressDisplay, its report, page and visual filters unless suppressData; a bookmark navigator's buttons send it) | \"bookmark_deselect\" (a bookmark navigator with Allow deselection and no deselection bookmark: no bookmark shows as selected) | \"decomp_path\" {page, visual, level, value, path?} | \"decomp_expand\" {page, visual, level, value, column | ai: high|low, path?, columns?} | \"decomp_collapse\" {page, visual, level} | \"decomp_scroll\" {page, visual, level, start} | {page, visual, shift} (decomposition trees: move the selected path, add a level, remove a level, show a level's members from `start` on (its scroll arrows), scroll a tree wider than the visual by `shift` levels; a new path or level resets the scroll of the levels below) | \"key_influencers\" {mode: \"estimate\"|\"placeholder\"} (key influencers visuals show BIcraft's estimate or the placeholder; kept by reset) | \"key_influencers_select\" {page, visual, index: 0-99 | null} (drill into the influencer of that rank in BIcraft's estimate: its row highlighted and its detail card drawn; null: the first; the snapshot's key_influencers.selected; reset clears it) | \"key_influencers_sort\" {page, visual, by: impact|count|null} (the influencers of a visual that counts its rows, those of the largest effects or of most rows first, in this view; null: the report's order) | \"drill_down\" {page, visual, point?, role?} (without `point`: the one point selected in the visual, the header's drill down on the selection) | \"drill_up\" {page, visual, role?} | \"drill_next\" {page, visual, role?} (go to the next level) | \"drill_expand\" {page, visual, role?} (expand all down one level) | \"drill_mode\" {page, visual, on?} (a click on a point drills into it) | \"matrix_expand\" / \"matrix_collapse\" {page, visual, path: [values, top level shown first] | level: n | all: true, role?} (a matrix's +/-, entire level, all) | \"drillthrough\" {page, visual, point, target, report?} (opens the drillthrough page filtered on the point: a field used as category takes the point's value, a summarized one (asAggregation, a measure) the point's grouping values; Keep all filters carries the visual's filters; with `report` (another report's file, the snapshot's interaction.drillthrough[].report) the session is unchanged and the answer's `cross_report` {report, page, values, point, context, source} is the handoff to open there; needs report.settings cross_report_drillthrough) | \"drillthrough_apply\" {target, values: [{name, filter}], point?, context?, source?} (in the target report's session: applies a cross_report handoff, filters naming tables or columns the model lacks dropped; its Back answers `cross_back` {report, page}) | \"tooltip\" {page, visual, point | null, points?, measure?} (the report-page tooltip of the hovered mark, named as its click names it; point null hides it) | \"focus\" {page, visual | null} (focus mode: the visual shown alone; null leaves it; a page change leaves it too) | \"show_table\" {page, visual, on?: bool (default true), layout?: under|beside} (Show as a table: the visual in focus with its data as a table under it or beside it; the layout is kept for the next visual; off keeps the focus) | \"records\" {page, visual, point, points?, measure?, limit?, sort?} (See records of the point under this view's state, as visual.records answers it, in `records`; the state does not change) | \"rows\" {page, visual, offset?, limit?, search?, after?, bound?} (a window of the visual's rows under this view's state, as visual.rows answers it, in `rows`; the state does not change) | \"spotlight\" {page, visual | null} (Spotlight: the page's other visuals fade; null ends it; a page change and reset too; a bookmark captures and applies it) | \"sort\" {page, visual, field | null, direction?: asc|desc, then?: [{field, direction?}]} (the reader's sort, as visual.set_sort takes it, the report unchanged; null goes back to the report's sort; reset drops it; a bookmark carries it as orderBy) | \"tree_toggle\" {page, visual, id} (a BIcraft Org Chart node's collapse button: the reader's toggled nodes replace the stored tree.toggled in this view; visual.toggle_node saves them) | \"gantt_toggle\" {page, visual, path: [the category's members, top level first], collapsed: bool} (a Gantt's expand/collapse icon: the category's tasks hidden or shown in this view, over the saved row state) | \"scatter_drawing\" {page, visual, drawing: \"auto\"|\"points\"|\"heat\"|null} (a scatter chart's points one by one or as a heat map, in this view; null: as the chart is saved; visual.format {drawing} saves it) | \"filter\" {page?, visual?, field, then in | not_in | op, value | conditions, logic? | relative | top, by, direction: top|bottom (visual only), as visual.filter takes them} (the reader changes a filter card the author did not lock or hide: of the visual with page and visual, of the page with page, of every page with neither; a bound field of a visual counts as a card; changing the card's type needs report.settings allow_change_filter_types; this view only, the report unchanged; reset drops it) | \"filter_clear\" {page?, visual?, field} (the reader clears that card's condition, the card kept) | \"choices\" {actions: [{action, …}]} (several slicer and filter actions as one: the view changes once, or not at all when one is refused) | \"view_as\" {roles: [role names] | null, user?: string} (Modeling › View as: every evaluation applies the roles' row filters, united, through the relationships; USERPRINCIPALNAME() and USERNAME() return `user`; an unknown role is an error; roles null without user stops; cleared by reset) | \"reset\" {keep_roles?: bool (default false: View as ends too)}}: Power BI Desktop's click rules (docs/dev/interface.md, Interactions); returns {action, changed, state}. The snapshot shows the report under this state; the model, the report and the files are never changed",
+        params: "{action: \"page\" {page} | \"back\" | \"slicer_toggle\" {page, visual, value | path: [values, top level first] (a slicer of several fields), ctrl?, on? (the item is shown ticked), whole? (with ctrl: the level of the item above it that the click leaves ticked or clear as a whole)} | \"slicer_open\" {page, visual, path, open: bool} (the items under one of a slicer of several fields, shown or not) | \"slicer_select_all\" {page, visual} | \"slicer_set\" {page, visual, values: [] (of a slicer of several fields, paths: [[2024], [2024, \"Jan\"]] is 2024 without Jan), inverted?} | \"slicer_clear\" {page, visual} | \"slicer_range\" {page, visual, from?, to?} (numbers, or ISO dates for a date column; null: open) | \"slicer_text\" {page, visual, text} | \"slicer_relative\" {page, visual, range: last|next|this, duration, period: days|weeks|calendar weeks|months|calendar months|years|calendar years} | \"select\" {page, visual, point: [{c, v}] (data column, value) | null, points?: [[{c, v}]] (several points selected together, point their first), ctrl?, measure?: the data column of the value clicked (a matrix cell: its bookmark names only that measure; a step of BIcraft Waterfall+ beside other measures: that step alone is selected, the other visuals are given its point only, and point [] is the measure alone, which filters nothing)} | \"clear_selection\" {page} | \"clear_slicers\" {page} | \"apply_slicers\" {page} | \"slicer_apply\" {page, visual} (a slicer's own Apply button, with query reduction's isSlicerSelectionsButtonEnabled: its pending selection and its synced copies' become the applied ones) | \"button\" {page, visual, destination? (a conditional (fx) destination: the page, bookmark or URL the snapshot evaluated, interaction.button.destination; refused for a fixed one)} (the button's visualLink: PageNavigation, Back, ApplyAllSlicers, ClearAllSlicers, Drillthrough, WebUrl, Bookmark; a drillthrough button needs one selected data point, interaction.button.enabled) | \"bookmark\" {bookmark} (name or display name; in this view only: its page unless suppressActiveSection, its hidden and shown visuals unless suppressDisplay, its report, page and visual filters unless suppressData; a bookmark navigator's buttons send it) | \"bookmark_deselect\" (a bookmark navigator with Allow deselection and no deselection bookmark: no bookmark shows as selected) | \"decomp_path\" {page, visual, level, value, path?} | \"decomp_expand\" {page, visual, level, value, column | ai: high|low, path?, columns?} | \"decomp_collapse\" {page, visual, level} | \"decomp_scroll\" {page, visual, level, start} | {page, visual, shift} (decomposition trees: move the selected path, add a level, remove a level, show a level's members from `start` on (its scroll arrows), scroll a tree wider than the visual by `shift` levels; a new path or level resets the scroll of the levels below) | \"key_influencers\" {mode: \"estimate\"|\"placeholder\"} (key influencers visuals show BIcraft's estimate or the placeholder; kept by reset) | \"key_influencers_select\" {page, visual, index: 0-99 | null} (drill into the influencer of that rank in BIcraft's estimate: its row highlighted and its detail card drawn; null: the first; the snapshot's key_influencers.selected; reset clears it) | \"key_influencers_sort\" {page, visual, by: impact|count|null} (the influencers of a visual that counts its rows, those of the largest effects or of most rows first, in this view; null: the report's order) | \"drill_down\" {page, visual, point?, role?} (without `point`: the one point selected in the visual, the header's drill down on the selection) | \"drill_up\" {page, visual, role?} | \"drill_next\" {page, visual, role?} (go to the next level) | \"drill_expand\" {page, visual, role?} (expand all down one level) | \"drill_mode\" {page, visual, on?} (a click on a point drills into it) | \"matrix_expand\" / \"matrix_collapse\" {page, visual, path: [values, top level shown first] | level: n | all: true, role?} (a matrix's +/-, entire level, all) | \"drillthrough\" {page, visual, point, target, report?} (opens the drillthrough page filtered on the point: a field used as category takes the point's value, a summarized one (asAggregation, a measure) the point's grouping values; Keep all filters carries the visual's filters; with `report` (another report's file, the snapshot's interaction.drillthrough[].report) the session is unchanged and the answer's `cross_report` {report, page, values, point, context, source} is the handoff to open there; needs report.settings cross_report_drillthrough) | \"drillthrough_apply\" {target, values: [{name, filter}], point?, context?, source?} (in the target report's session: applies a cross_report handoff, filters naming tables or columns the model lacks dropped; its Back answers `cross_back` {report, page}) | \"tooltip\" {page, visual, point | null, points?, measure?} (the report-page tooltip of the hovered mark, named as its click names it; point null hides it) | \"focus\" {page, visual | null} (focus mode: the visual shown alone; null leaves it; a page change leaves it too) | \"show_table\" {page, visual, on?: bool (default true), layout?: under|beside} (Show as a table: the visual in focus with its data as a table under it or beside it; the layout is kept for the next visual; off keeps the focus) | \"records\" {page, visual, point, points?, measure?, limit?, sort?} (See records of the point under this view's state, as visual.records answers it, in `records`; the state does not change) | \"rows\" {page, visual, offset?, limit?, search?, after?, bound?} (a window of the visual's rows under this view's state, as visual.rows answers it, in `rows`; the state does not change) | \"spotlight\" {page, visual | null} (Spotlight: the page's other visuals fade; null ends it; a page change and reset too; a bookmark captures and applies it) | \"sort\" {page, visual, field | null, direction?: asc|desc, then?: [{field, direction?}]} (the reader's sort, as visual.set_sort takes it, the report unchanged; null goes back to the report's sort; reset drops it; a bookmark carries it as orderBy) | \"tree_toggle\" {page, visual, id} (a BIcraft Org Chart node's collapse button: the reader's toggled nodes replace the stored tree.toggled in this view; visual.toggle_node saves them) | \"gantt_toggle\" {page, visual, path: [the category's members, top level first], collapsed: bool} (a Gantt's expand/collapse icon: the category's tasks hidden or shown in this view, over the saved row state) | \"scatter_drawing\" {page, visual, drawing: \"auto\"|\"points\"|\"heat\"|null} (a scatter chart's points one by one or as a heat map, in this view; null: as the chart is saved; visual.format {drawing} saves it) | \"filter\" {page?, visual?, field, then in | not_in | op, value | conditions, logic? | relative | top, by, direction: top|bottom (visual only), as visual.filter takes them} (the reader changes a filter card the author did not lock or hide: of the visual with page and visual, of the page with page, of every page with neither; a bound field of a visual counts as a card; changing the card's type needs report.settings allow_change_filter_types; this view only, the report unchanged; reset drops it) | \"filter_clear\" {page?, visual?, field} (the reader clears that card's condition, the card kept) | \"choices\" {actions: [{action, …}]} (several slicer and filter actions as one: the view changes once, or not at all when one is refused) | \"view_as\" {roles: [role names] | null, user?: string} (Modeling › View as: every evaluation applies the roles' row filters, united, through the relationships; USERPRINCIPALNAME() and USERNAME() return `user`; an unknown role is an error; roles null without user stops; cleared by reset) | \"reset\" {keep_roles?: bool (default false: View as ends too)}}: Power BI Desktop's click rules (docs/dev/viewer.md, Interactions); returns {action, changed, state}. The snapshot shows the report under this state; the model, the report and the files are never changed",
         run: crate::interact::view_interact,
         server: ServerPolicy::paths(&[PathParam::delegated("report")]),
         replay: Replay::Skip,
@@ -6346,8 +6348,9 @@ pub static COMMANDS: &[Command] = &[
                  draws with it; a setting that came later has no effect until the package is replaced \
                  (visual.format warns of it). Replaces the packages of an earlier version, or of another build of \
                  this one; a newer one is kept. The visuals keep their settings, and may look different: a version \
-                 can change what is drawn by default. One undo step. A legacy report is refused. Returns {updated: \
-                 [{name, display_name, from, to, used_by, take_effect?: [{visual, settings}]}], current, newer, dry_run}",
+                 can change what is drawn by default. What an identity or a spec of an earlier BIcraft sets is also said \
+                 over the base theme's settings, which Power BI would put first. One undo step. A legacy report is refused. Returns {updated: \
+                 [{name, display_name, from, to, used_by, take_effect?: [{visual, settings}]}], current, newer, said_over_theme: [visuals], dry_run}",
         run: crate::visual_versions::report_update_visuals,
         server: ServerPolicy::ALLOWED,
         replay: Replay::Exact,
@@ -7611,12 +7614,15 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         id: "image.set",
-        label: "Replace an image visual's picture or a button's, or change its scaling",
-        params: "{page, visual, path? | data?, name?, scaling?: normal|fit|fill, part?: fill|icon, \
-                 state?: default|hover|press|disabled, remove?}: a new picture is \
+        label: "Replace an image visual's picture, a button's or the one in a chart's plot area, or change its scaling",
+        params: "{page, visual, path? | data?, name?, scaling?: normal|fit|fill, part?: fill|icon|plot_area, \
+                 state?: default|hover|press|disabled, transparency? (0-100), mosaic?, remove?}: a new picture is \
                  checked and stored as for image.add; the old one is dropped when nothing else shows \
                  it. `part` is for a button, and needed there: the picture behind its text or its \
-                 icon, in `state` (default: the default one); `remove` takes it away. Returns \
+                 icon, in `state` (default: the default one); `remove` takes it away. `plot_area`: the picture under the gridlines of a bar, \
+                 column, line, area, combo, ribbon, waterfall or scatter chart of Power BI's (scaling fit by \
+                 default), with its `transparency`; `mosaic` ({size?, unit?, repeat?, gap?, turn?, ink?, \
+                 opacity?}, as page.format's background_mosaic) repeats it over the plot. Returns \
                  {visual, resource, changed, warnings}",
         run: crate::rich::image_set,
         server: ServerPolicy::paths(&[PathParam::one("path")]),
@@ -7631,8 +7637,10 @@ pub static COMMANDS: &[Command] = &[
             P::opt("data", K::Text),
             P::opt("name", K::Text),
             P::opt("scaling", K::Enum(&["normal", "fit", "fill"])),
-            P::opt("part", K::Enum(&["fill", "icon"])),
+            P::opt("part", K::Enum(crate::rich::IMAGE_PARTS)),
             P::opt("state", K::Enum(crate::rich::BUTTON_STATES)),
+            P::opt("transparency", K::Number),
+            P::opt("mosaic", K::Json),
             P::opt("remove", K::Bool),
         ],
     },
@@ -7962,9 +7970,9 @@ pub static COMMANDS: &[Command] = &[
         id: "visual.set_title",
         label: "Set, format or remove a visual's title",
         params: "{page, visual, title?, show?, font_size?, color?, alignment?, bold?, italic?, \
-                 underline?, font_family?}: title is \"text\" (sets the text and shows it), {text?, \
+                 underline?, wrap? (a title wider than the visual goes on under its first line), font_family?}: title is \"text\" (sets the text and shows it), {text?, \
                  show?, font_size?, color? (#RRGGBB), alignment? (left|center|right), bold?, italic?, \
-                 underline?, font_family?} (null removes one property), or null (removes the title \
+                 underline?, wrap?, font_family?} (null removes one property), or null (removes the title \
                  formatting); the properties may also be given flat beside it (with a text, the title \
                  is shown unless show says). visuals?: [names] titles those visuals of the page too, \
                  in one step. Returns {changed, changes, props}",
@@ -7987,6 +7995,7 @@ pub static COMMANDS: &[Command] = &[
             P::opt("bold", K::Bool),
             P::opt("italic", K::Bool),
             P::opt("underline", K::Bool),
+            P::opt("wrap", K::Bool),
             P::opt("font_family", K::Text),
             P::opt("visuals", K::List),
         ],
@@ -9772,7 +9781,7 @@ pub static COMMANDS: &[Command] = &[
         id: "visual.icons",
         label: "Put icons beside the values of a BIcraft visual: a wind turbine beside Wind, an arrow beside a figure over 50",
         params: "{page, visual, values?: {value: icon | {icon, color?} | {image} | null (none)}, column?: \"Table[Column]\" \
-                 (a column that holds the icon's name of each value), others?: icon | {icon, color?} | null (the \
+                 (a column that holds the icon's name of each value, read again at each refresh; null: no more), others?: icon | {icon, color?} | null (the \
                  values without one of their own), rules?: [{if: under|over|between|under_target|over_target, \
                  n?, to?, icon, color?}] (the first that is true of a value's figure; [] takes them away), place?: \
                  before|after|instead|figure|inside, size? (60 to 500 % of the text), gap? (0 to 200 % of the \
@@ -11058,7 +11067,7 @@ fn open_file(s: &mut Session, params: &Value) -> Result<Value, String> {
                 Some(part)
                     if spills
                         && part.is_deferred()
-                        && part.len() <= bicraft_opc::MAX_PART_BYTES
+                        && crate::preview::may_hold(part)
                         && package.get(bicraft_pbix::DATA_MODEL_SCHEMA).is_none() =>
                 {
                     let mut open = || {
@@ -11070,8 +11079,7 @@ fn open_file(s: &mut Session, params: &Value) -> Result<Value, String> {
                 }
                 // a large DataModel stays compressed, and what is read from it is decompressed
                 Some(part)
-                    if !spills
-                        && part.len() <= bicraft_opc::MAX_PART_BYTES
+                    if (!spills || !crate::preview::may_hold(part))
                         && package.get(bicraft_pbix::DATA_MODEL_SCHEMA).is_none() =>
                 {
                     crate::preview::open_ranged(part, Some(&s.kept_home()))
@@ -11083,7 +11091,7 @@ fn open_file(s: &mut Session, params: &Value) -> Result<Value, String> {
                 && !spills
                 && let Some(part) = package
                     .get(bicraft_pbix::DATA_MODEL)
-                    .filter(|p| p.is_deferred() && p.len() <= bicraft_opc::MAX_PART_BYTES)
+                    .filter(|p| p.is_deferred() && crate::preview::may_hold(p))
             {
                 let bytes = part
                     .bytes()

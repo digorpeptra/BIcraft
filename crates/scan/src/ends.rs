@@ -1,5 +1,5 @@
 //! The least and the greatest value of a column by group, read from its data ids where these follow the order
-//! of its values (`docs/dev/engine.md`, "Least and greatest values"): a value-encoded column
+//! of its values (`docs/dev/column-store.md`, "Least and greatest values"): a value-encoded column
 //! needs neither its dictionary's sort ranks nor a look into a table of as many entries as it has values. For
 //! another column the ranks are written by data id first, one table to look into and not two.
 //! Role: group column (fast-path)

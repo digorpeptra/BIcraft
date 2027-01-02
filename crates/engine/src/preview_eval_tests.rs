@@ -813,7 +813,11 @@ fn table_functions_match_the_engine() {
             failures.push(format!("{id}: columns {names:?}, engine {want_names:?}"));
             continue;
         }
-        let types: Vec<&str> = t.columns.iter().map(|(_, ty, v)| type_name(*ty, v)).collect();
+        let types: Vec<&str> = t
+            .columns
+            .iter()
+            .map(|(_, ty, v)| type_name(*ty, &v.to_vec()))
+            .collect();
         let want_types: Vec<&str> = q["types"]
             .as_array()
             .unwrap()
@@ -828,7 +832,7 @@ fn table_functions_match_the_engine() {
             .map(|r| {
                 t.columns
                     .iter()
-                    .map(|c| cell_text(&cell_of(&c.2[r])))
+                    .map(|c| cell_text(&cell_of(c.2.get(r).unwrap())))
                     .collect::<Vec<_>>()
                     .join(" | ")
             })
@@ -1294,7 +1298,7 @@ fn calculated_tables_read_the_local_clock() {
         C::Real(x) | C::DateTime(x) => *x,
         other => panic!("not a number: {other:?}"),
     };
-    let first = |i: usize| t.columns[i].2[0].clone();
+    let first = |i: usize| t.columns[i].2.get(0).unwrap().clone();
     assert_eq!(num(&first(0)), 90.0);
     assert_eq!(num(&first(1)), serial(2026, 3, 11) as f64);
     assert_eq!(num(&first(2)), serial(2026, 3, 10) as f64);
@@ -1309,8 +1313,8 @@ fn calculated_tables_read_the_local_clock() {
     let t = ev
         .table("ROW(\"d\", ROUND((NOW() - UTCNOW()) * 1440, 0), \"today\", TODAY())")
         .unwrap();
-    assert_eq!(num(&t.columns[0].2[0]), 0.0);
-    assert_eq!(num(&t.columns[1].2[0]), serial(2026, 3, 10) as f64);
+    assert_eq!(num(t.columns[0].2.get(0).unwrap()), 0.0);
+    assert_eq!(num(t.columns[1].2.get(0).unwrap()), serial(2026, 3, 10) as f64);
 }
 
 /// The value filters the expression of `FIRSTNONBLANKVALUE` and `LASTNONBLANKVALUE`, an aggregation

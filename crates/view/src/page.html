@@ -147,7 +147,7 @@ main { flex: 1; min-height: 0; display: flex; }
 .seg button { border: 0; background: none; padding: 2px 10px; cursor: pointer; color: var(--muted); font-size: 12px; white-space: nowrap; }
 .seg button + button { border-left: 1px solid var(--border); }
 .seg button.on { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
-/* high contrast (the renderer's drawing of the page on black; docs/dev/interface.md "The older HTML page") */
+/* high contrast (the renderer's drawing of the page on black; docs/dev/viewer.md "The older HTML page") */
 .hcbtn { border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: var(--text); padding: 2px 10px; cursor: pointer; font-size: 12px; white-space: nowrap; }
 .hcbtn.on { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); font-weight: 600; }
 .hcbtn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
@@ -328,7 +328,7 @@ svg.rels { position: absolute; left: 0; top: 0; z-index: 0; overflow: visible; }
 .rnb i { position: absolute; }
 .rtx { width: 100%; height: 100%; white-space: pre-wrap; overflow-wrap: anywhere; overflow: hidden; }
 .rtx.ph i { display: block; border-radius: 3px; margin-top: 2px; }
-.rtx p { margin: 0; min-height: 1.25em; }
+.rtx p { margin: 0; min-height: 1.33em; line-height: 0; } /* (a line is as tall as its runs' fonts say: text_lines.rs) */
 .rdv { position: absolute; left: 8px; right: 8px; height: 0; }
 .rst { position: absolute; left: 0; right: 0; padding: 0 8px; white-space: pre; overflow: hidden; }
 .smg { position: relative; width: 100%; height: 100%; }
@@ -429,7 +429,7 @@ svg.rels { position: absolute; left: 0; top: 0; z-index: 0; overflow: visible; }
 #ixmsg { position: fixed; z-index: 1002; right: 16px; bottom: 16px; background: #a4262c; color: #ffffff; font: 12px "Segoe UI", sans-serif;
   padding: 6px 10px; max-width: 420px; display: none; }
 .nod.pend { background: #fff4ce; color: #6d5700; }
-/* High contrast (docs/dev/interface.md "The older HTML page"): the egui app's high-contrast UI tokens
+/* High contrast (docs/dev/viewer.md "The older HTML page"): the egui app's high-contrast UI tokens
    (bicraft-ui Tokens::high_contrast: white text on black, yellow accent, cyan focus; the accent, focus,
    error, warning and success colours are the renderer's high-contrast report palette), applied while the
    system asks for more contrast unless the reader turned the High contrast button off, or while it is on.
@@ -806,18 +806,82 @@ function applySnapshot(snap) {
 
 // ---------------------------------------------------------------------------------------------
 // Connection: SSE with our own exponential backoff.
+// A browser opens six connections to a server over HTTP/1.1, every page together, and a stream holds one. The pages
+// share four places for them, the browser app's too (`apps/bicraft-web/src/places.rs`): a page without one looks
+// every two seconds whether there is something new, and a page nobody sees has none and looks once a minute.
+const PLACES = ['bicraft stream 1', 'bicraft stream 2', 'bicraft stream 3', 'bicraft stream 4'];
+const LOOK_MS = 2000, UNSEEN_MS = 3000, UNSEEN_LOOK_MS = 45000;
 let es = null, backoff = 500, retryTimer = 0, fetchSeq = 0;
+let place = null, turn = 0, seenAt = null, unseen = false;
+function letGo() {
+  clearTimeout(retryTimer);
+  if (es) es.close();
+  if (place) place();
+  es = place = null;
+  return ++turn;
+}
+// The function that gives a place back; true where the browser has no locks (nothing is shared); null: all taken.
+async function takePlace() {
+  if (!navigator.locks) return true;
+  for (const name of PLACES) {
+    const got = await new Promise(told => {
+      navigator.locks.request(name, { ifAvailable: true }, lock => lock ? new Promise(free => told(free)) : void told(null))
+        .catch(() => told(true));
+    });
+    if (got) return got;
+  }
+  return null;
+}
 function setConn(state, text) { if (ENDED) return; S.conn = state; S.connText = text; renderConn(); }
 function connect() {
-  clearTimeout(retryTimer);
+  const mine = letGo();
   if (ENDED) return;
-  setConn('wait', 'connecting…');
+  if (unseen) { retryTimer = setTimeout(look, UNSEEN_LOOK_MS); return; }
+  takePlace().then(got => {
+    const free = typeof got === 'function' ? got : null;
+    if (mine !== turn) { if (free) free(); return; }
+    if (!got) { retryTimer = setTimeout(look, S.have ? LOOK_MS : 0); return; }
+    place = free;
+    openStream();
+  });
+}
+function openStream() {
+  if (S.conn !== 'live') setConn('wait', 'connecting…');
   try { es = new EventSource('api/events' + VQ); } catch (e) { retry(); return; }
   es.addEventListener('open', () => { backoff = 500; setConn('live', 'live'); });
-  es.addEventListener('snapshot', ev => onEvent(ev.data));
-  es.addEventListener('error', () => { if (es) es.close(); es = null; retry(); checkAccess(); });
+  es.addEventListener('snapshot', ev => { seenAt = eventAt(ev.data); onEvent(ev.data); });
+  es.addEventListener('error', () => { retry(); checkAccess(); });
 }
+// What tells the state an event is of from another (`at` on a server); null: there is something to read.
+function eventAt(data) {
+  try { const m = JSON.parse(data); return 'at' in m ? m.at : String(m.seq); } catch (e) { return null; }
+}
+// The first word of a stream, closed with it.
+function look() {
+  const mine = turn;
+  let first;
+  try { first = new EventSource('api/events' + VQ); } catch (e) { retry(); return; }
+  es = first;
+  first.addEventListener('snapshot', ev => {
+    first.close();
+    if (mine !== turn) return;
+    backoff = 500;
+    setConn('live', 'live');
+    const at = eventAt(ev.data);
+    if (at == null || at !== seenAt) { seenAt = at; onEvent(ev.data); }
+    connect();
+  });
+  first.addEventListener('error', () => { first.close(); if (mine === turn) { retry(); checkAccess(); } });
+}
+function sight() {
+  const hidden = () => document.visibilityState === 'hidden';
+  if (hidden()) setTimeout(() => { if (hidden() && !unseen) { unseen = true; connect(); } }, UNSEEN_MS);
+  else if (unseen) { unseen = false; connect(); }
+}
+document.addEventListener('visibilitychange', sight);
+sight();
 function retry() {
+  letGo();
   const wait = backoff;
   backoff = Math.min(backoff * 2, 15000);
   setConn('down', 'offline · retrying in ' + Math.ceil(wait / 1000) + ' s');
@@ -856,9 +920,7 @@ function checkAccess() {
 }
 function endAccess() {
   if (ENDED) return;
-  if (es) es.close();
-  es = null;
-  clearTimeout(retryTimer);
+  letGo();
   fetchSeq++;
   S.snap = null;
   ENDED = true;
@@ -1089,7 +1151,7 @@ function openInDesktop() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Interactions (docs/dev/interface.md, "The older HTML page"). The page is a report reader when the
+// Interactions (docs/dev/viewer.md, "The older HTML page"). The page is a report reader when the
 // server embedded a token (`bicraft-cli view` without --read-only). Every rule lives in bicraft
 // (`view.interact`): the page only says what was clicked, then draws the next snapshot.
 const IX_TOKEN = (() => {
@@ -1137,7 +1199,7 @@ function ixRect(P, x, y, w, hh, act, tip) {
   return ixHit(r, act, tip);
 }
 // Equal values: the engine writes the values a selection or a colour names as the rows spell them
-// (docs/dev/interface.md), a browser cannot tell which texts the model's language takes for one.
+// (docs/dev/viewer.md), a browser cannot tell which texts the model's language takes for one.
 // (a long whole number is its digits in a point made here, a number in what the engine answers)
 const ixSame = (a, b) => a === b || (a == null && b == null) || (typeof a !== typeof b && /^-?\d{16,19}$/.test(a) && Number(a) === Number(b));
 // The grouping values of category i and series j of a chart (chartData) as a view.interact point.
@@ -1307,7 +1369,7 @@ function ixPopup(e, kids) {
   if (first) first.focus();
 }
 function ixClose() { const el = document.getElementById('ixpop'); if (el) el.remove(); }
-// Exports (docs/dev/interface.md, "The older HTML page"): with interactions on (`bicraft-cli view`, and
+// Exports (docs/dev/viewer.md, "The older HTML page"): with interactions on (`bicraft-cli view`, and
 // `bicraft-cli serve` for editors and readers alike), a visual's More options (⋯) exports its data
 // and the page bar exports the report to PDF. The page only asks: the front end runs
 // visual.export_data or report.export_pdf under this page's view, which apply the report's export
@@ -2087,7 +2149,7 @@ const CLASSIC_TITLE = '#c8c8c8', CLASSIC_TITLE_PX = 12, CLASSIC_GOOD = '#3bb44a'
 const rd = x => Math.round(x * 10) / 10;
 const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 
-// High contrast (docs/dev/interface.md, "The older HTML page"): the page drawn by the renderer with the
+// High contrast (docs/dev/viewer.md, "The older HTML page"): the page drawn by the renderer with the
 // app's high-contrast palette (`GET api/contrast/<page>`, as report.render {high_contrast} and the PDF
 // export draw it), its hit map clickable as a BIcraft visual's drawing. It follows the system
 // (`forced-colors: active`, `prefers-contrast: more`) until the reader turns it on or off.
@@ -7513,7 +7575,7 @@ function searchGlass(P, x, y, size, c) {
   P.s.append(svg('path', { d: 'M7 1a4 4 0 1 1 0 8 4 4 0 0 1 0-8zM4.2 7.8L0.8 11.2', fill: 'none', stroke: c, 'stroke-width': rd2(1 / Math.max(k, 0.1)),
     transform: 'translate(' + rd(x) + ' ' + rd(y) + ') scale(' + rd2(k) + ')' }));
 }
-// The slicer state the snapshot gives (docs/dev/interface.md, "The older HTML page").
+// The slicer state the snapshot gives (docs/dev/viewer.md, "The older HTML page").
 function slState(v, dmode) {
   const sl = obj(v.slicer), sm = str(sl.mode).toLowerCase();
   const selRaw = arr(sl.selected).slice(0, 1000), sel = new Set(selRaw.map(keyOf)), inverted = sl.inverted === true;
@@ -7937,6 +7999,7 @@ function textBody(v, box, ctx) {
           fontWeight: r.bold === true || /semibold|bold/i.test(fam) ? (/semibold/i.test(fam) && r.bold !== true ? 600 : 700) : /light/i.test(fam) ? 300 : null,
           fontStyle: r.italic === true ? 'italic' : null, textDecoration: r.underline === true || str(r.url) ? 'underline' : null,
           fontSize: sz > 0 ? rd(clamp(sz, 4, 200) * PT) + 'px' : null, color: hexColor(r.color, null), fontFamily: fam ? safeFont(fam) : null,
+          lineHeight: String(clamp(num(r.line, 1.3301), 1, 2)),
         } }, clip((finite(r.value) && fmtVal(r.value, { fmt: clip(str(r.format), 200), kind: 'measure', type: 'double' }, ctx, false)) || str(r.text), 20000));
       }));
     }));
@@ -8402,7 +8465,7 @@ function mapPlaces(P, v, places) {
     el.onblur = ixTipOff;
   });
 }
-// BIcraft's own visuals and the maps (docs/dev/interface.md, "The older HTML page"): the publisher's `drawing`,
+// BIcraft's own visuals and the maps (docs/dev/viewer.md, "The older HTML page"): the publisher's `drawing`,
 // the renderer's image of the visual (its selection dimmed) and its hit map in the visual's
 // pixels; a click sends the hit's view.interact action (Ctrl adds), a hover shows its rows.
 const ownDrawn = v => isObj(v.drawing) && IMG_ID.test(str(v.drawing.asset));

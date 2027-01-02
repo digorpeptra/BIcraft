@@ -8,8 +8,8 @@
 | Method | BIcraft's own Rust reader written from the layouts in those files; no DuckDB code is ported. ZSTD frames (RFC 8878) are decoded by the `ruzstd` crate (MIT, crates.io), as in the Parquet reader. DuckDB's command-line shell v1.5.6 wrote the test fixtures from synthetic SQL (`crates/duckdb/tests/fixtures/make.sql`, `SOURCE.txt`), and its shell v0.9.2 (commit `3c695d7ba94d95d9facee48d395f46ed0bd72b46`, the last release that writes Chimp and Patas) wrote `chimp.duckdb` (`make-v0.9.2.sql`); neither is a dependency, and no v0.9.2 source was read |
 | Date | 2026-12-16; nested, ENUM, INTERVAL, UUID and TIMESTAMP_NS columns, Chimp, Patas and 128-bit BitPacking, storage versions 65 to 68 with DictFSST, Empty, Roaring and ZSTD, the write-ahead log, its ALTER entries and STRUCT field updates 2026-12-17; TIME_NS, TIME WITH TIME ZONE, BIT, BIGNUM and GEOMETRY statistics 2026-12-21; storage version 69 (DuckDB 2.0) and TIMESTAMPTZ_NS 2026-12-23 |
 
-The reader works on an in-memory image of the whole file (at most 4 GiB, `MAX_FILE_BYTES`; the
-memory a load may take, `Limits::max_load_bytes`, applies first). It reads what a checkpoint wrote, then applies the changes
+The reader works on an image held in memory, or on a file left on the disk, whose blocks are read as its tables are
+([as for SQLite](sqlite.md#reading-from-the-disk), from 32 MiB on). It reads what a checkpoint wrote, then applies the changes
 still in the `.wal` file next to the database ([Write-ahead log](#write-ahead-log)); a change it
 does not apply makes it refuse the log by name, with a message saying to run `CHECKPOINT` in
 DuckDB (or close it) first, rather than give rows the log has changed.
@@ -617,9 +617,8 @@ in
   fields) names `driver=DuckDB Driver` (compared without regard to case, braces allowed) and a
   `database=` file; `:memory:` and an empty name are refused. The file is read as `File.Contents`
   reads one (the file roots, a relative path from the first root, the refresh
-  stamps, the privacy firewall and Data source settings as a `file` source), but is held to the memory a load may take, not to the byte cap. Any other driver or a
-  DSN stays an external source, never run. The `.wal` next to the file is read the same way (the
-  roots, the memory) as part of the database's source, not a second one: the privacy firewall
+  stamps, the privacy firewall and Data source settings as a `file` source), of any size: the byte cap of text sources is not a database's. Any other driver or a
+  DSN stays an external source, never run. The `.wal` next to the file is read under the same roots and held whole, within the memory a load may take, as part of the database's source, not a second one: the privacy firewall
   and Data source settings see the database file only. It is replayed with the `.wal.checkpoint` of an interrupted checkpoint, read the same way;
   both are stamped even when missing, so one that appears later refreshes the query. A log BIcraft does not replay is a `DataSource.Error`
   naming it and saying to run `CHECKPOINT`; a damaged one a `DataFormat.Error`.

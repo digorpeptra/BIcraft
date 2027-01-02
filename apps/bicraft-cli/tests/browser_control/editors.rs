@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -22,12 +22,16 @@ pub(super) const THERE: u8 = 0;
 pub(super) const CUT: u8 = 1;
 /// What the page sends arrives, no answer comes back.
 const DEAF: u8 = 2;
+/// The network is there, and a file the page asks the server to open waits at the door.
+pub(super) const OPENS_LATE: u8 = 3;
 
 /// Somebody's way to the server: a proxy that says who they are, as an identity proxy does.
 pub(super) struct Line {
     pub(super) at: String,
     state: Arc<AtomicU8>,
     open: Arc<Mutex<Vec<TcpStream>>>,
+    /// The files that waited at the door ([`OPENS_LATE`]).
+    late: Arc<AtomicUsize>,
 }
 
 impl Line {
@@ -37,16 +41,29 @@ impl Line {
             at: l.local_addr().unwrap().to_string(),
             state: Arc::default(),
             open: Arc::default(),
+            late: Arc::default(),
         };
         let (server, state, open) = (server.to_string(), line.state.clone(), line.open.clone());
+        let late = line.late.clone();
         std::thread::spawn(move || {
             for c in l.incoming() {
                 let Ok(c) = c else { break };
                 let (server, state, open) = (server.clone(), state.clone(), open.clone());
-                std::thread::spawn(move || relay(c, &server, person, &state, &open));
+                let late = late.clone();
+                std::thread::spawn(move || relay(c, &server, person, &state, &open, &late));
             }
         });
         line
+    }
+
+    /// How many files have waited at the door.
+    pub(super) fn late(&self) -> usize {
+        self.late.load(Ordering::SeqCst)
+    }
+
+    /// The network becomes `state`, and nothing that was open is lost.
+    pub(super) fn turns(&self, state: u8) {
+        self.state.store(state, Ordering::SeqCst);
     }
 
     /// The network becomes `state`; what was open is lost.
@@ -65,6 +82,7 @@ fn relay(
     person: &str,
     state: &AtomicU8,
     open: &Mutex<Vec<TcpStream>>,
+    late: &AtomicUsize,
 ) -> Option<()> {
     let mut r = BufReader::new(c.try_clone().ok()?);
     let (mut head, mut length) = (String::new(), 0u64);
@@ -89,6 +107,12 @@ fn relay(
     let now = state.load(Ordering::SeqCst);
     if now == CUT && !ours {
         return None;
+    }
+    if now == OPENS_LATE && head.starts_with("POST") && head.contains("/view/api/session") {
+        late.fetch_add(1, Ordering::SeqCst);
+        while state.load(Ordering::SeqCst) == OPENS_LATE {
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
     let mut up = TcpStream::connect(server).ok()?;
     if !ours {
@@ -318,7 +342,7 @@ fn measures(e: &Editor) -> BTreeSet<String> {
 }
 
 /// A tool `person`'s agent calls, on the server itself.
-fn mcp(at: &str, person: &str, tool: &str, args: Value) -> Value {
+pub(super) fn mcp(at: &str, person: &str, tool: &str, args: Value) -> Value {
     let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
         "name": tool, "arguments": args, "_meta": {
             "io.modelcontextprotocol/protocolVersion": bicraft_mcp::http::HTTP_PROTOCOL_VERSION,

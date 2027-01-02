@@ -395,6 +395,22 @@ pub fn report_rows(
     Ok(out)
 }
 
+/// Most rows of a report that the API gives, totals apart (Salesforce's *Reports and Dashboards REST API*, limits).
+const REPORT_ROWS: usize = 2000;
+
+/// What the run `v` of the report `name` lacks, `got` rows having come: Salesforce says with `allData` false that it
+/// left rows out, and a run that does not say it is judged by its number of rows.
+pub(crate) fn report_cut(v: &Value, name: &str, got: usize) -> Option<String> {
+    let whole = v.get("allData").and_then(Value::as_bool);
+    (!whole.unwrap_or(got < REPORT_ROWS)).then(|| {
+        format!(
+            "Salesforce gave only the first {got} rows of the report `{}`: filter the report in Salesforce, or read \
+             its object with Salesforce Objects, to have them all",
+            clip(name, 255)
+        )
+    })
+}
+
 /// Replays an object's read (hostile-input tests): `frames[0]` is the sObject's describe, the
 /// next frames the query's pages, read while each names a next one; at most `max_rows` rows.
 pub fn read_answer(frames: &[&[u8]], max_rows: usize) -> Result<RemoteRows, ConnectError> {

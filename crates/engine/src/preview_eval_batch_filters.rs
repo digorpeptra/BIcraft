@@ -470,7 +470,8 @@ impl Run<'_, '_, '_> {
         let others = needs.rows.iter().any(|(r, _)| *r != own)
             || needs.whole.iter().any(|r| *r != own)
             || !needs.slots.is_empty()
-            || needs.shown;
+            || needs.shown
+            || needs.filtered && !f.ctx.alike();
         if others || !f.ctx.by_value() {
             return Ok(false);
         }

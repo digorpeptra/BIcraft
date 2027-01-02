@@ -156,7 +156,7 @@ impl DatabaseBuilder {
     /// the source's.
     pub fn like(db: &Database) -> Self {
         let h = db.header();
-        let bytes = db.bytes();
+        let bytes = &db.header_bytes();
         Self {
             page_size: h.page_size,
             reserved: h.reserved_bytes,

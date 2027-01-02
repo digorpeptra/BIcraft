@@ -29,7 +29,13 @@ pub(in crate::preview) fn adding(ctx: &mut Ctx<'_>, fields: &[&FieldRef]) -> Vec
     }
     fields
         .iter()
-        .map(|f| known && eng.counted(f).is_some_and(|t| eng.shares_no_row(t, &by)))
+        .map(|f| {
+            let of = eng.counted(f).filter(|_| known);
+            // (an aggregation table that answers has rows of its own, and may hold the columns grouped by)
+            of.is_some_and(|t| {
+                eng.shares_no_row(t, &by) || eng.summed_instead(f).is_some_and(|t| eng.shares_no_row(t, &by))
+            })
+        })
         .collect()
 }
 
@@ -106,6 +112,39 @@ pub(in crate::preview) fn blank_outside(
     })
 }
 
+/// Whether the click on `clicked`, several columns where `pairs`, would be one filter with those on `others`, or have the rows of a cell
+/// alone, were it a filter given to the query of `v`: as the model's value filter behavior says of these, and not of what a
+/// `CALCULATE` sets. No value tells where each is a sum or a count of rows.
+pub(in crate::preview) fn made_one(
+    ctx: &mut Ctx<'_>,
+    v: &Visual,
+    (clicked, pairs): (&[FieldRef], bool),
+    others: &[FieldRef],
+) -> bool {
+    let mut eng = Engine::of_visual(ctx);
+    if eng.filters_are_independent() {
+        return false;
+    }
+    let same = |a: &str, b: &str| a.same_name(b);
+    let meets = |f: &FieldRef| {
+        clicked.iter().any(|c| match (c, f) {
+            (
+                FieldRef::Column { table, column },
+                FieldRef::Column {
+                    table: t,
+                    column: other,
+                },
+            ) => same(table, t) && !same(column, other),
+            _ => false,
+        })
+    };
+    (pairs || others.iter().any(meets))
+        && v.fields.iter().any(|b| match &b.field {
+            f @ FieldRef::Measure { .. } => eng.counted(f).is_none(),
+            _ => false,
+        })
+}
+
 impl Engine<'_, '_> {
     /// The expression the session's model has for `measure`, where another one is evaluated: over the groups of a source any
     /// measure they hold is a sum of a column, which its rows imported do not say.
@@ -115,6 +154,40 @@ impl Engine<'_, '_> {
         let mut of = model.tables.iter().flat_map(|t| &t.measures);
         let m = of.find(|m| m.name.same_name(measure))?;
         bicraft_dax::parse_expression(&m.expression).0
+    }
+
+    /// The table whose rows the measure `field` is evaluated over, where that is a sum of one of its columns: that of the session's
+    /// model, or the one that summarizes it (`preview_user_aggs.rs`), whose measures of counts are blank for none.
+    fn summed_instead(&mut self, field: &FieldRef) -> Option<TabId> {
+        let FieldRef::Measure { table, measure } = field else {
+            return None;
+        };
+        let def = self.measure_def(Some(table), measure)?;
+        self.summed(def.expr.as_ref()?, 0)
+    }
+
+    /// The table of which `e` is the sum of a column, blank instead of zero or not, and turned into another type or not.
+    fn summed(&self, e: &Expr, depth: usize) -> Option<TabId> {
+        let d = depth.checked_add(1).filter(|d| *d < 8)?;
+        let Expr::Call { name, args, .. } = e else {
+            return None;
+        };
+        match (name.to_ascii_uppercase().as_str(), args.as_slice()) {
+            ("SUM", [Some(Expr::Column { table: Some(t), .. })]) => self.table_id(t),
+            ("CONVERT", [Some(of), Some(_)]) => self.summed(of, d),
+            (
+                "IF",
+                [
+                    Some(Expr::Binary { lhs, .. }),
+                    Some(Expr::Call { name: blank, .. }),
+                    Some(of),
+                ],
+            ) if blank.eq_ignore_ascii_case("BLANK") => {
+                let t = self.summed(of, d)?;
+                (self.summed(lhs, d) == Some(t)).then_some(t)
+            }
+            _ => None,
+        }
     }
 
     /// The table whose rows `field` adds up or counts, when it does nothing else.
@@ -132,6 +205,10 @@ impl Engine<'_, '_> {
             FieldRef::Measure { table, measure } => {
                 let own = self.written(measure);
                 let def = self.measure_def(Some(table), measure)?;
+                // (an implicit count that an aggregation table answers)
+                if own.is_none() && measure.starts_with(super::super::user_aggs::HIDDEN) {
+                    return self.summed(def.expr.as_ref()?, 0);
+                }
                 let Some(Expr::Call { name, args, .. }) = own.as_ref().or(def.expr.as_ref()) else {
                     return None;
                 };

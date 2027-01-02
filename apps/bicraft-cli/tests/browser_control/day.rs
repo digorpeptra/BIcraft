@@ -32,6 +32,9 @@ const COUNT: &str = "(() => {
       of.prototype[call] = function (...a) { window.drawn++; return real.apply(this, a); };
     }
   }
+  window.frames_given = 0;
+  const ask = window.requestAnimationFrame;
+  window.requestAnimationFrame = (then) => ask((at) => { window.frames_given++; then(at); });
   const Stream = window.EventSource;
   window.EventSource = class extends Stream {
     constructor(...a) { super(...a); window.streams++; this.there = true; }
@@ -296,10 +299,15 @@ pub fn a_page_open_for_days(which: Which) {
         let still = Instant::now();
         loop {
             page.listen(Duration::from_secs(1));
-            let before = page.eval("window.drawn").as_u64().unwrap_or(0);
+            let count = |page: &mut dyn super::Page, what: &str| page.eval(what).as_u64().unwrap_or(0);
+            let before = count(page.as_mut(), "window.drawn");
+            let frames = count(page.as_mut(), "window.frames_given");
             page.listen(Duration::from_secs(3));
-            let more = page.eval("window.drawn").as_u64().unwrap_or(0) - before;
+            let more = count(page.as_mut(), "window.drawn") - before;
             if more == 0 {
+                // (the browser has sixty a second)
+                let frames = count(page.as_mut(), "window.frames_given") - frames;
+                assert!(frames < 90, "{frames} frames in 3 s with nothing to draw");
                 break;
             }
             assert!(

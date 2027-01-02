@@ -1329,6 +1329,8 @@ fn render_status(s: &mut Session, name: &str) -> (String, String) {
 #[test]
 fn set_spec_embeds_the_visual_and_the_renderer_draws_it() {
     let mut s = session();
+    // (what the visual says itself: without the styles of a base theme, G1490)
+    s.report.as_mut().unwrap().theme_collection = Some(json!({}));
     let v = add_chart(&mut s);
     let p = page(&s);
     let sp = run(&mut s, "visual.spec_template", json!({"kind": "combo"}))["spec"].clone();
@@ -1412,6 +1414,8 @@ fn set_spec_embeds_the_visual_and_the_renderer_draws_it() {
 #[test]
 fn the_axis_and_legend_cards_reach_the_spec() {
     let mut s = session();
+    // (what the visual says itself: without the styles of a base theme, G1490)
+    s.report.as_mut().unwrap().theme_collection = Some(json!({}));
     let name = add_chart(&mut s);
     let page = page(&s);
     let spec = json!({"y": {"max": 900}, "marks": [{"type": "bar", "y": "value", "name": "Sales"}]});

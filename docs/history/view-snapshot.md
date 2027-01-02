@@ -313,7 +313,7 @@ Colors resolve literals and `ThemeDataColor` (`ColorId` 0 = background, 1 = fore
               "row_colors": { "colors.value": [ "#B4540A", null ] } },  // BIcraft visuals: a measure's colour per row
     "text": { "paragraphs": [ { "align": "left|center|right", "runs": [ { "text": "…", "bold": true,
               "italic": true, "underline": true, "font_size": 14, "color": "#252423",
-              "font_family": "Segoe UI", "url": "https://…" } ] } ], "truncated": true },
+              "font_family": "Segoe UI", "line": 1.3301, "url": "https://…" } ] } ], "truncated": true },
     "button": { "text": "Back", "show_text": true, "font_size": 12, "font_color": "#252423",
                 "align": "center", "icon": "back", "show_icon": true, "icon_placement": "left",
                 "icon_color": "#252423", "fill": "#FFFFFF", "show_fill": true, "fill_transparency": 0,
@@ -647,7 +647,8 @@ axis, word-wrapped when every word fits, else turned 35° (90° under 1.9 font s
     "background_image": null | { "image": IMAGE, "fit": "normal|fit|fill", "transparency": 0 },
     "visuals": [ {
       "image": IMAGE + { "scaling": "normal|fit|fill" },           // image visuals only
-      "format": { "background": { "image": IMAGE, "image_fit": "normal|fit|fill" } }
+      "format": { "background": { "image": IMAGE, "image_fit": "normal|fit|fill" },
+                  "plot_image": { "image": IMAGE, "image_fit": "normal|fit|fill", "transparency": 0 } }
     } ]
   } ] }
 }

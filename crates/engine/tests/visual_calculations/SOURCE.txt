@@ -1,0 +1,14 @@
+shop.bim, trend.bim, resets.bim: synthetic models, ours: a few sales by product, region, category and year.
+
+expected.json: 45 visuals with visual calculations, ours, each as a query (`TABLE … WITH VISUAL SHAPE`), and the columns
+and rows Microsoft's Analysis Services engine returned. The file says with which version and when: that of Power BI
+Desktop 2.160.1151.0 (`engine`, 2026-12-02), or 2.160.1233.0 where the visual has an `engine_version` (`trend` on
+2026-12-10, `resets` on 2026-12-13); locale 1033.
+
+desktop_shown.json: the cells that the tables and matrices of a synthetic report of ours showed in Power BI Desktop
+2.160.1233.0, 2026-12-13. Its `source` says how they were read.
+
+Black box only: our file in, the engine's answers out; no engine message is kept, a refused question has `error` alone.
+How the answers are compared: docs/dev/dax-oracle.md.
+Read by `visual_shape_queries_match_the_engine`, crates/engine/tests/model/dax_query_tests.rs, and by
+crates/engine/src/preview_viscalc_tests.rs.

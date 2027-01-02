@@ -84,6 +84,8 @@ fn columns() -> Vec<Col> {
         code::DAYDATE,
         code::SECONDTIME,
         code::BOOLEAN,
+        code::NCLOB,
+        code::BLOB,
     ]
     .iter()
     .enumerate()
@@ -110,6 +112,8 @@ fn values() -> Vec<Option<String>> {
         "0001-01-01",
         "12:00:00",
         "true",
+        "Zoë 😀",
+        "00ff10",
     ]
     .iter()
     .map(|s| Some(s.to_string()))

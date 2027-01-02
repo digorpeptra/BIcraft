@@ -8,6 +8,15 @@ use super::run::expressions::expression_hits;
 use super::run::way_hits;
 use super::tests::{Seen, as_the_reference, by_blocks, compared, test, two_groups, value};
 
+/// What is filtered where a condition is judged: the same for each row, and not for each cell.
+const FILTERED: &[&str] = &[
+    "ISFILTERED(Prod[Cat])",
+    "NOT ISFILTERED(Prod)",
+    "ISCROSSFILTERED(Sales[Prod])",
+    "ISFILTERED(Sales[Tag])",
+    "NOT ISCROSSFILTERED(Cal[Date])",
+];
+
 /// A condition on the rows of the sales, some of them with the value `m` of what is around.
 fn condition(r: &mut Draw) -> String {
     let c = Seen::sales();
@@ -32,6 +41,7 @@ fn condition(r: &mut Draw) -> String {
         4 => format!("{beside} {op} {x} && Sales[Amount] > m"),
         5 => format!("RELATED(Cat[Rank]) > {} && {x} {op} {beside}", r.below(4)),
         6 => format!("Sales[Qty] * 2 {op} m"),
+        7 => format!("{x} {op} {beside} && {}", r.pick(FILTERED)),
         _ => format!("{x} {op} {beside}"),
     }
 }
@@ -500,4 +510,45 @@ fn many_numbers_are_judged_where_the_rows_are() {
         assert!(asked(kept), "{kept}");
     }
     assert!(!asked("T[few] * 2 > 5"));
+}
+
+/// A condition that asks what is filtered sees the filters of the cell, which its rows do not tell, in whatever reads the rows it
+/// keeps.
+#[test]
+fn a_condition_that_asks_what_is_filtered_sees_the_filters_of_the_cell() {
+    let mut s = session(&plain(&mut Rng(7)));
+    let asks = [
+        "Sales[Qty] > 0 && ISFILTERED(Prod[Cat])",
+        "IF(ISFILTERED(Prod[Cat]), 1, 3) = 1",
+    ];
+    for kept in FILTERED.iter().chain(&asks) {
+        for x in [
+            format!("COUNTROWS(FILTER(Sales, {kept}))"),
+            format!("SUMX(FILTER(Sales, {kept}), Sales[Qty])"),
+            format!("CALCULATE(SUM(Sales[Qty]), FILTER(Sales, {kept}))"),
+            format!("CALCULATE(COUNTROWS(Sales), KEEPFILTERS(FILTER(Sales, {kept})))"),
+            format!("VAR rows = FILTER(Sales, {kept}) RETURN COUNTROWS(rows)"),
+            format!(
+                "SUMX(VALUES(Prod[Id]), IF({}, CALCULATE(SUM(Sales[Qty])), 100))",
+                kept.replace("Sales[Qty] > 0 && ", "")
+            ),
+        ] {
+            for by in [
+                "Prod[Cat]",
+                "Sales[Tag]",
+                "ROLLUPADDISSUBTOTAL(Prod[Cat], \"all\")",
+            ] {
+                let q = format!("EVALUATE SUMMARIZECOLUMNS({by}, \"a\", {x}, \"rows\", COUNTROWS(Sales))");
+                let (got, why) = by_blocks(&mut s, &q);
+                assert_eq!(why, None, "{q}");
+                let want = reference(&mut s, &q);
+                assert!(as_the_reference(&want, &got, false), "{q}\n  {want:?}\n  {got:?}");
+            }
+        }
+    }
+    // (told apart: the cells of a category have their rows, the total none)
+    let q = "EVALUATE ROW(\"cells\", SUMX(VALUES(Prod[Cat]), CALCULATE(COUNTROWS(FILTER(Sales, ISFILTERED(Prod[Cat]))))), \
+             \"total\", COUNTROWS(FILTER(Sales, ISFILTERED(Prod[Cat]))))";
+    let rows = format!("{:?}", by_blocks(&mut s, q).0);
+    assert!(rows.contains("Null") && rows.contains("Number"), "{rows}");
 }

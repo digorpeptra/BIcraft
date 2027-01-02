@@ -287,6 +287,8 @@ pub(crate) fn render_part(
         scale: key.scale(),
         hits: part.is_none(),
         raw: true,
+        // (the Performance analyzer times the drawing of each visual: a picture kept takes none)
+        keep: snap.pointer("/perf/recording").is_none(),
         max_pixels: MAX_PIXELS,
         lcd_text: lcd_text(key.scale()),
         high_contrast: key.high_contrast,

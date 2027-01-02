@@ -406,7 +406,9 @@ fn the_first_groups_by_any_number_leave_the_others_out() {
             );
             s.execute("dax.clear_cache", &json!({})).unwrap();
             KEPT.with(|k| k.set((0, 0)));
-            let (got, why) = by_blocks(&mut s, &q);
+            // (not from the rows of the first numbers)
+            let unread = Draw::one("leading::near::LARGE", usize::MAX);
+            let (got, why) = with(Some(Arc::new(unread)), || by_blocks(&mut s, &q));
             let (met, kept) = KEPT.with(std::cell::Cell::get);
             assert!(met > 15_000 && kept * 2 < met, "{kept} kept of {met}: {q}");
             let listed = Draw::one("batch::firsts::LEAST", usize::MAX);

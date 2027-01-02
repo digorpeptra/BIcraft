@@ -26,11 +26,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+use bicraft_data::Limits;
 use bicraft_data::connect::Connectors;
 use bicraft_data::store::{Snapshot, StoredColumn, StoredTable, checked, fingerprint, read_some};
-use bicraft_data::{ColumnData, Limits, TableData};
 use bicraft_model::{DataType, SemanticModel, Table};
-use bicraft_vertipaq::CellValue;
+use bicraft_vertipaq::CodedColumn;
 use serde_json::{Value, json};
 
 use crate::params::{allow, opt_bool};
@@ -747,41 +747,20 @@ struct Loaded {
     parts: Vec<usize>,
 }
 
-/// Values converted to the column type, as Analysis Services stores them.
-fn stored_column(
-    model: &SemanticModel,
-    name: &str,
-    t: DataType,
-    values: Vec<CellValue>,
-    imported: bool,
-) -> Result<ColumnData, String> {
-    let (values, data_type) =
-        crate::pbix_struct::coerce(values, t).map_err(|e| format!("column `{name}`: {e}"))?;
-    Ok(ColumnData {
-        name: name.to_string(),
-        data_type,
-        values: crate::datasrc::stored_values(model, imported, &values),
-    })
-}
-
 /// Calculated table `t` as evaluated (`r`): its columns named and typed as the model's.
 pub(crate) fn calculated_data(
     model: &SemanticModel,
     t: &Table,
     r: crate::preview::EvalTable,
-) -> Result<TableData, String> {
+) -> Result<Vec<(String, DataType, CodedColumn)>, String> {
     let mut cols = Vec::with_capacity(r.columns.len());
     for (name, ty, values) in r.columns {
-        cols.push(stored_column(
-            model,
-            &name,
-            ty.unwrap_or(DataType::Unknown),
-            values,
-            false,
-        )?);
+        let (values, data_type) = crate::pbix_struct::coerce_typed(values, ty.unwrap_or(DataType::Unknown))
+            .map_err(|e| format!("column `{name}`: {e}"))?;
+        let values = crate::pbix_struct::stored_coded(model, false, values)?;
+        cols.push((name, data_type, values));
     }
-    let data = TableData::new(cols).map_err(|e| e.to_string())?;
-    bicraft_data::conform(data, &t.columns).map_err(|e| e.to_string())
+    crate::pbix_struct::conformed(cols, &t.columns).map_err(|e| e.to_string())
 }
 
 /// `model.refresh`; see the module docs. A refresh that succeeds also makes the session read its
@@ -805,7 +784,7 @@ pub(crate) fn model_refresh(s: &mut Session, p: &Value) -> Result<Value, String>
         }
     }
     let r = refresh_tables(s, p, schema);
-    let r = match (r, saved) {
+    let mut r = match (r, saved) {
         (Ok(mut v), _) => {
             if let Some(x) = schema_out {
                 v["schema"] = x;
@@ -820,7 +799,7 @@ pub(crate) fn model_refresh(s: &mut Session, p: &Value) -> Result<Value, String>
     };
     // no autodetect after load here: Desktop 2.160.1233.0's refresh adds no relationship, even
     // with the option on; Get data's Load and Close & Apply do (editor_settings.rs)
-    if r.is_ok() {
+    if let Ok(out) = &mut r {
         // the folder allowed for this refresh stays allowed, as the one of an import
         if let Ok(Some(Some(root))) = crate::datasrc::data_root_param(p) {
             s.data_root = Some(root);
@@ -828,6 +807,14 @@ pub(crate) fn model_refresh(s: &mut Session, p: &Value) -> Result<Value, String>
         crate::direct_query::read_again(s);
         // the report's aggregations are built over the new data while the session is idle
         s.preview.refreshed();
+        // the icons a column gives to a visual's values
+        let (changed, said) = crate::value_icons::read_again(s);
+        if changed > 0 {
+            out["icons"] = json!(changed);
+        }
+        if let Some(w) = out.get_mut("warnings").and_then(Value::as_array_mut) {
+            w.extend(said.into_iter().map(Value::String));
+        }
     }
     r
 }
@@ -1527,12 +1514,15 @@ pub(crate) fn refresh_project(
                         .first()
                         .and_then(|p| p.expression.clone())
                         .unwrap_or_default();
-                    let result = ev.table(&expr).and_then(|r| calculated_data(model, t, r));
-                    let result =
-                        result.and_then(|d| d.try_into().map_err(|e: bicraft_data::Error| e.to_string()));
+                    let result = ev
+                        .table_to_store(&expr)
+                        .and_then(|r| calculated_data(model, t, r));
                     match result {
                         Ok(columns) => {
-                            let mut columns: Vec<StoredColumn> = columns;
+                            let stored = columns
+                                .into_iter()
+                                .map(|(name, data_type, rows)| StoredColumn::new(name, data_type, rows));
+                            let mut columns: Vec<StoredColumn> = stored.collect();
                             progressed = true;
                             shelf.take(&mut columns).map_err(|e| e.to_string())?;
                             ev.provide_kept(&t.name, &columns);
@@ -1576,8 +1566,8 @@ pub(crate) fn refresh_project(
                         continue;
                     };
                     let expr = c.expression.clone().unwrap_or_default();
-                    let result = ev.column(&t.name, &expr).and_then(|v| {
-                        let (rows, data_type) = crate::pbix_struct::coerce_typed(&v, c.data_type)
+                    let result = ev.column_of(&t.name, &expr, c.data_type).and_then(|v| {
+                        let (rows, data_type) = crate::pbix_struct::coerce_typed(v, c.data_type)
                             .map_err(|e| format!("column `{}`: {e}", c.name))?;
                         let rows = crate::pbix_struct::stored_coded(model, false, rows)?;
                         Ok(StoredColumn::new(c.name.clone(), data_type, rows))

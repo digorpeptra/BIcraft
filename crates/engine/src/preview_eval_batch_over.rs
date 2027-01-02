@@ -5,7 +5,6 @@
 //!
 //! Role: evaluate dax-expression table
 
-use super::super::super::more::blank_of_the_others;
 use super::super::super::storage::blocks::stops;
 use super::super::super::{FKind, TCol, Tab};
 use super::super::plan::{Flat, Given, Gives, Only, Over, Rowful, Whole};
@@ -406,6 +405,23 @@ impl Run<'_, '_, '_> {
                 left.rowed
                     .extend(ctx.rowed.iter().filter(|r| r.table == home).cloned());
             }
+            Only::But(gone) => {
+                base.filters.retain(|x| !x.cols.iter().all(|c| gone.contains(c)));
+                left.base = base;
+                let all = |cols: &HashSet<ColId>| cols.is_subset(gone);
+                let by = ctx.by.iter().filter(|b| match &b.cols {
+                    None => !gone.contains(&b.col),
+                    Some(cols) => !all(cols),
+                });
+                left.by.extend(by.cloned());
+                let when = ctx.when.iter().filter(|w| !gone.contains(&w.col));
+                left.when.extend(when.cloned());
+                left.among
+                    .extend(ctx.among.iter().filter(|a| !all(&a.cols)).cloned());
+                left.rowed
+                    .extend(ctx.rowed.iter().filter(|r| !all(&r.cols)).cloned());
+                left.links.extend(ctx.links.iter().cloned());
+            }
             Only::Within(kept) => {
                 let gone: HashSet<ColId> = base.filters.iter().flat_map(|x| x.cols.iter().copied()).collect();
                 let gone: HashSet<ColId> = gone.into_iter().filter(|c| !kept.contains(c)).collect();
@@ -437,19 +453,6 @@ impl Run<'_, '_, '_> {
             }
         }
         let inner = Frame::new(f.n, Some((Rc::clone(f), None)), Rc::new(left));
-        let made = self.table(t, &inner)?;
-        let (Only::Within(_), T::Model(home, _)) = (only, t) else {
-            return Ok(made);
-        };
-        if !self.eng.has_blank_row(*home)? {
-            return Ok(made);
-        }
-        let seen = self.sees_blank(&inner, *home)?;
-        let blank: Result<(), Fail> = blank_of_the_others();
-        let Err(why) = blank else { return Ok(made) };
-        let mut listing = super::super::cols::Listing::default();
-        let k = listing.number(&carried(why)?);
-        let of = seen.iter().map(|s| if *s { k } else { 0 }).collect();
-        Ok(made.after(listing.errors(of), f.n))
+        self.table(t, &inner)
     }
 }

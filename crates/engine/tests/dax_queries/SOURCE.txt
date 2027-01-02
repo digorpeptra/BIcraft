@@ -1,0 +1,10 @@
+model.bim: synthetic model, ours: a small shop (Product, Customer, Date, 600 rows of Sales made by GENERATESERIES,
+Targets), with a product and a customer key that match nothing.
+
+queries.json: 79 DAX queries, ours.
+
+expected.json: the columns and rows Microsoft's Analysis Services engine returned for each. The file says with which
+version (`engine`: that of Power BI Desktop 2.158.1304.0, locale 1033) and when (`recorded`: 2026-10-14).
+Black box only: our file in, the engine's answers out; no engine message is kept, a refused question has `error` alone.
+How the answers are compared: docs/dev/dax-oracle.md.
+Read by `query_oracle_matches_the_engine`, crates/engine/tests/model/dax_query_tests.rs.

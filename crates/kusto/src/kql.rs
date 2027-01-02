@@ -150,7 +150,7 @@ fn null_of(ty: RemoteType) -> Result<&'static str, String> {
 }
 
 /// `| summarize … by … | project …` of a grouping.
-fn grouped(g: &Grouping, columns: &[RemoteColumn]) -> Result<String, String> {
+fn grouped(q: &RemoteQuery, g: &Grouping, columns: &[RemoteColumn]) -> Result<String, String> {
     let mut aggs: Vec<String> = Vec::new();
     let mut outs: Vec<String> = Vec::new();
     for k in &g.keys {
@@ -164,7 +164,17 @@ fn grouped(g: &Grouping, columns: &[RemoteColumn]) -> Result<String, String> {
                 let n = ident(&format!("bicraft_kusto_n{i}"));
                 aggs.push(format!("{tmp} = sum({})", ident(c)));
                 aggs.push(format!("{n} = countif(isnotnull({}))", ident(c)));
-                format!("iff({n} == 0, {}, {tmp})", null_of(col.ty)?)
+                if q.wide_sums && col.ty == RemoteType::Int64 {
+                    // the sum of `long` values is one, and its page says nothing of one past 64 bits: near them, the
+                    // sum is the one of doubles, as M's are
+                    let r = ident(&format!("bicraft_kusto_r{i}"));
+                    aggs.push(format!("{r} = sum(toreal({}))", ident(c)));
+                    format!(
+                        "iff({n} == 0, decimal(null), iff(abs({r}) < 9e18, todecimal({tmp}), todecimal({r})))"
+                    )
+                } else {
+                    format!("iff({n} == 0, {}, {tmp})", null_of(col.ty)?)
+                }
             }
             AggFn::Min(c) | AggFn::Max(c) => {
                 column(columns, c)?;
@@ -224,7 +234,7 @@ pub fn query(base: &str, q: &RemoteQuery, columns: &[RemoteColumn]) -> Result<St
         out.push_str(&parts.join(" and "));
     }
     if let Some(g) = &q.group {
-        out.push_str(&grouped(g, columns)?);
+        out.push_str(&grouped(q, g, columns)?);
         return Ok(out);
     }
     if !q.sort.is_empty() {
@@ -431,5 +441,29 @@ mod tests {
             asked(&[("x", false)]),
             "T\n| sort by isnan(['x']) asc nulls first, ['x'] asc nulls first\n| take 10"
         );
+    }
+
+    /// M adds doubles up: a sum of `long` values past 64 bits is a number.
+    #[test]
+    fn sums_past_64_bits_are_numbers() {
+        let mut q = RemoteQuery {
+            group: Some(Grouping {
+                keys: vec![],
+                aggregates: vec![Aggregate {
+                    name: "s".into(),
+                    function: AggFn::Sum("ID".into()),
+                }],
+            }),
+            wide_sums: true,
+            ..Default::default()
+        };
+        let whole = [col("ID", RemoteType::Int64)];
+        let wide = query("T", &q, &whole).unwrap();
+        assert!(
+            wide.contains("sum(toreal(['ID']))") && wide.contains("< 9e18"),
+            "{wide}"
+        );
+        q.wide_sums = false;
+        assert!(!query("T", &q, &whole).unwrap().contains("toreal"));
     }
 }

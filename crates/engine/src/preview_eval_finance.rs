@@ -52,6 +52,7 @@ fn handles_numbers(up: &str) -> bool {
             | "DDB"
             | "VDB"
             | "AMORLINC"
+            | "AMORDEGRC"
             | "DOLLARDE"
             | "DOLLARFR"
     )
@@ -212,7 +213,7 @@ fn declining(cost: f64, salvage: f64, life: f64, period: f64, factor: f64) -> f6
     (left * share).min(left - salvage).max(0.0)
 }
 
-/// `VDB` from a whole period on.
+/// `VDB`: a part of a period has that part of its depreciation, at the start as at the end.
 fn variable_declining(a: &Args<'_>, no_switch: bool) -> Result<f64, Fail> {
     let (cost, salvage, life) = (a.num(0), a.num(1), a.num(2));
     let (start, end, factor) = (a.num(3), a.num(4), a.opt(5, 2.0));
@@ -224,9 +225,6 @@ fn variable_declining(a: &Args<'_>, no_switch: bool) -> Result<f64, Fail> {
         "the periods are not in the asset's life",
     )?;
     a.check(factor >= 0.0, "the factor is negative")?;
-    if start.fract() != 0.0 {
-        return unsupported("VDB() from the middle of a period: the reference does not say how it is shared");
-    }
     if salvage > cost {
         return unsupported("VDB() of an asset whose salvage value is above its cost");
     }
@@ -244,18 +242,24 @@ fn variable_declining(a: &Args<'_>, no_switch: bool) -> Result<f64, Fail> {
             None => falling,
         };
         let d = d.min(left - salvage).max(0.0);
-        if done >= start {
-            total += d * (end - done).min(1.0);
-        }
+        total += d * ((end - done).min(1.0) - (start - done).max(0.0)).max(0.0);
         left -= d;
         done += 1.0;
     }
     Ok(total)
 }
 
-/// `AMORLINC`: the same amount each period, the first one (0) in proportion to its length, until
-/// the salvage value is left.
-fn even_from_purchase(a: &Args<'_>) -> Result<f64, Fail> {
+/// An asset depreciated from the day it is bought, as the arguments of `AMORLINC` and `AMORDEGRC` tell.
+struct Bought {
+    cost: f64,
+    salvage: f64,
+    period: f64,
+    rate: f64,
+    /// How much of a year the first period (0) is.
+    first: f64,
+}
+
+fn bought(a: &Args<'_>) -> Result<Bought, Fail> {
     let (cost, salvage, rate) = (a.num(0), a.num(3), a.num(5));
     let (bought, first) = (bonds::day(a, 1)?, bonds::day(a, 2)?);
     let (period, basis) = (a.whole(4, 0.0), a.whole(6, 0.0));
@@ -271,8 +275,73 @@ fn even_from_purchase(a: &Args<'_>) -> Result<f64, Fail> {
         matches!(basis, 0.0 | 1.0 | 3.0 | 4.0),
         "the basis must be 0, 1, 3 or 4",
     )?;
+    Ok(Bought {
+        cost,
+        salvage,
+        period,
+        rate,
+        first: year_frac(bought, first, basis as i64).unwrap_or(0.0),
+    })
+}
+
+/// `AMORDEGRC`: a share of what is left each period, the first one (0) in proportion to its length. The share is the rate times a
+/// coefficient that the life of the asset tells (its page). Each amount is a whole number (Power BI Desktop 2.161.851.0,
+/// 2027-01-01). Refused: the last periods, whose share the page raises without saying which they are, and an amount that depends on
+/// whether those before were whole.
+fn falling_from_purchase(a: &Args<'_>) -> Result<f64, Fail> {
+    let b = bought(a)?;
+    let life = 1.0 / b.rate;
+    let by = match life {
+        x if (3.0..=4.0).contains(&x) => 1.5,
+        x if (5.0..=6.0).contains(&x) => 2.0,
+        x if x > 6.0 => 2.5,
+        _ => return dax_error("AMORDEGRC(): an asset of less than 3 years, or of 4 to 5"),
+    };
+    if b.period >= life.floor() - 1.0 {
+        return unsupported(
+            "AMORDEGRC() of the last periods: the reference does not say which have half of what is left, then all",
+        );
+    }
+    if b.period > MAX_PERIODS {
+        return unsupported("AMORDEGRC() over more than a million periods");
+    }
+    let share = b.rate * by;
+    // (what is left once the amounts before are taken away, whole or as they are)
+    let (mut whole, mut exact) = (b.cost, b.cost);
+    let mut of = share * b.first;
+    let mut period = 0.0;
+    while period < b.period {
+        whole -= round_half_away(whole * of);
+        exact -= exact * of;
+        of = share;
+        period += 1.0;
+    }
+    let own = round_half_away(whole * of);
+    if own != round_half_away(exact * of) {
+        return unsupported(
+            "AMORDEGRC() of a period whose amount depends on how those before are rounded: the reference does not say",
+        );
+    }
+    if whole - own < b.salvage || exact - own < b.salvage {
+        return unsupported(
+            "AMORDEGRC() of a period that leaves less than the salvage value: the reference does not say",
+        );
+    }
+    Ok(own)
+}
+
+/// `AMORLINC`: the same amount each period, the first one (0) in proportion to its length, until
+/// the salvage value is left.
+fn even_from_purchase(a: &Args<'_>) -> Result<f64, Fail> {
+    let Bought {
+        cost,
+        salvage,
+        period,
+        rate,
+        first,
+    } = bought(a)?;
     let whole = cost * rate;
-    let part = whole * year_frac(bought, first, basis as i64).unwrap_or(0.0);
+    let part = whole * first;
     let limit = cost - salvage;
     let before = if period == 0.0 {
         0.0
@@ -440,6 +509,7 @@ fn numbers(a: &Args<'_>, flag: bool) -> Result<f64, Fail> {
         }
         "VDB" => variable_declining(a, flag)?,
         "AMORLINC" => even_from_purchase(a)?,
+        "AMORDEGRC" => falling_from_purchase(a)?,
         "DOLLARDE" | "DOLLARFR" => {
             let of = a.whole(1, 0.0);
             a.check(of >= 1.0, "the fraction is less than 1")?;
@@ -671,14 +741,9 @@ pub(super) fn worth(up: &str, flows: &[Flow], guess: Option<&V>) -> Result<Optio
     let earliest = flows.iter().map(|(d, _)| *d).fold(first.0, f64::min);
     if up == "XNPV" {
         // (the page asks for a positive and a negative cash flow; the engine gave a value without)
-        if earliest < first.0 {
-            return unsupported(
-                "XNPV() of cash flows whose first row is not the first date: the reference does not \
-                     say from which day they are worth less; sort the table by date",
-            );
-        }
+        // (from the earliest day, whatever the order of the rows)
         let added = by_day(flows);
-        let x = present_value(added.as_deref().unwrap_or(flows), first.0, guess);
+        let x = present_value(added.as_deref().unwrap_or(flows), earliest, guess);
         return if x.is_finite() {
             Ok(Some(V::Num(x)))
         } else {

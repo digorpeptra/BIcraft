@@ -381,6 +381,7 @@ fn a_field_makes_a_new_visual_of_desktops_type() {
         summarize: None,
         category: None,
         measures_only: false,
+        of_report: false,
     };
     assert_eq!(
         crate::panes::new_visual_for(&f),
@@ -1309,4 +1310,48 @@ fn a_card_with_a_single_selection_takes_one_value() {
     h.get_by_label("Select all");
     click(&mut h, "Bike");
     assert_eq!(card(&h)["condition"], json!({"in": ["Chess", "Bike"]}));
+}
+
+/// A measure the report keeps is in the Data pane beside the model's, with its own menu, and filters a visual as they do (G1453).
+#[test]
+fn a_measure_of_the_report_filters_a_visual_from_the_data_pane() {
+    let mut app = App::new(
+        "en-US",
+        engine_shell(Caps::DESKTOP, || {
+            let mut s = shop_session();
+            let own = json!({"table": "Sales", "name": "Twice", "expression": "[Total] * 2"});
+            s.execute("report_measure.add", &own).unwrap();
+            s
+        }),
+    )
+    .with_sync_render();
+    app.open_path(Path::new("shop.pbip"));
+    let mut h = harness(app, (1600.0, 900.0));
+    for _ in 0..200 {
+        h.step();
+        if h.state().shown.is_some() && h.state().placed.is_some() {
+            break;
+        }
+    }
+    steps(&mut h, 2);
+    let chart = visual_named(&h, "clusteredColumnChart");
+    select(&mut h, &chart);
+    expand_sales(&mut h);
+    let (from, to) = (
+        center(&h, "Twice"),
+        center(&h, "Add data fields here (Filters on this visual)"),
+    );
+    drag(&mut h, from, to);
+    assert_eq!(last_sent(&h).0, "visual.filter");
+    let cards = visual(&h, &chart)["filters"].clone();
+    assert_eq!(
+        (&cards[0]["field"], &cards[0]["kind"]),
+        (&json!("[Twice]"), &json!("measure"))
+    );
+    h.get_by_label("Twice is (All)");
+    // the menu edits the report's measure, never one of the model
+    h.get_by_label("Twice").click_secondary();
+    steps(&mut h, 3);
+    assert!(h.query_by_label("Delete from model").is_none());
+    h.get_by_label("Edit report measure");
 }

@@ -371,6 +371,7 @@ impl Run<'_, '_, '_> {
             && needs.whole.is_empty()
             && needs.slots.is_empty()
             && !needs.shown
+            && (!needs.filtered || f.ctx.alike())
             && (needs.context.is_none() || f.ctx.among.is_empty() && f.ctx.rowed.is_empty())
             && !needs.context.as_ref().is_some_and(apart)
     }

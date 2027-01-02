@@ -14,6 +14,7 @@ use tiny_skia::{Path, Pixmap, PremultipliedColorU8, Transform};
 use crate::canvas::{Canvas, Rgb};
 use crate::identity::Identity;
 use crate::imgs;
+use crate::look::Look;
 use crate::spec::r2;
 
 /// The longer side of an image at 100 %, in pixels: a smaller one keeps its own size.
@@ -97,6 +98,31 @@ pub struct Pic {
 fn whole(n: f64) -> f64 {
     (n + 0.5).floor()
 }
+
+/// The images that the marks or the ground of `k` ask for and its report does not hold: those of a visual copied to
+/// another report by a program that leaves them behind (pictures.ts `missingImages`).
+pub(crate) fn missing(k: &Look) -> Vec<String> {
+    let Some(id) = &k.id else { return Vec::new() };
+    let marks: &[&str] = if id.text("fills", "kind") == "image" {
+        &["image1", "image2", "image3", "image4"]
+    } else {
+        &[]
+    };
+    let names = marks
+        .iter()
+        .map(|key| ("fills", *key))
+        .chain([("ground", "image")]);
+    let mut out: Vec<String> = Vec::new();
+    for name in names.map(|(s, key)| id.text(s, key)) {
+        if !name.is_empty() && id.get("images", name).is_none() && !out.iter().any(|n| n == name) {
+            out.push(name.to_string());
+        }
+    }
+    out
+}
+
+/// What is said of [`missing`].
+pub(crate) const MISSING: &str = "Images not in this report: {0}";
 
 impl Pic {
     fn once(&self) -> bool {
@@ -569,6 +595,8 @@ pub struct Tile {
 
 /// The longer side a report's image keeps at most: twice a tile of 256 px.
 pub const MAX_TILE_SIDE: u32 = 512;
+/// The longer side kept of the image of a ground, which may be drawn once over a whole visual.
+pub const MAX_GROUND_SIDE: u32 = 1_600;
 
 /// The pixels of an image file; an SVG is drawn once, its longer side `side` pixels long. Why one is not
 /// drawn is said in words.
@@ -618,7 +646,12 @@ fn png_of(img: &Pixmap) -> Result<(Vec<u8>, bool), String> {
 
 /// An image file brought down to what a tile needs, at most `most` bytes as a PNG.
 pub fn tile(bytes: &[u8], most: usize) -> Result<Tile, String> {
-    let img = pixels(bytes, MAX_TILE_SIDE)?;
+    brought_down(bytes, most, MAX_TILE_SIDE)
+}
+
+/// An image file brought down to `largest` pixels on its longer side, and to at most `most` bytes as a PNG.
+pub fn brought_down(bytes: &[u8], most: usize, largest: u32) -> Result<Tile, String> {
+    let img = pixels(bytes, largest)?;
     let from = (img.width(), img.height());
     let longer = from.0.max(from.1).max(1);
     if longer / from.0.min(from.1).max(1) >= 50 {
@@ -627,7 +660,7 @@ pub fn tile(bytes: &[u8], most: usize) -> Result<Tile, String> {
             from.0, from.1
         ));
     }
-    let mut side = longer.min(MAX_TILE_SIDE);
+    let mut side = longer.min(largest);
     loop {
         let px = |n: u32| {
             (f64::from(n) * f64::from(side) / f64::from(longer))

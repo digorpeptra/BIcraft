@@ -16,6 +16,24 @@ pub(crate) const SAID: &[(&str, &str)] = &[
         "together they would not hold: {name}",
         "ensemble, elles ne tiendraient pas : {name}",
     ),
+    // What a service left out of its answer.
+    ("table '{table}': {why}", "table “{table}” : {why}"),
+    (
+        "Salesforce gave only the first {n} rows of the report `{name}`: filter the report in Salesforce, or read its object with Salesforce Objects, to have them all",
+        "Salesforce n'a donné que les {n} premières lignes du rapport “{name}” : filtrez le rapport dans Salesforce, ou lisez son objet avec Salesforce Objects, pour les avoir toutes",
+    ),
+    (
+        "Delta Sharing: the table `{table}` is read up to the call's row limit, {n} rows, and may hold more: raise rowLimitHint in the options of {function} to have them all",
+        "Delta Sharing : la table “{table}” est lue jusqu'à la limite de lignes de l'appel, {n} lignes, et peut en avoir d'autres : augmentez rowLimitHint dans les options de {function} pour les avoir toutes",
+    ),
+    (
+        "{product} gave {n} of {n2} records, as the query asks with resultTruncated: set it to false to have them all",
+        "{product} a donné {n} enregistrements sur {n2}, comme la requête le demande par resultTruncated : mettez-le à false pour les avoir tous",
+    ),
+    (
+        "{product} gave the first {n} records, as the query asks with resultTruncated: set it to false to have them all",
+        "{product} a donné les {n} premiers enregistrements, comme la requête le demande par resultTruncated : mettez-le à false pour les avoir tous",
+    ),
     // Undo beside another editor, and what changed since it was read.
     (
         "cannot undo `{name}`: {why}",
@@ -28,6 +46,10 @@ pub(crate) const SAID: &[(&str, &str)] = &[
     (
         "Back without their rows, which a save or a refresh replaced and nothing kept: {names}. A refresh loads them from their source; {path} is the file of before the last save",
         "De retour sans leurs lignes, qu'un enregistrement ou une actualisation a remplacées et que rien n'a gardées : {names}. Une actualisation les charge depuis leur source ; {path} est le fichier d'avant le dernier enregistrement",
+    ),
+    (
+        "Back without their rows, which are in the file this one was saved from: {names}. A refresh loads them from their source; {path} is that file",
+        "De retour sans leurs lignes, qui sont dans le fichier dont celui-ci est l'enregistrement : {names}. Une actualisation les charge depuis leur source ; {path} est ce fichier",
     ),
     (
         "cannot redo `{name}`: {why}",
@@ -247,6 +269,15 @@ pub(crate) const SAID: &[(&str, &str)] = &[
     ),
     // The system's errors, as `bicraft_env::files` words them.
     ("no such file or folder", "ce fichier ou ce dossier n'existe pas"),
+    // A tab of the browser whose view the server closed (apps/bicraft-web/src/protocol.rs).
+    (
+        "the file is not open again on the server yet: nothing was done, try again",
+        "le fichier n'est pas encore rouvert sur le serveur : rien n'a été fait, réessayez",
+    ),
+    (
+        "the server closed this file, which is open again as it was last saved: nothing was done; recover the edits that were not saved, then do this again",
+        "le serveur avait fermé ce fichier, rouvert tel qu'il a été enregistré : rien n'a été fait ; récupérez les modifications non enregistrées, puis recommencez",
+    ),
     // The reports of a server (crates/mcp/src/http/reports.rs).
     (
         "no such report in this workspace",

@@ -625,10 +625,20 @@ pub fn read_page(data: &[u8], single: bool, max_rows: usize) -> Result<Page, Str
         Ok(_) => return Err("the answer is not a JSON object".into()),
         Err(e) => return Err(format!("the answer is not JSON: {e}")),
     };
+    // (an answer that began well may still hold an error, beside its items or in place of one)
+    let sound = |o: &Map<String, Value>| match o.get("error") {
+        None | Some(Value::Null) => Ok(()),
+        Some(e) => Err(format!(
+            "the service put an error in its answer: {}",
+            answer::error_text(e)
+        )),
+    };
+    sound(&o)?;
     let props = |item: Value| -> Result<Map<String, Value>, String> {
         let Value::Object(mut item) = item else {
             return Err("an item is not an object".into());
         };
+        sound(&item)?;
         match item.remove("properties") {
             Some(Value::Object(p)) if p.len() <= MAX_PROPERTIES => Ok(p),
             Some(Value::Object(_)) => Err(format!("an item has more than {MAX_PROPERTIES} properties")),
@@ -1003,6 +1013,25 @@ fn entry(t: &Table) -> NavEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_error_inside_an_answer_is_one() {
+        for (body, single) in [
+            (
+                r#"{"value":[{"properties":{}}],"error":{"code":"Busy","message":"lost"}}"#,
+                false,
+            ),
+            (
+                r#"{"value":[{"properties":{}},{"error":{"code":"Busy","message":"lost"}}]}"#,
+                false,
+            ),
+            (r#"{"error":{"code":"Busy","message":"lost"}}"#, true),
+        ] {
+            let e = read_page(body.as_bytes(), single, 10).unwrap_err();
+            assert!(e.contains("Busy: lost"), "{body}: {e}");
+        }
+        assert!(read_page(br#"{"value":[{"properties":{}}],"error":null}"#, false, 10).is_ok());
+    }
 
     fn d(y: i16, m: i8, day: i8) -> Date {
         Date::new(y, m, day).unwrap()

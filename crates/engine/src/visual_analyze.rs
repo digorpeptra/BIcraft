@@ -685,7 +685,7 @@ impl Ctx<'_> {
             }
             None => {
                 let ratio = |x: &Value| -> Option<f64> {
-                    at(x).and_then(|(base, v)| (base != 0.0).then(|| v / base))
+                    at(x).and_then(|(base, v)| (base != 0.0).then_some(v / base))
                 };
                 let here = ratio(&self.x0).ok_or("the measure analyzed is zero at this point")?;
                 let rs: Vec<f64> = self.others.iter().filter_map(ratio).collect();

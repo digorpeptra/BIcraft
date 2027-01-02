@@ -84,6 +84,7 @@ use crate::params::{allow, str_param};
 use crate::preview::whole::is_small;
 use crate::refs::{ParsedField, field_text, parse_field, resolve_field, same_field};
 use crate::report::{page_at_mut, page_index, parts, visual_index};
+use crate::report_measures_bind::{Own, edited};
 
 /// Most filters one visual may be given.
 const MAX_FILTERS: usize = 100;
@@ -728,8 +729,9 @@ fn aggregation_name(code: u64) -> Option<&'static str> {
         .map(|(_, n)| *n)
 }
 
-/// `{"Expression": {"SourceRef": {"Entity": t} | {"Source": alias}}, "Property": p}` exactly.
-fn property_parts(v: &Value, aliases: &Aliases) -> Option<(String, String)> {
+/// `{"Expression": {"SourceRef": {"Entity": t} | {"Source": alias}}, "Property": p}` exactly; a measure of the report
+/// (`of_the_report`) has its `Schema` beside the entity, and is written back with it (`report_measures_bind.rs`).
+fn property_parts(v: &Value, aliases: &Aliases, measure: bool) -> Option<(String, String)> {
     let o = v.as_object()?;
     if o.len() != 2 {
         return None;
@@ -739,7 +741,8 @@ fn property_parts(v: &Value, aliases: &Aliases) -> Option<(String, String)> {
         return None;
     }
     let src = expr.get("SourceRef")?.as_object()?;
-    if src.len() != 1 {
+    let own = measure && crate::refs::of_the_report(expr.get("SourceRef")?);
+    if src.len() != if own { 2 } else { 1 } {
         return None;
     }
     let table = if let Some(e) = src.get("Entity") {
@@ -767,9 +770,11 @@ pub(crate) fn field_from_json(v: &Value, aliases: &Aliases, extra_ok: Option<&st
     }
     let (kind, inner) = found?;
     match kind {
-        "Column" => property_parts(inner, aliases).map(|(table, column)| FieldRef::Column { table, column }),
+        "Column" => {
+            property_parts(inner, aliases, false).map(|(table, column)| FieldRef::Column { table, column })
+        }
         "Measure" => {
-            property_parts(inner, aliases).map(|(table, measure)| FieldRef::Measure { table, measure })
+            property_parts(inner, aliases, true).map(|(table, measure)| FieldRef::Measure { table, measure })
         }
         "Aggregation" => {
             let a = inner.as_object()?;
@@ -780,7 +785,7 @@ pub(crate) fn field_from_json(v: &Value, aliases: &Aliases, extra_ok: Option<&st
             if col.len() != 1 {
                 return None;
             }
-            let (table, column) = property_parts(col.get("Column")?, aliases)?;
+            let (table, column) = property_parts(col.get("Column")?, aliases, false)?;
             let function = aggregation_name(a.get("Function")?.as_u64()?)?.to_string();
             Some(FieldRef::Aggregation {
                 table,
@@ -887,7 +892,7 @@ pub(crate) fn resolve(
     known: &[FieldRef],
 ) -> Result<FieldRef, String> {
     let parsed = parse_field(text)?;
-    if model.is_none()
+    if model.is_none_or(crate::report_measures_bind::alone)
         && let Some(f) = known.iter().find(|f| parsed_matches(&parsed, f))
     {
         return Ok(f.clone());
@@ -1040,6 +1045,7 @@ const TITLE: Group = Group {
         ("bold", "bold", Kind::Bool),
         ("italic", "italic", Kind::Bool),
         ("underline", "underline", Kind::Bool),
+        ("wrap", "titleWrap", Kind::Bool),
         ("font_family", "fontFamily", Kind::Text),
     ],
     shorthand: Shorthand::TextShow,
@@ -1119,6 +1125,7 @@ const GROUPS: &[Group] = &[
             ("bold", "bold", Kind::Bool),
             ("italic", "italic", Kind::Bool),
             ("underline", "underline", Kind::Bool),
+            ("wrap", "titleWrap", Kind::Bool),
             ("font_family", "fontFamily", Kind::Text),
         ],
         shorthand: Shorthand::TextShow,
@@ -3196,7 +3203,7 @@ pub(crate) fn extract_filters(cfg: Option<&Value>) -> Option<Value> {
     }
 }
 
-/// One filter card of a `filterConfig` as the snapshot lists it (docs/dev/interface.md, "Filter cards"): `{name,
+/// One filter card of a `filterConfig` as the snapshot lists it (docs/dev/viewer.md, "Filter cards"): `{name,
 /// field, kind, table, column | measure, function, type, condition, how_created,
 /// hidden, locked, single_select}`. `type` is `basic`, `advanced`, `topn` or `relative` for a condition BIcraft reads,
 /// `include` or `exclude` for an Include or Exclude card (`kind: points`, the condition
@@ -3348,7 +3355,7 @@ pub(crate) fn apply_props(
     if let Some(edits) = &format {
         apply_edits(&mut v, edits, &mut changes)?;
     }
-    let keys = crate::datasrc::member_keys(model);
+    let keys = crate::datasrc::member_keys(model.filter(|m| !crate::report_measures_bind::alone(m)));
     crate::visual_series::apply_ops(&mut v, &entry_ops, &keys, true, &mut changes)?;
     crate::visual_series::apply_ops_in(
         &mut v,
@@ -3425,6 +3432,7 @@ pub(crate) fn edit_visual(
 ) -> Result<Value, String> {
     let page_key = str_param(p, "page")?;
     let visual_key = str_param(p, "visual")?;
+    let own = Own::of_session(s);
     let (model, r) = parts(s)?;
     let pi = page_index(r, page_key)?;
     let page = page_at_mut(r, pi)?;
@@ -3434,8 +3442,11 @@ pub(crate) fn edit_visual(
         .visuals
         .get_mut(vi)
         .ok_or("internal: visual index out of range")?;
-    let props = build(v, model)?;
-    let changes = apply_props(v, &props, model)?;
+    let (props, changes) = edited(own.as_ref(), model, v, |v, model| {
+        let props = build(v, model)?;
+        let changes = apply_props(v, &props, model)?;
+        Ok((props, changes))
+    })?;
     let changed = !changes.is_empty();
     let formats = props.get("format").is_some() || props.get("title").is_some();
     let warnings: Vec<String> = if changed && formats {
@@ -3557,6 +3568,7 @@ const TITLE_FLAT: &[&str] = &[
     "bold",
     "italic",
     "underline",
+    "wrap",
     "font_family",
 ];
 
@@ -3574,7 +3586,7 @@ pub(crate) fn visual_set_title(s: &mut Session, p: &Value) -> Result<Value, Stri
         (None, true) => {
             return Err(
                 "missing parameter `title` (a string, an object, or null to remove it) or one of \
-                 show, font_size, color, alignment, bold, italic, underline, font_family"
+                 show, font_size, color, alignment, bold, italic, underline, wrap, font_family"
                     .into(),
             );
         }
@@ -3752,11 +3764,13 @@ pub(crate) fn visual_clear_filters(s: &mut Session, p: &Value) -> Result<Value, 
             .get(visual_index(page, str_param(p, "visual")?)?)
             .ok_or("internal: visual index out of range")?;
         let known = known_fields(v);
-        let Ok(field) = resolve(t, s.model.as_ref(), &known) else {
+        let own = Own::of_session(s);
+        let model = own.as_ref().map(Own::model).or(s.model.as_ref());
+        let Ok(field) = resolve(t, model, &known) else {
             // a field the model no longer has: its card is found by name (model.analyze's fix)
             return crate::filter_edit::clear_cards_of(s, p, crate::filter_edit::Scope::Visual, false);
         };
-        let (_, dropped) = filters_without(v.filter_config.as_ref(), s.model.as_ref(), &known, Some(&field));
+        let (_, dropped) = filters_without(v.filter_config.as_ref(), model, &known, Some(&field));
         if dropped == 0 {
             return crate::filter_edit::clear_cards_of(s, p, crate::filter_edit::Scope::Visual, false);
         }

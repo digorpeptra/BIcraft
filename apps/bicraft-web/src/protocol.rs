@@ -3,7 +3,7 @@
 //! tested natively (`cargo test -p bicraft-web`); `web.rs` only moves bytes with `fetch` and
 //! `EventSource`.
 //!
-//! The routes are the HTML page's (`docs/dev/interface.md`, "Routes, tokens and limits", `docs/dev/web-deployment.md`,
+//! The routes are the HTML page's (`docs/dev/viewer.md`, "Routes, tokens and limits", `docs/dev/web-deployment.md`,
 //! "The pages on a server"):
 //!
 //! ```text
@@ -342,7 +342,7 @@ pub fn report_link(origin: &str, pathname: &str, report: &str) -> String {
     format!("{origin}{pathname}{}", with_report("", report))
 }
 
-/// The answer of [`Route::OpenInDesktop`] (docs/dev/interface.md): the path opened and whether
+/// The answer of [`Route::OpenInDesktop`] (docs/dev/viewer.md): the path opened and whether
 /// the session has changes that file does not hold, or why nothing was opened.
 pub fn opened(status: u16, body: &[u8]) -> Result<(String, bool), String> {
     let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
@@ -367,7 +367,7 @@ pub const NO_START_WHY: &str = "data-why";
 pub const MAX_PART_BYTES: u64 = bicraft_parts::MAX_PART_BYTES as u64;
 
 /// The URL of part `name` of the app, relative to the page (`…/app/`, `…/embed/`), whose files it
-/// is one of (docs/dev/interface.md, "Parts loaded when asked for").
+/// is one of (docs/dev/browser-app.md, "Parts loaded when asked for").
 pub fn part_url(name: &str) -> String {
     format!("parts/{name}")
 }
@@ -571,6 +571,27 @@ pub fn views_behind(data: &str) -> Vec<String> {
         .collect()
 }
 
+/// What tells the state an SSE `snapshot` event is of from another (`at` on a server, the count of the snapshots
+/// of `bicraft-cli view`); `None`: there is something to read, or there may be.
+pub fn event_at(data: &str) -> Option<String> {
+    let event = serde_json::from_str::<Value>(data).ok()?;
+    match event.get("at") {
+        Some(at) => at.as_str().map(str::to_string),
+        None => event.get("seq").map(Value::to_string),
+    }
+}
+
+/// The name of the places for event streams that the pages of a server share, followed by a number: the HTML page's
+/// too (`PLACES` in `crates/view/src/page.html`).
+pub const PLACE_NAME: &str = "bicraft stream";
+/// A browser's six connections to a server over HTTP/1.1, less one for the requests and one for the control
+/// channel of a page ([`CONTROL_PLACES`]).
+pub const PLACES: std::ops::RangeInclusive<u32> = 1..=4;
+/// Where a page looks for the place of its control channel: the fifth is for these alone.
+pub const CONTROL_PLACES: [u32; 5] = [5, 4, 3, 2, 1];
+/// How often a page without a stream looks whether there is something new, or a place.
+pub const LOOK_MS: u32 = 2_000;
+
 /// The caller's role on a server (`view.role` of the snapshot: `reader` or `editor`).
 pub fn role(snap: &Value) -> Option<String> {
     snap.get("view")
@@ -599,7 +620,7 @@ pub fn session_url(root: &str, page_view: Option<&str>) -> String {
 }
 
 /// The body of `POST …/api/session` that opens a document view on workspace file `file` (a
-/// browser document tab, docs/dev/interface.md, "Document tabs in the browser").
+/// browser document tab, docs/dev/browser-app.md, "Document tabs in the browser").
 pub fn session_body(file: &str) -> String {
     serde_json::json!({ "file": file }).to_string()
 }
@@ -671,7 +692,7 @@ pub fn close_url(root: &str, cfg: &Config) -> Option<String> {
 }
 
 /// The document views this page holds open on the server, so that the page going away
-/// (`pagehide`) releases them now instead of leaving them to `--view-idle` (docs/dev/interface.md,
+/// (`pagehide`) releases them now instead of leaving them to `--view-idle` (docs/dev/browser-app.md,
 /// "Document tabs in the browser"). Each entry is a view's close request: its URL and token.
 #[derive(Debug, Default)]
 pub struct Held(std::collections::BTreeMap<String, String>);
@@ -794,6 +815,36 @@ pub fn opens_again(unsaved: bool, recovers: bool) -> bool {
     !unsaved || recovers
 }
 
+/// How long what the window asks of a document waits for its view, looked at this often (ms).
+pub const OPENING_WAIT_MS: u32 = 30_000;
+pub const OPENING_LOOK_MS: u32 = 50;
+
+/// Whether command `id` changes the open file, or writes it: one this build does not know may.
+pub fn edits(id: &str) -> bool {
+    use bicraft_ui::registry::{Effect, find};
+    // (what the other session left is asked of the new one)
+    !id.starts_with("recovery.") && find(id).is_none_or(|c| c.effect == Effect::Mutating)
+}
+
+/// Whether the file has edits that are not saved once command `id` is done, as far as its name says.
+pub fn leaves_unsaved(id: &str) -> bool {
+    edits(id) && !matches!(id, "file.save" | "file.save_as" | "project.new")
+}
+
+/// What becomes of something asked of a document whose view was being opened: sent once the view is `there`;
+/// refused, nothing done, where it is not, or where it would change or save the file without the edits the view
+/// before held (`edits_lost`).
+pub fn asked_while_opening(there: bool, edits_lost: bool) -> Result<(), String> {
+    match (there, edits_lost) {
+        (false, _) => Err("the file is not open again on the server yet: nothing was done, try again".into()),
+        (true, true) => Err(
+            "the server closed this file, which is open again as it was last saved: nothing was done; recover the edits that were not saved, then do this again"
+                .into(),
+        ),
+        (true, false) => Ok(()),
+    }
+}
+
 /// Whether the server keeps a journal of unsaved edits (`view.limits.recovery`).
 pub fn recovers(snap: &Value) -> bool {
     snap.pointer("/view/limits/recovery").and_then(Value::as_bool) == Some(true)
@@ -814,7 +865,7 @@ pub fn file_name(rel: &str) -> &str {
 }
 
 /// Whether the page stops the browser's own action for a key press (`code` is the physical key,
-/// `KeyN`): F5 alone (the browser's reload; the app's Refresh or Reload, docs/dev/interface.md "Keyboard in the
+/// `KeyN`): F5 alone (the browser's reload; the app's Refresh or Reload, docs/dev/browser-app.md "Keyboard in the
 /// browser") and Alt+N (the app's New in a browser, which never hands Ctrl+N to a page).
 /// Ctrl+F5, Shift+F5 and Ctrl+R still reload the page. F6, Ctrl+F6 and with Shift too are the
 /// window's sections (Firefox moves the focus out of the page), Ctrl+M a new page (Firefox mutes the
@@ -839,6 +890,30 @@ pub fn is_find_key(key: &str, ctrl: bool, shift: bool, alt: bool, meta: bool) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file saved without the edits its lost view held, or a command sent with no view to go to, would be a
+    /// loss nobody is told of.
+    #[test]
+    fn what_is_asked_while_a_view_opens_again_is_sent_to_it_or_refused() {
+        assert_eq!(asked_while_opening(true, false), Ok(()));
+        let (nowhere, lost) = (asked_while_opening(false, false), asked_while_opening(true, true));
+        assert!(nowhere.is_err() && lost.is_err() && nowhere != lost);
+        for id in [
+            "file.save",
+            "measure.add",
+            "edit.undo",
+            "model.refresh",
+            "of.a.later.build",
+        ] {
+            assert!(edits(id), "{id}");
+        }
+        for id in ["recovery.list", "recovery.apply", "dax.evaluate", "query.preview"] {
+            assert!(!edits(id), "{id}");
+        }
+        assert!(
+            leaves_unsaved("measure.add") && !leaves_unsaved("file.save") && !leaves_unsaved("dax.evaluate")
+        );
+    }
 
     #[test]
     fn a_readers_actions_go_in_turn_and_once_more_in_a_new_view() {
@@ -1226,6 +1301,21 @@ mod tests {
             "?report=%",
         ] {
             assert_eq!(asked_report(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_event_says_which_state_it_is_of() {
+        let of = |data: &str| event_at(data);
+        assert_eq!(of(r#"{"revision":1,"seq":1,"at":"3.4"}"#).as_deref(), Some("3.4"));
+        assert_ne!(of(r#"{"revision":1,"seq":1}"#), of(r#"{"revision":1,"seq":2}"#));
+        // data still to come: asked for again each time
+        assert_eq!(of(r#"{"revision":1,"seq":1,"at":null}"#), None);
+        assert_eq!(of("no event"), None);
+        // the HTML page takes its places among the same ones
+        let html = include_str!("../../../crates/view/src/page.html");
+        for n in PLACES {
+            assert!(html.contains(&format!("'{PLACE_NAME} {n}'")), "{n}");
         }
     }
 
