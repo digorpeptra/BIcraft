@@ -513,6 +513,12 @@ is written if there is any.
   kept (the SQLite adapter then reports the missing column). Columns BIcraft does not know get
   the integer value every existing row shares, else `NULL`. When the table is empty, the full
   column set below is used.
+- **A file of an earlier release.** A PBIX saved by Power BI Desktop for Report Server (January 2026) lacks
+  `Table.DirectLakeIndexingBehavior`, `Column.ExpressionContext`, `Column.StringIndexingBehavior`,
+  `Column.FullTextIndexingBehavior`, `ColumnStorage.StringIndexStorageID`, `.ColumnIndexStorageID`,
+  `.FullTextIndexStorageID`, `Model.DefaultDirectLakeIndexingBehavior` and the three index storage tables (black-box: the
+  schema of files it saved). A new row goes without them where their value is the one every row has by default (`LATER_COLUMNS` in
+  `write.rs`); another value is an error, as for any column the file lacks.
 
 ### Values of new rows
 

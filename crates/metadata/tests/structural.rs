@@ -1001,10 +1001,16 @@ const SCHEMA: &[(&str, &str)] = &[
 ];
 
 fn empty_database() -> Vec<u8> {
+    database_without(&[])
+}
+
+/// An empty database whose tables lack the columns `gone`, as an earlier release wrote them.
+fn database_without(gone: &[&str]) -> Vec<u8> {
     let mut b = DatabaseBuilder::new(4096).unwrap();
     for (name, cols) in SCHEMA {
         let cols: Vec<String> = cols
             .split(", ")
+            .filter(|c| !gone.iter().any(|g| c.starts_with(&format!("{g} "))))
             .map(|c| {
                 let (n, t) = c.rsplit_once(' ').unwrap();
                 let ty = match t {
@@ -1099,4 +1105,38 @@ fn structural_writes_go_through_sqlite() {
     assert_eq!(marker(&db), Some(MetaValue::Integer(NOW - 1)));
     assert_eq!(marker(&w.sqlitedb), Some(MetaValue::Integer(NOW)));
     assert_eq!(marker(&w2.sqlitedb), Some(MetaValue::Integer(NOW)));
+}
+
+/// A file of an earlier release lacks the newest columns of the schema: tables are added to it all the same, and a
+/// value for any other column it lacks is still an error.
+#[test]
+fn a_file_of_an_earlier_release_takes_new_tables() {
+    let later = [
+        "DirectLakeIndexingBehavior",
+        "ExpressionContext",
+        "StringIndexingBehavior",
+        "FullTextIndexingBehavior",
+        "StringIndexStorageID",
+        "ColumnIndexStorageID",
+        "FullTextIndexStorageID",
+    ];
+    let db = database_without(&later);
+    let (m, data) = grown(&read_sqlitedb(&db).unwrap());
+    let w = write_structural_sqlitedb_at(&db, &m, &data, NOW).unwrap();
+    let back = read_sqlitedb(&w.sqlitedb).unwrap();
+    assert_eq!(back, w.model);
+    assert!(back.table("Sales").unwrap().column("Amount").is_some());
+
+    // what the user set is not dropped
+    let mut set = m.clone();
+    let sales = set.table_mut("Sales").unwrap();
+    sales
+        .extra
+        .insert("directLakeIndexingBehavior".into(), json!("full"));
+    let err = write_structural_sqlitedb_at(&db, &set, &data, NOW).unwrap_err();
+    assert!(err.to_string().contains("DirectLakeIndexingBehavior"), "{err}");
+
+    let db = database_without(&["SummarizeBy"]);
+    let err = write_structural_sqlitedb_at(&db, &m, &data, NOW).unwrap_err();
+    assert!(err.to_string().contains("SummarizeBy"), "{err}");
 }
