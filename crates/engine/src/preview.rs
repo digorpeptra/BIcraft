@@ -683,6 +683,9 @@ struct State {
     /// Calculated columns being computed now ([`Ctx::computed`]), by lower-cased (table,
     /// column): a column that reads itself again fails instead of recursing.
     computing: std::collections::HashSet<(String, String)>,
+    /// The one of `computing` whose rows are being filled, when it is a column: the row it is computed for is no
+    /// filter on it ([`Ctx::fills`]).
+    filling: Option<(String, String)>,
     /// Calculated columns computed by [`Ctx::computed`], by lower-cased (table, column): (the
     /// model hash and data generation they were computed at, their values).
     computed: HashMap<(String, String), Computed>,
@@ -6283,6 +6286,7 @@ impl Ctx<'_> {
         }
         self.s.tell_loading(&t.name);
         self.st.computing.insert(key.clone());
+        let filling = self.st.filling.take();
         let model = self.calculated_model();
         let limits = PreviewLimits {
             rows_per_visual: MAX_COMPUTED_ROWS,
@@ -6314,6 +6318,7 @@ impl Ctx<'_> {
             }
         });
         self.st.computing.remove(&key);
+        self.st.filling = filling;
         self.st.forget_cycles();
         self.st.defining = self.st.defining.saturating_sub(1);
         // the model this table was computed from: `State::sync` drops it with the next one
@@ -6643,6 +6648,12 @@ impl Ctx<'_> {
                 .is_some_and(|c| c.expression.is_some())
     }
 
+    /// Whether `table[column]` is the calculated column being computed now.
+    fn fills(&self, table: &str, column: &str) -> bool {
+        (self.st.filling.as_ref())
+            .is_some_and(|(t, c)| *t == table.to_lowercase() && *c == column.to_lowercase())
+    }
+
     /// Calculated column `table[column]` that the data does not hold, computed: its expression
     /// once per row, with that row as the row context and no filter (`preview_eval_rows.rs`).
     /// Kept until the model or the data changes; a column that needs itself fails.
@@ -6668,6 +6679,7 @@ impl Ctx<'_> {
                 "calculated column '{table}'[{column}] {ON_ITSELF}"
             )));
         }
+        let filling = self.st.filling.replace(key.clone());
         // (the rows that roles keep may be told by this column: they are those of the session's clock, whatever time
         // the caller names)
         let at = moment::At::of(self.s);
@@ -6684,6 +6696,7 @@ impl Ctx<'_> {
                 custom_data: None,
                 at,
                 computing: self.st.computing.clone(),
+                filling: self.st.filling.clone(),
                 ..dq::isolated(self.st)
             };
             Ctx {
@@ -6697,6 +6710,7 @@ impl Ctx<'_> {
             self.compute_rows(table, column, &expression, ty)
         };
         self.st.computing.remove(&key);
+        self.st.filling = filling;
         self.st.forget_cycles();
         let r = r.map(Arc::new);
         // (stopped because its caller left, or for want of memory or time that another may have, it says nothing of

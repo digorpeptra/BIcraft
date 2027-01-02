@@ -136,14 +136,14 @@ impl Engine<'_, '_> {
     }
 
     /// The columns among `cols`, of `t`, that tell its rows apart: all but the calculated columns not computed yet
-    /// where every other column is there, since rows equal on those are equal on these.
+    /// where every other column is there, since rows equal on those are equal on these, and the one being computed.
     pub(super) fn telling(&self, t: TabId, cols: &[ColId]) -> Vec<ColId> {
         let waits: Vec<ColId> = (self.table_cols(t).into_iter())
             .filter(|c| self.not_computed(*c))
             .collect();
         let whole = (self.table_cols(t).iter()).all(|c| waits.contains(c) || cols.contains(c));
         (cols.iter().copied())
-            .filter(|c| !whole || !waits.contains(c))
+            .filter(|c| !(whole && waits.contains(c)) && !self.filled_now(*c))
             .collect()
     }
 
@@ -154,6 +154,14 @@ impl Engine<'_, '_> {
         };
         let table = self.tabs.get(info.table).map_or("", |t| &t.name);
         self.ctx.column_waits(table, &info.name)
+    }
+
+    /// Whether `c` is the calculated column being computed: a row it is computed for is filtered by the other columns.
+    pub(super) fn filled_now(&self, c: ColId) -> bool {
+        self.cols.get(c).is_some_and(|i| {
+            let table = self.tabs.get(i.table).map_or("", |t| &t.name);
+            self.ctx.fills(table, &i.name)
+        })
     }
 
     /// The filter on the whole row `row` of `t` (as many as its rows: the blank row).

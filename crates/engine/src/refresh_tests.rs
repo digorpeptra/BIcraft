@@ -833,6 +833,17 @@ fn a_refresh_computes_a_fact_column_before_the_calculated_table_it_leads_to() {
                 "CALCULATE(SUM(Sales[Amount]), ALLEXCEPT(Sales, Sales[Region]))",
             ),
             ("Size", "string", "IF(Sales[In region] > 6, \"big\", \"small\")"),
+            (
+                "Before",
+                "int64",
+                "VAR d = Sales[Day] RETURN CALCULATE(SUM(Sales[Amount]), ALL(Sales), Sales[Size] = \"big\", Sales[Day] < d)",
+            ),
+            // (its row is a filter on every column but the amount, and but itself)
+            (
+                "At 7",
+                "int64",
+                "CALCULATE(SUM(Sales[Amount]), Sales[Amount] = 7)",
+            ),
         ],
     );
     run(
@@ -850,12 +861,18 @@ fn a_refresh_computes_a_fact_column_before_the_calculated_table_it_leads_to() {
     assert_eq!(r["not_computed"], json!([]), "{r}");
     let q = eval(
         &mut s,
-        "EVALUATE ROW(\"most\", MAX(Sales[In region]), \"least\", MIN(Sales[In region]), \"big\", SUM(Places[Big]))",
+        "EVALUATE ROW(\"most\", MAX(Sales[In region]), \"least\", MIN(Sales[In region]), \"big\", SUM(Places[Big]), \"before\", MAX(Sales[Before]), \"at 7\", SUM(Sales[At 7]))",
     );
     let row = &q["results"][0]["rows"][0];
     assert_eq!(
-        (&row["[most]"], &row["[least]"], &row["[big]"]),
-        (&json!(24), &json!(5), &json!(3)),
+        [
+            &row["[most]"],
+            &row["[least]"],
+            &row["[big]"],
+            &row["[before]"],
+            &row["[at 7]"]
+        ],
+        [&json!(24), &json!(5), &json!(3), &json!(10), &json!(28)],
         "{q}"
     );
 }

@@ -2314,17 +2314,22 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
     /// it. A calculated column of a fact (`CALCULATE(…, ALLEXCEPT(Sales, Sales[Day]))`) is computed before the calculated
     /// table its rows lead to, which may read that column.
     fn taken_away(&self, c: &Calc, home: TabId) -> HashSet<TabId> {
-        if c.of_group || !c.selected.is_empty() || self.turns {
-            return HashSet::new();
-        }
-        let same = c.same.iter().filter(|e| e.table.is_none() && !e.keep);
-        let gone: HashSet<ColId> = same.flat_map(|e| self.freed_by(&e.written)).collect();
+        let gone = self.freed_whole(c);
         if gone.is_empty() {
             return HashSet::new();
         }
         let to = self.eng.expanded(home).into_iter().map(|(d, _)| d);
         to.filter(|d| *d != home && self.eng.table_cols(*d).iter().all(|c| gone.contains(c)))
             .collect()
+    }
+
+    /// The columns whose filters the arguments of `c` that are the same for all the rows take away.
+    fn freed_whole(&self, c: &Calc) -> HashSet<ColId> {
+        if c.of_group || !c.selected.is_empty() || self.turns {
+            return HashSet::new();
+        }
+        let same = c.same.iter().filter(|e| e.table.is_none() && !e.keep);
+        same.flat_map(|e| self.freed_by(&e.written)).collect()
     }
 
     fn calculated_for(
@@ -2675,7 +2680,10 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
         }
         if !gone.is_empty() {
             self.eng.remove_cols(&mut base.filters, &gone)?;
-            self.without(&gone, (&mut by, &mut tests, &mut among, &mut rowed))?;
+            // (with what `ALL` takes away beside it, or the rows would be told apart by columns that are filters no more)
+            let mut away = self.freed_whole(c);
+            away.extend(gone.iter().copied());
+            self.without(&away, (&mut by, &mut tests, &mut among, &mut rowed))?;
         }
         for cols in selected {
             self.eng.groups_back(&mut base, cols.as_ref());

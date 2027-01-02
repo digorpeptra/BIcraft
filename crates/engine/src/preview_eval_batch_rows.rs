@@ -232,7 +232,8 @@ impl Run<'_, '_, '_> {
         // (the number of a row is no filter of its own: it goes with the values of the row)
         let values = |stay: &HashSet<ColId>| {
             let numbers = |c: &ColId| self.eng.cols.get(*c).is_some_and(|i| i.row_number);
-            !stay.iter().all(numbers)
+            // (nor is the column that is being computed for that row)
+            !stay.iter().all(|c| numbers(c) || self.eng.filled_now(*c))
         };
         let nothing = |cols: &HashSet<ColId>| left(cols, gone).is_some_and(|stay| !values(&stay));
         by.retain(|b| !b.cols.as_deref().is_some_and(nothing));
@@ -276,6 +277,9 @@ impl Run<'_, '_, '_> {
         let n = self.eng.rows(t)?;
         let mut parts = Vec::with_capacity(stay.len());
         for c in self.eng.value_cols(t).into_iter().filter(|c| stay.contains(c)) {
+            if self.eng.filled_now(c) {
+                continue;
+            }
             parts.push((self.row_codes(c)?, 0));
         }
         self.step(n.saturating_mul(parts.len().max(1)), n.saturating_mul(12))?;
