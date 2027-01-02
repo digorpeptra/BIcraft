@@ -1,4 +1,4 @@
-//! Columns read in a few rows alone (docs/dev/engine.md, "Lists of rows"): a list of a hundred rows is ordered by one
+//! Columns read in a few rows alone (docs/dev/column-store.md, "Lists of rows"): a list of a hundred rows is ordered by one
 //! column and shows others, of which it needs a hundred ids and as many values. The blocks they are in are
 //! decompressed; no segment is copied, no id is numbered, and no dictionary is opened.
 //!

@@ -58,7 +58,7 @@ mod parts;
 use parts::{Cols, Found, Measures, Names, Part, Place, Simple, add_col, edited};
 
 /// Prefix of the hidden measures a hit adds to the copy.
-const HIDDEN: &str = "bicraft_agg_";
+pub(super) const HIDDEN: &str = "bicraft_agg_";
 /// Why nothing hits under View as.
 const UNDER_ROLES: &str = "View as roles apply, whose filters cannot be told to the source whole: the rows they keep of the detail \
                           table are read";

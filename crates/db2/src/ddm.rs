@@ -70,6 +70,8 @@ pub mod cp {
     pub const SQLCARD: u16 = 0x2408;
     pub const QRYDSC: u16 = 0x241A;
     pub const QRYDTA: u16 = 0x241B;
+    pub const EXTDTA: u16 = 0x146C;
+    pub const RTNEXTDTA: u16 = 0x2148;
     pub const OPNQRYRM: u16 = 0x2205;
     pub const ENDQRYRM: u16 = 0x220B;
     pub const ENDUOWRM: u16 = 0x220C;

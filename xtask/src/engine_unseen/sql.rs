@@ -1873,14 +1873,14 @@ mod tests {
         let mut seen = [0; 2];
         for m in models::KINDS.iter().filter_map(|k| models::model(k, 5, 100_000)) {
             for (at, v) in m.views.iter().enumerate() {
-                for num in 0..v.nums.len() {
+                for (num, n) in v.nums.iter().enumerate() {
                     let w = Writer {
                         m: &m,
                         dialect: Dialect::DuckDb,
                         early: Early::Never,
                         listed: false,
                     };
-                    let c = w.column(w.place(&v.nums[num].column).unwrap()).unwrap();
+                    let c = w.column(w.place(&n.column).unwrap()).unwrap();
                     let blank = c.blanks > 0 || c.blanks_by.is_some();
                     let mut a = asks::queries(m.kind, &m.views, 5).remove(0).1;
                     (a.kind, a.num) = (Kind::TopRows, num);

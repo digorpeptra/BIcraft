@@ -1,5 +1,5 @@
 //! `GET /api/first`: the page a phone opens on, drawn by the server while the browser app is still on its way
-//! (docs/dev/interface.md, "The first page on a phone"). It is drawn from the snapshot of the reader who asks, the one
+//! (docs/dev/browser-app.md, "The first page on a phone"). It is drawn from the snapshot of the reader who asks, the one
 //! their app is given next, laid out as the app lays it out ([`bicraft_render::phone_page`]) at the size of
 //! their screen: the app takes its place without anything moving.
 //!

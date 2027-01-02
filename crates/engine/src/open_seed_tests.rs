@@ -123,6 +123,64 @@ fn backing(s: &Session) -> &'static str {
     }
 }
 
+/// A `DataModel` that may be held whole nowhere, as one over 4 GiB, is opened, asked, edited, refreshed and
+/// saved by its blocks, with a memory limit too (G830).
+#[test]
+fn a_part_too_large_to_hold_is_read_and_written_by_blocks() {
+    struct Lowered;
+    impl Drop for Lowered {
+        fn drop(&mut self) {
+            super::set_ranged_min(super::RANGED_FROM);
+            super::HELD_MOST.with(|m| m.set(bicraft_opc::MAX_PART_BYTES));
+        }
+    }
+    let dir = TempDir::new("open-too-large");
+    let path = dir.join("seed.pbix");
+    build(&path, 3_000);
+    let want = {
+        let mut s = Session::new();
+        run(&mut s, "file.open", json!({"path": path}));
+        run(&mut s, "dax.evaluate", json!({"query": QUERY}))["results"].clone()
+    };
+    super::set_ranged_min(0);
+    super::HELD_MOST.with(|m| m.set(0));
+    let _lowered = Lowered;
+    let open = |path: &Path| {
+        let mut s = Session::new();
+        run(&mut s, "file.open", json!({"path": path}));
+        s
+    };
+    for limit in [None, Some(64usize << 20)] {
+        let mut s = Session::new();
+        if let Some(budget) = limit {
+            run(&mut s, "dax.memory", json!({"budget": budget}));
+        }
+        run(&mut s, "file.open", json!({"path": path}));
+        let asked = |s: &mut Session| run(s, "dax.evaluate", json!({"query": QUERY}))["results"].clone();
+        assert_eq!(asked(&mut s), want, "{limit:?}");
+        let name = format!("N{}", limit.unwrap_or(0));
+        run(
+            &mut s,
+            "measure.add",
+            json!({"table": "Sales", "name": name, "expression": "COUNTROWS(Sales)"}),
+        );
+        run(
+            &mut s,
+            "column.add",
+            json!({"table": "Sales", "name": format!("C{name}"), "data_type": "double", "expression": "Sales[Amount] * 2"}),
+        );
+        run(&mut s, "file.save", json!({"backup": false}));
+        run(&mut s, "model.refresh", json!({"backup": false}));
+        assert_eq!(asked(&mut s), want, "{limit:?}, saved");
+        let mut again = open(&path);
+        assert_eq!(asked(&mut again), want, "{limit:?}, opened again");
+        let sum = json!({"query": format!("EVALUATE ROW(\"n\", [{name}], \"d\", SUM(Sales[C{name}]) - 2 * SUM(Sales[Amount]))")});
+        let rows = run(&mut again, "dax.evaluate", sum)["results"][0]["rows"].clone();
+        assert_eq!(rows[0]["[n]"], 3_000, "{rows}");
+        assert!(rows[0]["[d]"].as_f64().unwrap().abs() < 1e-6, "{rows}");
+    }
+}
+
 /// A large file's `DataModel` stays compressed and every column read from it is the one the whole
 /// backup holds; a memory budget set later writes it decompressed to its temporary file.
 #[test]

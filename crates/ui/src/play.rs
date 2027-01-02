@@ -808,15 +808,7 @@ fn pass(app: &mut App, ctx: &Context, now: f64) {
             wake(ctx, left);
         } else if app.keyboard.in_dialog() && left > -1.0 {
             // the dialog left open is closed as its reader would
-            ctx.input_mut(|i| {
-                i.events.push(Event::Key {
-                    key: Key::Escape,
-                    physical_key: None,
-                    pressed: true,
-                    repeat: false,
-                    modifiers: Modifiers::NONE,
-                });
-            });
+            crate::keyboard::press_escape(ctx);
             wake(ctx, 0.1);
         } else {
             resume(app, ctx);

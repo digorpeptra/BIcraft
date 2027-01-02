@@ -2,7 +2,7 @@
 //! them exist: the country, region and town of 23,000 places, or the number and title of 700,000
 //! pictures. The columns that depend on one column of the scanned table (its foreign key to their
 //! table, or its own key) are numbered as one, by the combinations its values lead to
-//! (`docs/dev/engine.md`, "Combinations that rows hold").
+//! (`docs/dev/column-store.md`, "Combinations that rows hold").
 //! Role: group table row (fast-path)
 
 use std::collections::HashMap;

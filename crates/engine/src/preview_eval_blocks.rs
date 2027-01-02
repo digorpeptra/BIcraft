@@ -1,4 +1,4 @@
-//! Row expressions evaluated by blocks of rows on the worker pool (`docs/dev/engine.md`, "Expressions computed by
+//! Row expressions evaluated by blocks of rows on the worker pool (`docs/dev/column-store.md`, "Expressions computed by
 //! blocks"): the body of `SUMX(Sales, Sales[Qty] * (Sales[Price] -
 //! RELATED(Product[Cost])))`, the condition of `FILTER(Sales, Sales[Amount] * Sales[Qty] >
 //! MAX(…))`, when they read too many different values to be evaluated once per combination.
@@ -248,7 +248,7 @@ impl P {
         self.v().map_or(P::Err, |v| P::from(f(&v)))
     }
 
-    /// [`Op::As`]; the largest ones as [`as_type`] has them.
+    /// [`Op::As`]; the largest ones, and the decimal ones, as [`as_type`] has them.
     #[inline]
     fn given_as(self, amount: bool) -> P {
         // (whole numbers whose units a double holds)
@@ -257,6 +257,9 @@ impl P {
             (P::Num(_), false) | (P::Cur(_), true) | (P::Blank | P::Err, _) => self,
             (P::Cur(n), false) => P::Num(currency::to_f64(n)),
             (P::Num(x), true) if x.fract() == 0.0 && x.abs() < SMALL => P::Cur((x * currency::SCALE) as i64),
+            (P::Num(x), true) if x.fract() != 0.0 => {
+                self.map(|v| Ok(as_type(v, DataType::Double, DataType::Decimal)))
+            }
             (_, true) => self.map(|v| Ok(as_type(v, DataType::Int64, DataType::Decimal))),
             (_, false) => self.map(|v| Ok(as_type(v, DataType::Int64, DataType::Double))),
         }

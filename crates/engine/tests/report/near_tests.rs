@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 
 use crate::chart_pack_tests::{DOM, has_node};
 use crate::direction_tests::{VIEWS, node, plugins};
+use crate::redraw_tests::PAGE;
 
 /// What the pointer shows a third and two thirds of the way across the plot, then out of it, with the marks drawn
 /// each time: `[texts of the tooltip, colours of its dots, guide lines, dots]`, and what a click there selects.
@@ -20,7 +21,8 @@ function read(kind, cats, vals, objects, locale, contrast) {
   function at(x, y, on) {
     host.items = null;
     fire(on || svg, "mousemove", { clientX: 10 + x * w, clientY: 20 + y * h });
-    var g = svg.children.filter(function (c) { return c.tagName === "g" && c.attrs["pointer-events"] === "none" && c.all("line").length === 1; });
+    // (a drawing of their own, over the visual's: redraw_tests.rs)
+    var g = root.all("svg").filter(function (c) { return c !== svg && c.attrs["pointer-events"] === "none" && c.all("line").length === 1; });
     var items = host.items || [];
     return { says: items.map(function (i) { return (i.header || "") + "|" + i.displayName + "|" + i.value; }), colors: items.map(function (i) { return i.color || null; }),
       guides: g.length, dots: g.length ? g[0].all("circle").map(function (c) { return c.attrs.fill; }) : [] };
@@ -52,7 +54,7 @@ fn lines_are_read_from_anywhere_in_their_plot_in_power_bi() {
         eprintln!("note: node is not on the PATH; the packaged visuals are not run (development check)");
         return;
     }
-    let got = node("near", &format!("{DOM}{}{VIEWS}{CASES}", plugins()), None);
+    let got = node("near", &format!("{DOM}{PAGE}{}{VIEWS}{CASES}", plugins()), None);
     let says = |k: &str, at: &str| got[k][at]["says"].clone();
     let (jan, feb) = (json!(["Jan|A|5", "|B|7"]), json!(["Feb|A|6", "|B|8"]));
     for (k, first, last) in [

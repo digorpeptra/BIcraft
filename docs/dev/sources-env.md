@@ -5,8 +5,10 @@ How to move a report from test to production, the options and what a profile hol
 BIcraft rewrites the places in the model's M text without running it. Code: `crates/engine/src/sources.rs` (`sources.list`, `sources.rebase`), `crates/engine/src/envprofile.rs` (`env.list`, `env.check`,
 `env.apply`), `apps/bicraft-cli/src/env_cmd.rs`.
 
-On a PBIX that stores data, a rewrite that touches only tables of files loads them again from their new place in the same edit (`reload_pbix`, through `query.apply`; outside a server, `to` is the folder
-allowed). A database, a table of several partitions and a new parameter are refused, because the stored rows would no longer match the queries: only `dry_run` works.
+On a PBIX that stores data, a rewrite that touches only tables of files loads them again from their new place in the same edit (`reload`, through `query.apply`; outside a server, `to` is the folder
+allowed). Where a table moved reads a database or the web, has several partitions, or a new parameter comes with the rewrite, nothing is read: each table keeps its rows (`rows_kept`) and is said to be older than the
+model until a refresh. Its annotation `BIcraft_RowsKept` tells the save that they are still its own, and the next session where they came from
+([which rows are read](../formats/data-sources.md#bicraft-data-snapshot-bicraft_datastore)). A table whose rows are not in the file yet is saved first.
 
 ## What counts as a source
 

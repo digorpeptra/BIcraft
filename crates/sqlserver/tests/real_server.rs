@@ -351,3 +351,41 @@ fn keys_of_a_turkish_collation_are_joined_as_their_rows() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     assert!(folded > 0);
 }
+
+/// A `datetime` counts 300ths of a second, which are read as milliseconds: a comparison with one of those, sent to the
+/// server, keeps the rows that it keeps of the table read whole.
+#[test]
+fn moments_of_a_datetime_are_compared_as_they_are_read() {
+    let Some(mut srv) = real(None) else { return };
+    // (as a visual over a live database asks, which alone sends a condition on a moment)
+    srv.options.stored_text = true;
+    let drop = "DROP TABLE IF EXISTS dbo.bicraft_moments;";
+    srv.sql(&format!(
+        "{drop} CREATE TABLE dbo.bicraft_moments (id int IDENTITY PRIMARY KEY, old datetime, new datetime2(3)); \
+         INSERT dbo.bicraft_moments (old, new) SELECT DATEADD(ms, n, '2024-02-29T12:34:56'), \
+         DATEADD(ms, n, CAST('2024-02-29T12:34:56' AS datetime2(3))) \
+         FROM (VALUES (0),(3),(4),(5),(7),(8),(10),(13),(17),(20),(997)) AS v(n); SELECT 1 AS made"
+    ))
+    .unwrap();
+    let table =
+        "let S = Sql.Database(\"@S\", \"tempdb\"), T = S{[Schema=\"dbo\",Item=\"bicraft_moments\"]}[Data]";
+    let mut wrong = Vec::new();
+    for column in ["old", "new"] {
+        for op in ["=", "<>", "<", "<=", ">", ">="] {
+            for ms in ["", ".003", ".004", ".007", ".010", ".017", ".997"] {
+                let kept = |t: &str| {
+                    let m = format!(
+                        "{table}, K = Table.SelectRows({t}, each [{column}] {op} #datetime(2024, 2, 29, 12, 34, 56{ms})) in K"
+                    );
+                    srv.load(&m).unwrap().row_count()
+                };
+                let (folded, read) = (kept("T"), kept("Table.Buffer(T)"));
+                if folded != read {
+                    wrong.push(format!("{column} {op} {ms}: {folded} rows, {read} read whole"));
+                }
+            }
+        }
+    }
+    srv.sql(&format!("{drop} SELECT 1 AS dropped")).unwrap();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

@@ -21,8 +21,8 @@ use super::super::stack::roomy_in;
 use super::super::storage::blocks::stops;
 use super::super::storage::word_argument;
 use super::super::tables::{
-    alternate, arithmetic_type, chooses, given_type, is_amount, is_blank_call, merges, number_kind, pairs,
-    quotient_of, says_nothing, types_of_union,
+    alternate, arithmetic_type, chooses, given_type, is_amount, is_blank_call, is_number, merges,
+    number_kind, pairs, quotient_of, says_nothing, types_of_union,
 };
 use super::super::values::of_given;
 use super::super::{
@@ -622,6 +622,8 @@ pub(super) struct Planner<'p, 'c, 'a> {
     pub(super) iterated: Vec<(Rows, Shape)>,
     /// `ALLSELECTED` is read in the rows of one of them.
     pub(super) goes_back: bool,
+    /// The table planned is the one a window function goes by where it names none ([`Every::Clauses`]).
+    pub(super) by_clauses: bool,
     /// How many `FIRSTNONBLANK` or its like are around.
     pub(super) chosen: usize,
     /// A column was read that no row has.
@@ -664,6 +666,7 @@ impl<'p, 'c, 'a> Planner<'p, 'c, 'a> {
             settled: 0,
             iterated: Vec::new(),
             goes_back: false,
+            by_clauses: false,
             times: HashMap::new(),
             missed: false,
             rolled: Vec::new(),
@@ -1938,14 +1941,14 @@ impl<'p, 'c, 'a> Planner<'p, 'c, 'a> {
                 let (t, shape) = self.table_read_by(src, &[body])?;
                 // (a condition on the rows is judged by the store without the types of what it chooses)
                 let as_written = self.turned == before;
-                let (rows, (x, ty, added, wider, whole_beside)) = self.within(&shape, |p| {
+                let (rows, (x, ty, added, wider, number_beside)) = self.within(&shape, |p| {
                     let x = p.scalar(body)?;
                     Ok((
                         x,
                         p.type_of(body),
                         p.type_iterated(body, false),
                         p.type_iterated(body, true),
-                        alternate(body).is_some_and(|x| p.type_iterated(x, false) == Some(DataType::Int64)),
+                        alternate(body).is_some_and(|x| is_number(p.type_iterated(x, false))),
                     ))
                 })?;
                 let whole = Some(DataType::Int64);
@@ -1962,7 +1965,7 @@ impl<'p, 'c, 'a> Planner<'p, 'c, 'a> {
                 // (the evaluator's rules do not know the columns of a group from here)
                 let mut amount = !matches!(f, "COUNTX" | "COUNTAX") && stands_in && !self.gives_amounts(&x);
                 let by_type =
-                    is_amount(told.or(added), wider) || (whole_beside && wider == Some(DataType::Decimal));
+                    is_amount(told.or(added), wider) || (number_beside && wider == Some(DataType::Decimal));
                 if amount && !by_type {
                     // (a column made in the table iterated is known here by its type alone, there by its branches too)
                     let env = self.typed_vars();
@@ -3274,7 +3277,11 @@ impl<'p, 'c, 'a> Planner<'p, 'c, 'a> {
                     cols: cols.iter().map(|c| TCol::of(*c)).collect(),
                     model: None,
                 };
-                Ok((T::Fixed(every(up), Every::Values(cols)), shape))
+                let all = match self.by_clauses {
+                    true => Every::Clauses(cols),
+                    false => Every::Values(cols),
+                };
+                Ok((T::Fixed(every(up), all), shape))
             }
             "ALLSELECTED" if !self.shown || self.pairs => {
                 let named = self.columns_named(args)?.filter(|_| self.pairs);
@@ -3306,7 +3313,16 @@ impl<'p, 'c, 'a> Planner<'p, 'c, 'a> {
                                 None => return undone("ALLSELECTED of something other than columns"),
                             }
                         }
-                        self.together_in(cols)?
+                        // (a filter on another column of their table is not kept)
+                        let others = match self.by_clauses {
+                            true => HashSet::new(),
+                            false => self.eng.others_of(&cols)?,
+                        };
+                        let (t, shape) = self.together_in(cols)?;
+                        match others.is_empty() {
+                            true => (t, shape),
+                            false => (T::Under(Only::But(Rc::new(others)), Box::new(t)), shape),
+                        }
                     }
                 };
                 self.goes_back = true;
@@ -4080,7 +4096,7 @@ impl<'p, 'c, 'a> Planner<'p, 'c, 'a> {
         // (`ALLSELECTED` goes back to the filters given here, whatever rows are around)
         let shown = std::mem::replace(&mut self.shown, true);
         let pairs = self.pairs;
-        self.sees_pairs(filters.iter().any(Same::is_of_pairs));
+        self.sees_pairs(filters.iter().any(Same::is_of_pairs) || self.makes_one(&filters));
         let (mut values, mut written, mut ignored) = (Vec::new(), Vec::new(), Vec::new());
         for (n, e) in &items {
             let ty = self.eng.static_type(e, 0);
@@ -4120,6 +4136,17 @@ impl<'p, 'c, 'a> Planner<'p, 'c, 'a> {
             goes_back,
         };
         Ok((T::Cells(Box::new(cells)), Shape { cols, model: None }))
+    }
+
+    /// Whether some of the filters `given` to a query are one, on several columns of a table (`preview_eval_as_one.rs`).
+    fn makes_one(&self, given: &[Same]) -> bool {
+        let mut on: Vec<(TabId, ColId)> = Vec::new();
+        for s in given {
+            let cols = s.table.iter().flat_map(|t| &t.1).filter_map(|c| c.lin);
+            on.extend(cols.filter_map(|c| Some((self.eng.col_table(c).ok()?, c))));
+        }
+        let meets = |(t, c): &(TabId, ColId)| on.iter().any(|(x, other)| x == t && other != c);
+        given.len() > 1 && !self.eng.filters_are_independent() && on.iter().any(meets)
     }
 }
 

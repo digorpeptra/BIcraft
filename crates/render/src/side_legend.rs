@@ -55,6 +55,11 @@ pub(crate) fn width<'a>(
     if wide >= PAD + 10.0 { wide } else { 0.0 }
 }
 
+/// The width of a column whose widest item is cut, in a visual wide enough for any.
+pub(crate) fn most(k: &Look) -> f64 {
+    WIDEST + PAD + gap(k)
+}
+
 /// Whether the column of a visual `h` tall holds the title and `below` pixels under it.
 pub(crate) fn holds(title: &str, size: f64, below: f64, h: f64) -> bool {
     let head = if title.is_empty() {

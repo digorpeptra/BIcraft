@@ -321,6 +321,49 @@ fn the_pass_that_types_a_column_stops_at_the_row_cap() {
     assert!(e.to_string().contains("100 rows"), "{e}");
 }
 
+/// Blocks given on cost a step for 64 cells, as a Parquet file's: a table whose cells are more than the steps allowed is
+/// loaded, one column's type found first or not, and a statement over it too. Held whole, each cell is a step.
+#[test]
+fn blocks_given_on_are_counted_by_64_cells() {
+    let dir = TempDir::new("mq-fastdb-steps");
+    let mut opts = options(&dir);
+    let path = dir.join("wide.db");
+    let con = rusqlite::Connection::open(&path).unwrap();
+    con.execute_batch(
+        "CREATE TABLE wide (a INT, b INT, c INT, d INT, e INT, f INT, g INT, h TEXT);
+         CREATE TABLE loose (a INT, b INT, c INT, d INT, e INT, f INT, g INT, h);
+         WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 4000)
+         INSERT INTO wide SELECT i, i, i, i, i, i, i, 't' FROM r;
+         INSERT INTO loose SELECT * FROM wide;
+         CREATE VIEW seen AS SELECT * FROM wide WHERE a > 0;",
+    )
+    .unwrap();
+    let count = |q: &str, opts: &SourceOptions| {
+        let mut read = 0;
+        let mut sink = |c: crate::Chunk| {
+            read += c.row_count();
+            Ok(())
+        };
+        fast_chunks(q, opts, &mut sink).map(|c| match c {
+            Chunked::Whole(t) => t.row_count(),
+            Chunked::Streamed { .. } => read,
+        })
+    };
+    // (those of the file's bytes too)
+    opts.limits.max_steps = 20_000;
+    for table in ["wide", "loose"] {
+        assert_eq!(
+            count(&query(&path, "", table, None), &opts).unwrap(),
+            4_000,
+            "{table}"
+        );
+    }
+    let q = query(&path, "", "wide", None);
+    assert!(load_m_with(&q, &opts).unwrap_err().to_string().contains("steps"));
+    let view = query(&path, "", "seen", None).replace("Kind=\"Table\"", "Kind=\"View\"");
+    assert_eq!(count(&view, &opts).unwrap(), 4_000);
+}
+
 #[test]
 fn duckdb_columns_are_packed_and_other_queries_are_the_evaluators() {
     let dir = TempDir::new("mq-fastdb-kinds");
@@ -356,4 +399,33 @@ fn duckdb_columns_are_packed_and_other_queries_are_the_evaluators() {
         ..crate::Limits::default()
     };
     assert_eq!(load_m_with(&q, &opts).unwrap().row_count(), 3000);
+}
+
+/// A table of a database file larger than the memory a load may take is read from the disk, both ways, without the
+/// rest of the file.
+#[test]
+fn a_table_of_a_database_larger_than_the_memory_loads() {
+    let dir = TempDir::new("mq-fastdb-large");
+    let mut opts = options(&dir);
+    opts.limits.max_load_bytes = 36 << 20;
+    let path = dir.join("large.sqlite");
+    let con = rusqlite::Connection::open(&path).unwrap();
+    con.execute_batch(
+        "CREATE TABLE before (b BLOB); CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT);
+         INSERT INTO before VALUES (zeroblob(40000000));
+         WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 2000)
+         INSERT INTO t SELECT i, 'name ' || (i % 50) FROM r;",
+    )
+    .unwrap();
+    drop(con);
+    let q = query(&path, "", "t", None);
+    compare(db_fast, &q, &opts, true);
+    assert_eq!(load_m_with(&q, &opts).unwrap().row_count(), 2000);
+    // (a file DuckDB cut shorter in its header keeps its length)
+    let duck = duckdb_fixture(&dir, "localsql");
+    let file = std::fs::OpenOptions::new().write(true).open(&duck).unwrap();
+    file.set_len(40 << 20).unwrap();
+    let q = query(&duck, "main", "people", None);
+    compare(db_fast, &q, &opts, true);
+    assert_eq!(load_m_with(&q, &opts).unwrap().row_count(), 6);
 }

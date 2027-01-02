@@ -116,8 +116,30 @@ pub(crate) struct Resolved {
 }
 
 /// Parses `text` and resolves it against `model`. Without a model, `Table[Name]` is taken as a
-/// column (with a warning) and `[Measure]` is an error: its table cannot be known.
+/// column (with a warning) and `[Measure]` is an error: its table cannot be known, unless it is one of the
+/// report's own that stand for the model (`report_measures_bind.rs`).
 pub(crate) fn resolve_field(model: Option<&SemanticModel>, text: &str) -> Result<Resolved, String> {
+    if let Some(own) = model.filter(|m| crate::report_measures_bind::alone(m)) {
+        return match parse_field(text)? {
+            ParsedField::Measure(name) => own.measure(&name),
+            ParsedField::Qualified { table, name } => {
+                own.table(&table).and_then(|t| t.measure(&name).map(|x| (t, x)))
+            }
+            ParsedField::Aggregation { .. } => None,
+        }
+        .map_or_else(
+            || resolve_field(None, text),
+            |(t, x)| {
+                Ok(Resolved {
+                    field: FieldRef::Measure {
+                        table: t.name.clone(),
+                        measure: x.name.clone(),
+                    },
+                    warnings: Vec::new(),
+                })
+            },
+        );
+    }
     let parsed = match (parse_field(text), model) {
         (Ok(p), _) => p,
         // a measure's name without its brackets: no other field is written so
@@ -272,8 +294,11 @@ pub(crate) fn field_text(f: &FieldRef) -> String {
         FieldRef::Other { raw } if bicraft_report::query::hierarchy_level(raw).is_some() => {
             crate::report_fix::level_text(&bicraft_report::query::hierarchy_level(raw).unwrap_or_default())
         }
-        FieldRef::Other { .. } => match bicraft_report::query::visual_calc(f) {
+        FieldRef::Other { raw } => match bicraft_report::query::visual_calc(f) {
             Some(c) => format!("visual calculation [{}]", c.name),
+            None if crate::preview::own::measure_of(raw).is_some() => {
+                dax_measure(crate::preview::own::measure_of(raw).unwrap_or_default().1)
+            }
             None => match bicraft_report::query::sparkline(f) {
                 Some(s) => format!(
                     "sparkline of {} by {}",
@@ -287,6 +312,11 @@ pub(crate) fn field_text(f: &FieldRef) -> String {
 }
 
 pub(crate) fn field_json(f: &FieldRef) -> Value {
+    if let FieldRef::Other { raw } = f
+        && let Some((table, _)) = crate::preview::own::measure_of(raw)
+    {
+        return json!({"field": field_text(f), "kind": "measure", "table": table});
+    }
     let (kind, table) = match f {
         FieldRef::Column { table, .. } => ("column", Some(table)),
         FieldRef::Measure { table, .. } => ("measure", Some(table)),
@@ -446,12 +476,7 @@ pub(crate) fn visit(v: &mut Value, f: &mut dyn FnMut(&Site<'_>) -> Action) {
     visit_at(v, &mut scope, 0, f);
 }
 
-fn visit_at(
-    v: &mut Value,
-    scope: &mut Vec<(String, String)>,
-    depth: usize,
-    f: &mut dyn FnMut(&Site<'_>) -> Action,
-) {
+fn visit_at(v: &mut Value, scope: &mut Scope, depth: usize, f: &mut dyn FnMut(&Site<'_>) -> Action) {
     if depth > MAX_DEPTH {
         return;
     }
@@ -469,7 +494,7 @@ fn visit_at(
                         item.get("Name").and_then(Value::as_str),
                         item.get("Entity").and_then(Value::as_str),
                     ) {
-                        scope.push((name.to_string(), entity.to_string()));
+                        scope.push((name.to_string(), entity.to_string(), of_the_report(item)));
                     }
                 }
             }
@@ -511,7 +536,7 @@ fn visit_at(
 fn field_site(
     inner: &mut Map<String, Value>,
     (kind, variation): (SiteKind, bool),
-    scope: &[(String, String)],
+    scope: &[(String, String, bool)],
     f: &mut dyn FnMut(&Site<'_>) -> Action,
 ) {
     let Some((entity, property, direct, extension)) = field_parts(inner, scope) else {
@@ -550,22 +575,28 @@ fn field_site(
     }
 }
 
+/// The sources that the `From` lists around an expression name: alias, entity, and whether it is the report's own.
+pub(crate) type Scope = Vec<(String, String, bool)>;
+
+/// Whether a source (a `SourceRef`, or an entry of `From`) is the report's own, not the model's.
+pub(crate) fn of_the_report(source: &Value) -> bool {
+    source.get("Schema").and_then(Value::as_str) == Some("extension")
+}
+
 /// The (entity, property, direct, extension) of a field site.
 pub(crate) fn field_parts(
     inner: &Map<String, Value>,
-    scope: &[(String, String)],
+    scope: &[(String, String, bool)],
 ) -> Option<(String, String, bool, bool)> {
     let property = inner.get("Property").and_then(Value::as_str)?.to_string();
     let source_ref = inner.get("Expression").and_then(|e| e.get("SourceRef"))?;
-    let extension = source_ref.get("Schema").and_then(Value::as_str) == Some("extension");
-    let (entity, direct) = if let Some(e) = source_ref.get("Entity").and_then(Value::as_str) {
-        (e.to_string(), true)
-    } else {
-        let alias = source_ref.get("Source").and_then(Value::as_str)?;
-        let (_, entity) = scope.iter().rev().find(|(name, _)| name == alias)?;
-        (entity.clone(), false)
-    };
-    Some((entity, property, direct, extension))
+    let extension = of_the_report(source_ref);
+    if let Some(e) = source_ref.get("Entity").and_then(Value::as_str) {
+        return Some((e.to_string(), property, true, extension));
+    }
+    let alias = source_ref.get("Source").and_then(Value::as_str)?;
+    let (_, entity, own) = scope.iter().rev().find(|(name, ..)| name == alias)?;
+    Some((entity.clone(), property, false, extension || *own))
 }
 
 /// Read-only [`visit`]: calls `f` for every model reference in `v`, in the same order.
@@ -574,7 +605,7 @@ pub(crate) fn find_refs(v: &Value, f: &mut dyn FnMut(&Site<'_>)) {
     find_refs_at(v, &mut scope, 0, f);
 }
 
-fn find_refs_at(v: &Value, scope: &mut Vec<(String, String)>, depth: usize, f: &mut dyn FnMut(&Site<'_>)) {
+fn find_refs_at(v: &Value, scope: &mut Scope, depth: usize, f: &mut dyn FnMut(&Site<'_>)) {
     if depth > MAX_DEPTH {
         return;
     }
@@ -609,7 +640,7 @@ fn find_refs_at(v: &Value, scope: &mut Vec<(String, String)>, depth: usize, f: &
                         item.get("Name").and_then(Value::as_str),
                         item.get("Entity").and_then(Value::as_str),
                     ) {
-                        scope.push((name.to_string(), entity.to_string()));
+                        scope.push((name.to_string(), entity.to_string(), of_the_report(item)));
                     }
                 }
             }
@@ -973,7 +1004,7 @@ fn follow_levels(
     v: &mut Value,
     change: &ModelChange,
     update: bool,
-    scope: &mut Vec<(String, String)>,
+    scope: &mut Scope,
     depth: usize,
 ) -> usize {
     let ModelChange::HierarchyRenamed {
@@ -1008,14 +1039,14 @@ fn follow_levels(
                     item.get("Name").and_then(Value::as_str),
                     item.get("Entity").and_then(Value::as_str),
                 ) {
-                    scope.push((name.to_string(), entity.to_string()));
+                    scope.push((name.to_string(), entity.to_string(), of_the_report(item)));
                 }
             }
             let ours = |h: &Value| {
                 let source = h.pointer("/Expression/SourceRef")?;
                 let entity = source.get("Entity").and_then(Value::as_str).or_else(|| {
                     let alias = source.get("Source")?.as_str()?;
-                    let (_, entity) = scope.iter().rev().find(|(name, _)| name == alias)?;
+                    let (_, entity, _) = scope.iter().rev().find(|(name, ..)| name == alias)?;
                     Some(entity.as_str())
                 })?;
                 let name = h.get("Hierarchy")?.as_str()?;

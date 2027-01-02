@@ -1,6 +1,6 @@
-//! The groups of a pie, a donut, a funnel, a treemap or a ribbon chart past those it is given, as one part (G1404).
-//! Its parts are read as shares of a whole: left out without a figure, the first thousand of five thousand customers
-//! were a hundred percent. The value of the others is asked of the engine, over every group but those given: the sum
+//! The groups of a pie, a donut, a funnel, a treemap, a ribbon chart or a waterfall past those it is given, as one part
+//! (G1404). Its parts are read as shares of a whole: left out without a figure, the first thousand of five thousand customers
+//! were a hundred percent, and a waterfall's Total that of the first thousand. The value of the others is asked of the engine, over every group but those given: the sum
 //! of theirs is wrong for a distinct count, an average or a ratio.
 //!
 //! `data.rest` is `{rows, axis, adds, data}`: how many rows it stands for (null when they are not counted), the column it
@@ -27,7 +27,15 @@ fn is(a: &str, names: &[&str]) -> bool {
 
 /// Whether `v` draws the parts of a whole, and the groups it is not given as one of them.
 fn has_rest(v: &Visual) -> bool {
-    let kinds = ["pieChart", "donutChart", "funnel", "treemap", "ribbonChart"];
+    // (a waterfall with a breakdown is read in windows: its breakdown is no part)
+    let kinds = [
+        "pieChart",
+        "donutChart",
+        "funnel",
+        "treemap",
+        "ribbonChart",
+        "waterfallChart",
+    ];
     v.visual_type.as_deref().is_some_and(|t| is(t, &kinds))
         && v.fields.iter().all(|b| b.show_as.is_none())
         && v.fields

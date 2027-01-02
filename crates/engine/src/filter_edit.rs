@@ -1,4 +1,4 @@
-//! The Filters pane's commands (docs/dev/interface.md, "Filter cards", ROADMAP M11.13): filters on the page
+//! The Filters pane's commands (docs/dev/viewer.md, "Filter cards", ROADMAP M11.13): filters on the page
 //! (`page.filter`, `page.clear_filters`), on every page (`report.filter`,
 //! `report.clear_filters`), the empty filter card a field dropped on a section adds, clearing a
 //! card's condition while keeping the card, and the values a basic filter lists
@@ -19,6 +19,7 @@ use crate::Session;
 use crate::params::{allow, opt_bool, str_param};
 use crate::refs::{field_text, same_field};
 use crate::report::{page_at_mut, page_index, parts, visual_index};
+use crate::report_measures_bind::Own;
 use crate::visual_props::{
     FILTER_PARAMS, apply_filters, card_json, field_from_json, field_to_json, filter_list, filters_without,
     fresh_name, has_condition, insert_ordered, known_fields, parse_filters, resolve, set_single_select,
@@ -79,9 +80,11 @@ fn with_cfg(
     scope: Scope,
     f: impl FnOnce(&mut Option<Value>, Option<&SemanticModel>, &[FieldRef]) -> Result<Vec<String>, String>,
 ) -> Result<Value, String> {
+    let own = Own::of_session(s);
     let (model, r) = parts(s)?;
+    let model = own.as_ref().map(Own::model).or(model);
     let mut out = Map::new();
-    let (cfg, known): (&mut Option<Value>, Vec<FieldRef>) = match scope {
+    let (cfg, mut known): (&mut Option<Value>, Vec<FieldRef>) = match scope {
         Scope::Report => (&mut r.filter_config, Vec::new()),
         Scope::Page | Scope::Visual => {
             let pi = page_index(r, str_param(p, "page")?)?;
@@ -104,10 +107,16 @@ fn with_cfg(
             }
         }
     };
+    if let Some(own) = &own {
+        own.lend(known.iter_mut());
+    }
     let mut next = cfg.clone();
     let changes = f(&mut next, model, &known)?;
     let changed = next != *cfg;
     if changed {
+        if let (Some(own), Some(next)) = (&own, &mut next) {
+            own.mark(next);
+        }
         *cfg = next;
     }
     out.insert("changed".into(), json!(changed));
@@ -461,7 +470,7 @@ fn card_type(card: Option<&Value>, field: &FieldRef) -> String {
 }
 
 /// A reader's change of one filter card in `cfg` (`view.interact` `filter` and `filter_clear`,
-/// docs/dev/interface.md "Filters changed by a reader"): the card on `p.field` gets the condition `p` states,
+/// docs/dev/viewer.md "Filters changed by a reader"): the card on `p.field` gets the condition `p` states,
 /// or loses its condition with `clear`, as Power BI's reading view lets a reader change a filter.
 /// Refused: a card the author locked or hid in view mode, a field without a card (on a visual, a
 /// bound field counts as one, as the Filters pane lists it), the view-mode flags, and a change of

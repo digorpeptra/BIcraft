@@ -1,0 +1,9 @@
+model.bim: synthetic model, ours: that of ../dax_queries with format strings and two calculation groups.
+
+queries.json: 501 DAX queries, ours: functions one by one (`fn-*`), calculation groups and format strings (`cg-*`).
+
+expected.json: the columns and rows Microsoft's Analysis Services engine returned for each. The file says with which
+version (`engine`: that of Power BI Desktop 2.159.883.0, locale 1033) and when (`recorded`: 2026-10-23).
+Black box only: our file in, the engine's answers out; no engine message is kept, a refused question has `error` alone.
+How the answers are compared: docs/dev/dax-oracle.md.
+Read by `coverage_oracle_matches_the_engine`, crates/engine/tests/model/dax_query_tests.rs.

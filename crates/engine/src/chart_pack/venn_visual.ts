@@ -6,7 +6,7 @@
 import powerbi from "powerbi-visuals-api";
 import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructorOptions;
 import IVisual = powerbi.extensibility.visual.IVisual;
-import { Point, PackVisual, RoleColumn, formatsOf, idOf, outlineOptions, namesOfColumns, roleColumn, rowsOf, tipLine } from "./base";
+import { Point, PackVisual, RoleColumn, formatsOf, idsOf, outlineOptions, namesOfColumns, roleColumn, rowsOf, tipLine } from "./base";
 import { Hit, Out, cellText, optNum } from "./kit";
 import { TextShown } from "./runtime/textsettings";
 import { Look, color as colorOf } from "./runtime/style";
@@ -97,9 +97,7 @@ export class Visual extends PackVisual implements IVisual {
             // (seen in Power BI Desktop 2.159.1231.0: the first row's id selected one item)
             const name = this.sets[hit.set] || "";
             const rows = this.members[name] || [hit.row];
-            const ids = rows.map((r) => idOf(this.host, [this.cols[1]], r)).filter((id) => id !== undefined);
-            const id = ids.length === 0 ? undefined : ids.length === 1 ? ids[0] : ids;
-            return { id, tip: tipLine(this.cols[1], hit.row, this.locale).concat([items]) };
+            return { id: idsOf(this.host, [this.cols[1]], rows), tip: tipLine(this.cols[1], hit.row, this.locale).concat([items]) };
         }
         const inside: string[] = [];
         const outside: string[] = [];

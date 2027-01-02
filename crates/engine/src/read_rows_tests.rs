@@ -456,11 +456,17 @@ fn a_save_lets_go_of_the_rows_read() {
     assert_eq!(rows, Imported::new(60).rows().0);
 }
 
-/// G838: a save writes the rows an import read without reading the file again, unless it changed since.
+/// G838: a save writes the rows an import read without reading the file again, unless it changed since. A question asked before the save
+/// took them, and the file was read again (G835).
 #[test]
 fn a_save_writes_the_rows_an_import_read() {
-    for touched in [false, true] {
+    for (touched, asked) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut a = Imported::new(60);
+        if asked {
+            // (one column made ready, and not the other)
+            let q = json!({"query": "EVALUATE ROW(\"n\", SUM(A[Id]))"});
+            run(&mut a.s, "dax.evaluate", q);
+        }
         let modified = std::fs::metadata(a.file()).unwrap().modified().unwrap();
         // (other rows under the size and the time the file had: only a second read would see them)
         let text = std::fs::read_to_string(a.file()).unwrap().replace("Two", "Six");
@@ -487,6 +493,83 @@ fn a_save_writes_the_rows_an_import_read() {
         let rows = out["results"][0]["rows"].to_string();
         assert_eq!(rows.contains("Six"), touched, "{rows}");
         assert_eq!(rows.contains("Two"), !touched, "{rows}");
+    }
+}
+
+/// What a save writes of the rows that a question took is what it writes of the file read again, each column the same to the byte:
+/// texts that are one but for their case, and numbers, dates and blanks among them.
+#[test]
+fn a_save_after_a_question_writes_the_same_columns() {
+    let dir = TempDir::new("read-rows-same");
+    let file = dir.path().join("a.csv");
+    let mut text = String::from("Id,Name,Price,Day\n");
+    for i in 0..3_000usize {
+        let name = [
+            format!("name {}", i % 700),
+            format!("Name {}", i % 900),
+            String::new(),
+        ][i % 3]
+            .clone();
+        text += &format!(
+            "{},{name},{}.{},2024-{:02}-11\n",
+            i * 7 % 1_000,
+            i % 90,
+            i % 7,
+            1 + i % 12
+        );
+    }
+    write(&file, &text, 60);
+    let m = format!(
+        "let S = Csv.Document(File.Contents(\"{}\"), [Delimiter=\",\", Encoding=65001]), \
+         H = Table.PromoteHeaders(S), T = Table.TransformColumnTypes(H, {{{{\"Id\", Int64.Type}}, \
+         {{\"Name\", type text}}, {{\"Price\", type number}}, {{\"Day\", type date}}}}, \"en-US\") in T",
+        file.display().to_string().replace('\\', "/")
+    );
+    let saved = |name: &str, asked: bool| {
+        let mut s = Session::new();
+        run(&mut s, "model.new", json!({"name": "m", "culture": "en-US"}));
+        let import = json!({"name": "A", "m": m, "data_root": dir.path()});
+        run(&mut s, "table.import", import);
+        run(&mut s, "report.new", json!({}));
+        if asked {
+            let q = json!({"query": "EVALUATE SUMMARIZECOLUMNS(A[Name], A[Day], \"n\", SUM(A[Id]), \"p\", SUM(A[Price]))"});
+            run(&mut s, "dax.evaluate", q);
+        } else {
+            s.read_rows.clear();
+        }
+        let before = super::TAKEN.with(std::cell::Cell::get);
+        let path = dir.path().join(name);
+        let save = json!({"path": path, "data_root": dir.path()});
+        run(&mut s, "file.save_as", save);
+        assert_eq!(
+            super::TAKEN.with(std::cell::Cell::get) - before,
+            usize::from(asked)
+        );
+        let package = bicraft_opc::Package::open(&path).unwrap();
+        let part = package
+            .require(bicraft_pbix::DATA_MODEL)
+            .unwrap()
+            .bytes()
+            .unwrap();
+        let backup = bicraft_xpress9::decompress_datamodel(&part, 1 << 28).unwrap();
+        let abf = bicraft_abf::Abf::parse(&backup).unwrap();
+        let kinds = [".idf", ".dictionary", ".hidx"];
+        let held = abf
+            .files()
+            .iter()
+            .filter(|f| kinds.iter().any(|k| f.path.ends_with(k)));
+        let mut files: Vec<(String, Vec<u8>)> = held
+            .map(|f| (f.path.clone(), abf.data(f).unwrap().to_vec()))
+            .collect();
+        files.sort();
+        files
+    };
+    let (read, taken) = (saved("read.pbix", false), saved("taken.pbix", true));
+    assert!(read.len() >= 8, "{} files", read.len());
+    let names = |all: &[(String, Vec<u8>)]| all.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&read), names(&taken));
+    for ((name, a), (_, b)) in read.iter().zip(&taken) {
+        assert!(a == b, "{name}");
     }
 }
 

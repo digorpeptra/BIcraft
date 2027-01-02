@@ -781,7 +781,7 @@ impl Identity {
 const READ: f64 = 4.5;
 
 /// Ink `c` where it reads on the ground from `a` to `b`, else black or white.
-fn reads(k: &Look, c: &str, a: &str, b: &str) -> String {
+pub(crate) fn reads(k: &Look, c: &str, a: &str, b: &str) -> String {
     if contrast(c, a).min(contrast(c, b)) >= READ {
         c.to_string()
     } else {
@@ -1647,6 +1647,16 @@ pub(crate) fn wider(k: &Look, part: &str) -> f64 {
     em_of(id.text(part, "family"), id.num(part, "weight").unwrap_or(400.0)) / EM
 }
 
+/// [`wider`] for a text of settings `t`, whose own font, when it has one, is the one drawn.
+pub(crate) fn wider_in(k: &Look, part: &str, t: &crate::spec::TextOpts) -> f64 {
+    if k.earlier || t.set.family.is_empty() {
+        wider(k, part)
+    } else {
+        let weight = k.id.as_ref().and_then(|id| id.num(part, "weight"));
+        em_of(&t.set.family, weight.unwrap_or(400.0)) / EM
+    }
+}
+
 /// The shadow of a `mark` whose smaller side is `least`: it reaches no further than half of that, and
 /// a hard one not past the value at the end of a bar, where it would read as more.
 fn cast_of(id: &Identity, k: &Look, least: f64, mark: Mark) -> Option<Cast> {
@@ -2079,6 +2089,15 @@ const TITLE_LEAST: f64 = 12.0;
 /// From one line of a title to the next, in text sizes.
 const TITLE_LINE: f64 = 1.2;
 
+/// The space between the letters of a title of `asked` pixels, `spacing` then, when it is written at `size`.
+fn spacing_at(spacing: f64, size: f64, asked: f64) -> f64 {
+    if size < asked {
+        r2(spacing * size / asked)
+    } else {
+        spacing
+    }
+}
+
 /// Most lines under a title.
 const UNDER: usize = 3;
 
@@ -2144,7 +2163,12 @@ impl Titled {
     }
 
     fn wide(&self, s: &str, size: f64) -> f64 {
-        width_units(s) as f64 * (size * self.em + self.spacing.max(0.0))
+        width_units(s) as f64 * (size * self.em + self.spaced(size).max(0.0))
+    }
+
+    /// The space between the letters at `size`: a title written smaller than asked has them as much closer or wider apart.
+    fn spaced(&self, size: f64) -> f64 {
+        spacing_at(self.spacing, size, self.size)
     }
 
     /// The text on lines at most `room` wide at `size`, broken between its words; `None` when a word is
@@ -2158,7 +2182,7 @@ impl Titled {
         let n = width_units(&self.text) as f64;
         r2(self
             .size
-            .min((wide - n * self.spacing.max(0.0)) / (n * self.em))
+            .min(wide / (n * (self.em + self.spacing.max(0.0) / self.size)))
             .max(TITLE_LEAST))
     }
 
@@ -2247,7 +2271,7 @@ impl Titled {
             let mut p = text_w(x, y + step / 2.0, l, size, &self.ink, anchor, 0.0, self.weight);
             if let Prim::Text { font, .. } = &mut p {
                 font.family.clone_from(&self.family);
-                font.spacing = self.spacing;
+                font.spacing = self.spaced(size);
             }
             out.push(p);
             y += step;
@@ -2438,11 +2462,11 @@ pub fn frame_of(k: &Look, title: &str, w: f64, h: f64, rtl: bool) -> Option<Fram
         let em = f64::max(any, em_of(id.text("title", "family"), 400.0));
         let room = w - 2.0 * margin - 4.0;
         let n = width_units(&s) as f64;
-        let size = r2(id
-            .num("title", "size")
-            .unwrap_or(20.0)
-            .min((room - n * open) / (n * em))
-            .max(12.0));
+        let asked = id.num("title", "size").unwrap_or(20.0);
+        let size = r2(asked.min(room / (n * (em + open / asked))).max(12.0));
+        // (written smaller than asked, its letters are as much closer or wider apart)
+        let spacing = spacing_at(spacing, size, asked);
+        let open = spacing.max(0.0);
         let high = size * 1.2;
         if h - top - high - 6.0 - margin >= LEAST {
             let most = (room / (size * em + open) + 0.05).floor().max(1.0) as usize;

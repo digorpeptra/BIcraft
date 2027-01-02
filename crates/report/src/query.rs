@@ -459,8 +459,9 @@ pub fn sparkline(field: &FieldRef) -> Option<Sparkline> {
         return None;
     };
     let s = single(raw, "SparklineData")?;
-    let measure = typed_field(s.get("Measure")?)?;
-    if !matches!(measure, FieldRef::Measure { .. } | FieldRef::Aggregation { .. }) {
+    let measure = field_ref(s.get("Measure"));
+    let own = matches!(&measure, FieldRef::Other { raw } if raw.pointer("/Measure/Expression/SourceRef/Schema").is_some());
+    if !own && !matches!(measure, FieldRef::Measure { .. } | FieldRef::Aggregation { .. }) {
         return None;
     }
     let groupings = s

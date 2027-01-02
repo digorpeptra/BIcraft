@@ -45,11 +45,11 @@ fn kept_screenshots() {
         for (file, bytes) in [
             (
                 format!("tables/{}.rows", "0a".repeat(32)),
-                of(b"BCTABLE\x02", 43 << 20),
+                of(b"BCTABLE\x03", 43 << 20),
             ),
             (
                 format!("tables/{}.rows", "0b".repeat(32)),
-                of(b"BCTABLE\x02", 12 << 20),
+                of(b"BCTABLE\x03", 12 << 20),
             ),
             (
                 format!("aggregations/{}.aggs", "0a".repeat(16)),

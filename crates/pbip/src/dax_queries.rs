@@ -292,7 +292,14 @@ fn plan_tabs(project: &Project, queries: &DaxQueries, kind: &Kind, c: &mut Chang
         return Ok(());
     }
     for t in &queries.tabs {
-        c.write(dir.join(format!("{}{}", t.name, kind.ext)), t.text.clone().into());
+        // (a mark at the start of a file is no part of its text: one of the text comes after another)
+        let mark = if t.text.starts_with('\u{feff}') {
+            "\u{feff}"
+        } else {
+            ""
+        };
+        let text = format!("{mark}{}", t.text);
+        c.write(dir.join(format!("{}{}", t.name, kind.ext)), text.into());
     }
     if dir.is_dir() {
         for (name, path) in tab_files(&dir, kind)? {
@@ -363,6 +370,7 @@ mod tests {
                 q("Sales by year", "// LF\nEVALUATE\n    VALUES('Date'[Year])\n"),
                 q("Query 1", "EVALUATE\r\n    {1}\r\n"),
                 q("Été", "EVALUATE {\"é\"}"),
+                q("Marked", "\u{feff}EVALUATE {1}"),
             ],
             default_tab: Some("query 1".into()),
         };
@@ -374,7 +382,7 @@ mod tests {
         );
         assert_eq!(
             std::fs::read_to_string(dir.join(".pbi/daxQueries.json")).unwrap(),
-            "{\n  \"version\": \"1.0.0\",\n  \"tabOrder\": [\n    \"Sales by year\",\n    \"Query 1\",\n    \"Été\"\n  ],\n  \"defaultTab\": \"Query 1\"\n}"
+            "{\n  \"version\": \"1.0.0\",\n  \"tabOrder\": [\n    \"Sales by year\",\n    \"Query 1\",\n    \"Été\",\n    \"Marked\"\n  ],\n  \"defaultTab\": \"Query 1\"\n}"
         );
         let back = read_dax_queries(&p).unwrap().unwrap();
         assert_eq!(back.tabs, queries.tabs);
@@ -384,6 +392,7 @@ mod tests {
             "Sales by year.dax",
             "Query 1.dax",
             "Été.dax",
+            "Marked.dax",
             ".pbi/daxQueries.json",
         ]
         .iter()
@@ -394,6 +403,7 @@ mod tests {
             "Sales by year.dax",
             "Query 1.dax",
             "Été.dax",
+            "Marked.dax",
             ".pbi/daxQueries.json",
         ]
         .iter()

@@ -35,6 +35,60 @@ pub(crate) struct Pivot {
     total: String,
 }
 
+/// Field `i` of role `role` of visual `v`, as a sort names it, and whether it is a value.
+fn field_of(v: &Value, role: &str, i: usize) -> Option<(String, bool)> {
+    let fields = v.get("fields")?.as_array()?.iter();
+    let of = |f: &&Value| {
+        f.get("role")
+            .and_then(Value::as_str)
+            .is_some_and(|r| r.eq_ignore_ascii_case(role))
+    };
+    let f = fields.filter(of).nth(i)?;
+    let text = f.get("text")?.as_str().filter(|t| !t.is_empty())?;
+    Some((
+        text.to_string(),
+        f.get("kind").and_then(Value::as_str) != Some("column"),
+    ))
+}
+
+/// What its headers sort by: the value's place, or -1 for the rows' first field.
+fn header_field(v: &Value, at: i64) -> Option<(String, bool)> {
+    match usize::try_from(at) {
+        Ok(i) => field_of(v, "Values", i),
+        Err(_) => field_of(v, "Rows", 0),
+    }
+}
+
+/// The first field visual `v` is sorted by, and whether from the highest.
+fn sorted_by(v: &Value) -> Option<(&str, bool)> {
+    let s = v.get("sort")?.as_array()?.first()?;
+    Some((
+        s.get("field")?.as_str()?,
+        s.get("descending").and_then(Value::as_bool) == Some(true),
+    ))
+}
+
+/// What a click on the header of `at` sorts by, and whether from the highest: a value first from its highest, a field from its
+/// first, the other way round when it is sorted so.
+fn sort_by(v: &Value, at: i64) -> Option<(String, bool)> {
+    let (field, value) = header_field(v, at)?;
+    let desc = match sorted_by(v) {
+        Some((f, desc)) if f == field => !desc,
+        _ => value,
+    };
+    Some((field, desc))
+}
+
+/// The layout's `sort` of visual `v`: the header that has the arrow, among its values and the rows' first field.
+pub(crate) fn sort_input(v: &Value) -> Value {
+    let Some((field, desc)) = sorted_by(v) else {
+        return json!({});
+    };
+    let at = (-1..i64::try_from(MAX_VALUES).unwrap_or(0))
+        .find(|at| header_field(v, *at).is_some_and(|f| f.0 == field));
+    at.map_or(json!({}), |at| json!({"v": at, "desc": desc}))
+}
+
 /// The key of the first `d` members of row `r` in the columns `c_i` ([`prefix`]).
 fn at_key(r: &[Value], c_i: &[usize], d: usize) -> String {
     path_key(c_i.iter().take(d).map(|i| r.get(*i).unwrap_or(&Value::Null)))
@@ -343,6 +397,7 @@ impl Pivot {
             // the values' names are the rows' now, and a bar would set side by side what is not of one scale
             names = vec![String::new()];
             input["options"]["barsShow"] = json!(false);
+            input["options"]["rulesShow"] = json!(false);
         }
         input["body"] = Value::Array(body);
         input["colsLeft"] = json!(cols_left);
@@ -438,7 +493,21 @@ impl Pivot {
                     ..Target::default()
                 });
             }
+            // the header of a value, or of the rows: a click sorts by it, a second one turns the sort
+            let by = h.get("sort").and_then(Value::as_i64).and_then(|s| sort_by(v, s));
             let action = match (part, row) {
+                _ if by.is_some() => {
+                    let (page, visual) = ctx.ix.page_visual();
+                    let (field, desc) = by.unwrap_or_default();
+                    if tip.is_empty() {
+                        let label = h.get("label").and_then(Value::as_str).unwrap_or_default();
+                        tip.push((String::new(), label.to_string()));
+                    }
+                    ctx.ix.plain(
+                        json!({"action": "sort", "page": page, "visual": visual, "field": field,
+                        "direction": if desc { "desc" } else { "asc" }}),
+                    )
+                }
                 ("toggle", Some((path, Some(open)))) => {
                     let (page, visual) = ctx.ix.page_visual();
                     tip.clear();

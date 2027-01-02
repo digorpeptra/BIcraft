@@ -35,6 +35,7 @@
 
 mod blocks;
 mod btree;
+mod changes;
 mod database;
 mod header;
 mod journal;
@@ -49,6 +50,7 @@ mod write;
 
 pub use blocks::Blocks;
 pub use btree::Rows;
+pub use changes::Log;
 pub use database::{Database, SchemaEntry};
 pub use header::{Header, TextEncoding};
 pub use journal::apply_journal;

@@ -480,6 +480,9 @@ pub(super) fn one_name(written: &str, def: &str) -> bool {
         .eq_ignore_ascii_case(&crate::dax_rename::without_models_mark(written))
 }
 
+#[path = "preview_eval_calc_aside.rs"]
+mod aside;
+
 impl Engine<'_, '_> {
     pub(super) fn group_of_table(&self, t: TabId) -> Option<&CalcGroup> {
         self.groups.iter().find(|g| g.table == t)

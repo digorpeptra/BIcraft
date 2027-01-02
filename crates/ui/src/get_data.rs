@@ -1505,6 +1505,8 @@ pub struct Preview {
     pub columns: Vec<(String, String)>,
     pub rows: Vec<Vec<Value>>,
     pub truncated: bool,
+    /// What the services left out of their answers, in the engine's words.
+    pub cut: Vec<String>,
 }
 
 /// The Navigator: what `source.navigate` answered.
@@ -2832,6 +2834,18 @@ pub fn preview_of(v: &Value, max: usize) -> Preview {
         columns,
         rows,
         truncated: v.get("truncated").and_then(Value::as_bool).unwrap_or(false),
+        cut: (v.get("cut").and_then(Value::as_array).into_iter().flatten())
+            .filter_map(|x| x.as_str().map(str::to_string))
+            .collect(),
+    }
+}
+
+/// Says what the services left out of the rows of `p`.
+pub(crate) fn cut_notes(ui: &mut egui::Ui, p: &Preview, l: Lang, color: egui::Color32) {
+    for said in &p.cut {
+        let text = format!("⚠ {}", clip(&crate::engine_words::said(l, said), 600));
+        let r = ui.label(RichText::new(&text).color(color));
+        crate::keyboard::live_region(ui.ctx(), r.id, &text);
     }
 }
 
@@ -7492,6 +7506,7 @@ fn preview_grid(ui: &mut Ui, p: &Preview, l: Lang, t: &Tokens) {
                     }
                 });
         });
+    cut_notes(ui, p, l, t.warn);
     if p.truncated {
         ui.label(
             RichText::new(crate::tr!(

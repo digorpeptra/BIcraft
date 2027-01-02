@@ -5,6 +5,7 @@
 
 use std::borrow::Cow;
 
+use bicraft_model::rows_kept::same_queries;
 use bicraft_model::{SemanticModel, Table};
 
 use super::{base_table, find, is_row_number, stored_column};
@@ -76,14 +77,13 @@ pub fn settled<'m>(base: &SemanticModel, model: &'m SemanticModel) -> Cow<'m, Se
 }
 
 /// Whether the rows stored for `o` are those `t` defines: the same partitions, whatever their names,
-/// groups and notes, and the same calculation items.
+/// groups and notes, and the same calculation items; or those it keeps
+/// ([`bicraft_model::rows_kept`]).
 pub fn same_rows(o: &Table, t: &Table) -> bool {
     o.partitions.len() == t.partitions.len()
         && o.partitions.iter().zip(&t.partitions).all(|(a, b)| {
-            a.source_type == b.source_type
-                && a.mode == b.mode
-                && a.expression == b.expression
-                && a.source_extra == b.source_extra
+            a.source_type == b.source_type && a.mode == b.mode && a.source_extra == b.source_extra
         })
+        && same_queries(o, t)
         && super::calculation_rows(o) == super::calculation_rows(t)
 }

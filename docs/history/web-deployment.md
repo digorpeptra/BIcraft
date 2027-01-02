@@ -884,7 +884,7 @@ is left in [G606](gaps-done.md#g606-readers-held-to-roles-on-large-tables-what-i
 | `--idle-timeout SECS` | off | idle close of workspace sessions |
 | `--ready-memory-percent P` | off | `/readyz` 503 above P % of `BICRAFT_MEMORY_LIMIT` |
 | `--drain-on-stdin-close` | off | the end of standard input starts the drain, like SIGTERM (for supervisors without signals: Windows services, test harnesses; added with `feat/deploy`) |
-| `--ui html\|egui` | the app | the page `/w/<id>/view/` opens: the app, or the HTML page it replaced (one version; [interface.md](../dev/interface.md#serving)) |
+| `--ui html\|egui` | the app | the page `/w/<id>/view/` opens: the app, or the HTML page it replaced (one version; [interface.md](../dev/browser-app.md#serving)) |
 | `--no-viewer` | viewer on | no live viewer at `/w/<id>/view/` (`docs/dev/kubernetes.md`, "Viewer"; added with `feat/viewer`) |
 | `--viewer-copies N` | 1 | read-only copies of saved files kept for readers (one per file) |
 | `--max-viewers N` | 256 | private browser views kept per workspace |

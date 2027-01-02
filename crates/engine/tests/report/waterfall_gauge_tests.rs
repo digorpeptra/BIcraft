@@ -2157,7 +2157,7 @@ fn both_visuals_are_added_by_name_drawn_formatted_and_kept() {
         drawn(&mut t, &[&wf, &bridge, &gauge]);
     }
     // both are in the pack and registered with their versions
-    for (kind, version) in [("waterfall", "2.6.1.0"), ("gauge", "2.6.1.0")] {
+    for (kind, version) in [("waterfall", "2.7.0.0"), ("gauge", "2.7.0.0")] {
         let d = find(kind).unwrap();
         assert_eq!(d.version, version);
         assert!(VISUALS.iter().any(|x| x.guid == d.guid));

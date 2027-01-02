@@ -51,17 +51,51 @@ function childrenOf(s: Shape): Shape[] {
     return s.defs ? [s.defs].concat(s.kids) : s.kids;
 }
 
-/** The element of shape `s`. */
-export function made(s: Shape): Element {
-    const e: any = document.createElementNS(SVG, s.name);
-    for (const k of Object.keys(s.attrs)) {
-        e.setAttribute(k, String(s.attrs[k]));
+/** A copy of the element of `like`, just made for a shape of the same name, with what differs in `s` written on it: thousands of marks have most attributes alike, and a copy costs less than writing them. */
+function copied(like: Shape, s: Shape): any {
+    const e = like.el.cloneNode(false);
+    const [was, now] = [like.attrs, s.attrs];
+    for (const k in now) {
+        if (now[k] !== was[k]) {
+            e.setAttribute(k, String(now[k]));
+        }
+    }
+    for (const k in was) {
+        if (now[k] === undefined) {
+            e.removeAttribute(k);
+        }
+    }
+    return e;
+}
+
+/** The last shape made of each fill, whose element no one else wrote on yet: what the next ones are copied from. */
+type Alike = { [fill: string]: Shape };
+
+/** The element of shape `s`, kept in `alike` for the next ones. */
+function madeLike(s: Shape, alike: Alike): Element {
+    const fill = String(s.attrs.fill);
+    const e = made(s, alike[fill]);
+    alike[fill] = s;
+    return e;
+}
+
+/** The element of shape `s`; `like`: another one, whose element was just made. */
+export function made(s: Shape, like?: Shape): Element {
+    let e: any;
+    if (like && like.name === s.name && typeof like.el.cloneNode === "function") {
+        e = copied(like, s);
+    } else {
+        e = document.createElementNS(SVG, s.name);
+        for (const k of Object.keys(s.attrs)) {
+            e.setAttribute(k, String(s.attrs[k]));
+        }
     }
     if (s.text !== null) {
         e.textContent = s.text;
     }
+    const alike: Alike = {};
     for (const c of childrenOf(s)) {
-        e.appendChild(made(c));
+        e.appendChild(madeLike(c, alike));
     }
     s.el = e;
     return e;
@@ -103,14 +137,73 @@ function amend(old: Shape, s: Shape, touched: Set<any>): void {
     amendAll(e, old.kids, s.kids, touched);
 }
 
+/** What a mark is of: its name for a screen reader. */
+function nameOf(s: Shape): any {
+    return s.attrs["aria-label"];
+}
+
+/** The place in `was` of each shape of `now` that is named as one of them, in their order (-1: none, or not a named mark); null when most are not found: what stands at the same place is then amended. */
+function kept(was: Shape[], now: Shape[]): number[] | null {
+    const at = new Map<any, number>();
+    for (let i = was.length - 1; i >= 0; i--) {
+        const n = nameOf(was[i]);
+        if (n !== undefined) {
+            at.set(n, i);
+        }
+    }
+    let [from, found] = [0, 0];
+    const out = now.map((s) => {
+        const n = nameOf(s);
+        const i = n === undefined ? undefined : at.get(n);
+        if (i === undefined || i < from || was[i].name !== s.name || OWN.has(was[i].el)) {
+            return -1;
+        }
+        from = i + 1;
+        found++;
+        return i;
+    });
+    return found * 2 > Math.min(was.length, now.length) ? out : null;
+}
+
+/** Makes the elements of `was` those of `now`, of which `places` are kept (`kept`): a filter takes marks out, or puts some back, and the others stand as they are. */
+function follow(parent: any, was: Shape[], now: Shape[], places: number[], touched: Set<any>): void {
+    let at = 0;
+    const alike: Alike = {};
+    now.forEach((b, i) => {
+        let to = places[i];
+        const old = was[at];
+        if (to < 0 && nameOf(b) === undefined && old && nameOf(old) === undefined && old.name === b.name && !OWN.has(old.el)) {
+            to = at;
+        }
+        if (to < 0) {
+            parent.insertBefore(madeLike(b, alike), old ? old.el : null);
+            return;
+        }
+        for (; at < to; at++) {
+            parent.removeChild(was[at].el);
+        }
+        amend(was[at], b, touched);
+        at++;
+    });
+    for (; at < was.length; at++) {
+        parent.removeChild(was[at].el);
+    }
+}
+
 function amendAll(parent: any, was: Shape[], now: Shape[], touched: Set<any>): void {
+    const places = was.length !== now.length ? kept(was, now) : null;
+    if (places !== null) {
+        follow(parent, was, now, places, touched);
+        return;
+    }
+    const alike: Alike = {};
     for (let i = was.length - 1; i >= now.length; i--) {
         parent.removeChild(was[i].el);
     }
     for (let i = 0; i < now.length; i++) {
         const [a, b] = [was[i], now[i]];
         if (!a) {
-            parent.appendChild(made(b));
+            parent.appendChild(madeLike(b, alike));
         } else if (a.name !== b.name || OWN.has(a.el)) {
             parent.replaceChild(made(b), a.el);
         } else {

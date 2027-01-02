@@ -1,5 +1,5 @@
 //! Document views of `bicraft-cli serve` over real sockets (docs/dev/mcp.md, "Document views";
-//! docs/dev/interface.md, "Document tabs in the browser"): each browser tab's private session on its own workspace
+//! docs/dev/browser-app.md, "Document tabs in the browser"): each browser tab's private session on its own workspace
 //! file, edited side by side; the per-file save check; the caps per user and per workspace, the
 //! memory check, idle expiry, closing; readers' read-only views; the workspace's own session
 //! unchanged for existing MCP clients.
@@ -647,7 +647,7 @@ fn idle_document_views_expire() {
     drop(es);
 }
 
-/// A page that goes away releases its tabs' views (the browser app's `pagehide`, docs/dev/interface.md, "Document
+/// A page that goes away releases its tabs' views (the browser app's `pagehide`, docs/dev/browser-app.md, "Document
 /// tabs in the browser"):
 /// the release, sent as the browser sends it while the tab's event stream is still open, drops
 /// the view at once, long before the idle time, and ends its stream; only the view's own
@@ -803,6 +803,55 @@ fn told(addr: SocketAddr, auth: &str, v: &View, act: impl FnOnce()) -> bool {
     assert!(events(1), "no first event");
     act();
     events(2)
+}
+
+/// A program beside the server changes the file an editor has open: the page is told before its save, until the
+/// changes are in (G684). What the server itself writes is no such news.
+#[test]
+fn an_editor_hears_that_another_program_changed_the_file() {
+    let dir = workspace("docviews-outside");
+    let server = start(&dir, HttpConfig::default());
+    let a = server.addr();
+    let v = view(a, "", "one.bim");
+    add_measure(a, "", &v, "Mine");
+    let outside = || state(a, "", &v).json()["view"]["changed_outside"] == json!(true);
+    let text = on_disk(&dir, "one.bim");
+    assert!(!outside());
+    let write = || {
+        let other = text.replacen("\"tables\"", "\"description\": \"theirs\", \"tables\"", 1);
+        assert_ne!(other, text);
+        std::fs::write(dir.join("a/one.bim"), other).unwrap();
+    };
+    // (the page's stream is what has the file looked at, and brings the news)
+    let heard_until = |said: bool, act: &mut dyn FnMut()| {
+        heard(
+            a,
+            &v,
+            |e| !e.is_empty() && outside() == said,
+            |n| {
+                if n == 0 {
+                    act()
+                }
+            },
+        );
+        assert_eq!(outside(), said);
+    };
+    heard_until(true, &mut || write());
+    heard_until(false, &mut || {
+        ok(on_view(a, "", &v, "file.take_changes", json!({})));
+    });
+    ok(on_view(a, "", &v, "file.save", json!({})));
+    // its own save is no news: nothing says it for some looks
+    let start = Instant::now();
+    heard(
+        a,
+        &v,
+        |_| outside() || start.elapsed() > Duration::from_secs(3),
+        |_| {},
+    );
+    assert!(!outside(), "its own save");
+    let disk = on_disk(&dir, "one.bim");
+    assert!(disk.contains("theirs") && disk.contains("Mine"), "{disk}");
 }
 
 /// The events of the stream of view `v`, each as its data, until `until` says that is enough (or five

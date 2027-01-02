@@ -1286,6 +1286,26 @@ impl Source for PgSource {
         self.table_columns(&name)
     }
 
+    /// A `numeric(p, s)` whose `s` is 4 at most (`atttypmod`: `((p << 16) | s) + 4`, -1 without them).
+    fn cents(&mut self, path: &[String]) -> Result<Vec<String>, ConnectError> {
+        if self.vertica || self.datavirtuality {
+            return Ok(Vec::new());
+        }
+        let name = self.table(path)?;
+        let text = sql::columns(&name);
+        let params = self.params.clone();
+        self.shared(&format!("cents of {name}"), |s| {
+            let fields = s.with(|c| c.describe(&text, &params))?;
+            let cents = |f: &&proto::Field| {
+                f.type_oid == types::oid::NUMERIC
+                    && f.type_mod
+                        .checked_sub(4)
+                        .is_some_and(|m| m >= 0 && m & 0x7ff <= 4)
+            };
+            Ok(fields.iter().filter(cents).map(|f| f.name.clone()).collect())
+        })
+    }
+
     fn fetch(&mut self, q: &RemoteQuery, max_rows: usize) -> Result<RemoteRows, ConnectError> {
         let (text, simple) = self.statement(q)?;
         let params = self.params.clone();

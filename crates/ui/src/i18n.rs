@@ -4,7 +4,7 @@
 //! does not translate shows in English. `cargo xtask lang` collects the phrases into the files.
 //!
 //! The text inside visuals (auto titles, "(Blank)", "Total", slicer words) comes from the
-//! snapshot in the session's UI language (`docs/dev/interface.md`, "Language of the texts in a visual"), as in the
+//! snapshot in the session's UI language (`docs/dev/viewer.md`, "Language of the texts in a visual"), as in the
 //! viewer; this is only the chrome.
 
 use std::collections::HashMap;

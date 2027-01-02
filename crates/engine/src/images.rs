@@ -1,4 +1,4 @@
-//! Report images for the live viewer (M8, `docs/dev/interface.md`, "Images").
+//! Report images for the live viewer (M8, `docs/dev/viewer.md`, "Images").
 //!
 //! The snapshot names each image by a content hash (`{id, mime, width, height}`); the bytes are
 //! served apart by the viewer ([`Session::snapshot_assets`]), never inlined in the snapshot.
@@ -83,6 +83,8 @@ pub(crate) struct Placed {
 struct PageImages {
     wallpaper: Option<Placed>,
     background: Option<Placed>,
+    /// What the background's picture was laid from: `{mosaic}` or `{motif}`, its settings.
+    laid: Option<Value>,
 }
 
 #[derive(Debug, Default)]
@@ -91,6 +93,9 @@ struct VisualImages {
     /// The icon `image` is, when `icon.add` inserted it (`icons::icon_of`).
     icon: Option<Value>,
     background: Option<Placed>,
+    /// Under the plot of a chart of Power BI's.
+    plot: Option<Placed>,
+    plot_laid: Option<Value>,
     /// A button's images: (state, `fill_image` or `icon_image`, the image).
     button: Vec<(&'static str, &'static str, Placed)>,
 }
@@ -318,6 +323,9 @@ pub(crate) fn page_fields(
             "transparency".into(),
             theme::number(bg_transparency.unwrap_or(0.0)),
         );
+        if let Some(laid) = found.and_then(|f| f.laid.as_ref()) {
+            b.insert("laid".into(), laid.clone());
+        }
         o.insert("background_image".into(), Value::Object(b));
     }
 }
@@ -460,18 +468,20 @@ pub(crate) fn visual_fields(
             t.insert((*key).into(), Value::Object(placed_json_flat(img)));
         }
     }
-    if let Some(img) = &found.background {
+    for (key, img) in [("background", &found.background), ("plot_area", &found.plot)] {
+        let Some(img) = img else { continue };
         let format = o.entry("format").or_insert_with(|| Value::Object(Map::new()));
         if !format.is_object() {
             *format = Value::Object(Map::new());
         }
         if let Some(format) = format.as_object_mut() {
-            let bg = format
-                .entry("background")
-                .or_insert_with(|| Value::Object(Map::new()));
+            let bg = format.entry(key).or_insert_with(|| Value::Object(Map::new()));
             if let Some(bg) = bg.as_object_mut() {
                 bg.insert("image".into(), Value::Object(img.image.json()));
                 bg.insert("image_fit".into(), json!(img.fit.as_deref().unwrap_or("normal")));
+                if let Some(laid) = found.plot_laid.as_ref().filter(|_| key == "plot_area") {
+                    bg.insert("laid".into(), laid.clone());
+                }
             }
         }
     }
@@ -686,6 +696,13 @@ impl<'a> Collector<'a> {
         })
     }
 
+    /// What the picture `b` was laid from, as the windows that lay one show it.
+    fn laid(&self, b: &Placed) -> Option<Value> {
+        let bytes = &self.assets.iter().find(|a| a.id == b.image.id)?.bytes;
+        let laid = crate::page_ground::Laid::of(bytes)?;
+        Some(json!({laid.param(): laid.settings}))
+    }
+
     /// The highest-priority entry (entries are lowest priority first) that sets an image.
     fn first_image(&mut self, entries: &[(&Value, bool)]) -> Option<Placed> {
         entries
@@ -728,11 +745,13 @@ fn collect(r: &Report, theme: Option<&Theme>) -> ReportImages {
         let wallpaper = c.first_image(&theme::page_entries(p, theme, "outspace"));
         let background = c.first_image(&theme::page_entries(p, theme, "background"));
         if wallpaper.is_some() || background.is_some() {
+            let laid = background.as_ref().and_then(|b| c.laid(b));
             out.pages.insert(
                 p.name.clone(),
                 PageImages {
                     wallpaper,
                     background,
+                    laid,
                 },
             );
         }
@@ -756,13 +775,19 @@ fn collect(r: &Report, theme: Option<&Theme>) -> ReportImages {
             } else {
                 Vec::new()
             };
-            if image.is_some() || background.is_some() || !button.is_empty() {
+            let plot = match v.visual_type.as_deref().is_some_and(crate::rich::has_plot_image) {
+                true => c.first_image(&theme::visual_sources(v, theme, "plotArea")),
+                false => None,
+            };
+            if image.is_some() || background.is_some() || plot.is_some() || !button.is_empty() {
                 out.visuals.insert(
                     (p.name.clone(), v.name.clone()),
                     VisualImages {
                         icon: image.as_ref().and_then(|_| crate::icons::icon_of(r, v)),
                         image,
                         background,
+                        plot_laid: plot.as_ref().and_then(|p| c.laid(p)),
+                        plot,
                         button,
                     },
                 );

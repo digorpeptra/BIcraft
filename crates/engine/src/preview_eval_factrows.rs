@@ -1,5 +1,5 @@
 //! A filter over the rows of a fact table (`CALCULATE([Sales], FILTER(Sales, Sales[Amount] >
-//! 1000))`) kept as what selects the rows instead of as a list of them (`docs/dev/engine.md`,
+//! 1000))`) kept as what selects the rows instead of as a list of them (`docs/dev/column-store.md`,
 //! "Conditions over the rows of a fact"; G239).
 //! Role: filter table row (fast-path)
 //!

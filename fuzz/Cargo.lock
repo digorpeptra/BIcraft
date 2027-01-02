@@ -1371,6 +1371,7 @@ dependencies = [
 name = "bicraft-sqlite"
 version = "0.16.3"
 dependencies = [
+ "bicraft-env",
  "thiserror 2.0.21",
 ]
 

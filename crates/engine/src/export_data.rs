@@ -1741,7 +1741,7 @@ pub fn is_view_export(action: &Value) -> bool {
     )
 }
 
-/// The command and parameters of a viewer page's export (docs/dev/interface.md, "Exports from the viewer"):
+/// The command and parameters of a viewer page's export (docs/dev/viewer.md, "Exports from the viewer"):
 /// `{action: "export_data", page?, visual, kind?, format?: "csv"|"xlsx", format_culture?}` is
 /// `visual.export_data`, `{action: "export_pdf", page?, pages?, hidden?, pdf_a?, high_contrast?, scroll?}`
 /// is `report.export_pdf` of the page given (or the active one) for `pages` `"current"` or none,

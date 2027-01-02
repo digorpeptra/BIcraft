@@ -24,12 +24,14 @@ use bicraft_report::{FieldRef, Page, Position, Report, Resource, Visual};
 use serde_json::{Map, Value, json};
 
 use crate::Session;
+use crate::page_ground::Laid;
 use crate::params::{allow, opt_bool, opt_str, str_param};
 use crate::refs::field_text;
 use crate::report::{
     check_coordinate, check_size, new_object_name, opt_num, outside_page_warning, page_at_mut, page_index,
     parts, position_json, report_ref, resolve_for_binding, visual_index,
 };
+use crate::report_measures_bind::Own;
 
 /// Largest image stored (the snapshot leaves out bigger ones, `images::MAX_IMAGE_BYTES`).
 pub const MAX_IMAGE_BYTES: usize = crate::images::MAX_IMAGE_BYTES;
@@ -416,7 +418,8 @@ fn parse_paragraphs(s: &Session, v: &Value, warnings: &mut Vec<String>) -> Resul
                     }
                     let field = resolve_for_binding(s.model.as_ref(), &measures, f, false, warnings)
                         .map_err(|e| format!("{what}: {e}"))?;
-                    if !matches!(field, FieldRef::Measure { .. } | FieldRef::Aggregation { .. }) {
+                    let own = matches!(&field, FieldRef::Other { raw } if crate::preview::own::measure_of(raw).is_some());
+                    if !own && !matches!(field, FieldRef::Measure { .. } | FieldRef::Aggregation { .. }) {
                         return Err(format!(
                             "{what}: a dynamic value is a measure or an aggregation like Sum(Table[Column]), not `{}`",
                             clip(f, 80)
@@ -1138,6 +1141,9 @@ pub(crate) fn image_add(s: &mut Session, p: &Value) -> Result<Value, String> {
     Ok(out)
 }
 
+/// The parts of a visual `image.set` gives an image to.
+pub const IMAGE_PARTS: &[&str] = &["fill", "icon", "plot_area"];
+
 /// A button's states, as its entries' selectors name them.
 pub const BUTTON_STATES: &[&str] = &["default", "hover", "press", "disabled"];
 
@@ -1227,12 +1233,157 @@ fn set_button_image(
     Ok(had)
 }
 
-/// `image.set {page, visual, path? | data?, name?, scaling?, part?, state?, remove?}`.
+/// The charts of Power BI's whose plot area has an image (`plotArea.image` of the public report theme schema).
+const PLOT_IMAGES: &[&str] = &[
+    "barChart",
+    "columnChart",
+    "clusteredBarChart",
+    "clusteredColumnChart",
+    "hundredPercentStackedBarChart",
+    "hundredPercentStackedColumnChart",
+    "lineChart",
+    "areaChart",
+    "stackedAreaChart",
+    "hundredPercentStackedAreaChart",
+    "lineStackedColumnComboChart",
+    "lineClusteredColumnComboChart",
+    "ribbonChart",
+    "waterfallChart",
+    "scatterChart",
+];
+
+/// Whether a visual of type `kind` has an image under its plot.
+pub(crate) fn has_plot_image(kind: &str) -> bool {
+    PLOT_IMAGES.iter().any(|t| t.eq_ignore_ascii_case(kind))
+}
+
+/// What a title, the axes and the margins take of a chart, about: a mosaic is laid for the room left.
+const AROUND_PLOT: (f64, f64) = (60.0, 70.0);
+
+/// `image.set` of a chart's plot area: a new image, laid as a mosaic where `mosaic` says so, how it fits and how
+/// see-through it is, or none.
+fn set_plot_image(
+    s: &mut Session,
+    (pi, vi): (usize, usize),
+    img: Option<ImageIn>,
+    p: &Value,
+    mut warnings: Vec<String>,
+) -> Result<Value, String> {
+    let remove = opt_bool(p, "remove")?.unwrap_or(false);
+    let transparency = opt_num(p, "transparency")?;
+    if transparency.is_some_and(|t| !(0.0..=100.0).contains(&t)) {
+        return Err("`transparency` must be from 0 to 100".into());
+    }
+    let (_, r) = parts(s)?;
+    let before = r.clone();
+    let v = r
+        .pages
+        .get(pi)
+        .and_then(|p| p.visuals.get(vi))
+        .ok_or("internal: visual index out of range")?;
+    let name = v.name.clone();
+    let mut had = Vec::new();
+    let objects = v.visual_extra.get("objects").and_then(|o| o.get("plotArea"));
+    if let Some(l) = objects {
+        referenced(l, &mut had, 0);
+    }
+    let mosaic = p.get("mosaic").filter(|m| !m.is_null());
+    let img = match (mosaic, img) {
+        (Some(m), img) => {
+            let side = |all: f64, around: f64| (all - around).max(all / 2.0).max(1.0);
+            let size = (
+                side(v.position.width, AROUND_PLOT.0),
+                side(v.position.height, AROUND_PLOT.1),
+            );
+            // (without a new one, the image the one there was made from)
+            let given = match (img, had.first().and_then(|n| resource_bytes(r, n))) {
+                (Some(i), _) => Some(i),
+                (None, Some(b)) => match Laid::of(b) {
+                    Some(laid) => source_of(&laid)?,
+                    None => Some(check_image(b.to_vec(), "plot".into(), &mut warnings)?),
+                },
+                (None, None) => None,
+            };
+            let given = given.ok_or("`mosaic` lays an image: give it in `path` or `data`")?;
+            Some(lay_mosaic(Some(given), m, size).map_err(|e| e.replace("`background_mosaic`", "`mosaic`"))?)
+        }
+        // (null puts back the image the mosaic there was made from)
+        (None, None) if p.get("mosaic").is_some() => {
+            let laid = had.first().and_then(|n| Laid::of(resource_bytes(r, n)?));
+            laid.map_or(Ok(None), |laid| source_of(&laid))?
+        }
+        (None, img) => img,
+    };
+    let scaling = match mosaic {
+        Some(_) => Some("Fit"),
+        None => scaling_param(p, "scaling")?,
+    };
+    let item = img.map(|i| register_image(r, i)).transpose()?;
+    let v = page_at_mut(r, pi)?
+        .visuals
+        .get_mut(vi)
+        .ok_or("internal: visual index out of range")?;
+    let props = plain_props(object_list(v, "objects", "plotArea")?)?;
+    if remove {
+        for k in ["image", "transparency"] {
+            props.shift_remove(k);
+        }
+    } else if let Some(item) = &item {
+        let fit = props
+            .get("image")
+            .and_then(|i| lit_text(i.pointer("/image/scaling")));
+        let fit = scaling
+            .map(str::to_string)
+            .or(fit)
+            .unwrap_or_else(|| "Fit".into());
+        let inner = json!({"name": text_lit(item), "url": resource_url(item), "scaling": text_lit(&fit)});
+        props.insert("image".into(), json!({"image": inner}));
+    } else if let Some(fit) = scaling {
+        let inner = props
+            .get_mut("image")
+            .and_then(|i| i.get_mut("image"))
+            .and_then(Value::as_object_mut)
+            .ok_or("the chart's plot area has no image")?;
+        inner.insert("scaling".into(), text_lit(fit));
+    }
+    if let Some(t) = transparency.filter(|_| !remove) {
+        props.insert("transparency".into(), num_lit(t));
+    }
+    if props.is_empty()
+        && let Some(o) = v.visual_extra.get_mut("objects").and_then(Value::as_object_mut)
+    {
+        o.shift_remove("plotArea");
+        if o.is_empty() {
+            v.visual_extra.shift_remove("objects");
+        }
+    }
+    if remove || item.is_some() {
+        had.retain(|h| item.as_ref().is_none_or(|n| !n.eq_ignore_ascii_case(h)));
+        drop_unreferenced(r, &had);
+    }
+    let changed = *r != before;
+    if changed {
+        s.report_dirty = true;
+    }
+    Ok(json!({"visual": name, "resource": item, "changed": changed, "warnings": warnings}))
+}
+
+/// `image.set {page, visual, path? | data?, name?, scaling?, part?, state?, transparency?, mosaic?, remove?}`.
 pub(crate) fn image_set(s: &mut Session, p: &Value) -> Result<Value, String> {
     allow(
         p,
         &[
-            "page", "visual", "path", "data", "name", "scaling", "part", "state", "remove",
+            "page",
+            "visual",
+            "path",
+            "data",
+            "name",
+            "scaling",
+            "part",
+            "state",
+            "transparency",
+            "mosaic",
+            "remove",
         ],
     )?;
     let key = str_param(p, "page")?;
@@ -1246,11 +1397,15 @@ pub(crate) fn image_set(s: &mut Session, p: &Value) -> Result<Value, String> {
     if remove && img.is_some() {
         return Err("give an image or `remove`, not both".into());
     }
-    if img.is_none() && scaling.is_none() && !remove {
+    let of_plot = ["transparency", "mosaic"].iter().any(|k| p.get(*k).is_some());
+    if img.is_none() && scaling.is_none() && !remove && !of_plot {
         return Err("image.set needs an image (`path` or `data`), `scaling` or `remove`".into());
     }
-    if part.is_some_and(|x| !["fill", "icon"].contains(&x)) {
-        return Err("`part` must be fill or icon".into());
+    if part.is_some_and(|x| !IMAGE_PARTS.contains(&x)) {
+        return Err(format!("`part` must be one of {}", IMAGE_PARTS.join(", ")));
+    }
+    if of_plot && part != Some("plot_area") {
+        return Err("`transparency` and `mosaic` are of a chart's plot area (`part`: plot_area)".into());
     }
     if state.is_some_and(|x| !BUTTON_STATES.contains(&x)) {
         return Err(format!("`state` must be one of {}", BUTTON_STATES.join(", ")));
@@ -1268,6 +1423,19 @@ pub(crate) fn image_set(s: &mut Session, p: &Value) -> Result<Value, String> {
             .as_deref()
             .is_some_and(|x| x.eq_ignore_ascii_case(t))
     };
+    if part == Some("plot_area") {
+        let kind = v.visual_type.as_deref().unwrap_or("group");
+        if !has_plot_image(kind) {
+            return Err(format!(
+                "visual `{visual}` is a {kind}: of Power BI's visuals, {} have an image in their plot area",
+                PLOT_IMAGES.join(", ")
+            ));
+        }
+        if state.is_some() {
+            return Err("`state` is of a button's images".into());
+        }
+        return set_plot_image(s, (pi, vi), img, p, warnings);
+    }
     let button = is("actionButton");
     if !button && !is("image") {
         return Err(format!(
@@ -1731,7 +1899,9 @@ fn action_field(
     if text.trim().is_empty() {
         return Ok(None);
     }
-    let r = crate::refs::resolve_field(s.model.as_ref(), text).map_err(|e| format!("`{key}`: {e}"))?;
+    let own = Own::of_session(s);
+    let model = own.as_ref().map(Own::model).or(s.model.as_ref());
+    let r = crate::refs::resolve_field(model, text).map_err(|e| format!("`{key}`: {e}"))?;
     warnings.extend(r.warnings);
     let f = match r.field {
         FieldRef::Column { table, column } => FieldRef::Aggregation {
@@ -1742,8 +1912,11 @@ fn action_field(
         f @ (FieldRef::Measure { .. } | FieldRef::Aggregation { .. }) => f,
         FieldRef::Other { .. } => return Err(format!("`{key}` must be a measure or a column")),
     };
-    let e = crate::visual_props::field_to_json(&f, None)
+    let mut e = crate::visual_props::field_to_json(&f, None)
         .ok_or_else(|| format!("`{key}`: {} cannot be written", field_text(&f)))?;
+    if let Some(own) = &own {
+        own.mark(&mut e);
+    }
     Ok(Some(json!({ "expr": e })))
 }
 
@@ -1753,7 +1926,7 @@ fn expr_field_text(v: Option<&Value>) -> Option<String> {
     if e.get("Literal").is_some() {
         return None;
     }
-    let f = bicraft_report::query::field_ref(Some(e));
+    let f = crate::preview::own::named(Some(e));
     matches!(f, FieldRef::Measure { .. } | FieldRef::Aggregation { .. }).then(|| field_text(&f))
 }
 
@@ -1910,16 +2083,14 @@ fn layer_params(
     })
 }
 
-/// Puts in place of the image of a page's background the picture of the page `w` by `h` covered with it, as
-/// the settings `m` lay it.
-fn lay_mosaic(l: &mut Layer, m: &Value, (w, h): (f64, f64)) -> Result<(), String> {
+/// Why `settings` of a page's picture are not, `what` they are.
+fn laid_wrong(what: &str, key: &str) -> String {
+    format!("{what} (`{}` is not)", clip(key, 40))
+}
+
+/// The picture of the page `w` by `h` covered with `img`, as the settings `m` lay it.
+fn lay_mosaic(img: Option<ImageIn>, m: &Value, (w, h): (f64, f64)) -> Result<ImageIn, String> {
     const WHAT: &str = "`background_mosaic` is {size?, unit?: percent|points, repeat?: side|bricks|mirror|whole|cover, gap?, turn?, ink?: #RRGGBB, opacity?}";
-    let Some(Some(img)) = &mut l.image else {
-        return Err(
-            "`background_mosaic` lays an image: give it in `background_image_path` or `background_image`"
-                .into(),
-        );
-    };
     for (key, x) in m.as_object().ok_or(WHAT)? {
         let good = match key.as_str() {
             "ink" => x.as_str().is_some_and(bicraft_render::bvis::is_color),
@@ -1937,23 +2108,25 @@ fn lay_mosaic(l: &mut Layer, m: &Value, (w, h): (f64, f64)) -> Result<(), String
             _ => false,
         };
         if !good {
-            return Err(format!(
-                "{WHAT} (`{}` is not)",
-                key.chars().take(40).collect::<String>()
-            ));
+            return Err(laid_wrong(WHAT, key));
         }
     }
-    img.bytes = bicraft_render::pictures::mosaic(&img.bytes, m, w, h)?;
-    (img.mime, img.ext) = ("image/png", "png");
-    (img.width, img.height) = (w, h);
-    // the whole page, whatever the picture's own pixels
-    l.scaling = scaling_param(&json!({"s": "fit"}), "s")?;
-    Ok(())
+    let img = img.ok_or(
+        "`background_mosaic` lays an image: give it in `background_image_path` or `background_image`",
+    )?;
+    let picture = bicraft_render::pictures::mosaic(&img.bytes, m, w, h)?;
+    let laid = Laid {
+        motif: false,
+        settings: m.clone(),
+        source: img.bytes,
+        name: img.name,
+    };
+    Ok(laid_image(&laid, picture, (w, h)))
 }
 
-/// Puts as the image of a page's background the picture of the page `w` by `h` with a small motif repeated over
-/// it, as `m` says: an icon, or the image given with it; `paper`: the page's colour.
-fn lay_motif(l: &mut Layer, m: &Value, paper: &str, (w, h): (f64, f64)) -> Result<(), String> {
+/// The picture of the page `w` by `h` with a small motif repeated over it, as `m` says: an icon, or the
+/// image `given`; `paper`: the page's colour.
+fn lay_motif(given: Option<ImageIn>, m: &Value, paper: &str, (w, h): (f64, f64)) -> Result<ImageIn, String> {
     const WHAT: &str = "`background_motif` is {icon?, size?, gap?, rows?: bricks|straight, turn?, ink?: auto|white|dark|lighter|darker|own, color?: #RRGGBB, strength?}, or the name of an icon";
     let m = match m {
         Value::String(name) => &json!({"icon": name}),
@@ -1969,7 +2142,7 @@ fn lay_motif(l: &mut Layer, m: &Value, paper: &str, (w, h): (f64, f64)) -> Resul
                 .find(|k| k.section == "ground" && k.key == name)
                 .is_some_and(|k| bicraft_render::identity::checked(x, k.kind).is_some());
         if !good {
-            return Err(format!("{WHAT} (`{}` is not)", clip(key, 40)));
+            return Err(laid_wrong(WHAT, key));
         }
     }
     let art = match &icon {
@@ -1979,7 +2152,6 @@ fn lay_motif(l: &mut Layer, m: &Value, paper: &str, (w, h): (f64, f64)) -> Resul
         Some(_) => return Err(WHAT.into()),
         None => String::new(),
     };
-    let given = l.image.take().flatten();
     if art.is_empty() == given.is_none() {
         return Err(
             "`background_motif` repeats an icon (`icon`) or the image given in `background_image_path` or \
@@ -1993,16 +2165,161 @@ fn lay_motif(l: &mut Layer, m: &Value, paper: &str, (w, h): (f64, f64)) -> Resul
         set.entry(key).or_insert(json!(n));
     }
     let picture = bicraft_render::motif::picture("ground", &art, bytes, &Value::Object(set), paper, (w, h))?;
-    l.image = Some(Some(ImageIn {
-        bytes: picture,
+    let (source, name) = given.map_or_else(|| (Vec::new(), "motif.png".into()), |i| (i.bytes, i.name));
+    let laid = Laid {
+        motif: true,
+        settings: m.clone(),
+        source,
+        name,
+    };
+    Ok(laid_image(&laid, picture, (w, h)))
+}
+
+/// The `picture` of a page as the image to store, with what it was laid from.
+fn laid_image(laid: &Laid, picture: Vec<u8>, (width, height): (f64, f64)) -> ImageIn {
+    ImageIn {
+        bytes: laid.beside(picture),
         mime: "image/png",
         ext: "png",
-        width: w,
-        height: h,
-        name: given.map_or_else(|| "motif.png".into(), |i| i.name),
-    }));
+        width,
+        height,
+        name: laid.name.clone(),
+    }
+}
+
+/// The colour under the picture of `page`'s ground.
+fn paper_of(r: &Report, page: &Page) -> String {
+    let theme = crate::theme::resolve(r);
+    let c = crate::theme::page_background(page, theme.as_ref());
+    c.as_str()
+        .filter(|c| bicraft_render::bvis::is_color(c))
+        .unwrap_or("#FFFFFF")
+        .to_string()
+}
+
+/// The image of `page`'s own background, a file of the report.
+fn ground_bytes<'a>(r: &'a Report, page: &Page) -> Option<&'a [u8]> {
+    let list = page.extra.get("objects")?.get("background")?.as_array()?;
+    let props = list
+        .iter()
+        .find(|e| e.get("selector").is_none_or(Value::is_null))?
+        .get("properties")?;
+    let mut names = Vec::new();
+    referenced(props.get("image")?, &mut names, 0);
+    resource_bytes(r, names.first()?)
+}
+
+/// The bytes of the registered file `name`, in lower case.
+fn resource_bytes<'a>(r: &'a Report, name: &str) -> Option<&'a [u8]> {
+    let file = format!("/{name}");
+    r.resources
+        .iter()
+        .find(|f| f.path.to_ascii_lowercase().ends_with(&file))
+        .map(|f| f.bytes.as_slice())
+}
+
+/// The image `laid` was made from, as a command gives one; `None` for an icon.
+fn source_of(laid: &Laid) -> Result<Option<ImageIn>, String> {
+    if laid.source.is_empty() {
+        return Ok(None);
+    }
+    check_image(laid.source.clone(), laid.name.clone(), &mut Vec::new()).map(Some)
+}
+
+/// What `page.format` says of the picture of the background: a mosaic or a motif to lay over a page of
+/// `size`, with the image given, else the one there; null puts back the image it was made from.
+fn lay_ground(r: &Report, page: &Page, l: &mut Layer, p: &Value, size: (f64, f64)) -> Result<(), String> {
+    let (mosaic, motif) = (p.get("background_mosaic"), p.get("background_motif"));
+    if mosaic.is_none() && motif.is_none() {
+        return Ok(());
+    }
+    let there = ground_bytes(r, page);
+    let laid = there.and_then(Laid::of);
+    let asked = |v: Option<&Value>| v.filter(|m| !m.is_null()).cloned();
+    let (mosaic, mut motif) = (asked(mosaic), asked(motif));
+    if mosaic.is_none() && motif.is_none() {
+        let gone = laid.filter(|k| p.get(format!("background_{}", k.param())).is_some());
+        if let Some(k) = gone.filter(|_| l.image.is_none()) {
+            l.image = Some(source_of(&k)?);
+        }
+        return Ok(());
+    }
+    let named = motif
+        .as_ref()
+        .is_some_and(|m| m.is_string() || m.get("icon").is_some());
+    let given = match l.image.take() {
+        None if named => None,
+        None => match (&laid, there) {
+            (Some(k), _) => {
+                // (the motif there keeps its icon)
+                if let (Some(icon), Some(Value::Object(m))) = (icon_of(&k.settings), &mut motif)
+                    && k.motif
+                {
+                    m.insert("icon".into(), icon);
+                }
+                source_of(k)?
+            }
+            (None, Some(b)) => Some(check_image(b.to_vec(), "ground".into(), &mut Vec::new())?),
+            (None, None) => None,
+        },
+        Some(i) => i,
+    };
+    let picture = match (mosaic, motif) {
+        (Some(m), _) => lay_mosaic(given, &m, size)?,
+        (None, Some(m)) => {
+            let paper = match &l.color {
+                Some(Some(c)) if bicraft_render::bvis::is_color(c) => c.clone(),
+                _ => paper_of(r, page),
+            };
+            lay_motif(given, &m, &paper, size)?
+        }
+        (None, None) => return Ok(()),
+    };
+    l.image = Some(Some(picture));
+    // the whole page, whatever the picture's own pixels
     l.scaling = scaling_param(&json!({"s": "fit"}), "s")?;
     Ok(())
+}
+
+/// The icon a motif's settings name.
+fn icon_of(settings: &Value) -> Option<Value> {
+    match settings {
+        Value::String(_) => Some(settings.clone()),
+        v => v.get("icon").cloned(),
+    }
+}
+
+/// Lays the picture of a page's ground again for the size and the colour the page has now; what could not be is
+/// said. Nothing where the background is another image.
+pub(crate) fn lay_again(r: &mut Report, pi: usize) -> Option<String> {
+    let page = r.pages.get(pi)?;
+    let laid = Laid::of(ground_bytes(r, page)?)?;
+    let size = (page.width, page.height);
+    let made = source_of(&laid).and_then(|given| match laid.motif {
+        true => lay_motif(given, &laid.settings, &paper_of(r, page), size),
+        false => lay_mosaic(given, &laid.settings, size),
+    });
+    let put = made.and_then(|img| {
+        let name = register_image(r, img)?;
+        let page = page_at_mut(r, pi)?;
+        let props = plain_props(page_object(page, "background")?)?;
+        let inner = props
+            .get_mut("image")
+            .and_then(|i| i.get_mut("image"))
+            .and_then(Value::as_object_mut)
+            .ok_or("internal: no background image")?;
+        let mut old = Vec::new();
+        for x in inner.values() {
+            referenced(x, &mut old, 0);
+        }
+        inner.insert("name".into(), text_lit(&name));
+        inner.insert("url".into(), resource_url(&name));
+        old.retain(|x| !x.eq_ignore_ascii_case(&name));
+        drop_unreferenced(r, &old);
+        Ok(())
+    });
+    put.err()
+        .map(|e| format!("the pattern of the page's background keeps its former size: {e}"))
 }
 
 /// `page.format {page, background_*?, wallpaper_*?, size?, width?, height?, vertical_alignment?}`.
@@ -2068,7 +2385,7 @@ pub(crate) fn page_format(s: &mut Session, p: &Value) -> Result<Value, String> {
         && valign.is_none()
         && ["background_mosaic", "background_motif"]
             .iter()
-            .all(|k| p.get(*k).is_none_or(Value::is_null))
+            .all(|k| p.get(*k).is_none())
         && layers.iter().all(|l| {
             l.color.is_none() && l.transparency.is_none() && l.image.is_none() && l.scaling.is_none()
         });
@@ -2083,34 +2400,18 @@ pub(crate) fn page_format(s: &mut Session, p: &Value) -> Result<Value, String> {
     }
     let (_, r) = parts(s)?;
     let pi = page_index(r, key)?;
-    if let Some(m) = p.get("background_mosaic").filter(|m| !m.is_null()) {
-        let page = r.pages.get(pi).ok_or("internal: page index out of range")?;
-        let (w, h) = dims.unwrap_or((None, None));
-        let size = (w.unwrap_or(page.width), h.unwrap_or(page.height));
-        let [ground, _] = &mut layers;
-        lay_mosaic(ground, m, size)?;
-    }
-    if let Some(m) = p.get("background_motif").filter(|m| !m.is_null()) {
-        let page = r.pages.get(pi).ok_or("internal: page index out of range")?;
-        let (w, h) = dims.unwrap_or((None, None));
-        let size = (w.unwrap_or(page.width), h.unwrap_or(page.height));
-        let [ground, _] = &mut layers;
-        let paper = match &ground.color {
-            Some(Some(c)) if bicraft_render::bvis::is_color(c) => c.clone(),
-            _ => {
-                let theme = crate::theme::resolve(r);
-                let c = crate::theme::page_background(page, theme.as_ref());
-                let c = c.get("color").and_then(Value::as_str).unwrap_or("");
-                Some(c)
-                    .filter(|c| bicraft_render::bvis::is_color(c))
-                    .unwrap_or("#FFFFFF")
-                    .to_string()
-            }
-        };
-        lay_motif(ground, m, &paper, size)?;
-    }
+    let page = r.pages.get(pi).ok_or("internal: page index out of range")?;
+    let (w, h) = dims.unwrap_or((None, None));
+    let size = (w.unwrap_or(page.width), h.unwrap_or(page.height));
+    let resized = size != (page.width, page.height);
+    let [ground, _] = &mut layers;
+    lay_ground(r, page, ground, p, size)?;
+    // the pattern there goes with the page's size, and the ink of a motif with its colour
+    let laid = ground_bytes(r, page).and_then(Laid::of);
+    let again =
+        ground.image.is_none() && laid.is_some_and(|k| resized || (k.motif && ground.color.is_some()));
     // (only a new or dropped image reaches further than the page: its file and its registration)
-    let whole = layers.iter().any(|l| l.image.is_some()).then(|| r.clone());
+    let whole = (again || layers.iter().any(|l| l.image.is_some())).then(|| r.clone());
     let page_before = r.pages.get(pi).cloned();
     let mut old_items = Vec::new();
     let mut registered = Vec::new();
@@ -2206,6 +2507,9 @@ pub(crate) fn page_format(s: &mut Session, p: &Value) -> Result<Value, String> {
     tidy_objects(page);
     let (pw, ph, name) = (page.width, page.height, page.name.clone());
     drop_unreferenced(r, &old_items);
+    if again {
+        warnings.extend(lay_again(r, pi));
+    }
     let changed = match whole {
         Some(before) => *r != before,
         None => r.pages.get(pi) != page_before.as_ref(),
@@ -2275,7 +2579,7 @@ pub(crate) fn text_values(v: &Visual) -> Vec<(String, String)> {
         .take(MAX_VALUES)
         .filter_map(|e| {
             let id = e.get("selector")?.get("id")?.as_str()?;
-            let f = bicraft_report::query::field_ref(e.get("properties")?.get("expr")?.get("expr"));
+            let f = crate::preview::own::named(e.get("properties")?.get("expr")?.get("expr"));
             matches!(f, FieldRef::Measure { .. } | FieldRef::Aggregation { .. })
                 .then(|| (id.chars().take(200).collect(), field_text(&f)))
         })

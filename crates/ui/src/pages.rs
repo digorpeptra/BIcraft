@@ -287,6 +287,7 @@ pub(crate) fn render_part(
         scale: key.scale(),
         hits: part.is_none(),
         raw: true,
+        keep: true,
         max_pixels: MAX_PIXELS,
         lcd_text: lcd_text(key.scale()),
         high_contrast: key.high_contrast,

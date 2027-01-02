@@ -867,6 +867,8 @@ pub struct FontBook {
     runs: RefCell<Runs>,
     /// The tables formatted last, whose columns are as wide as these faces make them.
     grids: RefCell<crate::kept_grid::Grids>,
+    /// The visuals drawn last ([`crate::kept_visuals`]).
+    pub(crate) visuals: RefCell<crate::kept_visuals::Visuals>,
     /// Characters drawn as a box because no face has them (see [`FontBook::missing_glyphs`]).
     missing: RefCell<std::collections::BTreeSet<char>>,
     /// Whether a real DIN face is present (else Segoe UI stands in, see [`DIN_STAND_IN`]).
@@ -1461,6 +1463,7 @@ impl FontBook {
             found_at: std::cell::Cell::new(0),
             runs: RefCell::new(Runs::default()),
             grids: RefCell::default(),
+            visuals: RefCell::default(),
             missing: RefCell::new(std::collections::BTreeSet::new()),
             hinting: std::cell::Cell::new(true),
         }
@@ -1478,6 +1481,13 @@ impl FontBook {
     fn forget_lines(&self) {
         self.shapes.borrow_mut().clear();
         self.grids.borrow_mut().clear();
+        self.visuals.borrow_mut().clear();
+    }
+
+    /// Forgets what was drawn before its faces or the app's parts changed.
+    pub(crate) fn follow(&self) {
+        self.follow_fallback();
+        self.follow_parts();
     }
 
     /// The table `key` formatted before, or the one that `make` formats now.

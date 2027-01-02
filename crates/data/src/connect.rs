@@ -174,6 +174,12 @@ pub trait Source: Send {
         let _ = path;
         Ok(Vec::new())
     }
+    /// The decimal columns of the table at `path` that hold four decimals at most, as their type says: `Currency.From`
+    /// of their values is these values. None: the source does not tell.
+    fn cents(&mut self, path: &[String]) -> Result<Vec<String>, ConnectError> {
+        let _ = path;
+        Ok(Vec::new())
+    }
     /// The `Data` of the child `entry` of the node at `parent` when it is neither a table nor a
     /// navigation table: a value or a function the connector gives without a request (an OData
     /// singleton, read when used, or function import). By default, none.
@@ -183,6 +189,13 @@ pub trait Source: Send {
     }
     /// Runs a query; at most `max_rows` rows (more is [`ConnectErrorKind::Limit`]).
     fn fetch(&mut self, query: &RemoteQuery, max_rows: usize) -> Result<RemoteRows, ConnectError>;
+
+    /// What the last answer of [`Source::fetch`] or its like lacks because the service, or an option of the call, gives
+    /// no more, in words for the reader; `None`: nothing that the source knows of. A limit that the query itself sets is
+    /// not told.
+    fn cut(&mut self) -> Option<String> {
+        None
+    }
     /// [`Source::fetch`] handing the rows to `chunk` in chunks of consecutive rows as they
     /// arrive, so the answer is never held whole: at least one chunk (the first one carries the
     /// columns even without rows), every chunk with the same columns. An error `chunk` returns

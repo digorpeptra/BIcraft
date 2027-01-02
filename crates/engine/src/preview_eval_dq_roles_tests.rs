@@ -313,6 +313,131 @@ fn a_role_not_written_whole_is_asked_for_rows() {
     }
 }
 
+/// A condition on a measure is asked for as the measure by key, and one on two texts of a row as the pairs of them: the
+/// visual has its groups, with the figures of the rows imported, those of the sales of no known product among them.
+#[test]
+fn a_role_on_a_measure_or_on_two_texts_asks_for_groups() {
+    let fake = Server::fake();
+    for (filter, way) in [
+        ("[Units] > 4", "aggregate"),
+        ("[Units] <= 7", "aggregate"),
+        ("NOT [Units] >= 7 && Prod[Name] <> \"b\"", "aggregate"),
+        ("ISBLANK([Units]) || Prod[Id] = 1", "aggregate"),
+        ("8 < [Units]", "aggregate"),
+        ("[Units] > 1000", "aggregate"),
+        ("Prod[Name] = Prod[Cat]", "aggregate"),
+        ("Prod[Name] <> Prod[Cat]", "aggregate"),
+        ("NOT Prod[Name] < Prod[Cat]", "aggregate"),
+        ("Prod[Name] == Prod[Cat]", "aggregate"),
+        // (a measure of more than aggregates, and one within a function)
+        ("[Units] * 2 > 8", "rows"),
+    ] {
+        let mut d = sales();
+        for (id, name, cat) in [(4, "A ", "a"), (5, "k", "K"), (6, "zed", "k")] {
+            d.row(
+                "Prod",
+                &[
+                    ("Id", CellValue::Int(id)),
+                    ("Name", text(name)),
+                    ("Cat", text(cat)),
+                ],
+            );
+            d.row(
+                "Sales",
+                &[
+                    ("Prod", CellValue::Int(id)),
+                    ("Tag", text("x")),
+                    ("Qty", CellValue::Int(id)),
+                ],
+            );
+        }
+        d.0.roles = vec![vec![("Prod", filter)]];
+        let mut p = over(&fake, &d.0);
+        p.view(&d.0, true);
+        for fields in [
+            &["Prod[Name]", "Sum(Sales[Qty])"][..],
+            &["Sales[Tag]", "Sum(Sales[Qty])"],
+        ] {
+            let (_, asked, note) = asked_by(&mut p, fields, false);
+            assert_eq!(path_of(&note, "Sales"), way, "{filter} {fields:?}: {note:#}");
+            let rows = of(&asked, "Sales")
+                .into_iter()
+                .find(|(q, _)| !q.contains(" GROUP BY "));
+            assert!(way == "rows" || rows.is_none(), "{filter} {fields:?}: {rows:?}");
+        }
+    }
+}
+
+/// Two texts of a row that no key names are compared by the pairs of them that the source holds, as DAX compares them: whatever
+/// the case, a blank equal to an empty text.
+#[test]
+fn a_role_on_two_texts_of_the_rows_asks_for_groups() {
+    let fake = Server::fake();
+    for filter in [
+        "Team[Tag] = Team[Squad]",
+        "Team[Tag] <> Team[Squad]",
+        "NOT Team[Tag] <= Team[Squad]",
+        "Team[Tag] == Team[Squad] || Team[Size] = 32",
+    ] {
+        let mut d = sales();
+        for (i, (tag, squad)) in [
+            (Some("East"), Some("EAST ")),
+            (Some("a"), Some("b")),
+            (Some("b"), Some("a")),
+            (None, Some("x")),
+            (None, None),
+            (Some("x"), None),
+            (Some("x"), Some("X")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut row = vec![("Size", CellValue::Int(1 << i))];
+            row.extend(tag.map(|t| ("Tag", text(t))));
+            row.extend(squad.map(|t| ("Squad", text(t))));
+            d.row("Team", &row);
+        }
+        d.0.roles = vec![vec![("Team", filter)]];
+        let mut p = over(&fake, &d.0);
+        p.view(&d.0, true);
+        let (_, asked, note) = asked_by(&mut p, &["Team[Tag]", "Sum(Team[Size])"], false);
+        assert_eq!(path_of(&note, "Team"), "aggregate", "{filter}: {note:#}");
+        let rows = of(&asked, "Team")
+            .into_iter()
+            .find(|(q, _)| !q.contains(" GROUP BY "));
+        assert!(rows.is_none(), "{filter}: {rows:?}");
+    }
+}
+
+/// What is no number is equal to none, nor over nor under one: a role that compares it leaves its rows out of a live table as
+/// it does of an imported one.
+#[test]
+fn a_role_keeps_no_row_of_what_is_no_number() {
+    let fake = Server::fake();
+    for filter in [
+        "Sales[Weight] >= 1",
+        "Sales[Weight] <= 3",
+        "Sales[Weight] = 5",
+        "Sales[Weight] > 2",
+    ] {
+        let mut d = sales();
+        let odd = [
+            ("Prod", CellValue::Int(1)),
+            ("Tag", text("x")),
+            ("Qty", CellValue::Int(1_000)),
+            ("Weight", CellValue::Real(f64::NAN)),
+        ];
+        d.row("Sales", &odd);
+        d.0.roles = vec![vec![("Sales", filter)]];
+        let mut p = over(&fake, &d.0);
+        p.view(&d.0, true);
+        for rows in [false, true] {
+            let (shown, ..) = asked_by(&mut p, &["Sales[Tag]", "Sum(Sales[Qty])"], rows);
+            assert!(!shown.to_string().contains("100"), "{filter}: {shown}");
+        }
+    }
+}
+
 /// The statements that read rows of table `t` (one for no row asks the types of its columns).
 fn of<'q>(asked: &'q [(String, usize)], t: &str) -> Vec<&'q (String, usize)> {
     let from = format!("\"public\".\"{t}\"");
@@ -812,10 +937,29 @@ fn a_real_source_is_asked_for_groups_by_decimals_and_moments() {
             ("Sales[Date] >= DATE(2021, 1, 1)", true),
             ("Sales[Date] = DATE(2020, 12, 15)", true),
             ("NOT Sales[Date] = DATE(2020, 12, 15)", true),
+            // two exact decimals of a row, each of four decimals at most
+            ("Sales[Amount] > Sales[Qty]", true),
+            ("NOT Sales[Amount] = Sales[Prod]", true),
+            ("Sales[Amount] <= Sales[Prod]", true),
             // (a moment so near midnight that a model may round it there)
             ("Sales[Date] < DATE(2021, 1, 3)", false),
         ] {
             let mut d = sales();
+            for t in d.0.tables.iter_mut().filter(|t| t.name == "Sales") {
+                for c in &mut t.columns {
+                    for (i, x) in c.values.iter_mut().enumerate() {
+                        match (c.name, &*x) {
+                            // (equal to the quantity or to the product, a ten-thousandth from it, nothing)
+                            ("Amount", _) => {
+                                let units = [40_000, 70_001, 9_999, 0, 10_000, 90_000];
+                                *x = units.get(i).map_or(CellValue::Null, |n| CellValue::Decimal(*n));
+                            }
+                            (_, CellValue::Real(y)) if y.is_nan() && !v.holds_nan() => *x = CellValue::Null,
+                            _ => {}
+                        }
+                    }
+                }
+            }
             d.0.roles = vec![vec![("Sales", filter)]];
             let typed = Typed {
                 schema: format!("near_{}", std::process::id()),
@@ -926,6 +1070,9 @@ fn drawn(r: &mut Rng, plain: bool) -> Vec<Vec<(&'static str, &'static str)>> {
                 "Sales[Date] < Sales[Ship]",
                 "NOT Sales[Date] = Sales[Ship]",
                 "Sales[Weight] < Sales[Amount]",
+                "Sales[Amount] > Sales[Qty]",
+                "NOT Sales[Amount] = Sales[Prod]",
+                "Sales[Prod] >= Sales[Amount]",
             ],
         ),
         (
@@ -942,6 +1089,12 @@ fn drawn(r: &mut Rng, plain: bool) -> Vec<Vec<(&'static str, &'static str)>> {
                 "RELATED(Cat[Rank]) = 1",
                 "PATHCONTAINS(Prod[Name], \"ab\")",
                 "Prod[Id] <> 0",
+                "Prod[Name] = Prod[Cat]",
+                "NOT Prod[Name] = Prod[Cat]",
+                "Prod[Cat] <= Prod[Name]",
+                "[Units] > 3",
+                "NOT [Units] >= 2",
+                "ISBLANK([Units])",
             ],
         ),
         (
@@ -1089,6 +1242,8 @@ fn judged(servers: &[Server], start: u64, cases: u64, plain: bool) {
                 // (a table whose every row the roles keep, all the same)
                 let whole = crate::preview::rls::groups::conditions(&p.dq).unwrap_or_default();
                 let whole = |t: &str| whole.get(&t.to_lowercase()) == Some(&None);
+                // (a measure is asked of every row, by key)
+                let measured = d.roles.iter().flatten().any(|(_, f)| f.contains("[Units]"));
                 for t in &d.tables {
                     let restricted = d.roles.iter().all(|r| r.iter().any(|(x, _)| *x == t.name));
                     let here = told
@@ -1103,15 +1258,16 @@ fn judged(servers: &[Server], start: u64, cases: u64, plain: bool) {
                         grouped += usize::from(q.contains(" WHERE ") && q.contains("SUM("));
                         // (and, whichever way, the values of a column that a filter reads by a function, to be judged here)
                         let judged = q.rsplit_once(" GROUP BY \"").is_some_and(|(_, c)| {
-                            let c = format!("[{}]", c.trim_end_matches('"'));
-                            d.roles.iter().flatten().any(|(_, f)| f.contains(&c))
+                            let of = |c: &str| format!("[{}]", c.trim_matches('"'));
+                            let mut named = d.roles.iter().flatten();
+                            named.any(|(_, f)| c.split(", ").all(|c| f.contains(&of(c))))
                         });
                         if values_alone(q) && (!rows || judged) || !rows && whole(t.name) {
                             continue;
                         }
                         if q.contains(" WHERE ") {
                             held += 1;
-                        } else {
+                        } else if !measured {
                             open += 1;
                             match &here {
                                 Some(h) if !h.is_empty() => {
@@ -1154,6 +1310,13 @@ fn drawn_roles_over_a_fake_source_keep_the_rows_of_its_tables_imported() {
 #[test]
 fn drawn_roles_over_a_fake_source_ask_for_groups_that_answer_as_its_tables_imported() {
     judged(&[Server::fake()], 0x1152_0001, 240, true);
+}
+
+/// Models that the nightly run drew (G1486): one in them has a role that fails (`RELATED` through a relationship of two sources), and the
+/// table read to judge it is told all the same.
+#[test]
+fn a_role_that_fails_tells_what_was_read_for_it() {
+    judged(&[Server::fake()], 286_654_597, 30, false);
 }
 
 #[test]

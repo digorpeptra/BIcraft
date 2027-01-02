@@ -157,6 +157,7 @@ do not go on the phone layout), and bookmarks hold no position
 |---|---|
 | `{"Column": {"Expression": {"SourceRef": {"Entity": T}}, "Property": C}}` | `Column { table: T, column: C }` |
 | `{"Measure": …same…}` | `Measure` |
+| `{"Measure": {"Expression": {"SourceRef": {"Schema": "extension", "Entity": T}}, "Property": N}}` | `Other { raw }`: a measure the report keeps (`reportExtensions.json`). `Schema` names the extension |
 | `{"Aggregation": {"Expression": {"Column": …}, "Function": n}}` | `Aggregation { function }` with `n` → `Sum` 0, `Avg` 1, `Count` 2 (distinct count), `Min` 3, `Max` 4, `CountNonNull` 5, `Median` 6, `StandardDeviation` 7, `Variance` 8 (codes from the public `semanticQuery` schema; unknown codes become their number as text) |
 | anything else (extra keys, `Schema`, hierarchies, expressions…) | `Other { raw }` |
 
@@ -956,6 +957,14 @@ visual level). `Passthrough` and unknown types are skipped (the latter are schem
 | `Include` with a `Contains` condition | no error | warning |
 | A measure filter on a page | shown in the filter pane ("Total is greater than 1"), no visual error | warning |
 | `VisualTopN` | tried 2026-10-15: a `{"VisualTopN": {"ItemCount": 2}}` condition keeps two rows; a plain `In` list runs as that list, no error | accepted with a `VisualTopN` item count or an `In` over a subquery; warning otherwise |
+
+**A filter, a sort or a rule on a measure the report keeps** (written since 2027-01-02) has the source of its bindings: `Schema`
+beside `Entity` where the expression names its table, and `{"Name": "s", "Schema": "extension", "Entity": "Sales", "Type": 0}` in
+the `From` of a filter, whose conditions name the alias. Both places are in the published
+[`semanticQuery` schema](https://developer.microsoft.com/json-schemas/fabric/item/report/definition/semanticQuery/1.4.0/schema.json)
+(`StandaloneSourceRefExpression`, `EntitySource`, which may leave it out for the default one). Where a filter reads the
+model's table too (a top N of a column by such a measure), each has an alias. Not seen in a file that Desktop saved
+([G1453](../gaps-open.md#g1453-a-filter-on-a-measure-of-the-report-what-desktop-writes-2027-01-01)).
 
 Shape rules (warnings): `TopN` holds an `In` with `Table`; `RelativeDate`/`RelativeTime` use
 `Now`, `DateAdd` or `DateSpan`; `Categorical`, `Include`, `Exclude`, `Tuple` hold value lists (no

@@ -1,0 +1,3 @@
+*.x9: data that we made from a seeded generator (`tests/common/mod.rs`), compressed by Microsoft's XPress9 C code, MIT licensed,
+compiled with gcc as an oracle; manifest.txt says the generator, the size, the seed and the parameters of each. The way to
+write them again is in crates/xpress9/README.md, "Tests and test vectors".

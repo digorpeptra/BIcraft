@@ -113,7 +113,8 @@ Only tabular reports are read (a summary or matrix report is refused, pointing t
 Objects). Columns are the report's detail columns, named by their labels; a repeated label takes
 the column's key, then a ` (n)` suffix. The rows are the `T!T` fact map's detail rows, at most the
 2,000 Salesforce returns; more rows than the evaluator's limit is an error. A run whose `allData`
-is false keeps the rows Salesforce sent, as Learn describes the limit.
+is false keeps the rows Salesforce sent, as Learn describes the limit, and a load and a preview say that the others are
+missing (`Source::cut`); a run without `allData` is judged by its 2,000 rows.
 
 ## Sign-in
 

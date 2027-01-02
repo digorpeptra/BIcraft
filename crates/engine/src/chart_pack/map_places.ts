@@ -4,7 +4,7 @@
 // Nothing here asks a network.
 "use strict";
 
-import { MAP_DATA } from "./map_data";
+import { MAP_DATA, MAP_POSTALS, MAP_TOWNS } from "./map_data";
 
 export type Pt = number[];
 /** An area: its rings (borders by number, `~n` backwards) and the bounds of its main land. */
@@ -69,7 +69,7 @@ export interface MapData {
     coded: Map<string, number[]>;
     iso: Map<string, number>;
     cityNamed: Map<string, number[]>;
-    /** Each postal code's country and place (./map_data's last part, read when a code is first looked for). */
+    /** Each postal code's country and place (read when a code is first looked for). */
     postals: { of: number; own: number; at: Pt }[];
 }
 
@@ -110,6 +110,10 @@ class Letters {
             }
             shift *= 32;
         }
+    }
+    /** Goes to letter `at`. */
+    public from(at: number): void {
+        this.at = at;
     }
     /** The next `n` letters as they are. */
     public take(n: number): string {
@@ -235,6 +239,19 @@ function add(m: Map<string, number[]>, keys: string, i: number): void {
     }
 }
 
+/** Has `key` of `d` made by `make` when it is first read: a map of the world needs no border of a country seen from nearby. */
+function later<K extends keyof MapData>(d: MapData, key: K, make: () => MapData[K]): void {
+    Object.defineProperty(d, key, {
+        configurable: true,
+        enumerable: true,
+        get: () => {
+            const value = make();
+            Object.defineProperty(d, key, { value, enumerable: true });
+            return value;
+        },
+    });
+}
+
 function read(text: string): MapData {
     const parts = text.split("\n\n");
     const lines = (i: number) => (parts[i] || "").split("\n").map((l) => l.split("\t"));
@@ -255,7 +272,7 @@ function read(text: string): MapData {
         raw.push(borders.points());
     }
     d.arcsRaw = raw;
-    d.arcs = raw.map((a) => a.map(at));
+    later(d, "arcs", () => raw.map((a) => a.map(at)));
     lines(2).forEach((l, i) => {
         const r = new Letters(l[0]);
         const label = [r.next(), r.next()];
@@ -276,18 +293,23 @@ function read(text: string): MapData {
         while (r.more()) {
             ups.push(i - r.next());
         }
-        d.regions.push({ nation, level, label, own, rings, ups, main: rings.length > 0 ? boundsOf(ringOf(raw, rings[0])) : null });
+        d.regions.push({
+            nation, level, label, own, rings, ups,
+            get main() {
+                return rings.length > 0 ? boundsOf(ringOf(raw, rings[0])) : null;
+            },
+        });
         for (const k of l[1] === "" ? [] : l[1].split("|")) {
             d.iso.set(k, i);
         }
         add(d.named, l[2], i);
         add(d.coded, l[3], i);
     });
-    const towns = (parts[4] || "").split("\n");
-    readTowns(towns, d.cities, false);
-    towns.forEach((l, i) => add(d.cityNamed, l.slice(l.indexOf("\t") + 1), i));
+    const lived = (parts[4] || "").split("\n");
+    readTowns(lived, d.cities);
+    lived.forEach((l, i) => add(d.cityNamed, l.slice(l.indexOf("\t") + 1), i));
     // the most populous first
-    d.cityNamed.forEach((l) => l.sort((a, b) => d.cities[b].pop - d.cities[a].pop || a - b));
+    d.cityNamed.forEach((l) => l.length > 1 && l.sort((a, b) => d.cities[b].pop - d.cities[a].pop || a - b));
     lines(5).forEach((l) => {
         const r = new Letters(l[0]);
         const label = [r.next(), r.next()];
@@ -299,57 +321,139 @@ function read(text: string): MapData {
         d.continents.push({ label, view, of, code: l[1], names: l[2].split("|") });
     });
     // the countries seen from nearby, the largest land first
-    const near: { turn: number; i: number; ring: number[] }[] = [];
-    d.nations.forEach((n, i) => n.rings.forEach((ring) => near.push({ turn: Math.abs(turnOf(ringOf(raw, ring))), i, ring })));
-    near.sort((a, b) => b.turn - a.turn || a.i - b.i);
-    d.near = near.map((n): [number, Pt[]] => [n.i, ringOf(d.arcs, n.ring)]);
-    d.nearRaw = near.map((n) => ringOf(raw, n.ring));
+    later(d, "nearRaw", () => byLand().map((n) => ringOf(raw, n.ring)));
+    later(d, "near", () => byLand().map((n): [number, Pt[]] => [n.i, ringOf(d.arcs, n.ring)]));
+    const byLand = () => {
+        const near: { turn: number; i: number; ring: number[] }[] = [];
+        d.nations.forEach((n, i) => n.rings.forEach((ring) => near.push({ turn: Math.abs(turnOf(ringOf(raw, ring))), i, ring })));
+        return near.sort((a, b) => b.turn - a.turn || a.i - b.i);
+    };
     return d;
 }
 
-/** The smaller towns: their lines, and the lines of each name. */
-let SMALLER: { lines: string[]; named: Map<string, number | number[]>; read: boolean } | null = null;
+/** The smaller towns, once one is found: where each line of their text starts, and its country and place, which a line tells from the line before. */
+interface Towns {
+    starts: number[];
+    nation: number[];
+    x: number[];
+    y: number[];
+    /** The number in `cities` of the first. */
+    first: number;
+}
+let TOWNS: Towns | null = null;
+/** The lines of each name, once more than a few names are looked for. */
+let TOWN_NAMES: Map<string, number | number[]> | null = null;
+/** The names looked for in the text so far: reading it for each costs less than to index every name, until they are this many. */
+let looked = 0;
+const FEW_NAMES = 24;
 
-/** The numbers in `cities` of the smaller towns named `k`; the places of all are read once one is named. */
-function smallerNamed(k: string): number[] {
-    if (SMALLER === null) {
-        const lines = MAP_DATA.slice(MAP_DATA.lastIndexOf("\n\n") + 2).split("\n");
+/** A name as the text of the smaller towns has it: a letter that takes two bytes as `~` and its code, so that the page's engine holds the text in one byte a letter (map.rs `add_sources`). */
+function spelled(name: string): string {
+    return name.replace(/[^\u0000-\u00ff]/g, (c) => "~" + ("000" + c.charCodeAt(0).toString(16)).slice(-4));
+}
+
+/** The lines of the smaller towns named `k` (as `spelled`). */
+function townLines(k: string): number[] {
+    if (TOWN_NAMES === null && looked < FEW_NAMES) {
+        looked++;
+        const out: number[] = [];
+        for (let i = MAP_TOWNS.indexOf(k); i >= 0; i = MAP_TOWNS.indexOf(k, i + 1)) {
+            const [before, after] = [MAP_TOWNS[i - 1], MAP_TOWNS[i + k.length]];
+            if ((before === "\t" || before === "|") && (after === undefined || after === "|" || after === "\n")) {
+                const starts = towns().starts;
+                let [lo, hi] = [0, starts.length];
+                while (hi - lo > 1) {
+                    const mid = (lo + hi) >> 1;
+                    if (starts[mid] <= i) {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                out.push(lo);
+            }
+        }
+        return out;
+    }
+    if (TOWN_NAMES === null) {
         const named = new Map<string, number | number[]>();
-        lines.forEach((l, i) => {
+        MAP_TOWNS.split("\n").forEach((l, i) => {
             const names = l.slice(l.indexOf("\t") + 1);
             for (const n of names.indexOf("|") < 0 ? [names] : names.split("|")) {
                 const was = named.get(n);
                 named.set(n, was === undefined ? i : typeof was === "number" ? [was, i] : was.concat([i]));
             }
         });
-        SMALLER = { lines, named, read: false };
+        TOWN_NAMES = named;
     }
-    const found = SMALLER.named.get(k);
-    if (found === undefined) {
+    const found = TOWN_NAMES.get(k);
+    return found === undefined ? [] : typeof found === "number" ? [found] : found;
+}
+
+function towns(): Towns {
+    if (TOWNS === null) {
+        const cities = data().cities;
+        const t: Towns = { starts: [], nation: [], x: [], y: [], first: cities.length };
+        const r = new Letters(MAP_TOWNS);
+        let [nation, x, y] = [0, 0, 0];
+        for (let at = 0; ; ) {
+            r.from(at);
+            nation += r.next();
+            x += r.next();
+            y += r.next();
+            t.starts.push(at);
+            t.nation.push(nation);
+            t.x.push(x);
+            t.y.push(y);
+            at = MAP_TOWNS.indexOf("\n", at) + 1;
+            if (at === 0) {
+                break;
+            }
+        }
+        TOWNS = t;
+    }
+    return TOWNS;
+}
+
+/** The numbers in `cities` of the smaller towns named `k`, each put there the first time. */
+function smallerNamed(k: string): number[] {
+    // (what parts the names, and begins a letter spelled out, is in none of them)
+    const lines = k === "" || /[|~\t\n]/.test(k) ? [] : townLines(spelled(k));
+    if (lines.length === 0) {
         return [];
     }
     const cities = data().cities;
-    if (!SMALLER.read) {
-        SMALLER.read = true;
-        readTowns(SMALLER.lines, cities, true);
+    const t = towns();
+    return lines.map((i) => {
+        if (!cities[t.first + i]) {
+            const r = new Letters(MAP_TOWNS.slice(t.starts[i], MAP_TOWNS.indexOf("\t", t.starts[i])));
+            r.next();
+            r.next();
+            r.next();
+            cities[t.first + i] = townOf(r, [t.nation[i], t.x[i], t.y[i]], true);
+        }
+        return t.first + i;
+    });
+}
+
+/** The town whose country and place are `at`, the rest of its line in `r`. */
+function townOf(r: Letters, at: number[], smaller: boolean): City {
+    const c: City = { nation: at[0], at: [at[1], at[2]], pop: r.next(), own: r.next(), regions: [], smaller };
+    let last = 0;
+    while (r.more()) {
+        last += r.next();
+        c.regions.push(last);
     }
-    const first = cities.length - SMALLER.lines.length;
-    return (typeof found === "number" ? [found] : found).map((i) => first + i);
+    return c;
 }
 
 /** Adds the towns of `lines` to `cities`. */
-function readTowns(lines: string[], cities: City[], smaller: boolean): void {
+function readTowns(lines: string[], cities: City[]): void {
     let was = [0, 0, 0];
     for (const l of lines) {
         const r = new Letters(l.slice(0, l.indexOf("\t")));
         was = [was[0] + r.next(), was[1] + r.next(), was[2] + r.next()];
-        const c: City = { nation: was[0], at: [was[1], was[2]], pop: r.next(), own: r.next(), regions: [], smaller };
-        let last = 0;
-        while (r.more()) {
-            last += r.next();
-            c.regions.push(last);
-        }
-        cities.push(c);
+        cities.push(townOf(r, was, false));
     }
 }
 
@@ -359,7 +463,7 @@ let CODES: Codes[] | null = null;
 function codes(): Codes[] {
     if (CODES === null) {
         const d = data();
-        CODES = MAP_DATA.split("\n\n")[6].split("\n").map((l) => {
+        CODES = MAP_POSTALS.split("\n").map((l) => {
             const r = new Letters(l);
             const c: Codes = { nation: r.next(), whole: r.next(), kept: r.next(), figures: r.next(), own: r.next(), named: new Map() };
             let code = "";

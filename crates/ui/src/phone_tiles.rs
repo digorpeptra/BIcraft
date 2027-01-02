@@ -1,4 +1,4 @@
-//! A phone's page made sharp piece by piece (docs/dev/interface.md, "On a phone"). Where no thread draws (the
+//! A phone's page made sharp piece by piece (docs/dev/browser-app.md, "On a phone"). Where no thread draws (the
 //! browser), a page as long as five screens at a phone's density takes the window for a second or more. The
 //! page is drawn small first, whole, which is quick and has all that a touch needs; then each piece in sight
 //! at the density of the screen, one a frame, while no finger moves; then the pieces around.
