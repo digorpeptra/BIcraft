@@ -137,7 +137,7 @@ pub fn run(root: &Path) -> Result<Summary, Vec<String>> {
                 check_flag(&rel, &flag, &known_flags, &mut errors);
                 s.flags.insert(flag);
             }
-            // the image's wasm-bindgen CLI must be the crate version of Cargo.lock (docs/dev/interface.md, "Building
+            // the image's wasm-bindgen CLI must be the crate version of Cargo.lock (docs/dev/browser-app.md, "Building
             // and embedding")
             let lock = std::fs::read_to_string(root.join("Cargo.lock")).unwrap_or_default();
             let want = crate::webui::locked_version(&lock, "wasm-bindgen").unwrap_or_default();
@@ -1370,7 +1370,7 @@ fn check_dockerfile(rel: &str, text: &str, errors: &mut Vec<String>) -> Vec<Stri
     if !text.contains("TMPDIR=/tmp") {
         err("TMPDIR must be set".into());
     }
-    // Every release binary embeds the browser app (docs/dev/interface.md, "Building and embedding"): built and
+    // Every release binary embeds the browser app (docs/dev/browser-app.md, "Building and embedding"): built and
     // required in the
     // build stage, checked on the binary that goes into the image (prebuilt ones too).
     for (needle, why) in [

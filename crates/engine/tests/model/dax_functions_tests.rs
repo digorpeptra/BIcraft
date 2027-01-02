@@ -222,12 +222,18 @@ fn growth_and_depreciation_give_the_references_examples() {
     ] {
         fails(s, e);
     }
-    refused(s, "VDB(2400, 300, 10, 0.5, 2)");
+    // (from the middle of a period: what is left of it, then the next whole)
+    let whole = |s: &mut Session, from: f64, to: f64| {
+        let v = value(s, &format!("VDB(2400, 300, 10, {from}, {to})"));
+        v.as_f64().unwrap()
+    };
+    let parts = whole(s, 0.5, 1.0) + whole(s, 1.0, 2.0);
+    gives(s, "VDB(2400, 300, 10, 0.5, 2)", parts);
     refused(s, "DDB(100, 300, 10, 1)");
-    refused(
-        s,
-        "AMORDEGRC(2400, DATE(2008,8,19), DATE(2008,12,31), 300, 1, 0.15, 1)",
-    );
+    // the last periods, which the page does not tell apart; an asset of four to five years
+    let purchase = "2400, DATE(2008,8,19), DATE(2008,12,31), 300";
+    refused(s, &format!("AMORDEGRC({purchase}, 6, 0.15, 1)"));
+    fails(s, &format!("AMORDEGRC({purchase}, 1, 0.22, 1)"));
 }
 
 #[test]
@@ -392,7 +398,7 @@ fn cash_flows_have_a_present_value_and_a_rate() {
     );
     gives(s, "XIRR(Flow, ABS(Flow[Paid]), Flow[On], 0.1, -1)", -1.0);
     fails(s, "XIRR(Flow, ABS(Flow[Paid]), Flow[On])");
-    // the rate is the same whatever the order of the rows, the present value is told from the first
+    // the rate is the same whatever the order of the rows, and so is the present value, told from the first day
     near(
         s,
         "XIRR(Flow, -Flow[Paid], DATE(2030, 1, 1) - Flow[On])",
@@ -400,7 +406,13 @@ fn cash_flows_have_a_present_value_and_a_rate() {
         1e-9,
     );
     // (the last date first)
-    refused(s, "XNPV(Flow, Flow[Paid], DATE(2020, 1, 1) - Flow[On], 0.09)");
+    let back = "DATE(2020, 1, 1) - Flow[On]";
+    let sorted = format!("XNPV(TOPN(100, Flow, {back}, ASC), Flow[Paid], {back}, 0.09)");
+    let first = format!("MINX(Flow, {back})");
+    let by_hand = format!("SUMX(Flow, Flow[Paid] / 1.09 ^ (({back} - {first}) / 365))");
+    let want = value(s, &by_hand).as_f64().unwrap();
+    near(s, &sorted, want, 1e-12);
+    near(s, &format!("XNPV(Flow, Flow[Paid], {back}, 0.09)"), want, 1e-12);
 }
 
 #[test]
@@ -454,8 +466,11 @@ fn distributions_give_the_references_examples() {
     ] {
         fails(s, e);
     }
-    refused(s, "T.DIST(1, 2.5, TRUE)");
-    refused(s, "BETA.DIST(0.5, 2.5, 3, TRUE)");
+    refused(s, "T.DIST.2T(1, 2.5)");
+    // (degrees of freedom are rounded by `T.DIST`; the parameters of a beta are not, and its inverse goes back)
+    let three = value(s, "T.DIST(1, 3, TRUE)").as_f64().unwrap();
+    gives(s, "T.DIST(1, 2.5, TRUE)", three);
+    gives(s, "BETA.INV(BETA.DIST(0.3, 2.5, 0.75, TRUE), 2.5, 0.75)", 0.3);
 }
 
 /// The ends of a distribution and arguments no number holds: a value, an error or a refusal, never a
@@ -467,7 +482,8 @@ fn distributions_hold_at_their_ends() {
     // the density at a bound: a power of 0 is 0, or 1 when the power is 0
     gives(s, "BETA.DIST(0, 1, 3, FALSE)", 3.0);
     gives(s, "BETA.DIST(5, 4, 1, FALSE, 1, 5)", 1.0);
-    gives(s, "BETA.DIST(0, 1, 1, FALSE)", 1.0);
+    fails(s, "BETA.DIST(0, 1, 1, FALSE)");
+    fails(s, "BETA.DIST(0, 0.5, 1, FALSE)");
     for e in [
         "BETA.DIST(0, 2, 3, FALSE)",
         "BETA.DIST(1, 3, 2, FALSE)",
@@ -489,7 +505,12 @@ fn distributions_hold_at_their_ends() {
     gives(s, "T.DIST(3, 1E300, TRUE)", 0.998_650_101_968_37);
     gives(s, "T.INV(0.75, 1E300)", 0.674_489_750_196_082);
     // more events than the series has terms for
-    refused(s, "POISSON.DIST(1E13, 1E13, TRUE)");
+    refused(s, "POISSON.DIST(1E16, 1E16, TRUE)");
+    // (half, and two thirds of the density above it: so many events are told by another way than fewer)
+    let beside = value(s, "POISSON.DIST(1E10, 1E10, TRUE)").as_f64().unwrap();
+    near(s, "POISSON.DIST(1E10 + 1, 1E10 + 1, TRUE)", beside, 1e-12);
+    gives(s, "POISSON.DIST(1E13, 9E12, TRUE)", 1.0);
+    gives(s, "POISSON.DIST(9E12, 1E13, TRUE)", 0.0);
     refused(s, "BETA.DIST(0.5, 1E13, 1E13, TRUE)");
     // an infinite argument (1 / 0) made these run without end
     for e in [
@@ -569,8 +590,11 @@ fn a_regression_gives_the_line_and_its_statistics() {
     )
     .unwrap();
     assert_eq!(v["results"][0]["rows"][0]["[n]"], 3);
+    // (through the origin: one coefficient less, and no column for the intercept)
+    let v = run(s, "EVALUATE LINEST(Emp[Pay], Emp[Id], FALSE)").unwrap();
+    assert_eq!(v["results"][0]["columns"].as_array().unwrap().len(), 8);
+    assert_eq!(v["results"][0]["rows"][0]["[DegreesOfFreedom]"], 4);
     for (q, why) in [
-        ("LINEST(Emp[Pay], Emp[Id], FALSE)", "const FALSE"),
         ("LINESTX(Info, Info[Count], 1)", "without a value"),
         (
             "LINESTX(Emp, Emp[Pay], Emp[Id], 2 * Emp[Id])",
@@ -762,8 +786,15 @@ fn a_table_is_written_as_text() {
         told,
         json!({"header": ["'Emp'[Id]", "[Who \"now\"]"], "rowCount": 3, "data": [[1, "Ann"], [2, "Bob"]]})
     );
-    refused(s, "TOCSV(Emp)");
-    refused(s, "TOCSV({\"a,b\"})");
+    // (decimal numbers and blanks too)
+    assert_eq!(
+        value(s, "TOCSV(Emp, 2)"),
+        json!("'Emp'[Id],'Emp'[Boss],'Emp'[Name],'Emp'[Pay]\n1,,Ann,9.5\n2,1,Bob,7")
+    );
+    assert_eq!(value(s, "TOCSV({\"a,b\"})"), json!("[Value]\n\"a,b\""));
+    refused(s, "TOCSV({CURRENCY(1)})");
+    refused(s, "TOCSV({DATE(2024, 2, 29) + TIME(6, 0, 0)})");
+    refused(s, "TOJSON({1.5})");
     assert_eq!(value(s, "TOCSV({\"a,b\"}, 10, \";\", FALSE)"), json!("a,b"));
 }
 

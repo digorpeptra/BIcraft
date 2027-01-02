@@ -19,7 +19,7 @@ use std::rc::Rc;
 use bicraft_duckdb::{Database, Error as DuckError, TableInfo, Type, ViewInfo};
 
 use super::conv_err;
-use super::files::{database_companion, database_contents, file_to_stream};
+use super::files::{database_companion, database_file, file_to_stream, unread};
 use super::generated;
 use super::misc::binary;
 use super::odbc::{as_data_error, view_error};
@@ -33,6 +33,7 @@ use crate::m::local_sql::collate::Coll;
 use crate::m::local_sql::exec::{
     Catalog, ColMeta, Fam, Found, Rel, RowsOf, TableKey, ViewDef, query_table, to_table, view_table,
 };
+use crate::m::local_sql::store::Store;
 use crate::m::local_sql::val::{IntTy, Val};
 use crate::m::local_sql::{Dialect, parse, parse_view, view_path};
 use crate::m::value::{
@@ -78,13 +79,13 @@ fn open(interp: &mut Interp, path: &str) -> Res<Database> {
     let checkpoint = beside(".wal.checkpoint");
     interp.mark_source(crate::stamp::SourceKind::File, &wal);
     interp.mark_source(crate::stamp::SourceKind::File, &checkpoint);
-    let bytes = binary(&database_contents(interp, path)?)?;
-    if bytes.get(8..12) != Some(b"DUCK") {
+    let file = database_file(interp, path)?;
+    if file.get(8, 4).or_else(|e| unread(path, e))?.as_deref() != Some(b"DUCK") {
         return err("DataFormat.Error", format!("'{path}' is not a DuckDB database."));
     }
-    let bytes = Rc::try_unwrap(bytes).unwrap_or_else(|b| (*b).clone());
-    let mut db = match Database::open(bytes) {
+    let mut db = match Database::open_paged(file) {
         Ok(db) => db,
+        Err(DuckError::Io(e)) => return unread(path, e),
         Err(e @ DuckError::Unsupported(_)) => {
             return err(
                 "DataSource.Error",
@@ -548,12 +549,12 @@ fn placed(t: &TableInfo, row: Vec<bicraft_duckdb::Value>) -> Res<Vec<Val>> {
 /// A table's rows and columns for the SQL evaluator.
 fn read_rel(interp: &mut Interp, db: &Database, t: &TableInfo) -> Res<Rel> {
     let width = t.columns.len() as u64;
-    let mut rows = Vec::new();
+    let mut rows = Store::new(t.columns.len());
     for row in sql_rows(db, t)? {
         let row = row?;
         interp.check_rows(rows.len().saturating_add(1))?;
         interp.tick(width.max(1))?;
-        rows.push(row);
+        rows.push(&row);
     }
     compute(interp, t, Rel { cols: metas(t), rows })
 }
@@ -573,8 +574,11 @@ pub(in crate::m) fn computed_rows(
     t: &TableInfo,
     rows: Vec<Vec<bicraft_duckdb::Value>>,
 ) -> Res<Rel> {
-    let rows = rows.into_iter().map(|row| placed(t, row));
-    let rows = rows.collect::<Res<_>>()?;
+    let mut held = Store::new(t.columns.len());
+    for row in rows {
+        held.push(&placed(t, row)?);
+    }
+    let rows = held;
     compute(interp, t, Rel { cols: metas(t), rows })
 }
 

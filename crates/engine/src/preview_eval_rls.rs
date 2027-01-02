@@ -20,6 +20,8 @@
 //!   table, nor back across the relationship it came by, and the spreads intersect;
 //! - a one-to-one relationship carries the filter both ways whatever its
 //!   `securityFilteringBehavior`; a row without a partner goes with the other side's blank row;
+//! - a table filtered from the many side has its blank row where a row kept there matches none of its rows, and where that side's own
+//!   blank row is kept: a sale of an unknown product shows the blank family (2.161.851.0, one role);
 //! - a table no role restricts keeps its blank row as stored; a restricted one when some role
 //!   keeps it;
 //! - several roles: a table narrowed from the many side of a relationship keeps its blank row in
@@ -773,7 +775,11 @@ fn cross(
             Ok((rows_of_codes(&to, &allowed), blank, reach))
         } else {
             let mut lone = held.iter().enumerate().filter(|(_, h)| **h).map(|(c, _)| c);
-            let unmatched = lone.clone().any(|c| partner(c).is_none());
+            // (the blank row of the many side, of a table between two others, has a blank key as well: where no product sold is known,
+            // the family is the blank one. Power BI Desktop 2.161.851.0, 2027-01-01, of one role; of several nobody asked)
+            let between = !blanks.by_value && blanks.reach(r.from_t) && partner(0).is_none();
+            let between = between && eng.has_blank_row(r.from_t).map_err(fail_text)?;
+            let unmatched = between || lone.clone().any(|c| partner(c).is_none());
             let blank_key = lone.next() == Some(0) && partner(0).is_none();
             let shown = if blanks.by_value { blank_key } else { unmatched };
             Ok((rows_of_codes(&to, &ok), shown, unmatched))

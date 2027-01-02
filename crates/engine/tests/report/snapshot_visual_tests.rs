@@ -100,7 +100,7 @@ fn text_boxes_carry_their_paragraphs() {
         json!({"paragraphs": [
             {"align": "center", "runs": [
                 {"text": "Hello ", "bold": true, "font_size": 14, "color": "#FF0000"},
-                {"text": "world", "italic": true, "font_family": "Segoe UI", "url": "https://example.com"}]},
+                {"text": "world", "italic": true, "font_family": "Segoe UI", "line": 1.3301, "url": "https://example.com"}]},
             {"runs": [{"text": ""}]}
         ]})
     );

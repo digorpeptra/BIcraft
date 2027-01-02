@@ -332,10 +332,10 @@ characters, with `model_roles` only. Two grants that give two texts leave no rig
 `served_roles(ServedRoles { roles, user, custom_data })` in `crates/engine/src/call_scope.rs` holds them **on the thread that runs the request**, until its guard is dropped. Each request
 sets its own, so nothing is left in a session that several people share. `Session::security_now` then gives what every evaluation applies:
 
-- the server's roles, narrowed by [View as](interface.md#view-as) when the reader chose some of them; another role, or another user, is refused;
+- the server's roles, narrowed by [View as](viewer.md#view-as) when the reader chose some of them; another role, or another user, is refused;
 - an error when the model lacks one of them. **Every read then fails**, as it does when a role's filter fails or when the engine refuses the roles together.
 
-The rows are those of [row-level security](interface.md#view-as) and are cut out of each column when it is read ([rows the roles keep](engine.md#rows-the-roles-keep)). Over DirectQuery, the
+The rows are those of [row-level security](viewer.md#view-as) and are cut out of each column when it is read ([rows the roles keep](column-store.md#rows-the-roles-keep)). Over DirectQuery, the
 roles' condition goes to the source, and the rows that come back are filtered here again. A visual may ask the source for groups only where the filters can be written whole: there the
 condition is the guard, and a condition that names values names those judged here and no other ([how](../formats/model-objects.md)).
 
@@ -497,7 +497,7 @@ card that the author hid has its field and its flags, not its condition. [An emb
 
 ### What a reader finds again
 
-[What is kept](interface.md#what-a-readers-view-keeps-between-visits), and how it is put back, is the engine's. Here (`keptviews.rs`), it is kept for one identity, workspace, file and set of
+[What is kept](viewer.md#what-a-readers-view-keeps-between-visits), and how it is put back, is the engine's. Here (`keptviews.rs`), it is kept for one identity, workspace, file and set of
 roles, user and custom data: the key is their SHA-256, and a file under `viewer-kept/` holds the values picked without a name. Editors, embedded frames, the page of `--ui html` and a server
 without sign-in keep none.
 

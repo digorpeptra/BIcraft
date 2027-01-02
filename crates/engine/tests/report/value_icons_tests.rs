@@ -13,6 +13,14 @@ fn run(s: &mut Session, id: &str, params: Value) -> Value {
         .unwrap_or_else(|e| panic!("{id} {params}: {e}"))
 }
 
+/// The package of BIcraft's ring.
+fn ring(s: &mut Session) -> String {
+    let kinds = run(s, "report.custom_visuals", json!({}))["bicraft"].clone();
+    let mut all = kinds.as_array().unwrap().iter();
+    let ring = all.find_map(|v| v["guid"].as_str().filter(|g| g.contains("Ring")));
+    ring.unwrap().to_string()
+}
+
 /// A ring of energies, with a column that names an icon for each: its page and name.
 fn session() -> (Session, String, String) {
     let mut s = Session::new();
@@ -32,14 +40,7 @@ fn session() -> (Session, String, String) {
     );
     run(&mut s, "report.new", json!({}));
     let page = s.report.as_ref().unwrap().pages[0].name.clone();
-    let kinds = run(&mut s, "report.custom_visuals", json!({}))["bicraft"].clone();
-    let guid = kinds
-        .as_array()
-        .unwrap()
-        .iter()
-        .find_map(|v| v["guid"].as_str().filter(|g| g.contains("Ring")))
-        .unwrap()
-        .to_string();
+    let guid = ring(&mut s);
     let out = run(
         &mut s,
         "visual.add",
@@ -193,9 +194,76 @@ fn a_column_names_the_icons() {
     );
     assert_eq!(
         got["icons"]["of"],
-        json!({"Wind": {"icon": "wind"}, "Solaire": {"icon": "sun"}})
+        json!({"Wind": {"icon": "wind", "column": true}, "Solaire": {"icon": "sun", "column": true}})
     );
     assert_eq!(got["unknown"], json!(["no-such-icon"]));
+}
+
+/// The column is read again when the data is: a value takes its new icon, one chosen by hand keeps it.
+#[test]
+fn a_refresh_reads_the_icons_of_the_column_again() {
+    let dir = TempDir::new("value-icons-refresh");
+    let csv = dir.path().join("power.csv");
+    let write = |rows: &str| std::fs::write(&csv, format!("Energy,Share,Icon\n{rows}")).unwrap();
+    write("Wind,35,wind\nSolar,25,sun\nHydro,22,droplets\n");
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Power"}));
+    let m = format!(
+        "let t = Table.PromoteHeaders(Csv.Document(File.Contents(\"{}\"))) in Table.TransformColumnTypes(t, {{{{\"Share\", Int64.Type}}}})",
+        csv.display()
+    );
+    run(
+        &mut s,
+        "table.import",
+        json!({"name": "Power", "m": m, "data_root": dir.path()}),
+    );
+    run(&mut s, "report.new", json!({}));
+    let page = s.report.as_ref().unwrap().pages[0].name.clone();
+    let guid = ring(&mut s);
+    let out = run(
+        &mut s,
+        "visual.add",
+        json!({"page": page, "visual_type": guid, "x": 0, "y": 0, "width": 460, "height": 300,
+               "fields": [{"role": "category", "field": "Power[Energy]"}, {"role": "value", "field": "Sum(Power[Share])"}]}),
+    );
+    let visual = out["visual"].as_str().unwrap().to_string();
+    let on = |more: Value| {
+        let mut p = more;
+        (p["page"], p["visual"]) = (json!(page), json!(visual));
+        p
+    };
+    run(&mut s, "visual.icons", on(json!({"column": "Power[Icon]"})));
+    run(&mut s, "visual.icons", on(json!({"values": {"Hydro": "flame"}})));
+    let path = dir.path().join("Power.pbip");
+    run(
+        &mut s,
+        "file.save_as",
+        json!({"path": path, "format": "pbip-tmdl"}),
+    );
+    let icon = |s: &mut Session, value: &str| {
+        icons_of(s, &visual)["list"]["of"][value]["icon"]
+            .as_str()
+            .map(str::to_string)
+    };
+    write("Wind,35,fan\nHydro,22,droplets\nCoal,9,factory\n");
+    let out = run(&mut s, "model.refresh", json!({}));
+    assert_eq!(out["icons"], 1, "{out}");
+    assert_eq!(icon(&mut s, "Wind").as_deref(), Some("fan"));
+    assert_eq!(icon(&mut s, "Coal").as_deref(), Some("factory"));
+    assert_eq!(icon(&mut s, "Solar"), None, "no longer a value");
+    assert_eq!(icon(&mut s, "Hydro").as_deref(), Some("flame"), "chosen by hand");
+    let art = icons_of(&mut s, &visual)["list"]["art"].clone();
+    assert!(art.get("fan").is_some() && art.get("sun").is_none(), "{art}");
+    // let go, the column is read no more
+    run(
+        &mut s,
+        "visual.icons",
+        on(json!({"column": null, "others": "circle"})),
+    );
+    write("Wind,35,wind\n");
+    let out = run(&mut s, "model.refresh", json!({}));
+    assert!(out.get("icons").is_none(), "{out}");
+    assert_eq!(icon(&mut s, "Wind").as_deref(), Some("fan"));
 }
 
 #[test]

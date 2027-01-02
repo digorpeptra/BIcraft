@@ -21,6 +21,9 @@ use super::{
 pub(super) enum Every {
     Rows(TabId),
     Values(Vec<ColId>),
+    /// Columns that a window function goes by where it names no relation: what `ALLSELECTED` of them lists, under the filters
+    /// on the other columns of their table too.
+    Clauses(Vec<ColId>),
 }
 
 impl Engine<'_, '_> {
@@ -28,7 +31,7 @@ impl Engine<'_, '_> {
     pub(super) fn with_effects(&mut self, effects: Vec<ArgEff>, mut fc: FCtx) -> Result<FCtx, Fail> {
         self.check_rel_args(&effects, &fc)?;
         // (a filter on columns that `ALLSELECTED` names and on others is not cut in two: `preview_eval_apart.rs`)
-        let whole = self.whole_under(&mut fc.filters, &effects);
+        let whole = self.whole_under(&mut fc, &effects);
         let (mut freed, mut named) = (None, HashSet::new());
         if !whole.is_empty() {
             freed = self.freed_in(&effects, &fc);
@@ -320,9 +323,10 @@ impl Engine<'_, '_> {
         let cols = match of {
             Every::Rows(t) => return self.every_row(up, *t, fc),
             Every::Values(cols) => cols,
+            Every::Clauses(cols) => return self.allselected_cols(cols, fc),
         };
         if up == "ALLSELECTED" {
-            return self.allselected_cols(cols, fc);
+            return self.allselected_of(cols, fc);
         }
         let t = self.all_tuples(cols)?;
         if up != "ALLNOBLANKROW" || !self.blank_is_unmatched(cols)? {

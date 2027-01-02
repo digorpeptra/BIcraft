@@ -5,7 +5,7 @@
 import powerbi from "powerbi-visuals-api";
 import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructorOptions;
 import IVisual = powerbi.extensibility.visual.IVisual;
-import { Point, PackVisual, RoleColumn, cellOf, formatsOf, idOf, namesOfColumns, ownFormatsOf, roleColumn, rowsOf, tipLine } from "./base";
+import { Point, PackVisual, RoleColumn, cellOf, formatsOf, idsOf, namesOfColumns, ownFormatsOf, roleColumn, rowsOf, tipLine } from "./base";
 import { dayOf, deepOf, layoutCalendar, stripeEnds, tintOf } from "./calendar";
 import { Hit, Out } from "./kit";
 import { TextShown } from "./runtime/textsettings";
@@ -61,6 +61,8 @@ export class Visual extends PackVisual implements IVisual {
                 legendAlign: objectValue(dv, "legend", "align", ""),
                 legendTitleShow: objectValue(dv, "legend", "showTitle", false),
                 legendTitle: objectValue(dv, "legend", "titleText", ""),
+                limit1: objectValue(dv, "legend", "limit1", null),
+                limit2: objectValue(dv, "legend", "limit2", null),
                 stripes: objectValue(dv, "range", "stripes", false),
                 monthsOnly: objectValue(dv, "range", "months", false),
                 sundayFirst: objectValue(dv, "range", "sundayFirst", false),
@@ -90,8 +92,7 @@ export class Visual extends PackVisual implements IVisual {
             }
         }
         const rows = this.days.get(hit.day) || [hit.row];
-        const ids = rows.map((r) => idOf(this.host, [date], r)).filter((id) => id !== undefined);
-        return { id: ids.length > 1 ? ids : ids[0], tip: tipLine(date, hit.row, this.locale).concat(v) };
+        return { id: idsOf(this.host, [date], rows), tip: tipLine(date, hit.row, this.locale).concat(v) };
     }
 
     protected textShown(text: any, k: Look): { [part: string]: TextShown } {
@@ -120,7 +121,10 @@ export class Visual extends PackVisual implements IVisual {
             ]),
         ]);
         const legend = card("legend", L("Legend"), [
-            group("legend_group", L("Legend"), [toggle("legend", "show", L("Show"), objectValue(dv, "legend", "show", true)), ...this.legendRows("Bottom", "end")]),
+            group("legend_group", L("Legend"), [toggle("legend", "show", L("Show"), objectValue(dv, "legend", "show", true)), ...this.legendRows("Bottom", "end"),
+                number("legend", "limit1", L("First limit marked"), objectValue(dv, "legend", "limit1", null) as any),
+                number("legend", "limit2", L("Second limit marked"), objectValue(dv, "legend", "limit2", null) as any),
+            ]),
         ]);
         const range = card("range", L("Dates"), [
             group("range_group", L("Dates"), [

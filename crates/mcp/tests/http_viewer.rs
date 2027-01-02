@@ -1148,7 +1148,7 @@ fn native_clients_get_a_view_without_the_page() {
     assert_eq!(session(a, &cookie).status, 401);
 }
 
-/// `…/view/app/`: the browser build of the egui app (docs/dev/interface.md, "Serving"), with the page's checks and
+/// `…/view/app/`: the browser build of the egui app (docs/dev/browser-app.md, "Serving"), with the page's checks and
 /// its own private view; its files under `app/`. In a build without the app (no
 /// `BICRAFT_WEBUI_DIR`), the routes answer 404 and say so.
 #[test]

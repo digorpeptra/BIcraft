@@ -77,11 +77,49 @@ pub(crate) fn told(ds: &Dataset, lang: &str, ctx: &Ctx<'_>) -> Option<Vec<String
     Some(out)
 }
 
+/// Whether a point at a place is past an end that the author set on an axis, by more than a fiftieth of the axis: its cell is
+/// not drawn.
+pub(crate) fn past_ends(c: &Crowd, f: &Fmt) -> impl Fn(f64, f64) -> bool + use<> {
+    let ends = |a: &crate::data::Axis, [lo, hi]: [f64; 2]| {
+        let (from, to) = (a.min.unwrap_or(lo), a.max.unwrap_or(hi));
+        let slack = if to > from { to - from } else { 1.0 } * 0.02;
+        [a.min.map(|m| m - slack), a.max.map(|m| m + slack)]
+    };
+    let (x, y) = (ends(&f.x, c.x), ends(&f.y, c.y));
+    let past = |v: f64, [lo, hi]: [Option<f64>; 2]| lo.is_some_and(|m| v < m) || hi.is_some_and(|m| v > m);
+    move |a, b| past(a, x) || past(b, y)
+}
+
+/// What is said of the points of the cells past the ends of an axis.
+pub(crate) const PAST: &str = "Points past the ends of an axis: {0}";
+
+/// How many points are in the cells that [`past_ends`] leaves out.
+fn past(c: &Crowd, f: &Fmt) -> usize {
+    let Some(h) = &c.heat else { return 0 };
+    let past = past_ends(c, f);
+    let cells = h.cells.iter().filter(|c| {
+        let (x, y) = h.lattice.centre(c.at);
+        past(x, y)
+    });
+    cells.map(|c| c.n).sum()
+}
+
 /// Writes under a scatter chart, or a map, what it draws of its points, and returns the box left to it
 /// (`turns`: a click draws them the other way.)
 pub(crate) fn line(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>, turns: bool) -> Bx {
     let Some((text, other)) = ds.crowd.as_ref().and_then(|c| said(c, ctx, &ctx.ui_lang)) else {
         return b;
+    };
+    let left = ds.crowd.as_ref().map_or(0, |c| past(c, f));
+    let text = match left {
+        0 => text,
+        n => {
+            let n = ctx.loc.number(n as f64, 0, 0, true);
+            format!(
+                "{text} · {}",
+                crate::visual_words::fill(&ctx.ui_lang, PAST, &[&n])
+            )
+        }
     };
     let px = ctx.chart_px;
     let high = crate::axes::line_h(px) + 2.0;
@@ -167,11 +205,12 @@ fn scale(cv: &mut Canvas, ctx: &Ctx<'_>, h: &Heat, base: Rgb, (x, right): (f32, 
     tx(cv, ctx, right, y, &last, px, ctx.muted, Anchor::End);
 }
 
-/// Where the values of the axes are in the plot, its ends, and its axes' least and greatest values.
+/// Where the values of the axes are in the plot, and what is past its axes.
 pub(crate) struct Plot<'a> {
     pub x: &'a dyn Fn(f64) -> f32,
     pub y: &'a dyn Fn(f64) -> f32,
-    pub ends: ([f64; 2], [f64; 2]),
+    /// Whether a place is past the ends set on an axis ([`past_ends`]).
+    pub past: &'a dyn Fn(f64, f64) -> bool,
     /// The data columns of X and Y.
     pub columns: (usize, usize),
 }
@@ -188,13 +227,9 @@ pub(crate) fn cells(
 ) {
     let chosen = ctx.ix.scope.borrow().selected_parts.clone();
     let some_lit = h.cells.iter().any(|c| c.lit.is_some());
-    let past = |v: f64, [lo, hi]: [f64; 2]| {
-        let slack = (hi - lo) * 0.02;
-        v < lo - slack || v > hi + slack
-    };
     for c in &h.cells {
         let (x, y) = h.lattice.centre(c.at);
-        if past(x, p.ends.0) || past(y, p.ends.1) {
+        if (p.past)(x, y) {
             continue;
         }
         // (the axes keep their ends: what is past them is at them)

@@ -1,5 +1,5 @@
 //! Why a visual has no values, as a code its drawings word in the reader's language (`data.cause`,
-//! docs/dev/interface.md, "Data states, and why there are no values"; the words: `bicraft_render::without`), and
+//! docs/dev/viewer.md, "Data states, and why there are no values"; the words: `bicraft_render::without`), and
 //! what the answer of a command that
 //! draws pages says before anything else: those visuals, and those shown without some of their filters.
 //! Role: describe error

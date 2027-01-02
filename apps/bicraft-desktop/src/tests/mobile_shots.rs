@@ -161,7 +161,7 @@ fn mobile_layout_screenshots() {
         let page = h.state().page_names()[0].0.clone();
         bicraft_ui::canvas::select(h.state_mut(), &page, &[card]);
         steps(&mut h, 3);
-        h.get_by_role_and_label(Role::Button, format).click();
+        h.get_by_role_and_label(Role::Tab, format).click();
         steps(&mut h, 8);
         save(&mut h, &shots, &format!("mobile-format-{suffix}"));
     }

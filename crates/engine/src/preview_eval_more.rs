@@ -85,8 +85,8 @@ pub(super) fn of_units(up: &str, units: &bicraft_scan::Moments) -> Option<V> {
     })
 }
 
-/// The values sorted, blanks aside, when all are whole numbers and a double may not hold one.
-fn big_wholes(vals: &[V]) -> Option<Vec<i64>> {
+/// The values sorted, and as many zeros as there are `blanks` to count, when all are whole numbers and a double may not hold one.
+fn big_wholes(vals: &[V], blanks: usize) -> Option<Vec<i64>> {
     if !vals.iter().any(|v| matches!(v, V::Whole(_))) {
         return None;
     }
@@ -95,16 +95,9 @@ fn big_wholes(vals: &[V]) -> Option<Vec<i64>> {
         .filter(|v| !v.is_blank())
         .map(V::as_whole)
         .collect::<Option<Vec<i64>>>()?;
+    xs.extend(std::iter::repeat_n(0, blanks));
     xs.sort_unstable();
     Some(xs)
-}
-
-/// What `ALLEXCEPT` says as a table that sees the row the unmatched ones lead to.
-pub(super) fn blank_of_the_others<R>() -> Result<R, Fail> {
-    unsupported(
-        "ALLEXCEPT() as a table that has a blank row for values without a match: the reference \
-         does not say whether it is one of its rows",
-    )
 }
 
 /// The numbers among the values of [`Engine::values_of`], blanks aside.
@@ -133,8 +126,13 @@ pub(super) fn of_listed(
     iterator: bool,
     nth: impl FnOnce() -> Result<f64, Fail>,
 ) -> Result<V, Fail> {
-    if up == "MEDIANX"
-        && let Some(xs) = big_wholes(vals)
+    // (`MEDIANX` takes a blank for 0 among numbers; `MEDIAN` leaves it out)
+    let blanks = match up == "MEDIANX" && iterator && vals.iter().any(|v| !v.is_blank()) {
+        true => vals.iter().filter(|v| v.is_blank()).count(),
+        false => 0,
+    };
+    if up.starts_with("MEDIAN")
+        && let Some(xs) = big_wholes(vals, blanks)
     {
         let xs: Vec<(i64, u64)> = xs.into_iter().map(|x| (x, 1)).collect();
         return Ok(whole_median(&xs, xs.len() as u64));
@@ -143,13 +141,15 @@ pub(super) fn of_listed(
         return Ok(v);
     }
     let mut xs = numbers_of(up, vals, iterator)?;
+    xs.extend(std::iter::repeat_n(0.0, blanks));
     match up {
-        "MEDIANX" | "PERCENTILE.INC" | "PERCENTILE.EXC" | "PERCENTILEX.INC" | "PERCENTILEX.EXC" => {
+        "MEDIAN" | "MEDIANX" | "PERCENTILE.INC" | "PERCENTILE.EXC" | "PERCENTILEX.INC"
+        | "PERCENTILEX.EXC" => {
             xs.sort_by(|a, b| number_order(*a, *b));
             if xs.is_empty() {
                 return Ok(V::Blank);
             }
-            let k = if up == "MEDIANX" { 0.5 } else { nth()? };
+            let k = if up.starts_with("MEDIAN") { 0.5 } else { nth()? };
             match Nth::new(up, k).of_sorted(&xs) {
                 Some(x) => Ok(V::Num(x)),
                 None => dax_error(format!("{up}(): the percentile is out of range")),

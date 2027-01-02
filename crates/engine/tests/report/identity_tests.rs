@@ -515,3 +515,465 @@ fn an_identity_wins_over_the_base_theme() {
     }
     assert_eq!(s.report.as_ref().unwrap().pages, set.as_ref().unwrap().pages);
 }
+
+/// A visual's title that an identity put in its drawing is the container's again once the identity goes, by whichever way it came and
+/// went; a title its author had hidden stays hidden.
+#[test]
+fn a_title_comes_back_when_the_identity_that_hid_it_goes() {
+    let by_command = |name: &str, p: &str, v: Option<&str>| {
+        let mut o = json!({"name": name});
+        if let Some(v) = v {
+            o["page"] = json!(p);
+            o["visual"] = json!(v);
+        }
+        ("identity.apply", o)
+    };
+    let by_pane = |on: bool, p: &str, v: &str| {
+        let of = json!([{"object": "idTitle", "property": "show", "value": on}]);
+        ("visual.format", json!({"page": p, "visual": v, "objects": of}))
+    };
+    let mut s = session();
+    let p = page(&s);
+    for (v, _) in drawn(&mut s) {
+        for title in [
+            json!({"title": "Sales by city"}),
+            json!({"show": true}),
+            json!({"show": false}),
+        ] {
+            run(&mut s, "visual.set_title", s_title(&p, &v, &title));
+            let held = |s: &Session| {
+                let all = &s.report.as_ref().unwrap().pages[0].visuals;
+                let v = all.iter().find(|x| x.name == v).unwrap();
+                v.visual_extra["visualContainerObjects"]["title"].clone()
+            };
+            let before = held(&s);
+            let one = Some(v.as_str());
+            for steps in [
+                vec![by_command("Poster", &p, one), by_command("Plain", &p, one)],
+                vec![by_command("Poster", &p, one), by_command("Plain", &p, None)],
+                vec![
+                    by_command("Poster", &p, None),
+                    by_command("Press", &p, one),
+                    by_command("Plain", &p, None),
+                ],
+                vec![
+                    by_command("Press", &p, one),
+                    by_command("Poster", &p, one),
+                    by_command("Plain", &p, one),
+                ],
+                vec![by_pane(true, &p, &v), by_command("Plain", &p, None)],
+                vec![
+                    by_pane(true, &p, &v),
+                    by_pane(true, &p, &v),
+                    by_pane(false, &p, &v),
+                    by_command("Plain", &p, one),
+                ],
+            ] {
+                let told = json!(steps.iter().map(|(_, p)| p).collect::<Vec<_>>());
+                for (id, params) in steps {
+                    run(&mut s, id, params);
+                }
+                assert_eq!(held(&s), before, "{title}: {told}");
+            }
+        }
+    }
+}
+
+fn s_title(page: &str, visual: &str, title: &Value) -> Value {
+    let mut t = json!({"page": page, "visual": visual});
+    for (k, x) in title.as_object().unwrap() {
+        t[k] = x.clone();
+    }
+    t
+}
+
+/// Under the report's identity, a visual made plain again keeps one title, with its words.
+#[test]
+fn a_plain_visual_under_the_reports_identity_keeps_the_words_of_its_title() {
+    let mut s = session();
+    let p = page(&s);
+    let v = drawn(&mut s)[0].0.clone();
+    let title = json!({"page": p, "visual": v, "title": "Sales by city"});
+    run(&mut s, "visual.set_title", title);
+    run(&mut s, "identity.apply", json!({"name": "Poster"}));
+    let one = |s: &mut Session| {
+        let snap = s.snapshot();
+        let l = snap["report"]["pages"][0]["visuals"].as_array().unwrap().clone();
+        let x = l.into_iter().find(|x| x["name"] == json!(v)).unwrap();
+        (
+            x["format"]["title"]["show"].clone(),
+            x["identity"]["title"]["text"].clone(),
+        )
+    };
+    let told = (json!(false), json!("Sales by city"));
+    assert_eq!(one(&mut s), told);
+    run(
+        &mut s,
+        "identity.apply",
+        json!({"name": "Plain", "page": p, "visual": v}),
+    );
+    assert_eq!(one(&mut s), told);
+}
+
+/// A copy of a visual whose title went into the drawing has its own back too.
+#[test]
+fn a_copied_visual_has_its_title_back() {
+    let mut s = session();
+    let p = page(&s);
+    let v = drawn(&mut s)[0].0.clone();
+    let title = json!({"page": p, "visual": v, "title": "Sales by city"});
+    run(&mut s, "visual.set_title", title);
+    run(
+        &mut s,
+        "identity.apply",
+        json!({"name": "Poster", "page": p, "visual": v}),
+    );
+    let before: Vec<String> = drawn(&mut s).into_iter().map(|(n, _)| n).collect();
+    run(&mut s, "visual.duplicate", json!({"page": p, "visual": v}));
+    let copy = drawn(&mut s)
+        .into_iter()
+        .map(|(n, _)| n)
+        .find(|n| !before.contains(n))
+        .unwrap();
+    run(&mut s, "identity.apply", json!({"name": "Plain"}));
+    let all = &s.report.as_ref().unwrap().pages[0].visuals;
+    let held = |name: &str| {
+        let v = all.iter().find(|x| x.name == name).unwrap();
+        v.visual_extra["visualContainerObjects"]["title"].clone()
+    };
+    for name in [&v, &copy] {
+        let title = held(name).to_string();
+        assert!(
+            title.contains("Sales by city") && !title.contains("false"),
+            "{title}"
+        );
+    }
+}
+
+/// Our visuals as the renderer gets them, by type: what each says of its settings.
+fn settings(s: &mut Session) -> BTreeMap<String, Value> {
+    let snap = s.snapshot();
+    let all = snap["report"]["pages"][0]["visuals"].as_array().unwrap();
+    all.iter()
+        .filter(|v| v["type"].as_str().is_some_and(|t| t.starts_with("bicraft")))
+        .map(|v| {
+            let said = json!([
+                v["chart_pack"]["options"],
+                v["chart_pack"]["text"],
+                v["bicraft_visual"]["options"],
+                v["bicraft_visual"]["text"],
+                v["spec"]
+            ]);
+            (v["type"].as_str().unwrap().to_string(), said)
+        })
+        .collect()
+}
+
+/// Power BI gives our visuals what its base theme sets for every visual, where neither the visual nor its type says
+/// anything: the renderer and the app are given it too (G1490).
+#[test]
+fn a_visual_has_what_the_base_theme_sets_for_every_visual() {
+    let mut s = session();
+    let with = settings(&mut s);
+    let mut plain = Session::new();
+    run(&mut plain, "model.new", json!({"name": "Shop"}));
+    run(&mut plain, "report.new", json!({"base_theme": "none"}));
+    for guid in with.keys() {
+        add(&mut plain, guid);
+    }
+    let without = settings(&mut plain);
+    let declared = |guid: &str, object: &str, prop: &str| {
+        let d = bicraft_engine::chart_pack::VISUALS
+            .iter()
+            .find(|d| d.guid == guid);
+        let caps = d
+            .map(bicraft_engine::chart_pack::capabilities)
+            .unwrap_or_default();
+        caps["objects"][object]["properties"].get(prop).is_some()
+    };
+    let (mut labels, mut places) = (0, 0);
+    for (guid, said) in &with {
+        let (said, before) = (said.to_string(), without[guid].to_string());
+        if declared(guid, "categoryAxis", "labelColor") || declared(guid, "valueAxis", "labelColor") {
+            assert!(
+                said.contains("#616161") && !before.contains("#616161"),
+                "{guid}: {said}"
+            );
+            labels += 1;
+        }
+        // (a Spec's place is a word of its own)
+        if declared(guid, "legend", "position") && !before.to_lowercase().contains("bottom") {
+            assert!(said.to_lowercase().contains("bottom"), "{guid}: {said}");
+            places += 1;
+        }
+    }
+    assert!(labels > 3 && places > 4, "{labels} {places}");
+    // what the visual sets itself stays
+    let p = page(&s);
+    let all = s.report.as_ref().unwrap().pages[0].visuals.clone();
+    let mekko = all
+        .iter()
+        .find(|v| v.visual_type.as_deref().unwrap().starts_with("bicraftMarimekko"));
+    run(
+        &mut s,
+        "visual.format",
+        json!({"page": p, "visual": mekko.unwrap().name, "objects": [{"object": "legend", "property": "position", "value": "Left"}]}),
+    );
+    let now = settings(&mut s);
+    let (_, now) = now
+        .iter()
+        .find(|(k, _)| k.starts_with("bicraftMarimekko"))
+        .unwrap();
+    assert!(
+        now.to_string().contains("\"Left\"") && now.to_string().contains("#616161"),
+        "{now}"
+    );
+}
+
+/// What a spec says of its legend, axes and gridlines is said in the visual too, over the base theme's; another spec takes it back,
+/// and a place chosen in the Format pane stays.
+#[test]
+fn a_spec_wins_over_the_base_theme() {
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Shop"}));
+    run(&mut s, "report.new", json!({}));
+    let v = add(&mut s, "bicraftSpec");
+    let p = page(&s);
+    let spec = |more: Value| {
+        let mut spec = json!({"version": 1, "marks": [{"type": "bar", "y": "value"}]});
+        for (k, x) in more.as_object().unwrap() {
+            spec[k] = x.clone();
+        }
+        json!({"page": page(&s), "visual": v, "spec": spec})
+    };
+    let (one, two) = (
+        spec(
+            json!({"legendPosition": "right", "grid": {"color": "#112233"}, "text": {"yTitle": {"show": true}}}),
+        ),
+        spec(json!({"legendPosition": "top"})),
+    );
+    let none = spec(json!({}));
+    let drawn = |s: &mut Session| settings(s).into_values().next().unwrap()[4].clone();
+    run(&mut s, "visual.set_spec", one);
+    let said = drawn(&mut s);
+    assert_eq!(
+        (
+            &said["legendPosition"],
+            &said["grid"]["color"],
+            &said["text"]["yTitle"]["show"]
+        ),
+        (&json!("right"), &json!("#112233"), &json!(true)),
+        "{said}"
+    );
+    assert!(own(&s, &v, "legend")["position"].to_string().contains("Right"));
+    run(&mut s, "visual.set_spec", two);
+    assert!(own(&s, &v, "legend")["position"].to_string().contains("Top"));
+    assert_eq!(own(&s, &v, "valueAxis"), Value::Null);
+    run(&mut s, "visual.set_spec", none.clone());
+    assert_eq!(own(&s, &v, "legend"), Value::Null);
+    assert_eq!(drawn(&mut s)["legendPosition"], "bottom");
+    run(
+        &mut s,
+        "visual.format",
+        json!({"page": p, "visual": v, "objects": [{"object": "legend", "property": "position", "value": "Left"}]}),
+    );
+    run(&mut s, "visual.set_spec", none);
+    assert_eq!(drawn(&mut s)["legendPosition"], "left");
+}
+
+/// The report as a BIcraft of before 0.16.3 left it: its identities are not said by the older settings.
+fn unsay(s: &mut Session) {
+    let r = s.report.as_mut().unwrap();
+    for v in &mut r.pages[0].visuals {
+        if let Some(o) = v.visual_extra.get_mut("objects").and_then(Value::as_object_mut) {
+            o.retain(|k, _| k.starts_with("id"));
+        }
+    }
+    for a in r.extra["annotations"].as_array_mut().unwrap() {
+        let mut kept: Value = serde_json::from_str(a["value"].as_str().unwrap()).unwrap_or_default();
+        if let Some(k) = kept.as_object_mut() {
+            k.shift_remove("said");
+            a["value"] = json!(kept.to_string());
+        }
+    }
+    for item in r
+        .resources
+        .iter_mut()
+        .filter(|x| x.path.contains("RegisteredResources"))
+    {
+        let Ok(mut doc) = serde_json::from_slice::<Value>(&item.bytes) else {
+            continue;
+        };
+        for (_, styles) in doc["visualStyles"].as_object_mut().into_iter().flatten() {
+            if let Some(o) = styles["*"].as_object_mut() {
+                for k in ["legend", "categoryAxis", "valueAxis"] {
+                    o.shift_remove(k);
+                }
+            }
+        }
+        item.bytes = serde_json::to_vec(&doc).unwrap();
+    }
+}
+
+/// A report whose identities are of an earlier BIcraft, which did not say them over the base theme, has them said by
+/// `report.update_visuals`; taking the identity away then leaves nothing of them.
+#[test]
+fn an_earlier_identity_is_said_over_the_base_theme_by_an_update() {
+    let night = json!({"ground": {"color": "#17211E", "grid": "none"}, "names": {"color": "#F3EFE4"}});
+    for whole in [true, false] {
+        let mut s = session();
+        let before = s.report.as_ref().unwrap().pages.clone();
+        let p = page(&s);
+        let mekko = before[0]
+            .visuals
+            .iter()
+            .find(|v| v.visual_type.as_deref().unwrap().starts_with("bicraftMarimekko"));
+        let mekko = mekko.unwrap().name.clone();
+        let apply = if whole {
+            json!({"settings": night})
+        } else {
+            json!({"page": p, "visual": mekko, "settings": night})
+        };
+        run(&mut s, "identity.apply", apply);
+        let of = |s: &mut Session| {
+            let all = settings(s);
+            all.into_iter()
+                .find(|(k, _)| k.starts_with("bicraftMarimekko"))
+                .unwrap()
+                .1
+                .to_string()
+        };
+        let right = of(&mut s);
+        assert!(right.contains("\"Top\""), "{right}");
+        unsay(&mut s);
+        assert!(!of(&mut s).contains("\"Top\""), "the identity is still said");
+        let out = run(&mut s, "report.update_visuals", json!({}));
+        assert!(!out["said_over_theme"].as_array().unwrap().is_empty(), "{out}");
+        assert_eq!(of(&mut s), right);
+        let again = run(&mut s, "report.update_visuals", json!({}));
+        assert_eq!(again["said_over_theme"], json!([]));
+    }
+}
+
+/// What an identity says over the base theme is what it draws by itself: each text of each visual has the ink it has in a report
+/// without a base theme, where nothing is said.
+#[test]
+fn what_an_identity_says_over_the_base_theme_is_what_it_draws() {
+    let fields: &[(&str, Value)] = &[
+        (
+            "bicraftRing",
+            json!([["category", "T[Kind]"], ["value", "[Sum]"]]),
+        ),
+        (
+            "bicraftMarimekko",
+            json!([["category", "T[Shop]"], ["series", "T[Kind]"], ["value", "[Sum]"]]),
+        ),
+        (
+            "bicraftScatterPlus",
+            json!([["details", "T[Shop]"], ["x", "[Sum]"], ["y", "[Cost]"]]),
+        ),
+        (
+            "bicraftSpec",
+            json!([["category", "T[Shop]"], ["values", "[Sum]"], ["values", "[Cost]"]]),
+        ),
+        (
+            "bicraftBoxPlot",
+            json!([["category", "T[Shop]"], ["sample", "T[Kind]"], ["value", "[Sum]"]]),
+        ),
+        (
+            "bicraftLineAreaPlus",
+            json!([["axis", "T[Shop]"], ["series", "T[Kind]"], ["value", "[Sum]"]]),
+        ),
+        (
+            "bicraftDumbbell",
+            json!([["category", "T[Shop]"], ["start", "[Cost]"], ["end", "[Sum]"]]),
+        ),
+        (
+            "bicraftBullet",
+            json!([["category", "T[Shop]"], ["value", "[Sum]"], ["target", "[Cost]"]]),
+        ),
+        (
+            "bicraftWaterfallPlus",
+            json!([["category", "T[Shop]"], ["values", "[Sum]"]]),
+        ),
+        ("bicraftHistogram", json!([["values", "T[Amount]"]])),
+    ];
+    let inks = |base: &str| {
+        let mut s = Session::new();
+        run(&mut s, "model.new", json!({"name": "M"}));
+        let rows = [
+            ["Harbour", "Tea"],
+            ["Harbour", "Cakes"],
+            ["Station", "Tea"],
+            ["Station", "Cakes"],
+        ];
+        let rows: Vec<Value> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| json!([r[0], r[1], 20 + 7 * i, 10 + 3 * i]))
+            .collect();
+        run(
+            &mut s,
+            "table.enter_data",
+            json!({"name": "T", "columns": ["Shop", "Kind", {"name": "Amount", "type": "number"}, {"name": "Spent", "type": "number"}], "rows": rows}),
+        );
+        run(
+            &mut s,
+            "measure.add",
+            json!({"table": "T", "name": "Sum", "expression": "SUM(T[Amount])"}),
+        );
+        run(
+            &mut s,
+            "measure.add",
+            json!({"table": "T", "name": "Cost", "expression": "SUM(T[Spent])"}),
+        );
+        run(&mut s, "report.new", json!({"base_theme": base}));
+        let p = page(&s);
+        for (i, (kind, roles)) in fields.iter().enumerate() {
+            let roles: Vec<Value> = roles
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| json!({"role": r[0], "field": r[1]}))
+                .collect();
+            let (x, y) = (10 + (i % 4) * 315, 10 + (i / 4) * 235);
+            run(
+                &mut s,
+                "visual.add",
+                json!({"page": p, "visual_type": kind, "key": kind, "x": x, "y": y, "width": 305, "height": 225, "fields": roles}),
+            );
+        }
+        let settings = json!({"values": {"color": "#110000"}, "names": {"color": "#001100"}, "ground": {"color": "#FFFFF0"}});
+        run(&mut s, "identity.apply", json!({"settings": settings}));
+        if base == "none" {
+            unsay(&mut s);
+        }
+        let out = run(
+            &mut s,
+            "report.render",
+            json!({"page": 0, "text_dump": true, "badges": false}),
+        );
+        let mut found: BTreeMap<(String, String), std::collections::BTreeSet<String>> = BTreeMap::new();
+        for t in out["pages"][0]["texts"].as_array().unwrap() {
+            let at = |k: &str| t[k].as_f64().unwrap();
+            let place = (at("y") as usize / 235) * 4 + at("x") as usize / 315;
+            let kind = fields[place.min(fields.len() - 1)].0;
+            found
+                .entry((kind.to_string(), t["t"].as_str().unwrap().to_string()))
+                .or_default()
+                .insert(t["color"].as_str().unwrap().to_string());
+        }
+        found
+    };
+    let (said, itself) = (inks("fluent2"), inks("none"));
+    let (mut same, mut wrong) = (0, Vec::new());
+    for (k, c) in &said {
+        // (a title is written otherwise, and an axis title is not there)
+        match itself.get(k) {
+            Some(o) if o == c => same += 1,
+            Some(o) => wrong.push(format!("{k:?}: {c:?} for {o:?}")),
+            None => {}
+        }
+    }
+    assert!(wrong.is_empty() && same > 60, "{same} {wrong:#?}");
+}

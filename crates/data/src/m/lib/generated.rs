@@ -7,6 +7,7 @@ use crate::m::eval::Interp;
 use crate::m::local_sql::ast::{Query, TableRef};
 use crate::m::local_sql::collate::names_column;
 use crate::m::local_sql::exec::{Catalog, Found, Rel, TableKey, run_query as run_sql};
+use crate::m::local_sql::store::Column;
 use crate::m::local_sql::val::Val;
 use crate::m::local_sql::{Dialect, parse};
 use crate::m::value::{Flow, Res, Value, err};
@@ -64,27 +65,24 @@ pub(super) fn compute(
                     .iter()
                     .any(|(at, name)| *at != g.at && names_column(q, name))
             };
-            let values: Vec<Val> = match q {
+            let values: Column = match q {
                 Ok(q) if reads_one_left(&q) => {
                     waiting.push(g);
                     continue;
                 }
                 Ok(q) => computed_cells(interp, g.name, &q, &rel, dialect)?,
-                Err(why) => vec![not_computed(g.name, &why); rel.rows.len()],
+                Err(why) => all_of(&not_computed(g.name, &why), rel.rows.len()),
             };
-            for (row, v) in rel.rows.iter_mut().zip(values) {
-                if let Some(cell) = row.get_mut(g.at) {
-                    *cell = stored(g.at, v).unwrap_or_else(|why| not_computed(g.name, &why));
-                }
+            if let Some(c) = rel.rows.column_mut(g.at) {
+                *c = values.map(|v| stored(g.at, v).unwrap_or_else(|why| not_computed(g.name, &why)));
             }
         }
         // columns that read each other: the program that wrote the file refuses them
         if waiting.len() == before {
             for g in waiting {
-                for row in &mut rel.rows {
-                    if let Some(cell) = row.get_mut(g.at) {
-                        *cell = not_computed(g.name, "it reads itself");
-                    }
+                let rows = rel.rows.len();
+                if let Some(c) = rel.rows.column_mut(g.at) {
+                    *c = all_of(&not_computed(g.name, "it reads itself"), rows);
                 }
             }
             break;
@@ -94,30 +92,31 @@ pub(super) fn compute(
     Ok(rel)
 }
 
+/// A column of `rows` times the same value.
+fn all_of(v: &Val, rows: usize) -> Column {
+    let mut out = Column::default();
+    (0..rows).for_each(|_| out.push(v));
+    out
+}
+
 /// The value of the statement `q` for each row of `rel`. Rows it fails on are halved until the one
 /// that fails is alone: it reads its own row only, so the others keep their values.
-fn computed_cells(
-    interp: &mut Interp,
-    column: &str,
-    q: &Query,
-    rel: &Rel,
-    dialect: Dialect,
-) -> Res<Vec<Val>> {
-    let mut cells = Vec::with_capacity(rel.rows.len());
+fn computed_cells(interp: &mut Interp, column: &str, q: &Query, rel: &Rel, dialect: Dialect) -> Res<Column> {
+    let mut cells = Column::default();
     // the parts still to compute, the first one last
-    let mut parts: Vec<&[Vec<Val>]> = vec![&rel.rows];
+    let mut parts: Vec<_> = std::iter::once(0..rel.rows.len()).collect();
     while let Some(part) = parts.pop() {
         interp.tick(1)?;
         let rows = Computed(
             Rel {
                 cols: rel.cols.clone(),
-                rows: part.to_vec(),
+                rows: rel.rows.part(part.clone()),
             },
             dialect,
         );
         let why = match run_sql(interp, &rows, q) {
             Ok(out) => {
-                cells.extend(out.rows.into_iter().filter_map(|r| r.into_iter().next()));
+                (0..out.rows.len()).for_each(|row| cells.push(&out.rows.get(row, 0)));
                 continue;
             }
             Err(Flow::Fatal(crate::Error::UnsupportedSource(m))) => {
@@ -126,9 +125,12 @@ fn computed_cells(
             Err(Flow::Fatal(e)) => return Err(Flow::Fatal(e)),
             Err(Flow::Err(e)) => e.message.to_string(),
         };
-        match part.split_at_checked(part.len() / 2) {
-            Some((first, second)) if !first.is_empty() => parts.extend([second, first]),
-            _ => cells.extend(part.iter().map(|_| not_computed(column, &why))),
+        match part.len() / 2 {
+            0 => part.for_each(|_| cells.push(&not_computed(column, &why))),
+            half => {
+                let middle = part.start + half;
+                parts.extend([middle..part.end, part.start..middle]);
+            }
         }
     }
     Ok(cells)

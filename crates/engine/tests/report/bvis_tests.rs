@@ -2107,6 +2107,8 @@ fn snap_visual(s: &Session, name: &str) -> Value {
 #[test]
 fn set_bicraft_visual_embeds_converts_and_the_renderer_draws_it() {
     let mut s = session();
+    // (what the visual says itself: without the styles of a base theme, G1490)
+    s.report.as_mut().unwrap().theme_collection = Some(json!({}));
     let p = page(&s);
     let hist = add(
         &mut s,

@@ -398,6 +398,7 @@ macro_rules! text_props {
             p("underline", "Underline", "Souligné", Ctl::Style("U"), To::$v($($pre)* "underline"), Def::Bool(false)),
             p("color", "Text colour", "Couleur du texte", Ctl::Color, To::$v($($pre)* "color"), Def::Str($color)),
             p("alignment", "Horizontal alignment", "Alignement horizontal", Ctl::Align, To::$v($($pre)* "alignment"), Def::Str("left")),
+            p("wrap", "Text wrap", "Retour à la ligne", Ctl::Toggle, To::$v($($pre)* "wrap"), Def::Bool(false)),
         ]
     };
 }
@@ -2009,7 +2010,24 @@ const VISUAL_OBJECTS: &[ObjSpec] = &[
         en: "Plot area",
         fr: "Zone de tracé",
         show_def: false,
-        rows: &[TRANSPARENCY],
+        rows: &[
+            row(
+                "image",
+                "Image",
+                "Image",
+                Ctl::RunWith("image.set", "part", "plot_area", "Image…", "Image…"),
+                Def::None,
+            ),
+            TRANSPARENCY,
+            row("color", "Colour", "Couleur", Ctl::Color, Def::None),
+            row(
+                "colorTransparency",
+                "Colour transparency",
+                "Transparence de la couleur",
+                Ctl::Percent,
+                Def::None,
+            ),
+        ],
     },
     ObjSpec {
         object: "smallMultiplesLayout",

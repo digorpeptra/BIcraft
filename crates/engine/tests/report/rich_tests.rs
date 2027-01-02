@@ -961,7 +961,7 @@ fn a_button_takes_a_picture_and_an_icon_of_ones_own() {
     );
     for (more, said) in [
         (json!({"data": png}), "its `part`"),
-        (json!({"part": "text", "data": png}), "fill or icon"),
+        (json!({"part": "text", "data": png}), "fill, icon"),
         (
             json!({"part": "icon", "state": "asleep", "data": png}),
             "default, hover",
@@ -995,4 +995,226 @@ fn bitmaps_are_read_and_photos_stand_upright() {
     let dir = temp("bitmap");
     let back = reopened(&mut s, &dir, "Shop.pbix");
     assert_eq!(snap_visual(&back, name)["image"]["mime"], "image/bmp");
+}
+
+/// A colour given to a page, its wallpaper or its filter pane is opaque where nothing says otherwise (Power BI Desktop draws it lighter
+/// then, G1500); the colour gone, nothing stays of it.
+#[test]
+fn a_colour_given_to_a_page_says_it_is_opaque() {
+    let mut s = session();
+    let at = |s: &Session| {
+        let p = s
+            .report
+            .as_ref()
+            .unwrap()
+            .pages
+            .iter()
+            .find(|p| p.display_name == "Main");
+        p.unwrap().extra.get("objects").cloned().unwrap_or_default()
+    };
+    let before = at(&s);
+    run(
+        &mut s,
+        "page.format",
+        json!({"page": "Main", "background_color": "#1F1F1F", "wallpaper_color": "#1F1F1F"}),
+    );
+    run(
+        &mut s,
+        "page.format_filter_pane",
+        json!({"page": "Main", "background_color": "#1F1F1F"}),
+    );
+    run(
+        &mut s,
+        "page.format_filter_pane",
+        json!({"page": "Main", "card": "applied", "background_color": "#1F1F1F"}),
+    );
+    for object in ["background", "outspace", "outspacePane", "filterCard"] {
+        let t = &at(&s)[object][0]["properties"]["transparency"];
+        assert_eq!(t["expr"]["Literal"]["Value"], "0D", "{object}: {t}");
+    }
+    run(
+        &mut s,
+        "page.format",
+        json!({"page": "Main", "background_color": null, "wallpaper_color": null}),
+    );
+    run(
+        &mut s,
+        "page.format_filter_pane",
+        json!({"page": "Main", "background_color": null}),
+    );
+    run(
+        &mut s,
+        "page.format_filter_pane",
+        json!({"page": "Main", "card": "applied", "background_color": null}),
+    );
+    assert!(
+        !at(&s).to_string().contains("transparency"),
+        "{} for {before}",
+        at(&s)
+    );
+    // one chosen stays
+    run(
+        &mut s,
+        "page.format",
+        json!({"page": "Main", "background_transparency": 40}),
+    );
+    run(
+        &mut s,
+        "page.format",
+        json!({"page": "Main", "background_color": "#1F1F1F"}),
+    );
+    assert!(at(&s)["background"].to_string().contains("40D"));
+}
+
+/// A page whose file gives it a colour alone, under the Fluent 2 base theme, is drawn as light as Power BI Desktop showed it
+/// (`#3B3B3B` for `#1F1F1F`), and one that says it is opaque in its colour.
+#[test]
+fn a_page_colour_alone_is_drawn_as_desktop_draws_it() {
+    let dir = temp("page-alone");
+    for (said, seen) in [(false, 0x3B), (true, 0x1F)] {
+        let mut s = Session::new();
+        run(&mut s, "report.new", json!({}));
+        run(
+            &mut s,
+            "page.format",
+            json!({"page": "Page 1", "background_color": "#1F1F1F"}),
+        );
+        if !said {
+            let p = &mut s.report.as_mut().unwrap().pages[0];
+            let props = p.extra["objects"]["background"][0]["properties"]
+                .as_object_mut()
+                .unwrap();
+            props.shift_remove("transparency");
+        }
+        let png = dir.join(format!("{said}.png"));
+        run(
+            &mut s,
+            "report.render",
+            json!({"page": 0, "out": png, "badges": false}),
+        );
+        let pm = tiny_skia::Pixmap::decode_png(&std::fs::read(&png).unwrap()).unwrap();
+        let c = pm.pixel(300, 300).unwrap();
+        assert_eq!((c.red(), c.green(), c.blue()), (seen, seen, seen), "said: {said}");
+    }
+}
+
+/// Power BI's visuals that take an image behind their plot (the report theme schema's `plotArea.image`) draw it under their gridlines
+/// and marks, keep it in the file, and let it go with its file (G1356).
+#[test]
+fn an_image_lies_under_the_plot_of_each_chart_that_takes_one() {
+    let schema = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../visuals/schemas/reportThemeSchema-2.159.json"
+    ));
+    let schema: Value = serde_json::from_slice(&schema.unwrap()).unwrap();
+    let defs = schema["definitions"].as_object().unwrap();
+    let takes = |d: &Value| {
+        let parts = d["allOf"].as_array().into_iter().flatten();
+        parts
+            .into_iter()
+            .any(|p| p["properties"]["plotArea"]["items"]["properties"]["image"].is_object())
+    };
+    let kinds: Vec<&str> = defs
+        .iter()
+        .filter(|(_, d)| takes(d))
+        .filter_map(|(k, _)| k.strip_prefix("visual-"))
+        .collect();
+    assert!(kinds.len() >= 15, "{kinds:?}");
+    let mut pm = tiny_skia::Pixmap::new(8, 8).unwrap();
+    pm.fill(tiny_skia::Color::from_rgba8(255, 0, 255, 255));
+    let magenta = b64(&pm.encode_png().unwrap());
+    let dir = temp("plot-image");
+    for kind in kinds {
+        let mut s = Session::new();
+        run(&mut s, "model.new", json!({"name": "M"}));
+        run(
+            &mut s,
+            "table.enter_data",
+            json!({"name": "T", "columns": [{"name": "K", "type": "text"}, {"name": "L", "type": "text"}, {"name": "V", "type": "number"}],
+                "rows": [["a", "x", 5], ["b", "x", 8], ["c", "x", 3], ["a", "y", 4], ["b", "y", 2], ["c", "y", 6]]}),
+        );
+        run(
+            &mut s,
+            "measure.add",
+            json!({"table": "T", "name": "S", "expression": "SUM(T[V])"}),
+        );
+        run(
+            &mut s,
+            "measure.add",
+            json!({"table": "T", "name": "N", "expression": "MAX(T[V])"}),
+        );
+        run(&mut s, "report.new", json!({}));
+        let fields = match kind {
+            "scatterChart" => {
+                json!([{"role": "Category", "field": "T[K]"}, {"role": "X", "field": "[S]"}, {"role": "Y", "field": "[N]"}])
+            }
+            k if k.contains("Combo") => {
+                json!([{"role": "Category", "field": "T[K]"}, {"role": "Y", "field": "[S]"}, {"role": "Y2", "field": "[N]"}])
+            }
+            "waterfallChart" => json!([{"role": "Category", "field": "T[K]"}, {"role": "Y", "field": "[S]"}]),
+            _ => {
+                json!([{"role": "Category", "field": "T[K]"}, {"role": "Series", "field": "T[L]"}, {"role": "Y", "field": "[S]"}])
+            }
+        };
+        let v = run(
+            &mut s,
+            "visual.add",
+            json!({"page": "Page 1", "visual_type": kind, "x": 20, "y": 20, "width": 500, "height": 340, "fields": fields}),
+        );
+        let at = json!({"page": "Page 1", "visual": v["visual"], "part": "plot_area"});
+        let shot = |s: &mut Session, name: &str| {
+            let png = dir.join(format!("{kind}-{name}.png"));
+            run(
+                s,
+                "report.render",
+                json!({"page": 0, "out": png, "badges": false}),
+            );
+            tiny_skia::Pixmap::decode_png(&std::fs::read(&png).unwrap()).unwrap()
+        };
+        let plain = shot(&mut s, "plain");
+        let before = s.report.as_ref().unwrap().clone();
+        let mut p = at.clone();
+        p["data"] = json!(magenta);
+        p["scaling"] = json!("fit");
+        run(&mut s, "image.set", p);
+        let with = shot(&mut s, "image");
+        let ground = plain.pixel(300, 330).unwrap();
+        let (mut covered, mut marks, mut hidden) = (0u32, 0u32, 0u32);
+        for (a, b) in plain.pixels().iter().zip(with.pixels()) {
+            let is_magenta = (b.red(), b.green(), b.blue()) == (255, 0, 255);
+            covered += u32::from(is_magenta);
+            // (strong colours are the marks': the gridlines and the ground are greys)
+            let c = [a.red(), a.green(), a.blue()];
+            let strong = c.iter().max().unwrap() - c.iter().min().unwrap() > 60;
+            marks += u32::from(strong);
+            hidden += u32::from(strong && is_magenta);
+        }
+        assert!(
+            covered > 20_000,
+            "{kind}: {covered} pixels of the image on {ground:?}"
+        );
+        // (an area lets what is behind it through: nothing of it is hidden all the same)
+        assert!(
+            marks > 100 && hidden * 50 < marks,
+            "{kind}: {hidden} of {marks} under the image"
+        );
+        let mut p = at.clone();
+        p["scaling"] = json!("normal");
+        p["transparency"] = json!(50);
+        run(&mut s, "image.set", p);
+        let held = serde_json::to_string(
+            &s.report.as_ref().unwrap().pages[0].visuals[0].visual_extra["objects"]["plotArea"],
+        )
+        .unwrap();
+        assert!(
+            held.contains("'Normal'") && held.contains("50D") && held.contains("RegisteredResources"),
+            "{held}"
+        );
+        let mut p = at.clone();
+        p["remove"] = json!(true);
+        run(&mut s, "image.set", p);
+        let after = s.report.as_ref().unwrap();
+        assert_eq!(after.pages, before.pages, "{kind}");
+        assert_eq!(after.resources.len(), before.resources.len(), "{kind}");
+    }
 }

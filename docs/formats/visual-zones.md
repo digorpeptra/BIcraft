@@ -53,6 +53,7 @@ What was not set goes first, in the order it always did; what was set goes last,
   the room; nowhere, it is left out and said.
 - A chart that would leave the names of its axes no room: its edge moves so that they are whole, and it is said. Names are never cut nor dropped for a zone.
 - A band that would leave the chart less than 60 px is given less, and it is said.
+- A zone of a legend that is not drawn (the names stand at the ends of the lines or beside the parts, or it is switched off) has no effect, and it is said (`noLegend`).
 - No text is drawn over another unless `over` is set; a legend over the chart then stands on a plate of the ground's colour.
 
 ## By hand

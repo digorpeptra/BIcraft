@@ -16,10 +16,10 @@ use serde_json::{Value, json};
 use super::table::{
     BAR, Scroll, anchored, heading, line_of, names_in, opts_of, scroll_bar, value_text_as, whole, zone,
 };
-use super::waterfall::DECREASE;
+use super::waterfall::{DECREASE, INCREASE};
 use super::{
     GRID_STYLES, Out, PAD, cell_num, circle, est, fit, grid_line, line, link_ink, look_of, opt_bool,
-    opt_color, opt_enum, opt_num, opt_text, options_of, rect, styled_line, text_in,
+    opt_color, opt_enum, opt_num, opt_text, options_of, poly, rect, styled_line, text_in,
 };
 use crate::inks::Ink;
 use crate::look::{mix, text_w};
@@ -52,6 +52,80 @@ const ROOMIER: f64 = 8.0;
 const TWO_MONTHS: f64 = 62.0 * super::MS_PER_DAY;
 const NO_DATES: &str = "A line for each row needs a date field last in Columns.";
 const NO_VALUE: &str = "The value to draw as bars is not one of the matrix's.";
+/// What is said of a value to colour that is none of the matrix's.
+const NO_RULED: &str = "The value to color by rule is not one of the matrix's.";
+/// The room of an icon before the figure of its cell.
+const ICON_W: f64 = 14.0;
+/// What the rule of the cells colours.
+const PAINTS: &[&str] = &["ground", "text", "icon"];
+/// Its colours between the lowest and the highest.
+const MIDDLE: &str = "#E3A93C";
+
+/// The colours and icons of the cells of one value (options `rules…`): by the author's limits, else along the values of its
+/// members' columns. Totals have none: they are no members.
+struct Rules {
+    /// The value's place.
+    v: usize,
+    /// `ground`, `text` or `icon`.
+    paint: String,
+    /// The colours from the lowest to the highest.
+    inks: [String; 3],
+    /// The limits set, in their order.
+    limits: Vec<f64>,
+    /// The least and the greatest value.
+    span: (f64, f64),
+}
+
+impl Rules {
+    /// The part of a value: 0 the lowest, 2 the highest. One limit makes two parts; none, three equal ones.
+    fn part(&self, v: f64) -> usize {
+        let (lo, hi) = self.span;
+        let third = (hi - lo) / 3.0;
+        match self.limits.as_slice() {
+            [] if v < lo + third => 0,
+            [] if v < hi - third => 1,
+            [a, ..] if v < *a => 0,
+            [_, b, ..] if v < *b => 1,
+            _ => 2,
+        }
+    }
+
+    /// The colour of a value: its part's, or along the three without a limit.
+    fn ink(&self, v: f64) -> String {
+        let [low, middle, high] = &self.inks;
+        let (lo, hi) = self.span;
+        if self.limits.is_empty() && hi > lo {
+            let t = ((v - lo) / (hi - lo) * 2.0).clamp(0.0, 2.0);
+            return if t <= 1.0 {
+                mix(low, middle, t)
+            } else {
+                mix(middle, high, t - 1.0)
+            };
+        }
+        match self.part(v) {
+            0 => low,
+            1 => middle,
+            _ => high,
+        }
+        .clone()
+    }
+
+    /// The icon of a value at `x`, `cy`: a triangle down, a dot, a triangle up, each in its part's colour.
+    fn icon(&self, v: f64, x: f64, cy: f64) -> Prim {
+        let part = self.part(v);
+        let ink = self.inks.get(part).map_or("", String::as_str);
+        let (a, b) = if part == 0 {
+            (cy - 3.5, cy + 3.5)
+        } else {
+            (cy + 3.5, cy - 3.5)
+        };
+        if part == 1 {
+            circle(x + 4.0, cy, 3.5, ink, 1.0)
+        } else {
+            poly(&[(x, a), (x + 8.0, a), (x + 4.0, b)], ink, 1.0)
+        }
+    }
+}
 
 /// A column: its members' names from the top level (a total's last is its name), each one's own
 /// number, and its value's index.
@@ -163,6 +237,9 @@ fn row_of<'a>(input: &Value, r: &'a Value) -> Row<'a> {
     }
 }
 
+/// The room of the arrow beside the header the rows are sorted by.
+const ARROW: f64 = 11.0;
+
 /// Lays out `{body: [{depth, label, state, total, cells, formats?}…], cols: [{path, ids, v, at?}…], names,
 /// formats, rowName, options, text, first, firstAcross}` in a `w`×`h` visual.
 pub fn layout(input: &Value, w: f64, h: f64) -> Out {
@@ -266,6 +343,55 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             *scale = (scale.0.min(v), scale.1.max(v), scale.2.max(w));
         }
     }
+    let rule_name = o.get("rulesValue").and_then(Value::as_str).unwrap_or("").trim();
+    let rule_v = if !opt_bool(o, "rulesShow", false) {
+        None
+    } else if rule_name.is_empty() {
+        Some(0)
+    } else {
+        let at = names
+            .iter()
+            .position(|n| n.trim().to_lowercase() == rule_name.to_lowercase());
+        out.cuts.add(NO_RULED, usize::from(at.is_none()));
+        at
+    };
+    let ruled_by =
+        |v: usize, s: &Shown| s.line.is_empty() && !totals(s.at) && cols.get(s.at).is_some_and(|c| c.v == v);
+    let rules = rule_v.map(|v| {
+        let seen = |key: &str, c: &str| opt_color(o, key, &crate::identity::seen(&k, c));
+        let mut limits: Vec<f64> = ["rulesLimit1", "rulesLimit2"]
+            .iter()
+            .filter_map(|key| cell_num(o.get(*key)))
+            .collect();
+        limits.sort_by(f64::total_cmp);
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for s in shown.iter().filter(|s| ruled_by(v, s)) {
+            for r in body.iter().take(m) {
+                if let Some(v) = cell_num(r.get("cells").and_then(|c| c.get(s.at))) {
+                    (lo, hi) = (lo.min(v), hi.max(v));
+                }
+            }
+        }
+        Rules {
+            v,
+            paint: opt_enum(o, "rulesPaint", PAINTS, "ground").to_string(),
+            inks: [
+                seen("rulesLow", DECREASE),
+                seen("rulesMiddle", MIDDLE),
+                seen("rulesHigh", INCREASE),
+            ],
+            limits,
+            span: if lo <= hi { (lo, hi) } else { (0.0, 0.0) },
+        }
+    });
+    let ruled = |s: &Shown| rules.as_ref().filter(|u| ruled_by(u.v, s));
+    let iconed = |s: &Shown| {
+        if ruled(s).is_some_and(|u| u.paint == "icon") {
+            ICON_W
+        } else {
+            0.0
+        }
+    };
     let few = m.min(MEASURED).min((MEASURED_CELLS / cols.len().max(1)).max(8));
     let measured: Vec<Row<'_>> = body
         .iter()
@@ -336,7 +462,7 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 .iter()
                 .fold(est(&head(c), cs), |a, r| a.max(est(&cell(r, i), vs)));
             let bar = if barred(s) { BAR_W } else { 0.0 };
-            (widest + 16.0).clamp(COL_MIN, COL_MAX) + bar
+            (widest + 16.0).clamp(COL_MIN, COL_MAX) + bar + iconed(s)
         })
         .collect();
     let mut sum: f64 = wide.iter().sum();
@@ -434,7 +560,35 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         k.label.to_string()
     };
     back(&mut out, all, top, y0 - top, &head_fill);
-    let corner = fit(&row_name, cs, hw - 8.0);
+    // what the headers sort by, where a click on one can (`sort`: the value, or -1 for the rows, and its direction)
+    let sort = input.get("sort").filter(|s| s.is_object());
+    let by = sort.and_then(|s| Some((s.get("v")?.as_i64()?, s.get("desc")?.as_bool()?)));
+    let sorted = |v: i64| by.filter(|(of, _)| *of == v).map(|(_, desc)| desc);
+    let arrow = |out: &mut Out, x: f64, cy: f64, desc: bool| {
+        let d = if desc { 2.5 } else { -2.5 };
+        out.prims.push(poly(
+            &[(x - 7.0, cy - d), (x, cy - d), (x - 3.5, cy + d)],
+            &head_ink,
+            1.0,
+        ));
+    };
+    let beside = hw - 8.0 - if sorted(-1).is_some() { ARROW } else { 0.0 };
+    let corner = fit(&row_name, cs, beside);
+    if sort.is_some() && !row_name.is_empty() && hw > 8.0 {
+        let z = out.prims.len();
+        out.prims.push(zone(x0, top, hw, y0 - top));
+        let with: Vec<usize> = if corner.is_empty() {
+            Vec::new()
+        } else {
+            vec![z + 1]
+        };
+        out.hit_at(
+            -1,
+            z,
+            json!({"with": with, "part": "corner", "r": -1, "c": -1, "sort": -1, "label": row_name}),
+        );
+    }
+    let by_rows = sorted(-1).filter(|_| !corner.is_empty());
     if !corner.is_empty() {
         out.prims.push(dressed(
             text_w(
@@ -449,6 +603,9 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             ),
             &ct,
         ));
+    }
+    if let Some(desc) = by_rows {
+        arrow(&mut out, x0 + hw - 6.0, y0 - head_h / 2.0, desc);
     }
     for l in 0..heads {
         let y = top + l as f64 * head_h;
@@ -493,7 +650,9 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             if !label.is_empty() {
                 let z = out.prims.len();
                 out.prims.push(zone(*xa, y, xb - xa, head_h));
-                let text = fit(&label, cs, room);
+                let marked = sorted(c.v as i64).filter(|_| of_values && sort.is_some());
+                let side = if marked.is_some() { ARROW } else { 0.0 };
+                let text = fit(&label, cs, room - side);
                 let mut more = Vec::new();
                 if !text.is_empty() {
                     let align = match head_align {
@@ -501,20 +660,24 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                         "auto" => "end",
                         a => a,
                     };
-                    let (x, a) = anchored(align, xa + 8.0, xb - 8.0);
+                    let (x, a) = anchored(align, xa + 8.0, xb - 8.0 - side);
                     more.push(out.prims.len());
                     out.prims.push(dressed(
                         text_w(x, y + head_h / 2.0, text, cs, &head_ink, a, 0.0, 600),
                         &ct,
                     ));
                 }
+                if let Some(desc) = marked {
+                    arrow(&mut out, xb - 8.0, y + head_h / 2.0, desc);
+                }
                 // (the header of a line is no member's)
                 if !dates {
-                    out.hit_at(
-                        -1,
-                        z,
-                        json!({"with": more, "part": "col", "r": -1, "c": s.at, "level": l, "label": label}),
-                    );
+                    let mut hit =
+                        json!({"with": more, "part": "col", "r": -1, "c": s.at, "level": l, "label": label});
+                    if of_values && sort.is_some() {
+                        hit["sort"] = json!(c.v);
+                    }
+                    out.hit_at(-1, z, hit);
                 }
                 if l + 1 < heads {
                     out.prims
@@ -611,9 +774,21 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 continue;
             }
             let bar = barred(shown) && !r.total;
-            let s = fit(&cell(r, c), vs, cw - 12.0);
+            let rule = ruled(shown).filter(|_| !r.total).zip(cell_num(r.cells.get(c)));
+            let lead = iconed(shown);
+            let s = fit(&cell(r, c), vs, cw - 12.0 - lead);
             if s.is_empty() {
                 continue;
+            }
+            let mut ink = k.label.to_string();
+            if let Some((u, v)) = rule.filter(|(u, _)| u.paint == "ground") {
+                let fill = u.ink(v);
+                let mut p = rect(*x, y, *cw, row_h, &fill, 1.0);
+                if let Prim::Rect { deco, .. } = &mut p {
+                    deco.role = "band";
+                }
+                out.prims.push(p);
+                ink = k.on(&fill, &fill);
             }
             let z = out.prims.len();
             out.prims.push(zone(*x, y, *cw, row_h));
@@ -629,11 +804,24 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 value_align
             };
             let mut with = Vec::new();
+            if let Some((u, v)) = rule.filter(|(u, _)| u.paint != "ground") {
+                if lead > 0.0 && *cw >= lead + 16.0 {
+                    with.push(out.prims.len());
+                    out.prims.push(u.icon(v, x + 8.0, cy));
+                } else if lead <= 0.0 {
+                    let on = if value_fill.is_empty() {
+                        &k.surface
+                    } else {
+                        &value_fill
+                    };
+                    ink = crate::identity::reads(&k, &u.ink(v), on, on);
+                }
+            }
             if bar && let Some(v) = cell_num(r.cells.get(c)) {
                 let (lo, hi, texts) = scales.get(usize::from(summed)).copied().unwrap_or_default();
-                let wide = cw - 8.0 - texts - 16.0;
+                let wide = cw - 8.0 - lead - texts - 16.0;
                 if hi > lo && wide >= 8.0 {
-                    let x_of = |v: f64| x + 8.0 + (v - lo) / (hi - lo) * wide;
+                    let x_of = |v: f64| x + 8.0 + lead + (v - lo) / (hi - lo) * wide;
                     let (a, b) = (x_of(0.0).min(x_of(v)), x_of(0.0).max(x_of(v)));
                     let high = (row_h - 8.0).clamp(4.0, 16.0);
                     let fill = if v < 0.0 { &low_fill } else { &bar_fill };
@@ -650,9 +838,15 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
                 }
             }
             with.push(out.prims.len());
-            let (vx, va) = anchored(align, x + 8.0, x + cw - 8.0);
+            let (vx, va) = anchored(align, x + 8.0 + lead, x + cw - 8.0);
             let value = text_w(vx, cy, s, vs, &k.label, va, 0.0, weight);
-            out.prims.push(totalled(value, &vt, r.total || summed));
+            let mut value = totalled(value, &vt, r.total || summed);
+            if rule.is_some_and(|(u, _)| u.paint != "icon")
+                && let Prim::Text { fill, .. } = &mut value
+            {
+                *fill = ink;
+            }
+            out.prims.push(value);
             out.hit_at(
                 at as i64,
                 z,

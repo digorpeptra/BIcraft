@@ -213,6 +213,8 @@ struct G {
     st: TextOpts,
     rt: TextOpts,
     vs_own: Option<f64>,
+    /// How much wider the value's font is than the layouts take a letter to be.
+    wide: f64,
     min_text: String,
     max_text: String,
     /// The variance line (empty without a target or previous value) and its ink.
@@ -522,6 +524,7 @@ fn prepare(input: &Value, k: &Look, keep: &[usize], shared: Option<Shared>) -> O
             String::new()
         },
         vs_own: (tl.set.size > 0.0).then_some(tl.set.size),
+        wide: crate::identity::wider_in(k, "values", &tl),
         tl,
         min_text: fmt_num(min, &scale_f, lang),
         max_text: fmt_num(max, &scale_f, lang),
@@ -795,7 +798,7 @@ fn arc_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f64,
         let mut boxes = Vec::new();
         let broad = if k.earlier { est } else { broad };
         if !s.is_empty() {
-            let sw = broad(&s, vs) / 2.0;
+            let sw = broad(&s, vs).max(est(&s, vs) * g.wide) / 2.0;
             boxes.push((cx - sw, vy - vs / 2.0, cx + sw, vy + vs / 2.0));
         }
         if let Some((v, size)) = pick {
@@ -904,7 +907,7 @@ fn bullet_style(out: &mut Out, k: &Look, g: &G, input: &Value, trend: bool, w: f
     };
     let hy = over + PAD + vs / 2.0 + 2.0;
     let s = whole_text(g, vs, (w - 2.0 * PAD) * 0.6);
-    let room = w - 2.0 * PAD - est(&s, vs) - 12.0;
+    let room = w - 2.0 * PAD - est(&s, vs) * g.wide - 12.0;
     if !s.is_empty() {
         out.hit(g.row as i64, g.value_hit());
         out.prims.push(dressed(
@@ -1182,7 +1185,7 @@ fn zone_style(out: &mut Out, k: &Look, g: &G, input: &Value, w: f64, h: f64) {
     );
     let s = whole_text(g, vs, inner * 0.6);
     let mut y = PAD + vs + 4.0;
-    let wide = est(&s, vs);
+    let wide = est(&s, vs) * g.wide;
     let hy = PAD + vs / 2.0 + 2.0;
     if !s.is_empty() {
         out.hit(g.row as i64, g.value_hit());
@@ -1374,11 +1377,11 @@ fn zone_style(out: &mut Out, k: &Look, g: &G, input: &Value, w: f64, h: f64) {
     }
 }
 
-/// The size the value is written at: `size`, less when it takes more than `room` pixels and no
-/// size was set (a number cut short is another number).
+/// The size the value is written at: `size`, less when it takes more than `room` pixels (a number cut short is
+/// another number, and one left out is none).
 fn whole_size(g: &G, size: f64, room: f64) -> f64 {
-    let wide = est(&g.val_text, size);
-    if g.vs_own.is_some() || wide <= room || room <= 0.0 {
+    let wide = est(&g.val_text, size) * g.wide;
+    if wide <= room || room <= 0.0 {
         return size;
     }
     // (a hair less: the division rounds)
@@ -1387,7 +1390,7 @@ fn whole_size(g: &G, size: f64, room: f64) -> f64 {
 
 /// The value where it is whole in `room` pixels at `size`, else nothing.
 fn whole_text(g: &G, size: f64, room: f64) -> String {
-    if est(&g.val_text, size) <= room {
+    if est(&g.val_text, size) * g.wide <= room {
         g.val_text.clone()
     } else {
         String::new()

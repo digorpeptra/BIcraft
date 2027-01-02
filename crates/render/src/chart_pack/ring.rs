@@ -605,7 +605,14 @@ fn one(input: &Value, (w, h): (f64, f64), whose: &Whose<'_>) -> (Out, [f64; 4], 
                 side_legend::width(&k, &title, names, Key::Bar, tg.set.size, w)
             };
             let side = if side_legend::aside(at) {
-                wide(w).max(wide(1e4).min((w - h).floor()))
+                // (half of a visual no wider than high too, where the names are whole in it)
+                let whole = wide(1e4);
+                let most = if whole < side_legend::most(&k) {
+                    (w - h).max(w / 2.0)
+                } else {
+                    w - h
+                };
+                wide(w).max(whole.min(most.floor()))
             } else {
                 0.0
             };
@@ -957,8 +964,10 @@ fn middle(
     if size < 9.0 {
         return;
     }
-    let ns = k.name.min(size);
-    let below = crate::room::name(&name, ns, 2.0 * r0 * 0.66 / wn);
+    // (the word is written smaller before it is cut)
+    let room = 2.0 * r0 * 0.66 / wn;
+    let ns = crate::room::name_size(&name, k.name.min(size), room);
+    let below = crate::room::name(&name, ns, room);
     let two = !below.is_empty() && size / 2.0 + ns * 1.5 <= r0 * 0.7;
     let up = if two { ns * 0.62 } else { 0.0 };
     let ink = &tl.set.color;

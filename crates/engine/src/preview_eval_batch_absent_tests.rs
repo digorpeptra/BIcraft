@@ -3,7 +3,10 @@
 //!
 //! `BICRAFT_FUZZ_CASES` and `BICRAFT_FUZZ_SEED` run more or others, `BICRAFT_FUZZ_ROWS` larger tables (`preview_eval_batch_tests.rs`).
 
-use super::super::same_tests::{Draw, several, wider};
+use bicraft_vertipaq::CellValue;
+use serde_json::{Value, json};
+
+use super::super::same_tests::{Draw, Few, fresh, inject, run, session, several, text, wider};
 use super::tests::{Family, compared};
 
 /// A table of members. Those of a table without a key are filters by their rows.
@@ -52,8 +55,7 @@ fn had(r: &mut Draw, of: &str) -> String {
         2 => "[Held]".into(),
         3 if r.has_many() => "[Aims]".into(),
         4 => format!("CALCULATE({x}, CROSSFILTER(Sales[Prod], Prod[Id], BOTH))"),
-        // (groups of a table without a key that filter within their own rows are refused: G1483)
-        5 if !of.starts_with("SUMMARIZE") => format!("CALCULATE({x}, {of})"),
+        5 => format!("CALCULATE({x}, {of})"),
         _ => format!("CALCULATE({x})"),
     }
 }
@@ -197,4 +199,56 @@ fn groupings_in_cells_under_rows_where_rows_lead_to_several() {
 #[test]
 fn groupings_in_cells_under_rows_and_roles() {
     compared(|r| several(r, true), GROUPED);
+}
+
+/// Whether a member has nothing is told by as few requests of the store as whether it has little, where the rows that are members are
+/// related many-to-many to the facts (G1481): with a key and without, filtered one way and both, members on one row or several.
+#[test]
+fn nothing_is_judged_by_no_more_requests_than_little() {
+    for (key, cross, rows) in [(false, "single", 60), (true, "single", 60), (false, "both", 160)] {
+        let mut d = Few::new();
+        for k in 0..400 {
+            let member = text(format!("t{}", k * 7 % 30));
+            d.row("Sales", &[("Tag", member), ("Qty", CellValue::Int(1 + k % 5))]);
+        }
+        for k in 0..rows {
+            let size = if key { k } else { k % 5 };
+            let member = text(format!("t{}", k % 40));
+            let squad = text(format!("s{}", k % 7));
+            d.row(
+                "Team",
+                &[("Tag", member), ("Squad", squad), ("Size", CellValue::Int(size))],
+            );
+        }
+        let mut s = session(&d.0);
+        let ends = json!({"from": "Sales[Tag]", "to": "Team[Tag]", "from_cardinality": "many", "to_cardinality": "many",
+                          "cross_filter": cross});
+        run(&mut s, "relationship.add", ends);
+        inject(&s, &d.0);
+        let mut asked = |test: &str| {
+            fresh(&mut s);
+            let q = format!(
+                "EVALUATE SUMMARIZECOLUMNS(Sales[Tag], \"a\", COUNTROWS(FILTER(Team, {test}))) ORDER BY Sales[Tag]"
+            );
+            let told = run(&mut s, "dax.evaluate", json!({"query": q, "detail": true}));
+            let requests = told["detail"]["storage_requests"].as_u64().unwrap();
+            (told["results"][0]["rows"].clone(), requests)
+        };
+        let little: (Value, u64) = asked("CALCULATE(SUM(Sales[Qty])) < 1");
+        for test in [
+            "ISBLANK(CALCULATE(SUM(Sales[Qty])))",
+            "NOT NOT ISBLANK(CALCULATE(SUM(Sales[Qty])))",
+            "ISEMPTY(RELATEDTABLE(Sales))",
+            "CALCULATE(COUNTROWS(Sales)) = 0",
+        ] {
+            let nothing = asked(test);
+            assert_eq!(nothing.0, little.0, "{test}, key {key}, {cross}");
+            assert!(
+                nothing.1 <= little.1 + 2,
+                "{test}, key {key}, {cross}: {} requests for {}",
+                nothing.1,
+                little.1
+            );
+        }
+    }
 }

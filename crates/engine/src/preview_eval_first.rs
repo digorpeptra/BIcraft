@@ -58,6 +58,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
+use bicraft_env::seams::Seam;
 use bicraft_model::DataType;
 use bicraft_report::{FieldRef, Visual};
 use bicraft_scan::pool;
@@ -68,9 +69,10 @@ use super::super::some_ranks::{Column, Ranks, dear};
 use super::super::store::Miss;
 use super::super::{
     Ctx, Fail, GROUP_BLOCK, Grid, Near, Out, PreviewLimits, Query, Ranked, Reach, Sorter, Total, compare,
-    each_once, order_spec, rank_each, rank_keys,
+    each_once, order_spec, out_num, rank_each, rank_keys,
 };
 use super::held::Shift;
+use super::leading::near::ByRows;
 use super::storage::Wanted;
 use super::{
     ColId, Combos, Engine, Env, FCtx, Field, Narrowed, Scope, TabId, out_v, planned_columns, row_of, visible,
@@ -94,6 +96,8 @@ thread_local! {
     pub(in crate::preview) static NARROWED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The times the rows of a table were read to find its next combinations in the order of a visual on this thread.
     pub(in crate::preview) static WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The visuals of many groups, some of which lack the value that orders them, of which every value was made, on this thread.
+    pub(in crate::preview) static EVERY_VALUE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The candidates asked of the plan by blocks on this thread.
     pub(in crate::preview) static ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -151,7 +155,7 @@ fn rows_at_first(n: usize) -> usize {
 const COUNTED_VALUES: usize = crate::preview::limit(1 << 20, 16);
 
 /// Most combinations of one table counted ([`Walk::count`]): a key each, about 50 MB.
-const MAX_COUNTED: usize = 2_000_000;
+const MAX_COUNTED: Seam = crate::preview::seam("first::MAX_COUNTED", 2_000_000, 400);
 
 /// The first rows of visual `v` an export writes (`rows_per_visual`), in its order, each its
 /// fields' values as [`super::evaluate`] makes them, in the orders the module's rules read;
@@ -186,7 +190,9 @@ pub(in crate::preview) fn refused_at_once(
     let mut eng = Engine::of_visual(ctx);
     let (fields, ..) = visual_fields(&mut eng, v, q)?;
     let groups = eng.group_cols.clone();
-    let base = eng.outer_ctx(q.filters)?;
+    let mut base = eng.outer_ctx(q.filters)?;
+    eng.visual_without_idle(&mut base, fields.iter().filter_map(Field::item));
+    eng.set_groups_aside(&fields, &base)?;
     let items = fields.iter().take(v.fields.len()).filter_map(Field::item);
     if eng.rows_behind(items, &Env::new(), &base, &groups).is_some() {
         return Ok(None);
@@ -197,12 +203,87 @@ pub(in crate::preview) fn refused_at_once(
     Ok((crossed > most).then(|| Fail::Unsupported(format!("more than {most} {}", super::CANDIDATES_CAP))))
 }
 
+/// [`first_rows`] of a visual in the order of a value that its rows bound ([`super::leading::near`]), with how many it has where that is
+/// known without the others' values. `None`: another visual, or one of few rows.
+pub(in crate::preview) fn first_by_value(
+    ctx: &mut Ctx<'_>,
+    v: &Visual,
+    q: &Query<'_>,
+) -> Result<Option<Grid>, Fail> {
+    let is_column = |b: &bicraft_report::FieldBinding| matches!(b.field, FieldRef::Column { .. });
+    let columns: Vec<bool> = v.fields.iter().map(is_column).collect();
+    let spec = order_spec(v, &columns);
+    let column = |at: Option<&(usize, bool)>| at.is_none_or(|(at, _)| columns.get(*at) != Some(&false));
+    if !q.extra.is_empty() || q.conditions || column(spec.first()) || !column(spec.get(1)) {
+        return Ok(None);
+    }
+    let most = super::max_column_candidates();
+    {
+        let mut eng = Engine::of_visual(ctx);
+        let (fields, ..) = visual_fields(&mut eng, v, q)?;
+        let groups = eng.group_cols.clone();
+        let base = eng.outer_ctx(q.filters)?;
+        let items: Vec<_> = fields
+            .iter()
+            .take(v.fields.len())
+            .filter_map(Field::item)
+            .collect();
+        eng.set_groups_aside(&fields, &base)?;
+        if groups.is_empty() || !eng.can_follow(items.iter().copied()) {
+            return Ok(None);
+        }
+        let behind = eng.rows_behind(items.iter().copied(), &Env::new(), &base, &groups);
+        // (the error of a row that is not made is to be told)
+        if !behind.is_some_and(|t| t.len() == 1)
+            || !(eng.of_own_rows(&items)? || eng.fails_nowhere(&items)?)
+        {
+            return Ok(None);
+        }
+        let pages = match eng.ctx.st.near {
+            Near::No => PAGES,
+            _ => PAGES_NEAR,
+        };
+        if eng.most_groups(&groups)? <= eng.ctx.limits.rows_per_visual.saturating_mul(pages) {
+            return Ok(None);
+        }
+    }
+    rows_known(ctx, v, q, (false, false), Some(most))
+}
+
 /// [`first_rows`]; `counted`: as [`first_counted`] gives them; `crossed`: there are more combinations than are evaluated at once.
 fn rows_in_order(
     ctx: &mut Ctx<'_>,
     v: &Visual,
     q: &Query<'_>,
-    (counted, crossed): (bool, bool),
+    how: (bool, bool),
+) -> Result<Option<Grid>, Fail> {
+    rows_known(ctx, v, q, how, None)
+}
+
+/// [`rows_in_order`]; `known`: as [`first_by_value`] gives them and nothing else, counted up to so many.
+fn rows_known(
+    ctx: &mut Ctx<'_>,
+    v: &Visual,
+    q: &Query<'_>,
+    how: (bool, bool),
+    known: Option<usize>,
+) -> Result<Option<Grid>, Fail> {
+    let mut tied = false;
+    let made = rows_told(ctx, v, q, (how, known), (false, &mut tied))?;
+    match tied {
+        true => rows_told(ctx, v, q, (how, known), (true, &mut tied)),
+        false => Ok(made),
+    }
+}
+
+/// [`rows_known`]; `every`: every value of every group is made ([`of_every_value`]), as is to be asked for where `tied` is set: the rows
+/// without the value they are in the order of are looked for among others, two of which tie.
+fn rows_told(
+    ctx: &mut Ctx<'_>,
+    v: &Visual,
+    q: &Query<'_>,
+    ((counted, crossed), known): ((bool, bool), Option<usize>),
+    (every, tied): (bool, &mut bool),
 ) -> Result<Option<Grid>, Fail> {
     let n = ctx.limits.rows_per_visual;
     let until = deadline(ctx.limits.budget);
@@ -229,7 +310,11 @@ fn rows_in_order(
             if !spec.iter().skip(values).all(|(j, _)| column(*j)) {
                 return Ok(None);
             }
-            match valued(ctx, v, q, &is_column, (&spec, values))? {
+            let told = match every {
+                true => of_every_value(ctx, v, q)?,
+                false => valued(ctx, v, q, &is_column, (&spec, values), known)?,
+            };
+            match told {
                 Some(rows) => Some((at, desc, rows)),
                 None => return Ok(None),
             }
@@ -261,7 +346,9 @@ fn rows_in_order(
     if order.len() != groups.len() {
         return Ok(None);
     }
-    let base = eng.outer_ctx(q.filters)?;
+    let mut base = eng.outer_ctx(q.filters)?;
+    eng.visual_without_idle(&mut base, fields.iter().filter_map(Field::item));
+    eng.set_groups_aside(&fields, &base)?;
     let valued = fields.iter().take(shown).any(|f| !matches!(f, Field::Group(_)));
     let narrowed = Narrowed::of(valued || q.conditions);
     // columns of several tables: the combinations the values' rows hold, not every crossing
@@ -361,14 +448,12 @@ fn rows_in_order(
     if counted && met.is_none() {
         return Ok(None);
     }
-    // (the first ones are evaluated together, once all of them are found)
-    let together = AT_ONCE.min(n.saturating_add(1)).min(eng.max_candidates);
     let too_long = |eng: &mut Engine<'_, '_>| -> Result<(), Fail> {
         let known = crossed && by_value.is_none() && eng.store.is_some();
         // (what tells it is not of the visual's own work: one that has just enough is shown)
         let (work, most) = (eng.work, std::mem::replace(&mut eng.max_work, u64::MAX));
         let long = match known {
-            true => eng.walk_is_too_long((&base, narrowed), &groups, &order, (together, most)),
+            true => eng.walk_is_too_long((&base, narrowed), &groups, &order, most),
             false => Ok(false),
         };
         (eng.work, eng.max_work) = (work, most);
@@ -383,8 +468,10 @@ fn rows_in_order(
     };
     let begun = |eng: &mut Engine<'_, '_>| -> Result<Option<Walk>, Fail> {
         too_long(eng)?;
+        let under = eng.listed_under(&base, &groups)?;
+        let lists = under.as_ref().unwrap_or(&base);
         let mut walk = eng.listing(valued, |eng| {
-            Walk::new(eng, &base, &groups, &order, (n, narrowed))
+            Walk::new(eng, lists, &groups, &order, (n, narrowed))
         })?;
         // (measures of other days than the cell's: the rows of those days)
         if let Some(walk) = &mut walk
@@ -396,11 +483,14 @@ fn rows_in_order(
         }
         Ok(walk)
     };
+    // (by a value that no row lacks, the rows are those of its groups)
+    let told = by_value.as_ref().is_some_and(|(.., rows)| rows.valued);
     let mut walk = match met {
         Some(_) => None,
+        None if told => None,
         None => begun(&mut eng)?,
     };
-    if walk.is_none() && met.is_none() {
+    if walk.is_none() && met.is_none() && !told {
         return Ok(None);
     }
     // the groups come in the visual's order: every grouping column but the last changes slower
@@ -426,7 +516,7 @@ fn rows_in_order(
         shown,
         base: &base,
         groups: &groups,
-        there: eng.groups_over_tables(&base, &groups)?,
+        there: eng.groups_over_tables(&base, &groups, None)?,
         named: &named,
     };
     if let Some(met) = &mut met
@@ -445,6 +535,61 @@ fn rows_in_order(
     #[cfg(test)]
     COUNTED.with(|n| n.set(n.get().saturating_add(usize::from(counted))));
     let total = match (by_value, walk) {
+        (Some((.., rows)), None) => {
+            // (they show nothing else: these are their rows)
+            let same = rows.fields.iter().copied().eq(0..shown) && fields.len() == shown;
+            let found = match same {
+                true => None,
+                false => rows.groups_of(&mut eng, n.saturating_add(1), &fields, &groups)?,
+            };
+            if !same && found.is_none() {
+                return Ok(None);
+            }
+            let first = found.unwrap_or_default();
+            if same {
+                made.kept = rows.rows.iter().take(n.saturating_add(1)).cloned().collect();
+            }
+            let items: Vec<_> = fields.iter().take(shown).filter_map(Field::item).collect();
+            if eng.same_beside(&items) {
+                // (their values are what they are beside a filter on the cells' own)
+                let mut under = base.child();
+                under
+                    .filters
+                    .extend(eng.values_met(&groups, first.iter().map(Vec::as_slice))?);
+                made.under = Some(under);
+            } else {
+                eng.wanted = wanted_of(&mut eng, &groups, first.iter())?;
+            }
+            for cand in &first {
+                if !made.take(&mut eng, cand, false, None)? {
+                    break;
+                }
+            }
+            made.those_waiting(&mut eng)?;
+            eng.wanted = Vec::new();
+            match (rows.more, known) {
+                (true, Some(most)) => {
+                    let facts = eng.rows_behind(items.iter().copied(), &Env::new(), &base, &groups);
+                    let Some([facts]) = facts.as_deref() else {
+                        return Ok(None);
+                    };
+                    let told = eng.shown_cells(&items, *facts, &groups, (&base, most))?;
+                    let told = match told {
+                        None if rows.full => eng.rows_hold(*facts, &base, &groups, most)?,
+                        told => told.map(|(all, _)| all),
+                    };
+                    bicraft_env::timings::mark("first rows by value: counted");
+                    match told {
+                        Some(all) if all <= most => Total::Counted(all),
+                        Some(_) => Total::Over(n),
+                        // (the whole says how many there are)
+                        None => return Ok(None),
+                    }
+                }
+                (true, None) => Total::Over(n),
+                (false, _) => Total::Counted(rows.total),
+            }
+        }
         (_, None) => match rows {
             Some(all) if skip > 0 => Total::Window { before: skip, all },
             rows => rows.map_or(Total::All, Total::Counted),
@@ -457,6 +602,7 @@ fn rows_in_order(
         }
         (Some((at, desc, rows)), Some(mut walk)) => {
             if !walk.strict() {
+                *tied = known.is_none() && !every;
                 return Ok(None);
             }
             // the groups whose value is not blank, in the visual's order: the first ones, and every
@@ -464,29 +610,14 @@ fn rows_in_order(
             let every = rows.total <= n;
             let read = match desc && !every {
                 true => n,
-                false if rows.rows.len() <= MAX_COUNTED => rows.rows.len(),
+                false if rows.rows.len() <= MAX_COUNTED.get() => rows.rows.len(),
                 false => n,
             };
             // (sorted by several values, those whose values are all blank may come between others)
             let read = if values > 1 { rows.rows.len() } else { read };
-            let mut a: Vec<Vec<u32>> = Vec::with_capacity(read.min(rows.rows.len()));
-            for row in rows.rows.iter().take(read) {
-                let mut cand = vec![0u32; groups.len()];
-                for (p, j) in rows.fields.iter().enumerate() {
-                    if let Some(Field::Group(gi)) = fields.get(*j) {
-                        let (Some(c), Some(o)) = (groups.get(*gi), row.get(p)) else {
-                            return Ok(None);
-                        };
-                        let Some(code) = eng.code_of(*c, &out_v(o))? else {
-                            return Ok(None);
-                        };
-                        if let Some(slot) = cand.get_mut(*gi) {
-                            *slot = code;
-                        }
-                    }
-                }
-                a.push(cand);
-            }
+            let Some(mut a) = rows.groups_of(&mut eng, read, &fields, &groups)? else {
+                return Ok(None);
+            };
             // when `a` holds every group whose value is not blank, the others are the groups with
             // a blank value, found without evaluating the groups of `a`: an ascending sort's
             // first rows, however many groups have a value
@@ -510,15 +641,7 @@ fn rows_in_order(
             let one = walk.held();
             // the groups of `a` are known before they are evaluated: a grouped scan by a grouping
             // column keeps their groups only (`Wanted`)
-            let mut asked = Vec::with_capacity(groups.len());
-            for (gi, c) in groups.iter().enumerate() {
-                let card = eng.col(*c)?.values.len();
-                asked.extend(Wanted::new(
-                    *c,
-                    card,
-                    a.iter().chain(&after).filter_map(|cand| cand.get(gi).copied()),
-                ));
-            }
+            let asked = wanted_of(&mut eng, &groups, a.iter().chain(&after))?;
             let valued_rows =
                 |made: &mut Made<'_>, eng: &mut Engine<'_, '_>, rows: &[Vec<u32>]| -> Result<bool, Fail> {
                     eng.wanted = asked.clone();
@@ -606,6 +729,58 @@ struct Valued {
     total: usize,
     /// How many of `rows` come before a row whose values are all blank.
     before: usize,
+    /// Every row that the visual shows has a value there: none comes besides these.
+    valued: bool,
+    /// There are more than `total`, which are the first ones.
+    more: bool,
+    /// Each group that a row of the facts is in has a value.
+    full: bool,
+}
+
+impl Valued {
+    /// The codes of the grouping columns `groups` in the first `most` of the rows; `None`: a value is none of its column's.
+    fn groups_of(
+        &self,
+        eng: &mut Engine<'_, '_>,
+        most: usize,
+        fields: &[Field],
+        groups: &[ColId],
+    ) -> Result<Option<Vec<Vec<u32>>>, Fail> {
+        let mut all: Vec<Vec<u32>> = Vec::with_capacity(most.min(self.rows.len()));
+        for row in self.rows.iter().take(most) {
+            let mut cand = vec![0u32; groups.len()];
+            for (p, j) in self.fields.iter().enumerate() {
+                if let Some(Field::Group(gi)) = fields.get(*j) {
+                    let (Some(c), Some(o)) = (groups.get(*gi), row.get(p)) else {
+                        return Ok(None);
+                    };
+                    let Some(code) = eng.code_of(*c, &out_v(o))? else {
+                        return Ok(None);
+                    };
+                    if let Some(slot) = cand.get_mut(*gi) {
+                        *slot = code;
+                    }
+                }
+            }
+            all.push(cand);
+        }
+        Ok(Some(all))
+    }
+}
+
+/// The values of each of `groups` that the candidates `cands` have: a grouped scan by one of them keeps their groups only.
+fn wanted_of<'c>(
+    eng: &mut Engine<'_, '_>,
+    groups: &[ColId],
+    cands: impl Iterator<Item = &'c Vec<u32>> + Clone,
+) -> Result<Vec<Wanted>, Fail> {
+    let mut asked = Vec::with_capacity(groups.len());
+    for (gi, c) in groups.iter().enumerate() {
+        let card = eng.col(*c)?.values.len();
+        let codes = cands.clone().filter_map(|cand| cand.get(gi).copied());
+        asked.extend(Wanted::new(*c, card, codes));
+    }
+    Ok(asked)
 }
 
 /// The rows of visual `v` (its fields: `is_column` when a grouping column) of which a value it is
@@ -619,6 +794,7 @@ fn valued(
     q: &Query<'_>,
     is_column: &[bool],
     (spec, values): (&[(usize, bool)], usize),
+    known: Option<usize>,
 ) -> Result<Option<Valued>, Fail> {
     let by = spec.get(..values).unwrap_or_default();
     let keep: Vec<usize> = (0..v.fields.len())
@@ -651,13 +827,23 @@ fn valued(
         extra: &[],
         conditions: false,
     };
+    let behind = value_of_each(ctx, v, q, values)?;
+    if let (Some(alone), [by]) = (behind, by)
+        && let Some(first) = near_first(ctx, (&one, &q1), &keep, *by, alone)?
+    {
+        return Ok(Some(first));
+    }
+    if known.is_some() {
+        return Ok(None);
+    }
+    let valued = behind == Some(true);
     // ascending, every row (up to `MAX_COUNTED`): the groups whose value is blank, which sort
     // first, are then told apart without evaluating them
     let wide = PreviewLimits {
-        rows_per_visual: ctx.limits.rows_per_visual.max(MAX_COUNTED),
+        rows_per_visual: ctx.limits.rows_per_visual.max(MAX_COUNTED.get()),
         ..*ctx.limits
     };
-    let ascending = by.iter().any(|(_, desc)| !*desc);
+    let ascending = !valued && by.iter().any(|(_, desc)| !*desc);
     let limits = if ascending { &wide } else { ctx.limits };
     let mut c = Ctx {
         s: ctx.s,
@@ -688,6 +874,13 @@ fn valued(
         Err(Fail::Unsupported(r)) if r == crate::CANCELLED => return Err(Fail::Unsupported(r)),
         Err(_) => return Ok(None),
     };
+    // (those without a value there are looked for among the others, which are not all held: every value is made instead)
+    if ascending
+        && matches!(g.total, Total::Counted(total) if total > limits.rows_per_visual)
+        && let Some(whole) = of_every_value(ctx, v, q)?
+    {
+        return Ok(Some(whole));
+    }
     if let (Some(held), Total::Counted(total)) = (held, &g.total) {
         let most = limits.rows_per_visual.min(held.len());
         let rows: Vec<Vec<Out>> = (0..most).map(|i| held.row(i)).collect();
@@ -696,6 +889,9 @@ fn valued(
             rows,
             fields: keep,
             total: *total,
+            valued,
+            more: false,
+            full: false,
         }));
     }
     let total = match g.total {
@@ -709,7 +905,132 @@ fn valued(
         rows: g.rows,
         fields: keep,
         total,
+        valued,
+        more: false,
+        full: false,
     }))
+}
+
+/// The first rows of `v` in its order, every value of every group made and held as columns; `None`: they are not.
+fn of_every_value(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>) -> Result<Option<Valued>, Fail> {
+    let n = ctx.limits.rows_per_visual;
+    let as_columns = std::mem::replace(&mut ctx.st.as_columns, AsColumns::wanted(true));
+    let made = super::evaluate_among(ctx, v, q, Some(MOST_GROUPS));
+    let held = ctx.st.as_columns.take();
+    ctx.st.as_columns = as_columns;
+    let mut g = match made {
+        Ok(g) => g,
+        Err(Fail::Unsupported(r)) if r == crate::CANCELLED => return Err(Fail::Unsupported(r)),
+        Err(_) => return Ok(None),
+    };
+    let most = n.saturating_add(1);
+    let (rows, total) = match (held, g.total) {
+        (Some(held), Total::Counted(total)) => {
+            let rows = (0..held.len().min(most)).map(|i| held.row(i)).collect();
+            (rows, total)
+        }
+        // (the first ones of them all, or all where these are few)
+        (None, Total::Counted(_) | Total::All) => {
+            Sorter::new(ctx, v, &g.is_group, &g.groups).sort(&mut g.rows);
+            let total = match g.total {
+                Total::Counted(total) => total.max(g.rows.len()),
+                _ => g.rows.len(),
+            };
+            g.rows.truncate(most);
+            (g.rows, total)
+        }
+        _ => return Ok(None),
+    };
+    if rows.len() < total.min(n) {
+        return Ok(None);
+    }
+    #[cfg(test)]
+    EVERY_VALUE.with(|n| n.set(n.get().saturating_add(1)));
+    Ok(Some(Valued {
+        before: rows.len(),
+        rows,
+        fields: (0..v.fields.len()).collect(),
+        total,
+        valued: true,
+        more: false,
+        full: false,
+    }))
+}
+
+/// Whether the `values` fields that order the rows of `v` are all the values these show, so that each row has one; `false`: they show
+/// others, but each has a row behind it in the one table that makes them all. `None`: a row may have neither.
+fn value_of_each(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>, values: usize) -> Result<Option<bool>, Fail> {
+    if q.conditions {
+        return Ok(None);
+    }
+    let mut eng = Engine::of_visual(ctx);
+    let (fields, ..) = visual_fields(&mut eng, v, q)?;
+    let items: Vec<_> = fields
+        .iter()
+        .take(v.fields.len())
+        .filter_map(Field::item)
+        .collect();
+    if items.len() == values {
+        return Ok(Some(true));
+    }
+    let groups = eng.group_cols.clone();
+    let base = eng.outer_ctx(q.filters)?;
+    eng.set_groups_aside(&fields, &base)?;
+    let behind = eng.rows_behind(items.into_iter(), &Env::new(), &base, &groups);
+    Ok(behind.filter(|t| t.len() == 1).map(|_| false))
+}
+
+/// The first rows of `one`, a visual by the value at the place `at` of the whole one, made without the others; `None`: they are not
+/// told so.
+fn near_first(
+    ctx: &mut Ctx<'_>,
+    (one, q): (&Visual, &Query<'_>),
+    keep: &[usize],
+    (at, desc): (usize, bool),
+    alone: bool,
+) -> Result<Option<Valued>, Fail> {
+    let n = ctx.limits.rows_per_visual;
+    let Some(value) = keep.iter().position(|j| *j == at) else {
+        return Ok(None);
+    };
+    let mut near = ByRows::new(n.saturating_add(1), desc, alone);
+    loop {
+        let as_columns = std::mem::replace(&mut ctx.st.as_columns, AsColumns::wanted(true));
+        let made = super::evaluate_near(ctx, one, q, Some(MOST_GROUPS), Some(&mut near));
+        let held = ctx.st.as_columns.take();
+        ctx.st.as_columns = as_columns;
+        let made = match made {
+            Ok(made) => made,
+            Err(Fail::Unsupported(r)) if r == crate::CANCELLED => return Err(Fail::Unsupported(r)),
+            Err(_) => return Ok(None),
+        };
+        bicraft_env::timings::mark("first rows by value: values made");
+        let most = n.saturating_add(1);
+        let rows: Vec<Vec<Out>> = match held {
+            Some(held) => (0..held.len().min(most)).map(|i| held.row(i)).collect(),
+            // (too few to be held as columns)
+            None => {
+                let mut rows = made.rows;
+                Sorter::new(ctx, one, &made.is_group, &made.groups).sort(&mut rows);
+                rows.truncate(most);
+                rows
+            }
+        };
+        let last = rows.get(n).and_then(|row| row.get(value)).and_then(out_num);
+        if !last.is_some_and(|x| near.holds(x)) {
+            near.again(last);
+        } else {
+            return Ok(Some(Valued {
+                full: near.is_full(),
+                total: rows.len(),
+                before: rows.len(),
+                rows,
+                fields: keep.to_vec(),
+                valued: true,
+                more: true,
+            }));
+        }
+    }
 }
 
 /// The rows an export makes: the candidates' rows kept until one more than `n`, or until the
@@ -807,7 +1128,7 @@ impl Made<'_> {
         // (they have the time of an export, as one after the other)
         let most = std::mem::replace(&mut eng.max_work, u64::MAX);
         let base = self.under.as_ref().unwrap_or(self.base);
-        let made = planned_columns(eng, self.fields, base, self.groups, &cells);
+        let made = eng.with_groups(|eng| planned_columns(eng, self.fields, base, self.groups, &cells));
         eng.max_work = most;
         let made = match made {
             Some(Ok(made)) => made,
@@ -1408,7 +1729,20 @@ struct Level {
     prefix: Option<(usize, usize)>,
     /// The last run of its table: it holds all of the table's grouping columns.
     last: bool,
+    /// The blocks within several combinations of the run before, one after the other, that one reading gave.
+    ahead: Option<Ahead>,
 }
+
+/// The blocks of a level ([`Walk::blocks`]) within each combination of its earlier columns from the rank key `from` on, before `to`.
+/// At a moment the pressures are the same for every sensor crossed with it, and those of the next moments follow them.
+struct Ahead {
+    from: u128,
+    to: Option<u128>,
+    blocks: Vec<Block>,
+}
+
+/// Combinations that a reading of a table's rows gives at least, where as many follow.
+const AHEAD: usize = crate::preview::limit(1 << 14, 8);
 
 /// The combinations of a table's columns, numbered in the order of a key that 128 bits would not hold: 17 columns of a
 /// table of flights take some 150 (G1114).
@@ -1637,6 +1971,7 @@ impl Walk {
                 all: None,
                 prefix,
                 last,
+                ahead: None,
             });
         }
         if ties.len() != levels.len() {
@@ -1872,6 +2207,17 @@ impl Walk {
         {
             return Ok((Arc::clone(all), false));
         }
+        if let (None, Some(w)) = (after, within) {
+            if !level.ahead.as_ref().is_some_and(|a| a.from == w || a.holds(w)) {
+                eng.tick(level.rows)?;
+                #[cfg(test)]
+                WALKED.with(|n| n.set(n.get().saturating_add(1)));
+                level.ahead = level.read_ahead(w, m.max(AHEAD));
+            }
+            if let Some(ahead) = level.ahead.as_ref().filter(|a| a.holds(w)) {
+                return Ok((Arc::new(ahead.within(w, level.within_of())), false));
+            }
+        }
         eng.tick(level.rows)?;
         #[cfg(test)]
         WALKED.with(|n| n.set(n.get().saturating_add(1)));
@@ -1941,7 +2287,47 @@ impl Walk {
     }
 }
 
+impl Ahead {
+    fn holds(&self, within: u128) -> bool {
+        self.from <= within && self.to.is_none_or(|to| within < to)
+    }
+
+    /// Those within the combination `within`, of which each has `of` rank keys.
+    fn within(&self, within: u128, of: u128) -> Vec<Block> {
+        let from = self.blocks.partition_point(|(rank, _)| rank / of < within);
+        let own = self.blocks.iter().skip(from);
+        own.take_while(|(rank, _)| rank / of == within).cloned().collect()
+    }
+}
+
 impl Level {
+    /// The rank keys within each combination of the earlier columns ([`Level::prefix`]), one at least.
+    fn within_of(&self) -> u128 {
+        let own = self.prefix.map_or(0, |(_, len)| len);
+        let of = |d: u128, (ranks, _): &Ranked| d.saturating_mul(ranks.0.len().max(1) as u128);
+        self.ranked.iter().skip(own).fold(1u128, of)
+    }
+
+    /// The first blocks within the combination `within` and those after it, `m` combinations at least: of none where it has more.
+    fn read_ahead(&self, within: u128, m: usize) -> Option<Ahead> {
+        let of = self.within_of();
+        let before = within.checked_mul(of)?.checked_sub(1);
+        let (mut blocks, more) = self.first_blocks(before, m, None);
+        let to = match more {
+            // (the last one may have others)
+            true => Some(blocks.last()?.0 / of),
+            false => None,
+        };
+        if let Some(to) = to {
+            blocks.truncate(blocks.partition_point(|(rank, _)| rank / of < to));
+        }
+        Some(Ahead {
+            from: within,
+            to,
+            blocks,
+        })
+    }
+
     /// The rows told apart by those of the level's columns that are `kept`; `None`: too many, or no memory for them.
     fn classes(&self, eng: &mut Engine<'_, '_>, kept: &[bool]) -> Option<Classes> {
         let n = self.rows.checked_mul(CLASSES)?.checked_next_power_of_two()?;
@@ -2000,10 +2386,7 @@ impl Level {
     /// rows whose earlier columns ([`Level::prefix`]) have that rank key.
     fn each_row<F: FnMut(u128, u128, u64)>(&self, within: Option<u128>, f: &mut F) {
         // a rank key over the earlier columns: the key divided by the ranks of the others
-        let own = self.prefix.map_or(0, |(_, len)| len);
-        let div = self.ranked.iter().skip(own).fold(1u128, |d, (ranks, _)| {
-            d.saturating_mul(ranks.0.len().max(1) as u128)
-        });
+        let div = self.within_of();
         let keep = |r: u128| within.is_none_or(|w| r / div == w);
         let block = GROUP_BLOCK.min(self.rows);
         let mut ranks = vec![0u128; block];
@@ -2195,7 +2578,7 @@ impl Level {
         self.each_row(None, &mut |_, key, _| {
             if let Some(s) = seen.as_mut()
                 && s.insert(key)
-                && s.len() > MAX_COUNTED
+                && s.len() > MAX_COUNTED.get()
             {
                 seen = None;
             }

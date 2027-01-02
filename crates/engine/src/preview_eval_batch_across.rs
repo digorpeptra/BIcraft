@@ -106,6 +106,7 @@ impl Run<'_, '_, '_> {
                 of: Arc::new(pool::table(f.n, row_number)),
                 lists: Rc::new((first, gathered(&rows, &at))),
                 from: self.origin(a.home, &[]).less(),
+                of_cell: false,
             });
         }
         Ok(Frame::new(made.n, Some((Rc::clone(f), None)), Rc::new(ctx)))

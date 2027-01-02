@@ -1,6 +1,6 @@
 [package]
 name = "bicraft-web"
-description = "The BIcraft app in the browser: the browser shell of the BIcraft UI (bicraft-ui) compiled to WebAssembly, served by bicraft-cli view and bicraft-cli serve (docs/dev/interface.md)"
+description = "The BIcraft app in the browser: the browser shell of the BIcraft UI (bicraft-ui) compiled to WebAssembly, served by bicraft-cli view and bicraft-cli serve (docs/dev/browser-app.md)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -29,7 +29,7 @@ serde_json.workspace = true
 egui = { version = "0.38", default-features = false }
 # The web runner; `wgpu` brings egui-wgpu's defaults: WebGPU with the WebGL2 fallback (as DeckCraft).
 eframe = { version = "0.38", default-features = false, features = ["wgpu", "accesskit"] }
-# Pinned: `cargo xtask webui` runs the wasm-bindgen CLI of exactly this version (docs/dev/interface.md, "Building and
+# Pinned: `cargo xtask webui` runs the wasm-bindgen CLI of exactly this version (docs/dev/browser-app.md, "Building and
 # embedding").
 wasm-bindgen = "=0.2.129"
 wasm-bindgen-futures = "0.4"

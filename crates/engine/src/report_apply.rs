@@ -29,6 +29,7 @@ use crate::report::{
     DISPLAY_OPTIONS, KNOWN_VISUAL_TYPES, MAX_FIELDS, MAX_SIZE, MAX_VISUAL_TYPE, check_any_role,
     check_coordinate, check_size, mentions, opt_num, page_index, parts, report_ref, resolve_for_binding,
 };
+use crate::report_measures_bind::{Own, edited};
 
 /// Most pages one spec lists.
 const MAX_SPEC_PAGES: usize = 2000;
@@ -597,6 +598,8 @@ struct Ctx<'a> {
     drill_filters: bool,
     /// The report's own measures, which fields may name too.
     measures: Vec<crate::report_measures::ReportMeasure>,
+    /// Those that the model does not hide, for the properties of the visuals.
+    own: Option<Own>,
     /// The custom visuals of the report whose data roles are known.
     customs: Vec<bicraft_visuals::VisualType>,
 }
@@ -1231,7 +1234,10 @@ fn build_visual(
         && plan.error_count == errors_before
     {
         let before = v.clone();
-        match crate::visual_props::apply_props(&mut v, props, ctx.model) {
+        let applied = edited(ctx.own.as_ref(), ctx.model, &mut v, |v, model| {
+            crate::visual_props::apply_props(v, props, model)
+        });
+        match applied {
             Ok(_) => props_changed = v != before,
             Err(e) => plan.error(at, format!("props: {e}")),
         }
@@ -1380,9 +1386,10 @@ fn plan_fields(
 // Execution
 // ---------------------------------------------------------------------------------------------
 
-/// Applies a plan without errors. Nothing here can fail.
-fn execute(report: &mut Report, plan: Plan) {
+/// Applies a plan without errors; what it says of the pages it could not finish.
+fn execute(report: &mut Report, plan: Plan) -> Vec<String> {
     let mut new_pages = Vec::new();
+    let mut resized = Vec::new();
     for pp in plan.pages {
         match pp {
             PagePlan::New(page) => new_pages.push(page),
@@ -1397,6 +1404,9 @@ fn execute(report: &mut Report, plan: Plan) {
                     continue;
                 };
                 if let Some(a) = attrs {
+                    if (page.width, page.height) != (a.width, a.height) {
+                        resized.push(index);
+                    }
                     page.display_name = a.display_name;
                     page.width = a.width;
                     page.height = a.height;
@@ -1421,6 +1431,11 @@ fn execute(report: &mut Report, plan: Plan) {
             }
         }
     }
+    // (before the pages change places)
+    let said = resized
+        .into_iter()
+        .filter_map(|pi| crate::rich::lay_again(report, pi))
+        .collect();
     let mut slots: Vec<Option<Page>> = std::mem::take(&mut report.pages)
         .into_iter()
         .chain(new_pages)
@@ -1437,6 +1452,7 @@ fn execute(report: &mut Report, plan: Plan) {
     if let Some(on) = plan.turned {
         crate::turn::set_on(report, on);
     }
+    said
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1489,6 +1505,7 @@ fn run_apply(s: &mut Session, p: &Value, dry_run: bool) -> Result<Value, String>
         prune,
         drill_filters: crate::interact::drill_filters_default(r),
         measures: crate::report_measures::report_measures(r),
+        own: Own::of(model, r),
         customs: crate::custom_visual_roles::all(r),
     };
     let plan = make_plan(r, &spec, &ctx);
@@ -1532,9 +1549,9 @@ fn run_apply(s: &mut Session, p: &Value, dry_run: bool) -> Result<Value, String>
             }
         }
         let (_, r) = parts(s)?;
-        execute(r, plan);
+        let mut told = execute(r, plan);
         s.report_dirty = true;
-        let told = crate::row_selectors::complete_all(s);
+        told.extend(crate::row_selectors::complete_all(s));
         if let Some(l) = out.get_mut("warnings").and_then(Value::as_array_mut) {
             l.extend(told.into_iter().map(Value::String));
         }
@@ -1591,6 +1608,7 @@ pub(crate) fn report_check(s: &Session, p: &Value) -> Result<Value, String> {
         prune,
         drill_filters: crate::interact::drill_filters_default(r),
         measures: crate::report_measures::report_measures(r),
+        own: Own::of_session(s),
         customs: crate::custom_visual_roles::all(r),
     };
     let plan = make_plan(r, &spec, &ctx);

@@ -12,9 +12,9 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use super::super::stream::{Base as CsvFile, builtin};
-use super::super::{Env, Frame, Interp, blocks, lib};
+use super::super::{Env, Frame, Interp, blocks, conforms, lib};
 use super::{Carry, Join, Joining, Node, PIECE_ROWS, Shared, Step};
-use crate::m::ast::{Expr, ListItem};
+use crate::m::ast::{Expr, ListItem, Param};
 use crate::m::check::free_references;
 use crate::m::lib::delta_prune::Condition;
 use crate::m::remote;
@@ -101,6 +101,8 @@ pub(super) struct Planner {
     pub(super) asks_metadata: bool,
     /// Whether the query is one of a connector: its source takes the steps it can.
     connected: bool,
+    /// The step the privacy firewall follows what is read for.
+    step: Option<usize>,
     depth: usize,
 }
 
@@ -145,6 +147,7 @@ impl Planner {
             stage: self.stage(),
             e: e.clone(),
             env: env.clone(),
+            of: self.step,
             made: None,
         }
     }
@@ -199,6 +202,14 @@ impl Planner {
             && blocks::unbound(interp, env, name)
         {
             return self.head_names(interp, step, env);
+        }
+        if let Expr::Call(f, args) = e
+            && let (Expr::Ident(name), [Expr::Call(called, given)]) = (&**f, args.as_slice())
+            && **name == *"Table.ColumnNames"
+            && blocks::unbound(interp, env, name)
+            && let Some(names) = large_names(interp, called, given, env)
+        {
+            return Ok(Some(Expr::Const(names)));
         }
         let mut one = |e: &Expr| self.with_heads(interp, e, env);
         Ok(match e {
@@ -291,6 +302,28 @@ impl Planner {
         node
     }
 
+    /// `f`, done for the step that binding `i` of `frame` is.
+    fn for_binding<T>(
+        &mut self,
+        interp: &mut Interp,
+        frame: &Rc<Frame>,
+        i: usize,
+        f: impl FnOnce(&mut Self, &mut Interp) -> T,
+    ) -> T {
+        let (before, name) = (self.step, frame.names.get(i));
+        let shared = interp.globals.as_ref().is_some_and(|g| Rc::ptr_eq(g, frame));
+        if let (Some(fw), Some(name)) = (interp.firewall.as_mut(), name) {
+            let n = fw.enter_apart(shared.then_some(name), name, before);
+            self.step = Some(n);
+        }
+        let out = f(self, interp);
+        if let (Some(fw), Some(_), Some(n)) = (interp.firewall.as_mut(), name, self.step) {
+            fw.pause(n);
+        }
+        self.step = before;
+        out
+    }
+
     fn walk_inner(&mut self, interp: &mut Interp, e: &Expr, env: &Env) -> Planned<Node> {
         if self.connected && navigates(interp, e, env) {
             let v = interp.eval(e, env)?;
@@ -328,7 +361,7 @@ impl Planner {
                 }
                 self.slots.push((Rc::clone(&frame), i));
                 let (inner, env) = Interp::initializer(&frame, i, &x);
-                let node = self.walk(interp, inner, &env)?;
+                let node = self.for_binding(interp, &frame, i, |p, interp| p.walk(interp, inner, &env))?;
                 // (what is evaluated whole is held once for all already, by its binding)
                 if !self.twice.contains(&at) {
                     return Ok(node);
@@ -700,6 +733,88 @@ impl Planner {
     }
 }
 
+/// The names of the columns of the table a function makes of a file the evaluator may not hold (*Combine files* asks
+/// them of the first file of a folder): those of its first rows. `None`: it is of no such file.
+fn large_names(interp: &mut Interp, called: &Expr, given: &[Expr], env: &Env) -> Option<Value> {
+    /// Whether `e` only looks a value up (so that reading it here and again as the step it is costs nothing).
+    fn looked_up(e: &Expr) -> bool {
+        match e {
+            Expr::Ident(_) | Expr::Const(_) => true,
+            Expr::Field(of, ..) | Expr::Item(of, ..) => looked_up(of),
+            _ => false,
+        }
+    }
+    if given.is_empty() || !looked_up(called) || !given.iter().all(looked_up) {
+        return None;
+    }
+    // (an error is the evaluator's to raise, where it stands)
+    let args = given.iter().map(|a| interp.eval(a, env));
+    let args = args.collect::<Result<Vec<_>, _>>().ok()?;
+    if !args.iter().any(|v| super::too_large_file(interp, v)) {
+        return None;
+    }
+    let f = interp.eval(called, env).ok()?;
+    let (node, _) = of_call(interp, &f, args)?;
+    let t = super::head_of(interp, node)?;
+    let names = t.columns.iter().map(|c| Value::Text(Rc::clone(&c.name)));
+    Some(Value::list(names.collect()))
+}
+
+/// The tree of what the function `f` gives of the values `args`: its body, and the body of the function that calls in
+/// turn (the one *Combine files* makes of a file), as steps of the file they read. `None`: there is no such tree, or
+/// it is not one of a file read in pieces.
+pub(super) fn of_call(interp: &mut Interp, f: &Value, mut args: Vec<Value>) -> Option<(Node, Planner)> {
+    /// Most functions that call one another.
+    const MAX_CALLS: usize = 8;
+    let mut f = f.plain().clone();
+    for _ in 0..MAX_CALLS {
+        let Value::Function(func) = &f else { return None };
+        let Func::Closure { params, body, env } = &**func else {
+            return None;
+        };
+        // (an argument that is not what its parameter asks is the evaluator's to refuse)
+        let taken = |(p, v): (&Param, &Value)| p.ty.as_ref().is_none_or(|t| conforms(v, t));
+        if params.len() != args.len() || !params.iter().zip(&args).all(taken) {
+            return None;
+        }
+        let scope: Env = Some(Rc::new(Frame::of_values(
+            params.iter().map(|p| Rc::clone(&p.name)).collect(),
+            args,
+            env.clone(),
+        )));
+        if let Expr::Call(called, given) = &**body
+            && let Ok(next) = interp.eval(called, &scope)
+            && matches!(next.plain(), Value::Function(n) if matches!(&**n, Func::Closure { .. }))
+        {
+            args = given
+                .iter()
+                .map(|a| interp.eval(a, &scope))
+                .collect::<Result<_, _>>()
+                .ok()?;
+            f = next.plain().clone();
+            continue;
+        }
+        let mut p = Planner::default();
+        for _ in 0..16 {
+            p = Planner {
+                whole: p.whole,
+                twice: p.twice,
+                frames: p.frames,
+                heads: p.heads,
+                deltas: p.deltas,
+                ..Planner::default()
+            };
+            match p.walk(interp, body, &scope) {
+                Ok(node) => return (p.bytes > 0).then_some((node, p)),
+                Err(Unplanned::Again) => {}
+                Err(Unplanned::Other) => return None,
+            }
+        }
+        return None;
+    }
+    None
+}
+
 /// Whether `name` is one of the functions that read or write what is said of a value, or its type.
 fn of_metadata(name: &str) -> bool {
     name.starts_with("Value.") || name == "#shared"
@@ -860,13 +975,19 @@ fn reads_files(e: &Expr, env: &Env, interp: &Interp) -> Option<bool> {
 }
 
 /// The tree of `e`; `None` when it is as well evaluated whole. `min`: the fewest bytes of files worth it.
-pub(super) fn plan(e: &Expr, env: &Env, interp: &mut Interp, min: u64) -> Option<(Node, Planner)> {
+pub(super) fn plan(
+    e: &Expr,
+    env: &Env,
+    interp: &mut Interp,
+    min: u64,
+    narrow: u64,
+) -> Option<(Node, Planner)> {
     if interp.by_rows || interp.describes || !interp.prefix_ok() {
         return None;
     }
     let asks_metadata = reads_files(e, env, interp)?;
     let counted = interp.counted();
-    let made = plan_of(e, env, interp, min, asks_metadata);
+    let made = plan_of(e, env, interp, (min, narrow), asks_metadata);
     if made.is_none() {
         // the evaluator counts them again
         interp.set_counted(counted);
@@ -878,7 +999,7 @@ fn plan_of(
     e: &Expr,
     env: &Env,
     interp: &mut Interp,
-    min: u64,
+    (min, narrow): (u64, u64),
     asks_metadata: bool,
 ) -> Option<(Node, Planner)> {
     let mut p = Planner::default();
@@ -892,12 +1013,14 @@ fn plan_of(
             asks_metadata,
             ..Planner::default()
         };
-        let node = match p.walk(interp, e, env) {
+        let mut node = match p.walk(interp, e, env) {
             Ok(node) => node,
             Err(Unplanned::Again) => continue,
             Err(Unplanned::Other) => return None,
         };
-        return (p.files || (p.bytes > 0 && p.bytes >= min)).then_some((node, p));
+        let large = p.files || (p.bytes > 0 && p.bytes >= min);
+        let worth = large || (p.bytes >= narrow && reads_few_columns(&mut node, interp));
+        return worth.then_some((node, p));
     }
     None
 }
@@ -987,6 +1110,32 @@ fn names_of(node: &Node) -> Option<Vec<Rc<str>>> {
 pub(super) fn prune(node: &mut Node, interp: &mut Interp) {
     leave_files(node, interp, &mut Vec::new());
     leave_columns(node, interp);
+}
+
+/// Whether the steps leave at least half the columns of each Parquet file unread: the evaluator, which reads them all,
+/// takes longer however small the files are.
+fn reads_few_columns(node: &mut Node, interp: &mut Interp) -> bool {
+    prune(node, interp);
+    let mut found = false;
+    let mut todo = vec![&*node];
+    while let Some(node) = todo.pop() {
+        match node {
+            Node::Parquet { names, keep, .. } => {
+                let read = keep.as_ref().map_or(names.len(), Vec::len);
+                if read.saturating_mul(2) > names.len() {
+                    return false;
+                }
+                found = true;
+            }
+            Node::Step(_, of) | Node::Whole(_, of) | Node::Group(_, of) | Node::Distinct(_, of) => {
+                todo.push(of)
+            }
+            Node::Combine { of, .. } => todo.extend(of),
+            Node::Join(j) => todo.extend([&j.left, &j.right]),
+            _ => return false,
+        }
+    }
+    found
 }
 
 /// Reads of a Parquet file or a Delta table the columns the steps above it use, when each step between says which it reads.

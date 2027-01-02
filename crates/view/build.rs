@@ -1,4 +1,4 @@
-//! Embeds the browser build of the app (`apps/bicraft-web`, docs/dev/interface.md, "Building and embedding") when
+//! Embeds the browser build of the app (`apps/bicraft-web`, docs/dev/browser-app.md, "Building and embedding") when
 //! `BICRAFT_WEBUI_DIR` names a folder holding `bicraft_web.js`, `bicraft_web_bg.wasm` and `parts/`,
 //! what the app loads when it is used
 //! (`cargo xtask webui` writes one and prints the variable to set). All are stored gzip-compressed (as the

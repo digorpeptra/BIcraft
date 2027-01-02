@@ -348,6 +348,12 @@ pub(in crate::preview) fn own_types() -> OwnTypes {
     OwnTypes(())
 }
 
+/// Whether [`own_types`] holds on this thread.
+#[cfg(test)]
+pub(in crate::preview) fn own_types_kept() -> bool {
+    OWN_TYPES.with(std::cell::Cell::get)
+}
+
 #[cfg(test)]
 impl Drop for OwnTypes {
     fn drop(&mut self) {

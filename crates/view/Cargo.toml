@@ -16,11 +16,11 @@ doctest = false
 [dependencies]
 bicraft-env.workspace = true
 bicraft-http.workspace = true
-# `GET /api/contrast/<page>`: a page drawn in high contrast by the renderer (docs/dev/interface.md, "The older HTML
+# `GET /api/contrast/<page>`: a page drawn in high contrast by the renderer (docs/dev/viewer.md, "The older HTML
 # page").
 bicraft-render.workspace = true
 serde_json.workspace = true
-# The browser app (`/app/`, docs/dev/interface.md, "Building and embedding") is embedded gzip-compressed; a client
+# The browser app (`/app/`, docs/dev/browser-app.md, "Building and embedding") is embedded gzip-compressed; a client
 # that does not
 # accept gzip gets it inflated on the fly.
 flate2.workspace = true

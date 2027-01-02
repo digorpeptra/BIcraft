@@ -222,7 +222,7 @@ fn from_column(
         }
         match bicraft_lucide::get(icon) {
             Some(i) => {
-                out.insert(name.to_string(), json!({"icon": i.name}));
+                out.insert(name.to_string(), json!({"icon": i.name, COLUMN: true}));
             }
             None if unknown.len() < 20 && !unknown.iter().any(|u| u == icon) => {
                 unknown.push(icon.chars().take(60).collect());
@@ -323,6 +323,93 @@ pub(crate) fn renamed(text: &str, to: &mut dyn FnMut(&str) -> Option<String>) ->
     changed.then(|| list.to_string())
 }
 
+/// The key of the list that names the column the icons are read from, and the mark of an icon read there: one
+/// chosen by hand has none and stays when the column is read again.
+const COLUMN: &str = "column";
+
+/// Whether the icon `x` of a value was read from the column.
+fn read_there(x: &Value) -> bool {
+    x.get(COLUMN).and_then(Value::as_bool) == Some(true)
+}
+
+/// Gives the values the icons their column names now, where the visual keeps one (`visual.icons {column}`), once
+/// the data has changed. How many visuals have other icons, and what could not be read.
+pub(crate) fn read_again(s: &mut Session) -> (usize, Vec<String>) {
+    let (mut changed, mut said) = (0usize, Vec::new());
+    let mut all = Vec::new();
+    for (pi, p) in s.report.iter().flat_map(|r| r.pages.iter().enumerate()) {
+        for (vi, v) in p.visuals.iter().enumerate() {
+            let text = v
+                .visual_extra
+                .get("objects")
+                .and_then(|o| own_list(o.get(object_of(SECTION))?));
+            let list = text.and_then(|t| serde_json::from_str::<Value>(&t).ok());
+            let Some(Value::Object(l)) = list else { continue };
+            if let Some(field) = l.get(COLUMN).and_then(Value::as_str).map(str::to_string) {
+                all.push((pi, vi, l, field));
+            }
+        }
+    }
+    for (pi, vi, mut list, field) in all {
+        let Some(v) = s.report.as_ref().and_then(|r| r.pages.get(pi)?.visuals.get(vi)) else {
+            continue;
+        };
+        let name = v.name.clone();
+        let before = list.get("of").cloned();
+        let text = from_column(s, pi, v, &field).and_then(|(new, _)| {
+            let mut of = before
+                .as_ref()
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            of.retain(|_, x| !read_there(x));
+            for (n, x) in new {
+                let same = |a: &str| a.trim().to_lowercase() == n.trim().to_lowercase();
+                if of.len() < MAX_VALUES && !of.keys().any(|k| same(k)) {
+                    of.insert(n, x);
+                }
+            }
+            if before.as_ref().and_then(Value::as_object) == Some(&of) {
+                return Ok(None);
+            }
+            list.insert("of".into(), Value::Object(of));
+            with_art(list)
+        });
+        let text = match text {
+            Ok(None) => continue,
+            Ok(Some(t)) => t,
+            Err(e) => {
+                said.push(format!("the icons of visual `{name}` are those of before: {e}"));
+                continue;
+            }
+        };
+        let key = KEYS.iter().find(|k| k.section == SECTION && k.key == "list");
+        let v = s
+            .report
+            .as_mut()
+            .and_then(|r| r.pages.get_mut(pi)?.visuals.get_mut(vi));
+        if let (Some(k), Some(v)) = (key, v) {
+            match set(v, k, Some(Value::String(text))) {
+                Ok(()) => changed = changed.saturating_add(1),
+                Err(e) => said.push(e),
+            }
+        }
+    }
+    if changed > 0 {
+        s.report_dirty = true;
+    }
+    (changed, said)
+}
+
+/// The list among the `entries` of a visual's own icons, as written there.
+fn own_list(entries: &Value) -> Option<String> {
+    let lit = entries
+        .as_array()?
+        .iter()
+        .find_map(|e| e.pointer("/properties/list/expr/Literal/Value")?.as_str())?;
+    Some(lit.trim_matches('\'').replace("''", "'"))
+}
+
 /// `visual.icons {page, visual, values?, column?, others?, rules?, place?, …, images?, image_data?, clear?}`.
 pub(crate) fn visual_icons(s: &mut Session, p: &Value) -> Result<Value, String> {
     crate::patterns::with_images(s, p, set_icons)
@@ -377,6 +464,13 @@ fn set_icons(s: &mut Session, p: &Value) -> Result<Value, String> {
         }
     };
     let mut unknown = Vec::new();
+    if matches!(p.get("column"), Some(Value::Null)) {
+        // the column is let go: the icons stay as they are
+        list.shift_remove(COLUMN);
+        for x in of.values_mut().filter_map(Value::as_object_mut) {
+            x.shift_remove(COLUMN);
+        }
+    }
     if let Some(field) = opt_str(p, "column")? {
         let (l, not) = from_column(s, pi, v, field)?;
         if l.is_empty() {
@@ -385,6 +479,8 @@ fn set_icons(s: &mut Session, p: &Value) -> Result<Value, String> {
             ));
         }
         unknown = not;
+        of.retain(|_, x| !read_there(x));
+        list.insert(COLUMN.into(), json!(field));
         for (n, x) in l {
             put(&mut of, &n, Some(x));
         }

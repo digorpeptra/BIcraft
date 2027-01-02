@@ -49,7 +49,7 @@ pub(in crate::preview::general) fn handles(up: &str) -> bool {
 
 /// `AVERAGEA`, `MAXA` or `MINA` of the values of a column.
 pub(in crate::preview::general) fn of_every_value(up: &str, vals: &[V]) -> Result<V, Fail> {
-    if let Some(xs) = big_wholes(vals) {
+    if let Some(xs) = big_wholes(vals, 0) {
         let best = match up {
             "AVERAGEA" => {
                 let sum: i128 = xs.iter().map(|x| i128::from(*x)).sum();
@@ -232,8 +232,8 @@ impl Engine<'_, '_> {
     }
 
     /// `ALLEXCEPT` read as a table: "a table with all filters removed except for the filters on the
-    /// specified columns" (Learn, ALLEXCEPT). Whether it then holds the blank row of the unmatched
-    /// facts, as `ALL` does, the page does not say.
+    /// specified columns" (Learn, ALLEXCEPT). It holds the blank row of the unmatched facts where
+    /// these filters leave it, as `ALL` does (Power BI Desktop 2.161.851.0, 2027-01-01).
     pub(in crate::preview::general) fn all_except(
         &mut self,
         args: &[Option<Expr>],
@@ -251,13 +251,14 @@ impl Engine<'_, '_> {
         // (a link has its rows from filters on columns of another table)
         fc.filters
             .retain(|f| f.cols.iter().all(|c| kept.contains(c)) && !matches!(f.kind, FKind::Link(_)));
-        if self.has_blank_row(t)? {
-            let n = self.rows(t)?;
-            if visible(self.mask(&fc, t)?.as_ref(), n) {
-                return blank_of_the_others();
-            }
+        let mut rows = self.visible_rows(&fc, t)?;
+        let n = self.rows(t)?;
+        if self.has_blank_row(t)?
+            && visible(self.mask(&fc, t)?.as_ref(), n)
+            && let Ok(b) = u32::try_from(n)
+        {
+            rows.push(b);
         }
-        let rows = self.visible_rows(&fc, t)?;
         Ok(Tab::rows_of(t, rows))
     }
 

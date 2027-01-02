@@ -1,0 +1,13 @@
+TMDL of synthetic models of ours. No client data, and no file written by Power BI Desktop from a model of somebody else.
+
+contoso, edge, order: written for the tests: a model as people make them; names and texts that need quotes; an object of each
+kind, for the order of the properties. BIcraft reads them and writes the same bytes (round_trip.rs). "Contoso" is a name alone:
+no data or model of Microsoft's samples is here.
+
+The other folders are what Microsoft's public TOM library, run as a black box by the maintainers' development oracles (outside
+this repository), wrote of our models:
+tom: of the model of `cargo xtask tmdl-model`, compatibility level 1706 (docs/formats/tmdl.md, "TOM oracle"); TOM 17.0.87.
+tom-objects: of crates/metadata/tests/engine/objects.bim; the same library.
+tom-props: of our model with every property set; TOM 17.0.87.18, the one of Power BI Desktop 2.158.1304.0 (tom_prop_order.rs).
+tom-preview: of crates/metadata/tests/engine/preview.bim with a query group, a hierarchy, annotations and properties added;
+TOM 19.120.4, the NuGet package Microsoft.AnalysisServices, 2026-12-31.

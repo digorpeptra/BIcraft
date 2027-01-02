@@ -1,7 +1,7 @@
 //! Pages and annotations other writers, or nobody honest, write: what a second reading of the reader found (G620).
 
 use crate::thrift::{Writer, ty};
-use crate::{Caps, Value as V, codec, nested, read};
+use crate::{Budget, Caps, Reader, Value as V, codec, nested, read};
 
 /// A file of one `INT32` column chunk, `pages` being its pages' bytes.
 fn one_chunk(optional: bool, codec: i32, rows: i64, pages: &[u8]) -> Vec<u8> {
@@ -153,4 +153,23 @@ fn an_annotation_that_is_not_known_or_does_not_fit_is_ignored() {
             (crate::ColumnType::Int32, &[V::Int(7)][..])
         );
     }
+}
+
+/// A column that says it is always null gives nulls whatever its pages hold, however it is read: the typed columns of a
+/// load never look at their bytes.
+#[test]
+fn what_an_always_null_column_holds_is_not_read() {
+    use crate::write::{Column, File, Logical};
+    let text = Column::text("t", vec![Some("abcdef"); 3]).logical(Logical::Unknown);
+    let mut file = File::new().column(text).to_bytes();
+    // the length of its first value, past the end of the page
+    let at = file.windows(6).position(|w| w == b"abcdef").unwrap();
+    file[at - 4..at].copy_from_slice(&0x00ff_ffff_u32.to_le_bytes());
+    let caps = Caps::default();
+    let mut r = Reader::open(&file[..], &caps).unwrap();
+    let budget = || Budget::new(caps.max_value_bytes, caps.max_value_total);
+    let typed = r.read_group_typed(0, 3, &mut budget()).unwrap();
+    assert_eq!(typed[0].to_values(), vec![V::Null; 3]);
+    let values = r.read_group(0, 3, &mut budget()).unwrap();
+    assert_eq!(values[0], typed[0].to_values());
 }

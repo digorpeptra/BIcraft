@@ -207,6 +207,16 @@ pub(crate) fn page_format_filter_pane(s: &mut Session, p: &Value) -> Result<Valu
             }
         }
     }
+    // a colour whose transparency nothing says is not that colour in Power BI Desktop ([`crate::rich::opaque`])
+    let paint = edits.iter().rev().find(|(name, _)| *name == "backgroundColor");
+    let clears = |props: &Map<String, Value>| props.get("transparency") == Some(&num_lit(0.0));
+    let unsaid = !edits.iter().any(|(name, _)| *name == "transparency");
+    if unsaid && matches!(paint, Some((_, Some(_)))) && !pmap.contains_key("transparency") {
+        crate::rich::opaque(pmap);
+        changes.push("transparency set".to_string());
+    } else if unsaid && matches!(paint, Some((_, None))) && clears(pmap) {
+        pmap.shift_remove("transparency");
+    }
     for (name, v) in edits {
         match v {
             Some(v) => {

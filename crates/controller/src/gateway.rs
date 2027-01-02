@@ -1673,13 +1673,14 @@ mod tests {
         let open = || {
             let mut s = TcpStream::connect(e.gw.addr()).unwrap();
             s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-            write!(
-                s,
+            let request = format!(
                 "GET /w/sales/view/a.pbix/api/events?v=1 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {ADMIN}\r\n\r\n"
-            )
-            .unwrap();
+            );
+            // (the address has its connections again a moment after its pages close: until then the
+            // gateway refuses at the door, before it reads, which may leave no answer to read)
+            let _ = s.write_all(request.as_bytes());
             let mut head = [0u8; 12];
-            s.read_exact(&mut head).unwrap();
+            let _ = s.read_exact(&mut head);
             (s, String::from_utf8_lossy(&head[9..]).to_string())
         };
         let pages: Vec<_> = (0..7).map(|_| open()).collect();

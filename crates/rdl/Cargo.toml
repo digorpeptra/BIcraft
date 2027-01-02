@@ -22,5 +22,9 @@ bicraft-opc.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+# the replay and iteration variables of the fuzz smoke test (tests/fuzz_smoke.rs)
+bicraft-env.workspace = true
+
 [lints]
 workspace = true

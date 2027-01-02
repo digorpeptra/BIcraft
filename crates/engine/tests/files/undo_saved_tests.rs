@@ -588,6 +588,36 @@ fn undo_past_a_save_gives_back_the_rows_of_a_large_file() {
     assert_eq!(first(&mut open(&other), sum), [json!(units)]);
 }
 
+/// A PBIX saved as a project or a model.bim is left for it, with the rows of what was removed before: an undo gives the
+/// table back without them, and says so, with the file that has them. Nothing is said of a table that has its rows.
+#[test]
+fn undo_past_a_save_as_another_kind_of_file_says_which_rows_stay_behind() {
+    for name in ["shop.pbip", "shop.bim"] {
+        let dir = TempDir::new("engine-undo-left");
+        let (mut s, _, _) = large_stock(dir.path());
+        run(&mut s, "table.remove", json!({"name": "Stock"}));
+        let new = dir.join("new").join(name);
+        run(&mut s, "file.save_as", json!({"path": new}));
+        let undone = run(&mut s, "edit.undo", json!({}));
+        assert!(s.model.as_ref().unwrap().table("Stock").is_some());
+        let said = undone["warnings"].to_string();
+        for of in ["Stock", "shop.pbix"] {
+            assert!(said.contains(of), "{name}, {of}: {undone}");
+        }
+        assert!(!said.contains("Sales"), "{said}");
+        let redone = run(&mut s, "edit.redo", json!({}));
+        assert!(redone["warnings"].is_null(), "{name}: {redone}");
+        // a step that touches no row has nothing to say
+        run(
+            &mut s,
+            "measure.add",
+            json!({"table": "Sales", "name": "Lines", "expression": "COUNTROWS(Sales)"}),
+        );
+        let undone = run(&mut s, "edit.undo", json!({}));
+        assert!(undone["warnings"].is_null(), "{name}: {undone}");
+    }
+}
+
 /// The rows a save dropped count in the history's memory, and go before its steps.
 #[test]
 fn rows_kept_for_undo_go_before_the_steps() {

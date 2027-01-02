@@ -920,10 +920,9 @@ impl Engine<'_, '_> {
     pub(super) fn iterated_amount(&mut self, src: &Expr, body: &Expr, env: &Env) -> bool {
         let told = self.iterated_type_among(src, body, env);
         let by_branches = self.iterated_by_branches(src, body, env);
-        let whole = Some(DataType::Int64);
         is_amount(told, by_branches)
             || by_branches == Some(DataType::Decimal)
-                && alternate(body).is_some_and(|x| self.iterated_type_among(src, x, env) == whole)
+                && alternate(body).is_some_and(|x| is_number(self.iterated_type_among(src, x, env)))
     }
 
     /// [`Engine::iterated_type_among`] by the types of the branches and of the quotients.
@@ -1583,6 +1582,27 @@ impl Engine<'_, '_> {
                     // (nothing but blanks: `fn-abs-blank`, `fn-coalesce-blank` of `tests/dax_coverage`)
                     "ABS" | "COALESCE" if args.iter().flatten().all(is_blank_call) => Some(D::Int64),
                     // (https://learn.microsoft.com/dax/selectedvalue-function-dax: an `IF` of the column and the other)
+                    // (the column, and what stands for no row)
+                    "LOOKUPVALUE" if self.type_branches && args.len().is_multiple_of(2) => {
+                        let other = args.last().and_then(Option::as_ref);
+                        let results: Vec<&Expr> = arg(args, 0).into_iter().chain(other).collect();
+                        self.branch_type(&results, d)
+                    }
+                    "COALESCE" if self.type_branches => {
+                        let results: Vec<&Expr> = args.iter().flatten().collect();
+                        self.branch_type(&results, d)
+                    }
+                    "COALESCE" => {
+                        let mut types = Vec::with_capacity(args.len());
+                        for x in args.iter().flatten().filter(|x| !says_nothing(x)) {
+                            types.push(self.static_type(x, d));
+                        }
+                        let one = types.first().copied().flatten();
+                        match types.contains(&Some(D::Double)) {
+                            true => Some(D::Double),
+                            false => one.filter(|_| types.iter().all(|t| *t == one)),
+                        }
+                    }
                     "SELECTEDVALUE" if self.type_branches && args.len() > 1 => {
                         let other = arg(args, 1).filter(|x| !is_blank_call(x));
                         let other = other.and_then(|x| self.static_type(x, d));
@@ -1591,7 +1611,7 @@ impl Engine<'_, '_> {
                     "CALCULATE" if !self.groups.is_empty() => self.type_calculated(args, d),
                     // rounding keeps the type: ROUND(5, 2) and TRUNC(5) are integers (Desktop 2.159)
                     "SUM" | "MIN" | "MAX" | "FIRSTNONBLANK" | "LASTNONBLANK" | "ABS" | "CALCULATE"
-                    | "COALESCE" | "SELECTEDVALUE" | "ROUND" | "ROUNDUP" | "ROUNDDOWN" => first(self),
+                    | "SELECTEDVALUE" | "ROUND" | "ROUNDUP" | "ROUNDDOWN" => first(self),
                     "TRUNC" => match first(self) {
                         Some(t @ (D::Int64 | D::Decimal)) => Some(t),
                         _ => Some(D::Double),
@@ -1715,6 +1735,11 @@ pub(super) fn is_amount(told: Option<DataType>, by_branches: Option<DataType>) -
     }
 }
 
+/// Whether the type `t` of the alternate result of a quotient that is an amount is one that [`as_type`] makes an amount.
+pub(super) fn is_number(t: Option<DataType>) -> bool {
+    matches!(t, Some(DataType::Int64 | DataType::Double))
+}
+
 /// Whether the function `name` gives one of the values of several expressions.
 pub(super) fn chooses(name: &str) -> bool {
     let all = [
@@ -1725,15 +1750,15 @@ pub(super) fn chooses(name: &str) -> bool {
         "IFERROR",
         "DIVIDE",
         "SELECTEDVALUE",
+        "LOOKUPVALUE",
     ];
     all.iter().any(|f| name.eq_ignore_ascii_case(f))
 }
 
-/// Whether a function that [`chooses`] gives one type that holds the numbers of all its results.
+/// Whether a function that [`chooses`] gives one type that holds the numbers of all its results; the others have that of the
+/// first: `DIVIDE` is of the type of its quotient, whatever its alternate result is.
 pub(super) fn merges(name: &str) -> bool {
-    !["COALESCE", "DIVIDE"]
-        .iter()
-        .any(|f| name.eq_ignore_ascii_case(f))
+    !name.eq_ignore_ascii_case("DIVIDE")
 }
 
 /// The one type of what the function `up` gives, `of` being those of its results: known before a value is computed, and that of
@@ -1747,11 +1772,11 @@ pub(super) fn given_type(up: &str, of: impl Iterator<Item = Option<DataType>>) -
         return Some(first);
     }
     let amounts = of.iter().all(|t| matches!(t, D::Int64 | D::Decimal));
-    // (what an amount or a decimal number after another type makes of them is not known: docs/gaps-open.md, G1056)
-    if !merges(up) {
-        return (first == D::Decimal && amounts).then_some(D::Decimal);
-    }
     let numbers = of.iter().all(|t| matches!(t, D::Int64 | D::Decimal | D::Double));
+    if !merges(up) {
+        // (a whole number beside a quotient that is no amount is the double it is)
+        return (numbers && of.contains(&D::Decimal)).then_some(first);
+    }
     match amounts {
         true => Some(D::Decimal),
         false => numbers.then_some(D::Double),
@@ -1807,7 +1832,7 @@ pub(super) fn turns(own: DataType, to: DataType) -> bool {
     use DataType as D;
     matches!(
         (own, to),
-        (D::Int64, D::Decimal) | (D::Int64 | D::Decimal, D::Double)
+        (D::Int64 | D::Double, D::Decimal) | (D::Int64 | D::Decimal, D::Double)
     )
 }
 
@@ -1820,7 +1845,7 @@ pub(super) fn as_type(v: &V, own: DataType, to: DataType) -> V {
     match (v, to) {
         (V::Num(_) | V::Whole(_), DataType::Decimal) => match v.as_whole() {
             Some(n) => V::amount(super::whole::units_of(n)),
-            None => v.clone(),
+            None => (num(v).ok().flatten().and_then(currency::from_f64)).map_or_else(|| v.clone(), V::Cur),
         },
         (V::Whole(n), DataType::Double) => V::Num(*n as f64),
         (V::Cur(n), DataType::Double) => V::Num(currency::to_f64(*n)),
@@ -1865,6 +1890,11 @@ fn type_given(
             (2..n).filter(result).filter_map(|i| arg(args, i)).collect()
         }
         "DIVIDE" => arg(args, 2).into_iter().collect(),
+        // (the column, and what stands for no row, after pairs of a column and a value)
+        "LOOKUPVALUE" => {
+            let other = args.last().filter(|_| args.len().is_multiple_of(2));
+            args.first().into_iter().chain(other).flatten().collect()
+        }
         _ => args.iter().flatten().collect(),
     };
     let mut types = Vec::with_capacity(results.len().saturating_add(1));
@@ -1885,9 +1915,11 @@ pub(super) fn chooses_within(e: &Expr, env: &Env, depth: usize) -> bool {
             let held = env.iter().rev().find(|(n, _)| n.same_name(name));
             matches!(held, Some((_, Bind::L(l))) if chooses_within(&l.expr, env, d))
         }
-        // (a quotient alone chooses nothing)
+        // (a quotient alone chooses nothing, nor does a column looked up)
         Expr::Call { name, args, .. }
-            if chooses(name) && (args.len() > 2 || !name.eq_ignore_ascii_case("DIVIDE")) =>
+            if chooses(name)
+                && (args.len() > 2 || !name.eq_ignore_ascii_case("DIVIDE"))
+                && (args.len().is_multiple_of(2) || !name.eq_ignore_ascii_case("LOOKUPVALUE")) =>
         {
             true
         }
@@ -1921,7 +1953,7 @@ pub(super) fn says_nothing(e: &Expr) -> bool {
     is_blank_call(e) || matches!(e, Expr::Call { name, .. } if name.eq_ignore_ascii_case("ERROR"))
 }
 
-/// The alternate result of `e`, a `DIVIDE`: a whole number there is an amount where the quotient is one ([`given_type`]).
+/// The alternate result of `e`, a `DIVIDE`: a number there is an amount where the quotient is one ([`given_type`]).
 pub(super) fn alternate(e: &Expr) -> Option<&Expr> {
     match e {
         Expr::Call { name, args, .. } if name.eq_ignore_ascii_case("DIVIDE") => arg(args, 2),

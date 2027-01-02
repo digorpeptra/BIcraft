@@ -618,7 +618,9 @@ fn decode_text(type_oid: u32, t: &str, out: &mut dyn ValueWriter) -> Result<(), 
             _ => return Err(bad()),
         },
         INT2 | INT4 | INT8 | OID => RemoteValue::Int(num(t).ok_or_else(bad)?),
-        FLOAT4 | FLOAT8 => RemoteValue::Double(num(t).ok_or_else(bad)?),
+        // (the number that the binary format gives: 0.1 of a `real` is 0.10000000149011612)
+        FLOAT4 => RemoteValue::Double(f64::from(num::<f32>(t).ok_or_else(bad)?)),
+        FLOAT8 => RemoteValue::Double(num(t).ok_or_else(bad)?),
         NUMERIC => {
             let ok = t
                 .strip_prefix('-')
@@ -659,6 +661,23 @@ mod tests {
             v.extend_from_slice(&x.to_be_bytes());
         }
         v
+    }
+
+    /// A `real` is one number whichever way it is sent: its bytes, or its text (through a pooler, say).
+    #[test]
+    fn a_real_is_the_same_number_in_both_formats() {
+        for x in [0.1f32, -2.5, 16_777_216.0, 1e-40, 3.402_823_5e38, f32::INFINITY] {
+            let text = if x.is_infinite() {
+                "Infinity".to_string()
+            } else {
+                format!("{x:?}")
+            };
+            assert_eq!(
+                decode(oid::FLOAT4, 0, text.as_bytes()).unwrap(),
+                decode(oid::FLOAT4, 1, &x.to_be_bytes()).unwrap(),
+                "{x}"
+            );
+        }
     }
 
     #[test]

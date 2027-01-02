@@ -578,9 +578,12 @@ fn typed_cells_add_up_as_the_members_do() {
             ("DISTINCTCOUNT", format!("COUNTROWS(DISTINCT({list}))")),
         ];
         if field != "On" {
-            for f in ["SUM", "AVERAGE", "MIN", "MAX", "COUNT", "MEDIAN"] {
+            for f in ["SUM", "AVERAGE", "MIN", "MAX", "COUNT"] {
                 of.push((f, format!("{f}X({list}, [v])")));
             }
+            // (`MEDIAN` leaves the blanks out, which `MEDIANX` takes for 0)
+            let some = format!("FILTER({list}, NOT ISBLANK([v]))");
+            of.push(("MEDIAN", format!("MEDIANX({some}, [v])")));
         }
         for (f, dax) in of {
             pairs.push((format!("CALCULATE({f}([{field}]), {cells})"), dax));

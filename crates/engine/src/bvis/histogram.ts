@@ -2,8 +2,8 @@
 // crates/render/src/bvis_histogram.rs.
 "use strict";
 
-import { FormatUnit, Prim, domain, dressed, est, fmtAuto, localNum, shownOr, unitText } from "./spec";
-import { unitOfRoles, Data, Out, axisDomain, axisOf, fade, PAD, col, density, gutterExtra, langIn, linesOf, namesOf, num, optColor, optFlag, optInt, optNum, outlined, path, plotBack, rowExtra, rows, scale, textAt, titleBelow, titleBeside, titleOf, titleWithin, xAxis, yGrid, yLabels } from "./common";
+import { Domain, FormatUnit, Prim, domain, dressed, est, fmtAuto, localNum, shownOr, unitText } from "./spec";
+import { unitOfRoles, Data, Out, axisDomain, axisOf, fade, PAD, col, density, gutterExtra, langIn, linesOf, namesOf, num, optChoice, optColor, optFlag, optInt, optNum, outlined, path, plotBack, rowExtra, rows, scale, textAt, titleBelow, titleBeside, titleOf, titleWithin, xAxis, yGrid, yLabels } from "./common";
 import { cut, nothing, sums } from "./runtime/cuts";
 import { Taken, every } from "./runtime/room";
 import { inked } from "./runtime/contrast";
@@ -120,6 +120,50 @@ export function bins(vals: number[][], count: number, size: number): Bins | null
     return { start, size, counts, members };
 }
 
+/** What the values count when they are durations, whose axis is then in hours and minutes. */
+export const TIMES = ["none", "days", "hours", "minutes", "seconds"];
+/** The seconds between two ticks of an axis of durations; over the last, 1, 2 or 5 of a power of ten of days. */
+const TICKS = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400, 172800];
+
+/** The seconds of one of the values of option `bins.time`; 0 when they are numbers. */
+export function secondsOf(time: string): number {
+    return time === "days" ? 86400 : time === "hours" ? 3600 : time === "minutes" ? 60 : time === "seconds" ? 1 : 0;
+}
+
+/** Whether `x` is no whole number. */
+export function notWhole(x: number): boolean {
+    return x - Math.floor(x) > 1e-9;
+}
+
+/** `s` seconds as hours and minutes, `3:30`, and with `fine` their seconds, `3:30:05`. */
+export function durationText(s: number, fine: boolean): string {
+    const all = fine ? Math.round(Math.abs(s)) : Math.round(Math.abs(s) / 60) * 60;
+    const hours = Math.floor(all / 3600);
+    const rest = all - hours * 3600;
+    const minutes = Math.floor(rest / 60);
+    const two = (n: number) => (n < 10 ? "0" : "") + n.toFixed(0);
+    return (s < 0 && all > 0 ? "-" : "") + hours.toFixed(0) + ":" + two(minutes) + (fine ? ":" + two(rest - minutes * 60) : "");
+}
+
+/** The axis of durations from `lo` to `hi`, values of `unit` seconds: about `marks` ticks on whole seconds, minutes, hours or days. */
+function durationAxis(lo: number, hi: number, unit: number, marks: number): Domain {
+    const least = ((hi - lo) * unit) / Math.max(marks, 1);
+    let step = TICKS.filter((t) => t >= least)[0];
+    if (step === undefined) {
+        const days = least / 86400;
+        const ten = Math.pow(10, Math.floor(Math.log10(days)));
+        step = ([1, 2, 5].filter((n) => n * ten >= days)[0] || 10) * ten * 86400;
+    }
+    step /= unit;
+    const first = Math.ceil(lo / step - 1e-9);
+    const n = Math.min(Math.max(Math.floor(hi / step + 1e-9) - first + 1, 0), 100);
+    const ticks: number[] = [];
+    for (let i = 0; i < n; i++) {
+        ticks.push((first + i) * step);
+    }
+    return { lo, hi, step, ticks };
+}
+
 /** What the bars measure: the frequency's name or a count, else a density or a share of the total. */
 function heightName(d: Data, dens: boolean, cumulative: boolean, lang: string): string {
     if (dens) {
@@ -199,7 +243,9 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
         curve = (density(vals, b.start, end, CURVE_POINTS) || []).map((y) => y * f);
     }
     // a wide axis has more marks, so that the bins' bounds are read
-    const xd = domain([], false, b.start, end, Math.min(Math.max(Math.floor((w - 2 * PAD - 36) / 40), 5), 10));
+    const marks = Math.min(Math.max(Math.floor((w - 2 * PAD - 36) / 40), 5), 10);
+    const time = secondsOf(optChoice(o, "bins", "time", TIMES));
+    const xd = time > 0 ? durationAxis(b.start, end, time, marks) : domain([], false, b.start, end, marks);
     const ax = axisOf(o);
     const yd = axisDomain(ax, heights.concat(curve), true);
     const most = Math.max(Math.abs(yd.lo), Math.abs(yd.hi));
@@ -278,7 +324,7 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
         prims.push(path(pts, curveC, width));
     }
     yLabels(prims, k, yd, left - 4, top, bottom, ty, new FormatUnit("", lang));
-    xAxis(prims, k, ln.axis, xd, left, right, bottom, w, tx, unitOfRoles(d, ["values"], lang));
+    xAxis(prims, k, ln.axis, xd, left, right, bottom, w, tx, unitOfRoles(d, ["values"], lang), time > 0 ? (v) => durationText(v * time, notWhole((xd.step * time) / 60)) : undefined);
     titleBelow(prims, k, xt, left, right, h - PAD);
     titleBeside(prims, k, yt, top, bottom);
     return prims;
