@@ -9,7 +9,7 @@ import powerbi from "powerbi-visuals-api";
 import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructorOptions;
 import IVisual = powerbi.extensibility.visual.IVisual;
 import { Bands, KINDS, MAX_THRESHOLDS, MAX_ZONES } from "./bands";
-import { Point, PackVisual, RoleColumn, cellOf, formatsOf, idOf, lineOptions, roleColumn, rowsOf, tipLine, tooltipColumns, tooltipLines } from "./base";
+import { Point, PackVisual, RoleColumn, cellOf, formatsOf, idOf, idsOf, lineOptions, roleColumn, rowsOf, tipLine, tooltipColumns, tooltipLines } from "./base";
 import { Hit, Out, optNum } from "./kit";
 import { ownElement } from "./runtime/sheet";
 import { Look, bold, color as colorOf, mix } from "./runtime/style";
@@ -20,7 +20,7 @@ import { formatValue } from "./runtime/format";
 import { Card, Slice, card, color, colorRule, dropdown, group, number, textInput, toggle } from "./runtime/formatting";
 import { fillsOfView } from "./runtime/fills";
 import { word } from "./runtime/strings";
-import { TooltipItem } from "./runtime/tooltips";
+import { TooltipItem, tooltipText } from "./runtime/tooltips";
 
 const DETAILS = "Details";
 const X = "X axis";
@@ -97,6 +97,25 @@ function zoneOptions(dv: any): { [k: string]: any } {
     return out;
 }
 
+/** A point's name for a screen reader, and what it says. */
+interface Named {
+    cells: any[];
+    zone: any;
+    label: string;
+}
+
+/** A point whose tooltip's lines are made when they are first read. */
+class OnePoint implements Point {
+    public label = "";
+    private made: TooltipItem[] | null = null;
+
+    constructor(public readonly id: any, private readonly lines: () => TooltipItem[]) {}
+
+    public get tip(): TooltipItem[] {
+        return this.made || (this.made = this.lines());
+    }
+}
+
 export class Visual extends PackVisual implements IVisual {
     private cols: (RoleColumn | null)[] = [];
     private tips: RoleColumn[] = [];
@@ -107,6 +126,10 @@ export class Visual extends PackVisual implements IVisual {
     /** The selection the labels were drawn for. */
     private labelled = "";
     private drawing = false;
+    /** The name of each row's point in the last drawing and in the one being made, the cells and the zone it says, and what else it follows (`naming`). */
+    private named: Named[] = [];
+    private names: Named[] = [];
+    private naming = "";
     /** How the reader had the points drawn by a click, until the visual is closed. */
     private asked: string | null = null;
 
@@ -162,6 +185,12 @@ export class Visual extends PackVisual implements IVisual {
         this.cols = ["details", "legend", "x", "y", "size", "cellColors"].map((r) => roleColumn(dv, r));
         this.tips = tooltipColumns(dv);
         this.rows = rowsOf(this.cols);
+        // (the same names and formats too, or none of the last names holds)
+        const naming = JSON.stringify(this.cols.map((c) => c && [c.name, c.format]));
+        const own = this.cols.some((c) => c !== null && Array.isArray(c.source.objects));
+        this.named = naming === this.naming && !own ? this.names : [];
+        this.names = [];
+        this.naming = naming;
         const sel = this.interactions.selection.selected;
         this.labelled = sel.join(",");
         const selected: number[] = [];
@@ -282,17 +311,41 @@ export class Visual extends PackVisual implements IVisual {
                 }
             }
         } else {
-            rows = [hit.row];
-            tip = [];
-            for (const c of this.cols) {
-                tip = tip.concat(tipLine(c, hit.row, this.locale));
-            }
-            tip = tip.concat(this.zoneLine(hit), tooltipLines(this.tips, hit.row, this.locale));
+            this.targetRows.push(hit.row);
+            return this.pointAt(hit, idOf(this.host, [details, legend], hit.row));
         }
         this.targetRows.push(typeof hit.row === "number" ? hit.row : -1);
-        const ids = rows.map((r) => idOf(this.host, [details, legend], r)).filter((id) => id !== undefined);
-        const id = ids.length === 0 ? undefined : ids.length === 1 ? ids[0] : ids;
-        return { id, tip };
+        return { id: idsOf(this.host, [details, legend], rows), tip };
+    }
+
+    /** A point drawn alone: thousands of them have a name each time, and a tooltip under the pointer alone. */
+    private pointAt(hit: Hit, id: any): Point {
+        const row: number = hit.row;
+        // (the same cells as in the last drawing, at another size or with another setting: the same name)
+        const was = this.named[row];
+        const cells = this.rows[row];
+        let same = was !== undefined && this.tips.length === 0 && was.zone === hit.zone;
+        for (let i = 0; same && i < cells.length; i++) {
+            same = was.cells[i] === cells[i];
+        }
+        const [cols, tips] = [this.cols, this.tips];
+        const one = new OnePoint(id, () => this.linesAt(cols, tips, hit));
+        one.label = same ? was.label : tooltipText(one.tip);
+        this.names[row] = same ? was : { cells, zone: hit.zone, label: one.label };
+        return one;
+    }
+
+    private linesAt(cols: (RoleColumn | null)[], tips: RoleColumn[], hit: Hit): TooltipItem[] {
+        const out: TooltipItem[] = [];
+        for (const c of cols) {
+            if (c) {
+                out.push(...tipLine(c, hit.row, this.locale));
+            }
+        }
+        if (hit.zone !== undefined) {
+            out.push(...this.zoneLine(hit));
+        }
+        return tips.length > 0 ? out.concat(tooltipLines(tips, hit.row, this.locale)) : out;
     }
 
     /** The tooltip's line that says the zone of a point, of a cell or of a name. */

@@ -429,3 +429,29 @@ fn an_undo_without_the_rows_says_it_in_the_window() {
         "{said}"
     );
 }
+
+/// What a service left out of its answer is said under the preview of a query, and in the warnings of a load, in the
+/// window's language.
+#[test]
+fn what_a_service_cuts_is_said_in_the_windows_language() {
+    let report = "Salesforce gave only the first 2000 rows of the report `Open deals`: filter the report in Salesforce, \
+                  or read its object with Salesforce Objects, to have them all";
+    let shared = "Delta Sharing: the table `s.d.t` is read up to the call's row limit, 1000000 rows, and may hold more: \
+                  raise rowLimitHint in the options of DeltaSharing.Contents to have them all";
+    let graph = "Azure Resource Graph gave 1000 of 2500 records, as the query asks with resultTruncated: set it to \
+                 false to have them all";
+    for (text, french) in [
+        (report.to_string(), "premières lignes du rapport"),
+        (format!("table 'Deals': {shared}"), "augmentez rowLimitHint"),
+        (graph.to_string(), "enregistrements sur"),
+    ] {
+        let told = said(Lang::Fr, &text);
+        assert!(told.contains(french), "{told}");
+        assert_eq!(said(Lang::En, &text), text);
+    }
+    let p = crate::get_data::preview_of(&json!({"columns": [], "rows": [], "cut": [report]}), 10);
+    let h = Harness::new_ui(move |ui| {
+        crate::get_data::cut_notes(ui, &p, Lang::Fr, egui::Color32::BLACK);
+    });
+    h.get_by_label_contains("premières lignes du rapport “Open deals”");
+}

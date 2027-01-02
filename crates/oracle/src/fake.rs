@@ -22,7 +22,7 @@ use bicraft_locale::calendar;
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 
 use crate::auth::{self, Verifier};
-use crate::proto::{self, Rd, Ttc, Wr, ccap, func, msg, packet};
+use crate::proto::{self, Rd, Ttc, Wr, ccap, exec, func, msg, packet};
 use crate::types::{CS_IMPLICIT, CS_NCHAR, ora};
 
 /// The test CA that signed the fake server's certificate.
@@ -48,7 +48,7 @@ pub struct Col {
 impl Col {
     /// A column of Oracle type `ora`.
     pub fn new(name: &str, ora: u8) -> Self {
-        let text = matches!(ora, ora::VARCHAR | ora::CHAR | ora::LONG);
+        let text = matches!(ora, ora::VARCHAR | ora::CHAR | ora::LONG | ora::CLOB);
         Self {
             name: name.into(),
             ora,
@@ -64,6 +64,14 @@ impl Col {
         Self {
             csfrm: CS_NCHAR,
             ..Self::new(name, ora::VARCHAR)
+        }
+    }
+
+    /// An `NCLOB` column.
+    pub fn national_large(name: &str) -> Self {
+        Self {
+            csfrm: CS_NCHAR,
+            ..Self::new(name, ora::CLOB)
         }
     }
 
@@ -732,8 +740,8 @@ impl<'a, S: Read + Write> Session<'a, S> {
                 }
             }
             func::EXECUTE => {
-                r.ub4().map_err(bad)?; // options
-                r.ub4().map_err(bad)?; // cursor
+                let options = r.ub4().map_err(bad)?;
+                let cursor = r.ub4().map_err(bad)?;
                 r.u8().map_err(bad)?;
                 r.ub4().map_err(bad)?;
                 r.u8().map_err(bad)?;
@@ -766,6 +774,9 @@ impl<'a, S: Read + Write> Session<'a, S> {
                         r.u8().map_err(bad)?;
                         r.ub4().map_err(bad)?;
                     }
+                }
+                if options & exec::DEFINE != 0 {
+                    return self.define(cursor, r);
                 }
                 let sql = r.bytes(1 << 24).map_err(bad)?.unwrap_or_default();
                 for _ in 0..13 {
@@ -872,6 +883,47 @@ impl<'a, S: Read + Write> Session<'a, S> {
         self.answer(&w.0)
     }
 
+    /// The types an open cursor's columns are to be sent in: a large object as a long value only.
+    fn define(&mut self, cursor: u32, r: &mut Rd<'_>) -> io::Result<bool> {
+        let bad = |_| other("a definition cut short");
+        for _ in 0..13 {
+            r.ub4().map_err(bad)?;
+        }
+        let (columns, ..) = self
+            .cursors
+            .get_mut(&cursor)
+            .ok_or_else(|| other("a definition of no cursor"))?;
+        for c in columns.iter_mut() {
+            let ora = r.u8().map_err(bad)?;
+            r.skip(3).map_err(bad)?;
+            for _ in 0..2 {
+                r.ub4().map_err(bad)?;
+            }
+            r.ub8().map_err(bad)?;
+            r.ub4().map_err(bad)?;
+            r.ub2().map_err(bad)?;
+            let charset = r.ub2().map_err(bad)?;
+            let csfrm = r.u8().map_err(bad)?;
+            r.ub4().map_err(bad)?;
+            if self.fv >= ccap::FIELD_VERSION_12_2 {
+                r.ub4().map_err(bad)?;
+            }
+            let long = match c.ora {
+                ora::CLOB => ora::LONG,
+                ora::BLOB => ora::LONG_RAW,
+                o => o,
+            };
+            if ora != long || csfrm != c.csfrm || (charset == 0) != (csfrm == 0) {
+                return Err(other(format!("the column {} defined as {ora}", c.name)));
+            }
+            c.ora = ora;
+        }
+        let mut w = Wr::new();
+        error_message(&mut w, self.fv, 0, cursor, "");
+        self.answer(&w.0)?;
+        Ok(true)
+    }
+
     fn execute(&mut self, reply: Reply, rows: u32) -> io::Result<bool> {
         match reply {
             Reply::Rows { columns, rows: all } => {
@@ -919,6 +971,12 @@ impl<'a, S: Read + Write> Session<'a, S> {
             error_message(w, fv, 1001, 0, "ORA-01001: invalid cursor");
             return Ok(());
         };
+        // (no row comes with a statement's answer while its large objects are not defined)
+        let waits = !all.is_empty() && columns.iter().any(|c| matches!(c.ora, ora::CLOB | ora::BLOB));
+        if waits {
+            error_message(w, fv, 0, cursor, "");
+            return Ok(());
+        }
         let end = (*next + block).min(all.len());
         for i in *next..end {
             let row = all.get(i).cloned().unwrap_or_default();

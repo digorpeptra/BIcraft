@@ -662,3 +662,27 @@ fn a_lists_repeated_group_whose_field_repeats_is_the_item() {
     let t = super::load_m_with(&query, &opts).unwrap();
     assert_eq!(texts(&t, "A"), ["1+2", "3"]);
 }
+
+/// A date with a time zone, which a Parquet file holds at UTC, is a cell of its column, not a value beside it.
+#[test]
+fn a_moment_of_a_parquet_file_is_a_cell() {
+    let at = (0..500)
+        .map(|i| (i % 7 != 3).then_some(i * 3_600_000_000))
+        .collect();
+    let utc = Logical::Timestamp {
+        utc: true,
+        unit: Unit::Micros,
+    };
+    let bytes = File::new().column(C::int64("At", at).logical(utc)).to_bytes();
+    let (_dir, opts, p) = setup(&bytes);
+    let odd = super::on_eval_thread(move || {
+        let (main, shared) = super::parsed(&format!("Parquet.Document(File.Contents(\"{p}\"))"), &opts)?;
+        let mut interp = super::eval::Interp::new(&opts, shared);
+        let Ok(super::value::Value::Table(t)) = interp.eval(&main, &None) else {
+            panic!("not a table");
+        };
+        let cells = t.rows.cols(1).and_then(|c| c.first()?.kept_cells());
+        Ok(cells.map(|c| (c.len(), c.odd().len())))
+    });
+    assert_eq!(odd.unwrap(), Some((500, 0)));
+}

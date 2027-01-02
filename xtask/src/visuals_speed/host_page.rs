@@ -106,6 +106,8 @@ ticks.port1.onmessage = function () { var f = waiting; waiting = null; f(); };
 // resolved once the frame that shows what was just done is made
 function shown() { return new Promise(function (ok) { requestAnimationFrame(function () { waiting = ok; ticks.port2.postMessage(0); }); }); }
 function rest() { return new Promise(function (ok) { setTimeout(ok, 30); }); }
+// the last drawing painted too, which the browser does on other threads: a pointer that waits for it would be told its time
+function settled() { return new Promise(function (ok) { setTimeout(ok, 150); }); }
 function median(l) { l = l.slice().sort(function (a, b) { return a - b; }); return l[Math.floor(l.length / 2)]; }
 function Id(k) { this.k = k; }
 Id.prototype.equals = function (o) { return !!o && o.k === this.k; };
@@ -188,7 +190,7 @@ async function measure(c, runs) {
   for (var i = 0; i < Math.max(runs, 8) && marks.length > 0; i++) {
     marks = Array.prototype.slice.call(el.querySelectorAll("[data-row]"));
     var m = marks[Math.floor((i * 0.37 % 1) * marks.length)], e = function (t) { return new MouseEvent(t, { bubbles: true, clientX: 50, clientY: 50 }); };
-    await rest(); t = performance.now(); m.dispatchEvent(e("mousemove")); await shown(); hover.push(performance.now() - t);
+    await settled(); t = performance.now(); m.dispatchEvent(e("mousemove")); await shown(); hover.push(performance.now() - t);
     await rest(); made.elements = made.attributes = 0; t = performance.now(); m.dispatchEvent(e("click")); await Promise.resolve();
     // the host updates the visual after a selection, with the same data
     v.update({ dataViews: [all], viewport: size, type: 2 }); await shown(); pick.push(performance.now() - t); counts.selection = [made.elements, made.attributes];

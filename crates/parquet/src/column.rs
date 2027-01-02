@@ -466,6 +466,10 @@ pub(crate) fn values(
         }
         return Ok(out);
     }
+    if leaf.conv == Conv::Null {
+        // (always null, whatever the page holds: the typed columns read nothing of it either)
+        return Ok(vec![Value::Null; n]);
+    }
     convert(page_phys(cur, encoding, leaf.phys, n, budget)?, leaf.conv, budget)
 }
 

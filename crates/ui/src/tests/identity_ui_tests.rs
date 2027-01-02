@@ -404,6 +404,18 @@ fn a_motif_is_chosen_in_the_pane_by_colour_and_by_value() {
         l["of"]["Zorglub"].is_null() && l["marks"][0]["icon"] == json!(first),
         "{l}"
     );
+    // a value whose words propose nothing is given one alone
+    h.get_by_label("For one value…").click();
+    steps(&mut h, 4);
+    h.get_by_label("Zorglub").click();
+    steps(&mut h, 4);
+    h.get_by_role_and_label(egui::Role::Button, &first).click();
+    steps(&mut h, 8);
+    let mut all = l["of"].clone();
+    all["Zorglub"] = json!({"icon": first});
+    assert_eq!(kept(&h)["of"], all, "the others keep theirs");
+    h.key_press(Key::Escape);
+    steps(&mut h, 3);
     h.get_by_label("Not by value").click();
     steps(&mut h, 8);
     let l = kept(&h);

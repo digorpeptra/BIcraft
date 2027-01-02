@@ -5,7 +5,7 @@
 //! (see there); needs `bicraft-model`.
 #![allow(dead_code)]
 
-use bicraft_model::{DataType, SemanticModel, Table};
+use bicraft_model::{DataType, NamedExpression, SemanticModel, Table};
 use serde_json::{Value, json};
 
 use super::gen_model::{self, STORED};
@@ -281,6 +281,91 @@ fn more(rng: &mut Rng, m: &mut SemanticModel, columns: &[(String, String, DataTy
             {"type": "structured", "name": "SQL/sales", "connectionDetails": {"protocol": "tds", "address": address}},
         ]);
         m.extra.insert("dataSources".into(), list);
+    }
+    live_and_ranged(rng, m);
+    linguistic(rng, m);
+}
+
+/// A table queried live, and one in the ranges of its refresh policy.
+fn live_and_ranged(rng: &mut Rng, m: &mut SemanticModel) {
+    let joined = |m: &SemanticModel, t: &str| {
+        let mut all = m.relationships.iter();
+        all.any(|r| r.from_table == t || r.to_table == t)
+    };
+    let plain: Vec<String> = m
+        .tables
+        .iter()
+        .filter(|t| t.partitions.len() == 1 && t.partitions[0].source_type == "m")
+        .filter(|t| t.columns.iter().all(|c| c.expression.is_none()))
+        .filter(|t| !t.extra.contains_key("refreshPolicy") && !joined(m, &t.name))
+        .map(|t| t.name.clone())
+        .collect();
+    if let (true, Some(live)) = (rng.one_in(6), plain.first()) {
+        let t = m.tables.iter_mut().find(|t| t.name == *live).unwrap();
+        t.partitions[0].mode = Some("directQuery".into());
+        t.partitions[0].expression = Some(UNRUNNABLE.into());
+    }
+    let (true, Some(ranged)) = (rng.one_in(6), plain.get(1)) else {
+        return;
+    };
+    for (name, day) in [("RangeStart", "2023, 1, 1"), ("RangeEnd", "2025, 1, 1")] {
+        if m.expressions.iter().any(|e| e.name == name) {
+            return;
+        }
+        m.expressions.push(NamedExpression {
+            name: name.into(),
+            kind: "m".into(),
+            expression: format!(
+                "#datetime({day}, 0, 0, 0) meta [IsParameterQuery=true, Type=\"DateTime\", IsParameterQueryRequired=true]"
+            ),
+            ..NamedExpression::default()
+        });
+    }
+    let t = m.tables.iter_mut().find(|t| t.name == *ranged).unwrap();
+    let query = t.partitions[0].expression.clone().unwrap_or_default();
+    // the rows are those of 2024
+    let query = format!(
+        "let\n    Rows = {query},\n    Of = Table.SelectRows(Rows, each #datetime(2024, 1, 1, 0, 0, 0) >= RangeStart and #datetime(2024, 1, 1, 0, 0, 0) < RangeEnd)\nin\n    Of"
+    );
+    let policy = json!({"policyType": "basic", "rollingWindowGranularity": "year", "rollingWindowPeriods": 2,
+        "incrementalGranularity": "year", "incrementalPeriods": 1, "sourceExpression": query});
+    t.extra.insert("refreshPolicy".into(), policy);
+    let range = |year: i32| {
+        let mut p = t.partitions[0].clone();
+        p.name = year.to_string();
+        p.source_type = "policyRange".into();
+        p.expression = None;
+        p.source_extra
+            .insert("start".into(), json!(format!("{year}-01-01T00:00:00")));
+        p.source_extra
+            .insert("end".into(), json!(format!("{}-01-01T00:00:00", year + 1)));
+        p.source_extra.insert("granularity".into(), json!("year"));
+        p
+    };
+    t.partitions = vec![range(2023), range(2024)];
+}
+
+/// A linguistic schema over names the model has.
+fn linguistic(rng: &mut Rng, m: &mut SemanticModel) {
+    let Some((table, column)) = m
+        .tables
+        .iter()
+        .find_map(|t| Some((t.name.clone(), t.columns.first()?.name.clone())))
+    else {
+        return;
+    };
+    let cultures = m.extra.get_mut("cultures").and_then(Value::as_array_mut);
+    let schema = cultures.into_iter().flatten().find_map(|c| {
+        let content = c.pointer_mut("/linguisticMetadata/content")?;
+        content.get_mut("Entities")
+    });
+    if let (true, Some(entities)) = (rng.one_in(2), schema) {
+        *entities = json!({
+            "the_table": {"Definition": {"Binding": {"ConceptualEntity": table}}, "State": "Generated",
+                "Terms": [{"sold \"things\"": {"State": "Suggested"}}]},
+            "the_table.column": {"Definition": {"Binding": {"ConceptualEntity": table,
+                "ConceptualProperty": column}}, "State": "Generated", "Terms": [{"été": {}}]},
+        });
     }
 }
 

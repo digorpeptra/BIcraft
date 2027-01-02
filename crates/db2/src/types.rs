@@ -477,6 +477,46 @@ pub enum Kind {
     FixBytes(usize),
     VarBytes,
     Logical,
+    /// A large object: its length in `size` bytes here, its `unit`-byte characters in `ccsid` (bytes when `None`) in an
+    /// object of its own after the block ([`Row::Waiting`]).
+    Lob {
+        size: usize,
+        unit: usize,
+        ccsid: Option<u16>,
+    },
+}
+
+/// A large object a row waits for: the place of its value, and how it is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Due {
+    pub at: usize,
+    pub bytes: usize,
+    /// A null indicator precedes its data.
+    pub nullable: bool,
+    pub ccsid: Option<u16>,
+}
+
+impl Due {
+    /// The value in `data`, an `EXTDTA` object's.
+    pub fn read(&self, data: &[u8]) -> Result<RemoteValue, Short> {
+        let data = match (self.nullable, data.split_first()) {
+            (false, _) => data,
+            (true, Some((0, rest))) => rest,
+            (true, Some(_)) => return Ok(RemoteValue::Null),
+            (true, None) => return Err(Short::Bad("a large object without its null indicator".into())),
+        };
+        if data.len() != self.bytes {
+            return Err(Short::Bad(format!(
+                "a large object of {} bytes where its row says {}",
+                data.len(),
+                self.bytes
+            )));
+        }
+        Ok(match self.ccsid {
+            Some(c) => RemoteValue::Text(text_of(c, data)?),
+            None => RemoteValue::Binary(data.to_vec()),
+        })
+    }
 }
 
 /// Whether a column of `d` holds bytes rather than text (`FOR BIT DATA`, CCSID 0 or 65535).
@@ -551,7 +591,21 @@ pub fn kind(w: Wire, d: &Described, rep: Rep) -> Result<Kind, String> {
             ccsid: text_ccsid(rep.graphic),
         },
         drda::LOBBYTES | drda::LOBCSBCS | drda::LOBCDBCS | drda::LOBCMIXED => {
-            return Err("a large object (BLOB, CLOB or DBCLOB), which bicraft does not read yet: CAST it to VARCHAR or VARBINARY in the query".into());
+            // (the high bit: a length that stands for the data, which follow in an object of their own)
+            let size = usize::from(w.len & 0x7FFF);
+            if w.len & 0x8000 == 0 || !matches!(size, 1..=8) {
+                return Err(format!(
+                    "a large object laid out as 0x{:04X}, which bicraft does not read",
+                    w.len
+                ));
+            }
+            let (unit, ccsid) = match w.ty {
+                drda::LOBBYTES => (1, None),
+                drda::LOBCSBCS => (1, Some(text_ccsid(rep.sbcs))),
+                drda::LOBCMIXED => (1, Some(text_ccsid(rep.mixed))),
+                _ => (2, Some(text_ccsid(rep.graphic))),
+            };
+            Kind::Lob { size, unit, ccsid }
         }
         drda::FLOAT16 => {
             return Err("a DECFLOAT(34) value, which bicraft does not read yet: CAST it to DECIMAL or DOUBLE in the query".into());
@@ -822,6 +876,7 @@ pub fn value(r: &mut Fd<'_>, k: Kind, max_value: usize, out: &mut dyn ValueWrite
             }
             RemoteValue::Binary(r.take(n)?.to_vec())
         }
+        Kind::Lob { .. } => return Err(Short::Bad("a large object outside a row".into())),
     };
     out.value(v);
     Ok(())
@@ -839,6 +894,8 @@ pub struct Slot {
 pub enum Row {
     /// A row of values.
     Values(Vec<RemoteValue>),
+    /// A row whose large objects follow, in this order: null until then.
+    Waiting(Vec<RemoteValue>, Vec<Due>),
     /// The end of the answer (SQLCODE +100).
     End,
     /// A warning without data: nothing to hand over.
@@ -873,14 +930,41 @@ fn row_inner(r: &mut Fd<'_>, slots: &[Slot], max_value: usize) -> Result<Row, Sh
         return Ok(Row::Skip);
     }
     let mut values = Vec::with_capacity(slots.len());
+    let mut due = Vec::new();
     for s in slots {
         if s.nullable && r.null()? {
             values.push(RemoteValue::Null);
             continue;
         }
-        value(r, s.kind, max_value, &mut values)?;
+        let Kind::Lob { size, unit, ccsid } = s.kind else {
+            value(r, s.kind, max_value, &mut values)?;
+            continue;
+        };
+        let n = r.take(size)?.iter().fold(0u64, |n, b| n << 8 | u64::from(*b));
+        let bytes = usize::try_from(n).unwrap_or(usize::MAX).saturating_mul(unit);
+        if bytes > max_value {
+            return Err(Short::Bad("a value larger than the cap".into()));
+        }
+        if bytes == 0 {
+            // nothing follows for an empty one
+            values.push(ccsid.map_or(RemoteValue::Binary(Vec::new()), |_| {
+                RemoteValue::Text(String::new())
+            }));
+            continue;
+        }
+        due.push(Due {
+            at: values.len(),
+            bytes,
+            nullable: s.nullable,
+            ccsid,
+        });
+        values.push(RemoteValue::Null);
     }
-    Ok(Row::Values(values))
+    Ok(if due.is_empty() {
+        Row::Values(values)
+    } else {
+        Row::Waiting(values, due)
+    })
 }
 
 #[cfg(test)]

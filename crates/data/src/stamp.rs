@@ -48,6 +48,8 @@ impl SourceKind {
 
 /// Sources kept at most: a query reading more is volatile (never reused).
 const MAX_SOURCES: usize = 4_096;
+/// Cut answers told at most.
+const MAX_CUTS: usize = 20;
 /// Entries a folder's stamp walks at most; a larger folder has no stamp.
 const MAX_FOLDER_ENTRIES: usize = 200_000;
 /// Folder depth a folder's stamp walks at most; a deeper folder has no stamp.
@@ -64,6 +66,8 @@ struct Inner {
     /// The columns a type step makes dates, each with a time of day it dropped, when asked for.
     timed: Vec<(String, Losing)>,
     watching_times: bool,
+    /// What the services left out of their answers, each in its words.
+    cuts: Vec<String>,
 }
 
 /// What the type step of a column changed: a number it rounded, as it came (of a column of dates, a moment whose
@@ -364,6 +368,20 @@ impl Trace {
                 .filter_map(|(c, l)| Some((c.clone(), l.zeros.noted()?)))
                 .collect()
         })
+    }
+
+    /// Notes that a service left rows out of its answer, as `said` tells it.
+    pub(crate) fn cut(&self, said: String) {
+        self.with(|i| {
+            if i.cuts.len() < MAX_CUTS && !i.cuts.contains(&said) {
+                i.cuts.push(said);
+            }
+        });
+    }
+
+    /// What the services left out of their answers ([`crate::connect::Source::cut`]), in the order they were read.
+    pub fn cuts(&self) -> Vec<String> {
+        self.with(|i| i.cuts.clone())
     }
 
     /// The local sources read, in the order first read, with their stamps when first read

@@ -1,4 +1,4 @@
-//! A page's filters under the thumb (docs/dev/interface.md, "On a phone"): the row of pills under the page's first
+//! A page's filters under the thumb (docs/dev/browser-app.md, "On a phone"): the row of pills under the page's first
 //! figure, and what a reader stages in the sheet ([`crate::phone_sheet`]) before the page takes it.
 //!
 //! Role: filter report page (ui)

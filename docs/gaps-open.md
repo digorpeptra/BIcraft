@@ -49,12 +49,14 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
 
 ### G21. The connectors, met by real servers and real accounts
 
-- **What.** 82 connectors run ([each one, how it was tested and what it leaves out](dev/FEATURES.md#data-sources-and-connectors)). Met by a real source: PostgreSQL, MySQL, MariaDB, SQL Server, ClickHouse, Trino, Db2, Spark, Hive, Impala, OpenSearch, FHIR, HDFS, in containers; Databricks and Snowflake on one account each. Every other one answers a server we wrote from the public documents, whose misreadings are the connector's own: most first meetings with a real server showed a fault. Files and the M language are in other rows.
+- **What.** 82 connectors run ([each one, how it was tested and what it leaves out](dev/FEATURES.md#data-sources-and-connectors)). Met by a real source: PostgreSQL, MySQL, MariaDB, SQL Server, ClickHouse, Trino, Db2, Spark, Hive, Impala, OpenSearch, Elasticsearch, FHIR, HDFS, Delta Sharing, a directory (Samba), Azure's blobs and tables (Azurite), in containers; Databricks and Snowflake on one account each. Every other one answers a server we wrote from the public documents, whose misreadings are the connector's own: most first meetings with a real server showed a fault. Files and the M language are in other rows.
 - **Why it matters.** Somebody who connects to their company's source should not be the first to do so.
 - **Left, in BIcraft.**
-  - **Four more in free containers** (Docker, `oracles/real-servers/`, one script each like `opensearch.sh`): Elasticsearch (`library/elasticsearch`), a directory (Samba as a domain controller, for `crates/ldap`), Azure Storage (`azure-storage/azurite`, MIT; blobs and tables, not Data Lake folders: to check; `BICRAFT_AZURE_STORAGE_ENCRYPT=0`), Delta Sharing (`deltaio/delta-sharing-server` over files of ours). What is read is what was written; random folded steps give what the rows give. Oracle Database Free and Exasol have their scripts and wait for the owner: G1307. S each.
-  - **Large texts.** A table with a `CLOB` or `NCLOB` is refused until the column is removed: `crates/db2/src/types.rs`, `crates/oracle/src/types.rs`, `crates/hana/src/types.rs`. Db2 first, its community container answers; read them in pieces, bounded by the cell size. M.
+  - Oracle Database Free and Exasol have their scripts and wait for the owner: G1307. S each.
+  - **Large texts of Oracle and SAP HANA on a real server.** They are read since 2027-01-01 as Oracle's and SAP's own open clients read them, met by our test servers only; `oracle.sh` asks for one. S, with G1307.
   - **Snowflake's key in the window.** `source.credentials` and the environment take a user's key pair (done 2027-01-01, `crates/snowflake/src/keypair.rs`, tried with the fake account only); Get data's Snowflake page asks for a token only, and an encrypted key is refused. S.
+- **Done (2027-01-01).** Elasticsearch 8.17, Samba's directory, Azurite and the Delta Sharing server answered as written, each by a script of `oracles/real-servers/`. One fault: a directory that names a whole search by one cookie, as Samba does and RFC 2696 allows, was refused past 500 objects ("the same paged results cookie twice"); corrected in `crates/ldap/src/conn.rs`, guarded by `one_cookie_for_every_page_reads_them_all`. The same check in Amazon S3, Athena, Azure Storage, Delta Sharing and Resource Graph is right: there a token names the next page.
+- **Done (2027-01-01), large texts.** `CLOB`, `NCLOB` and `DBCLOB` of Db2, Oracle and SAP HANA are read whole instead of refusing the table ([db2.md](formats/db2.md#types), [oracle.md](formats/oracle.md#types), [hana.md](formats/hana.md)), and `BLOB` by a query that asks for it. Db2 11.5.8 answered as written: null, empty, and up to 900,000 bytes, a row's held at a time.
 - **Left, with an account** (a small synthetic table and a read-only account each; `source.sign_in` or `source.credentials`, `source.navigate`, `model.refresh`): Azure SQL with a Microsoft Entra sign-in first, then Fabric, Dataverse, BigQuery, Google Sheets and Analytics, Salesforce, Azure Data Explorer, Cosmos DB, Amazon S3, Athena and Redshift, Smartsheet, Business Central, and the others of the list. The web, OData and SharePoint are in G69.
 - **Left, to see in Power BI Desktop.** The steps, types and error texts Desktop writes for the same sources. Recorded so far: PostgreSQL, SQL Server, Spark and Impala ([what was seen, and what stopped the others](formats/desktop-connectors.md#not-observed)). The queries of the Navigator are followed in G58.
 - **Kept, by the maintainers' decision of 2026-12-31.** The connectors BIcraft does not have (Teradata, Sybase, Denodo, SAP BW, Azure DevOps and others) are written when a user asks for one. The rarer options, types and sign-ins of each connector are refused by name and listed under *Not done* on its own page of `formats/`.
@@ -75,8 +77,10 @@ since. The one-line summary of each is in [gaps.md](gaps.md); closed entries are
 
 - **What.** Tables of SQLite and DuckDB files load without a driver ([sqlite.md](formats/sqlite.md), [duckdb.md](formats/duckdb.md)); their views and `Odbc.Query` run in BIcraft's own subset of SQL ([local-sql.md](formats/local-sql.md)), and what is outside it is refused by name, never run approximately. This row also holds what was left of G164.
 - **Why it matters.** A view is often the table somebody prepared for the report; refused, it has to be written again in Power Query.
+- **Done (2027-01-01).** The functions views use most ([local-sql.md](formats/local-sql.md#functions)). DuckDB: `EXTRACT`, `date_part` and the functions named after a part, `date_diff`, `dayname`, `monthname`, `last_day`, `make_date`, `left`, `right`, `split_part`, `contains`, `starts_with`, `ends_with`, `median`. SQLite: `julianday`, `unixepoch`, `printf`, `total`, `LIMIT a, b`. Both: `LIKE … ESCAPE`, `WITH RECURSIVE`, bounded by the caps on rows and steps. Each against the engine's own answers (`localsql-answers11.json`, and SQLite at test time).
 - **Left, in BIcraft.**
-  - **The functions views use most.** None of these is in `crates/data/src/m/local_sql/funcs.rs`. DuckDB: `EXTRACT(… FROM …)` and `date_part`, `date_diff`, `left`, `right`, `split_part`, `median`, `regexp_matches` and `regexp_replace`, `list` and `unnest` last. SQLite: `julianday`, `printf`, `total`, `LIKE … ESCAPE`. `LIMIT a, b` for SQLite, `WITH RECURSIVE` for both (bounded). Each against the engine itself: rusqlite in the tests, answers of DuckDB's shell recorded as `localsql-answers*.json`. Start with the dates. M.
+  - **`regexp_matches`, `regexp_replace`, `regexp_extract` of DuckDB.** They need the crate `regex` in `bicraft-data`; `bicraft-engine` has it already, so nothing new is shipped. Recommended; a new dependency of a crate is the maintainers' choice. DuckDB's own engine is RE2, whose syntax `regex` follows closely: compare the character classes and the flags with recorded answers. S.
+  - `list`, `unnest`, `MEDIAN` of texts or over a window, `lpad`, `rpad`, `reverse`, `repeat` of DuckDB; a recursive query with an aggregate, or whose columns change type. S each, when a view asks for one.
 - **Left, to see in Power BI Desktop.** With an ODBC driver of SQLite, then DuckDB's: the levels and keys of the Navigator, that our query refreshes there, and what comes for nested values, `UUID`, `TIME`, `VARIANT` and a schema inside another (`outer.inner` here). Installing them needs the owner's yes.
 - **Priority.** P3: tables load; views have Power Query as a way round.
 - **Before 2027-01-01:** [the former entry](history/gaps-told.md#g161-sqlite-database-files-as-a-data-source-2026-12-14-issue-22).
@@ -136,11 +140,11 @@ right. Power BI Desktop's built-in visuals turn only in part; what they cannot d
     `levelSourceIndex` with several values, and which nodes have `isCollapsed` and `canBeExpanded`; expanding through a
     second selection manager beside the runtime's; the text box's focus inside the visual's frame; the default
     title over the three.
-  - In BIcraft's app the three read the rows the snapshot gives (30,000 since 2026-12-24, 1,000 before; the drawing
-    says when there are more), where the built-in ones read further as they scroll (`crates/ui/src/visual_rows.rs`, `visual_rows::by_rows`). M.
-  - The app's search box opens the list of values with its search rather than taking the text in place, and the
-    matrix's widths are set in the Format pane, not dragged. S each.
-  - Matrix: stepped rows only, no switch by level, no sorting by a click on a header, no icons or colours by rule. M. (Done 2026-12-31, branch `claude/our-visuals-tell`: a width for the columns of each
+  - In BIcraft's app the matrix reads the 30,000 rows the snapshot gives, and says when there are more; so does a ranking of cards. To go on, a window (`Held::cut_matrix`) must also tell the columns of every row, the widest texts and the
+    ends of the scales of its bars and rules: `Pivot::read` takes all three from the rows it holds, so they would change as the reader scrolls. M. (Done 2027-01-01, branch `claude/own-visuals-exact`: the List slicer and the cards of a category read further as they scroll, in the app and in an export; `a_list_and_cards_scroll_past_the_rows_given`.)
+  - In the app the matrix's widths are set in the Format pane, not dragged. S. (Done 2027-01-01, branch `claude/own-visuals-exact`: the slicer's search is typed in its own box, the values that hold it under it; `our_slicer_takes_its_search_in_place`.)
+  - Matrix: stepped rows only, no switch by level. M. (Done 2027-01-01, branch `claude/own-visuals-exact`: colours and icons by rule in the cells of one value, `a_matrix_colors_its_cells_by_rule`; a click on the header of a value or of the rows sorts by it, an arrow says which;
+    `a_matrix_sorts_by_its_headers`, `a_matrix_shows_what_it_is_sorted_by`, `a_header_of_our_matrix_sorts_the_report`. In Desktop: that `applyCustomSort` sorts a matrix's data view. A single value under a field of Columns has no header to click.) (Done 2026-12-31, branch `claude/our-visuals-tell`: a width for the columns of each
     value, the values on rows, a measure's colour on the card. A measure's dynamic format string is read since before.)
   - The three write numbers of 1e15 and more as `1.00E+300`, in both drawers; the other visuals write them in full. S.
 - **Effort.** S for what the setting lacks, M for what the second step lacks.
@@ -315,8 +319,8 @@ right. Power BI Desktop's built-in visuals turn only in part; what they cannot d
     - a column whose data has a second version (a source column given another type: `DataVersion` 2, files named `2.…`);
     - a DirectQuery table stored without rows, also one added to a file Desktop wrote;
     - a table given new rows whose dates have automatic date tables (`Variation` rows).
-  - **Here, small**: a column of a calculated table keeps the type it was declared with when the column it comes from takes another (`conform` in `calculated_data`, `crates/engine/src/refresh.rs`), where the engine infers it again. To see it: `T2 = SELECTCOLUMNS(T, "x", T[x])`, then `T[x]` from text to whole number; `T2[x]` stays a text and `SUM(T2[x])` fails. Follow the source where the column says `isDataTypeInferred`.
-- **Refused, with the reason.** A named collation, a culture without a known identifier, `defaultMode`; a new import table whose source BIcraft cannot run; a table of a published model (composite) and Direct Lake.
+- **Done (2027-01-01, lot `saves-and-projects`).** A column of a calculated table whose type is inferred takes the new type of the column it is, through the tables made from one another, in the same undo step (`crates/engine/src/inferred_types.rs`). Test: `a_column_of_a_calculated_table_follows_the_type_of_its_source`.
+- **Refused, with the reason.** A named collation, a culture without a known identifier, another type for the only column of a table whose rows are stored, `defaultMode`; a new import table whose source BIcraft cannot run; a table of a published model (composite) and Direct Lake.
 - **Priority.** P2.
 - **Before 2027-01-01:** [the former entry](history/gaps-told.md#g479-what-a-pbix-with-edits-refuses-or-leaves-stale-at-its-save-2026-12-23).
 
@@ -330,7 +334,7 @@ right. Power BI Desktop's built-in visuals turn only in part; what they cannot d
   - **For Desktop**: a slicer of Year and Month, one month chosen, then a year but for one of its months; save as PBIP. Compare `objects.general.filter` and `expansionStates` with what BIcraft writes in a bookmark (`In`, `Not`, `Or`: `crates/engine/src/interact_levels.rs`). BIcraft reads its own shape and a list of tuples; a filter of
     another shape filters the page and ticks nothing.
   - **For Desktop**: the `highlight` of a bookmark taken after a click on a matrix row header, and after Ctrl+click on cells of two measures. Ours are written by `crates/engine/src/interact_highlight.rs`.
-- **Done (2027-01-01), branch `claude/readers-words-and-slicers`.** A slicer of several fields opens: the arrow of an item shows the level under it, a member is chosen at any level, a parent is ticked in part ([how](dev/interface.md#slicer-fields)). In a list, the newer list slicer, a dropdown and a phone's sheet, by the pointer, from the keyboard (Right opens, Left closes) and by `view.interact`.
+- **Done (2027-01-01), branch `claude/readers-words-and-slicers`.** A slicer of several fields opens: the arrow of an item shows the level under it, a member is chosen at any level, a parent is ticked in part ([how](dev/viewer.md#slicer-fields)). In a list, the newer list slicer, a dropdown and a phone's sheet, by the pointer, from the keyboard (Right opens, Left closes) and by `view.interact`.
   Tiles and buttons have no room for an arrow: they keep the first field. The items open are not kept in a bookmark nor for a reader's next visit; the choice is.
 - **Known.** Bookmarks are written in schema 2.1.0: 2.2.0 and 2.3.0 were not published on 2026-12-31, and `cargo xtask schema-watch` tells when they are. Bookmarks of 2.3.0 are read.
 - **Priority.** P2.
@@ -341,8 +345,9 @@ right. Power BI Desktop's built-in visuals turn only in part; what they cannot d
 - **What.** A save, a calculated column and a refresh read what they need of the stored model by ranges, copy what did not change as compressed, hold one table's rows at a time and put the rest in a temporary file ([pbix-package.md](formats/pbix-package.md#writes-that-do-not-hold-the-backup-bicraft_pbixmetadata_save-g438-2026-12-24)).
 - **Why it matters.** A large report must be saved and refreshed on an ordinary computer: 100 M rows with texts are saved under the default limit of a machine of 16 GB.
 - **Left.**
-  - **Calculated tables are still made a value at a time**, for a project and for a `.pbix`: the result of the evaluator (`EvalTable`) becomes one `CellValue` a cell (`calculated_data`, `crates/engine/src/refresh.rs`; `gather`, `crates/engine/src/pbix_struct.rs`), then is encoded. Give their columns as codes, as loaded tables have. To see it: `T = SELECTCOLUMNS(Sales, …)` of five columns over 10 M rows under `BICRAFT_MEMORY_LIMIT`, beside the same table loaded. M. Not measured.
   - **To check in Power BI Desktop**: since 2027-01-01 files that follow a table given rows of another size keep their compressed blocks, copied to their new place (`StoredBytes::moved`, `crates/xpress9/src/enc_reuse.rs`; [xpress9.md](formats/xpress9.md)). Only BIcraft read such a file. Take a `.pbix` Desktop wrote of two tables, add rows to the first, `model.refresh`, save, open and refresh it there.
+- **Done (2027-01-02).** A calculated table is held by its codes, as a loaded one ([how](dev/memory-and-files.md#columns-computed-in-the-session)), for a project, a `.pbix` and `table.import`. [Measured](history/benchmarks-log.md#a-calculated-table-and-a-calculated-column-of-many-rows-2027-01-02) on three unlike tables of 5 million rows, in a `.pbix`: 484 MB for 1,420, 616 for 2,029 and, of nearly all different values, 1,808 for 2,437; the same table loaded takes 434 to 448, 891 to 931 and 1,607 to 1,708.
+  The time it still takes beyond the same table loaded is the evaluation, made twice in a `.pbix`: when the table is added, and when it is saved.
 - **Kept.** The rows of one table are held whole while it loads, and the unique end of a relationship, a level of a user hierarchy and a column another is sorted by until the write.
 - **Priority.** P2.
 - **Before 2027-01-01:** [the former entry](history/gaps-told.md#g438-a-save-and-a-refresh-hold-the-whole-datamodel-2026-12-23).
@@ -350,10 +355,9 @@ right. Power BI Desktop's built-in visuals turn only in part; what they cannot d
 ### G33. Key influencers visual — placeholder and opt-in estimate (2026-11-04)
 
 - **What.** Power BI computes `keyDriversVisual` with models that are not public. BIcraft draws its outline, and on request an estimate of its own, marked as such ([how it is worked out](dev/key-influencers.md), [for users](analyze-point.md#the-key-influencers-visual)).
-- **Why it matters.** An amount, a price or a customer's total is often the field that explains, and has more than 20,000 values as soon as the table is large.
+- **Why it matters.** The same figures read otherwise in Desktop.
+- **Done (2027-01-02, branch `claude/images-icons-and-charts`).** A number or a measure is analysed up to 1,000,000 different values, for 20,000 (`a_number_different_on_each_row_is_analysed`); past 20,000 it takes no part in the segments. A text keeps its limit of 20,000, which `notes` says.
 - **Left.**
-  - A query of the estimate gives 20,000 rows at most (`FIELD_ROWS`, `crates/engine/src/preview_key_influencers.rs`): a numeric column with more distinct values, and a measure read for each row of a larger table, are not analysed; `notes` says so.
-    To see it: 30,000 rows with a decimal column of distinct values in Explain by. A number is cut into bins of equal counts anyway, so its rows can be binned as they stream, or the limit raised for numbers within the time a visual has. The joint cells of the segments keep their own limit.
   - In Desktop: the place of the rows and bubbles, the rings of the counts and what a click draws, which copy one capture ([key-influencers-bb.md](formats/key-influencers-bb.md)). Look only.
 - **Priority.** P3.
 - **Before 2027-01-01:** [the former entry](history/gaps-told.md#g33-key-influencers-visual--placeholder-and-opt-in-estimate-2026-11-04).
@@ -449,11 +453,12 @@ right. Power BI Desktop's built-in visuals turn only in part; what they cannot d
 
 ### G50. PBIX refresh from local sources (M11.18) — done, opened in Desktop up to 10 M rows a table
 
-- **What.** `model.refresh` on an open PBIX runs its queries and writes the new rows into the file ([datamodel-fresh.md](formats/datamodel-fresh.md)); every step goes a part at a time and the rows read are said everywhere, the browser included. Two things remain.
+- **What.** `model.refresh` on an open PBIX runs its queries and writes the new rows into the file ([datamodel-fresh.md](formats/datamodel-fresh.md)); every step goes a part at a time and the rows read are said everywhere, the browser included. It can be given another database. One thing remains.
 - **Why it matters.** Moving a report from a test server to the real one is an everyday gesture, and a file refreshed with many rows must open in Desktop.
 - **Left.**
-  - **Another database in a PBIX with rows.** `reload_pbix` (`crates/engine/src/sources.rs`) loads the tables again when they read files, and refuses a database, a new parameter and a table of several partitions, in words that send to Power BI Desktop for the refresh. A changed parameter value is already taken, and its tables are said to hold older rows until a refresh (`asked_otherwise`, `read_otherwise` in `crates/engine/src/newest_rows.rs`): the same would do here. The test that holds the refusal is `a_pbix_with_data_is_refused_but_previewed`. The sentence of [the guide](guide/sources-env.md#limits) goes with it. M.
   - **In Power BI Desktop**: a table of 20 million rows made by `bicraft-cli refresh` (a build of that size opens, and refreshes up to 1.2 million rows do).
+  - **In Power BI Desktop** too: a file given another database here (below) opens, refreshes, and what becomes of the annotation.
+- **Done (2027-01-01, lot `saves-and-projects`).** `sources.rebase` and `env.apply` give a PBIX with rows another database, a new parameter, or a table of several partitions another place: each table keeps its rows (`rows_kept`), said to be older than the model in the session, in the file, in a project made from it and after undo and redo past the save, until a refresh (`crates/model/src/rows_kept.rs`, annotation `BIcraft_RowsKept`, [the rule](formats/data-sources.md#bicraft-data-snapshot-bicraft_datastore)). The warnings of both commands, lost once the edit was made, are given. Tests: `a_pbix_with_rows_moves_to_another_server`, `a_pbix_with_data_takes_another_server_and_keeps_its_rows`.
 - **Kept.** The coded columns of a table stay in memory until they are written, and one that does not fit is refused: G506.
 - **Priority.** P2: what is refused is told, with a way round.
 - **Before 2027-01-01:** [the former entry](history/gaps-told.md#g50-pbix-refresh-from-local-sources-m1118--done-opened-in-desktop-up-to-10-m-rows-a-table).
@@ -866,6 +871,7 @@ right. Power BI Desktop's built-in visuals turn only in part; what they cannot d
   [maps.md](formats/maps.md#smaller-towns-and-postal-codes)), on the native maps and BIcraft Map, credited on the map;
   a small town neither takes a department's name nor is put elsewhere without a word. The HTML page of a workspace of
   `bicraft-cli serve` has the pictures of its maps and of BIcraft's visuals, each view its own.
+- **Done (2027-01-02, branch `claude/images-icons-and-charts`).** The heat map of a map and of an Azure map, and an Azure map's clusters, are drawn ([maps.md](formats/maps.md#heat-map-and-clusters)): `a_map_draws_its_heat_map`, `an_azure_map_gathers_its_bubbles`. Their look was not compared with Desktop.
 - **Left.** Towns under 5,000 people and the postal codes of other countries need Latitude and Longitude. An address is not placed. Region names are as Natural Earth
   has them, some out of date or misspelt. A map stored without a key matches any property. Not
   opened in Desktop: a map of a country's regions, a keyed map. The detail stops at 1:50m (no streets, no 1:10m coasts). A custom
@@ -873,7 +879,7 @@ right. Power BI Desktop's built-in visuals turn only in part; what they cannot d
   observed. The shading Colors › Color saturation sets (what Desktop writes, how it shades) is
   not drawn. Map and filled map were not compared with Desktop, whose option for them is off. Waits for the owner: whether to turn that option on
   once, with invented towns, as it sends the places to Bing. Data labels on maps are BIcraft's
-  reading; heat map, clustering, map styles and the other zoom options are kept but not drawn.
+  reading; the other zoom options, and an Azure map's styles, are kept but not drawn.
 - **Decided by the maintainers on 2026-12-31.** Maps are drawn without the network: no online tiles, no map
   read from a web address, as [maps.md](formats/maps.md) explains (no place sent anywhere, no key, the same
   drawing in every output). Desktop's built-in shape maps (USA, Canada, …) are Microsoft's map data and are
@@ -885,7 +891,7 @@ right. Power BI Desktop's built-in visuals turn only in part; what they cannot d
 
 - **What.** BIcraft draws Power BI's Gantt chart with its own sizes ([gantt.md](formats/gantt.md)).
 - **Why it matters.** A plan that reads otherwise in Desktop, and a collapse that is not saved.
-- **Left.** What Desktop was seen to draw ([observed without a size](formats/gantt.md#not-yet-done)): lines between years, the bare name of a summed column, its numbers at the left (`crates/render/src/gantt.rs`). S.
+- **Done (2027-01-02, branch `claude/images-icons-and-charts`).** Lines between years, the bare name of a summed column and its numbers at the left are drawn (`years_are_parted_and_a_summed_column_keeps_its_name`).
 - **Left, in Desktop.** A `.pbix` with a Gantt of 40 tasks in 5 categories: sizes, a today line; collapse a category, set shaded days and the zoom slider, save, read `visual.json`. The collapse and the zoom can then be written in the file.
 - **Priority.** P3.
 - **Before 2027-01-01:** [the former entry](history/gaps-told.md#g99-gantt-visual-2026-11-20).
@@ -1332,11 +1338,31 @@ right. Power BI Desktop's built-in visuals turn only in part; what they cannot d
 
 ### G261. Loads that still hold one cell per value (2026-12-23)
 
-- **What.** CSV, JSON, Excel, whole tables of database files and one-table statements fill packed columns. Statements with a join, a group, an aggregate, a window, `DISTINCT`, `ORDER BY` or `LIMIT`, and a view over a view, are still run by `crates/data/src/m/local_sql/exec.rs` on rows of values.
-- **Why it matters.** A `Value.NativeQuery` or a view over a large SQLite or DuckDB file takes seconds and many times the memory of its columns.
+- **What.** CSV, JSON, Excel, whole tables of database files and statements over them fill packed columns. What is left is a file that changes while it is read.
+- **Why it matters.** A load of a SQLite file that another program writes to at that moment fails, and has to be tried again.
+- **Done (2027-01-02).** Joins, windows, whole sorts, `DISTINCT` and set operators of a statement over a SQLite or DuckDB file hold their rows by column, and a join's rows are made one after the other ([how](formats/local-sql.md#evaluation-and-limits)); `IN` a subquery looks its value up.
+  - Measured before and after, 4 cores, the best of three runs, the same rows and the same order in each: **A**, SQLite, 500,000 rows of numbers and days with a table of 5,000 products; **B**, SQLite, 200,000 rows of long texts, NULLs and mixed kinds with a table as long; **C**, DuckDB, 400,000 rows of decimals and dates with a table of 2,000.
+
+    | | A | B | C |
+    |---|---|---|---|
+    | joined and grouped | 0.77 → 0.26 s, 609 → 39 MB | 0.80 → 0.29 s, 358 → 72 MB | 0.60 → 0.30 s, 485 → 101 MB |
+    | joined, every row | 0.77 → 0.36 s, 609 → 85 MB | 0.80 → 0.44 s, 358 → 133 MB | 0.62 → 0.38 s, 486 → 120 MB |
+    | `DISTINCT` | 0.80 → 0.40 s, 245 → 71 MB | 0.32 → 0.18 s, 132 → 91 MB | 0.43 → 0.29 s, 167 → 101 MB |
+    | sorted whole | 0.64 → 0.26 s, 191 → 75 MB | 0.54 → 0.36 s, 182 → 113 MB | 0.72 → 0.34 s, 199 → 107 MB |
+    | window function | 1.34 → 0.68 s, 416 → 102 MB | 0.66 → 0.41 s, 200 → 131 MB | 0.96 → 0.52 s, 317 → 129 MB |
+    | `IN` a subquery | 1.65 → 0.20 s | 5.30 → 0.11 s (3,000 rows) | 2.66 → 0.22 s |
+    | a group | 0.44 → 0.29 s, 38 → 36 MB | 0.18 → 0.13 s, 52 → 50 MB | 0.44 → 0.33 s, 137 → 133 MB |
+    | first rows of a sort | 0.45 → 0.22 s, 36 → 37 MB | 0.16 → 0.14 s, 50 → 54 MB | 0.30 → 0.20 s, 103 → 100 MB |
+
+    Level: a recursion of 100,000 turns, 0.14 and 0.13 s; a correlated subquery, 0.33 and 0.25.
+  - Guarded by `drawn_sorts_windows_and_different_rows_are_sqlites`, `joins_and_limits_cost_their_rows`, `what_is_held_comes_out_the_same` and `what_a_sort_begins_with_is_the_order_of_the_values`.
+  - Looked at for the same: the set operators, the recursive `WITH`, the generated columns of both files and the groups now hold their rows by the same store. A correlated subquery is still run for each row.
+- **Done (2027-01-01).**
+  - A group, a limit and a sort with a limit read their one table as they go; a join by an equality looks its rows up ([how](formats/local-sql.md#evaluation-and-limits)). A SQLite table of 500,000 rows, before and after, 4 cores beside a build: grouped by a text of 200,000 values 1.6 and 1.2 s, 545 and 194 MB; by 5,000 numbers 0.7 and 0.35 s, 403 and 37 MB; its first 100 rows 0.8 and 0.01 s; the 100 largest 1.0 and 0.45 s; joined with 5,000 rows and grouped, refused after 86 s ("more than 500000000 steps") and 1.2 s, 633 MB. The choice made: rows one at a time rather than columns, for the answers stay those of one evaluator.
+  - The pages of a file over 32 MiB are read from the disk ([how](formats/sqlite.md#reading-from-the-disk)): 10,000 rows of a file of 1.5 GB took 0.7 s and 1,477 MB, and take 0.01 s and 12 MB.
+  - Guarded by `joins_and_limits_cost_their_rows`, `drawn_joins_groups_and_limits_are_sqlites`, `a_table_of_a_database_larger_than_the_memory_loads`, `a_file_on_the_disk_gives_what_it_gives_in_memory`.
 - **Left.**
-  - Run a group, a sort and a limit over one table on columns, then a join by equality: `local_sql/stream.rs` lists what it refuses. 500,000 rows grouped by a text of 200,000 values: 2.0 to 2.1 s. The answers stay those of `exec.rs`, compared on drawn queries.
-  - `database_contents` (`crates/data/src/m/lib/files.rs`) holds the whole file: a 3 GB database needs 3 GB for one small table, and is refused in words past the limit. Read its pages from the disk instead: blocks by number for SQLite and DuckDB, the log files beside them included.
+  - A file written to while it is read from the disk is an error to try again; SQLite's own readers take a lock instead. Seen in the code. S.
 - **Priority.** P3.
 - **Before 2027-01-01:** [the former entry](history/gaps-told.md#g261-loads-that-still-hold-one-cell-per-value-2026-12-23).
 
@@ -1575,33 +1601,16 @@ A full test run takes 35 to 60 minutes on GitHub's 4-core machines, half of it b
 
 ### G442. DAX functions still refused (2026-12-23)
 
-- **What.** 438 of the 472 functions of the catalogue are evaluated; a test calls every one and holds [the list of the refused](formats/dax-functions.md#functions-refused) (`every_catalogued_function_is_evaluated_or_listed_as_refused`). Most of those that stay need the service or another engine's storage, and stay refused. What follows could be answered once seen in Desktop's DAX query view.
+- **What.** 439 of the 472 functions of the catalogue are evaluated; a test calls every one and holds [the list of the refused](formats/dax-functions.md#functions-refused) (`every_catalogued_function_is_evaluated_or_listed_as_refused`). Most of those that stay need the service or another engine's storage, and stay refused. What follows could be answered once seen in Desktop's DAX query view.
 - **Why it matters.** The first list gives a figure today that nobody compared; the others are refused in words.
-- **Left: figures given, never compared.** `ISONORAFTER` with blanks and with texts equal but for case; `XIRR` where it does not converge; `BETA.DIST(0, 1, 1, FALSE())`; `POISSON.DIST(1E11, 1E11, TRUE())`; the last digits of `YIELD`; `COLUMNSTATISTICS()` of a column with blanks; the codes of the `INFO.*` of `preview_eval_metadata.rs`.
+- **Left: figures given, never compared.** `COLUMNSTATISTICS()` of a column with blanks; the codes of the `INFO.*` of `preview_eval_metadata.rs`. `YIELD`: 0.06500000688075 here and 0.06500000688073 there, 4 × 10⁻¹³ of its size apart, left.
 - **Left: refused, a likely value there.**
   - `INFO.CALCDEPENDENCY`, `INFO.DEPENDENCIES`: the words of `OBJECT_TYPE`, whether relationships, roles and hidden columns are listed, whether what a measure's measure reads is. BIcraft's lineage has the rest. Ask over a measure that names a measure, a calculated column and table, a relationship, a role.
-  - `APART` in `crates/engine/src/preview_eval_catalog_tests.rs`: a measure in place of the column of `MAXA`, `MINA`, `AVERAGEA`, `MEDIAN`, `PERCENTILE.INC`; `FIRSTNONBLANK` and `LASTNONBLANK` of a table of several columns; `SELECTEDMEASURE()` outside an item; two forms of `TOPNSKIP`; a table as the last day of `OPENINGBALANCEYEAR`; `TOCSV` and `TOJSON` of dates, decimals, logical values, blanks and quotes.
-  - `COUNTROWS(ALLEXCEPT(Dim, Dim[a]))` where the filters kept leave the blank row; `USERCULTURE` in a role, a calculated table or column.
-- **Left: refused, a rule to learn.** `EARLIER` and `EARLIEST` over several row contexts; `PATH` with an identifier on two rows, or a parent a filter hides; `ACOT` of a negative number; securities at the last day of a short month, actual day counts, `ODDFPRICE` with a long first coupon, `ACCRINT` with `calc_method` FALSE; `VDB` from the middle of a period; `XNPV` whose first row is not the first date; `T.*` and `BETA.*` of parameters that are not whole; `LINEST` with `const` FALSE; `AMORDEGRC`.
+  - `APART` in `crates/engine/src/preview_eval_catalog_tests.rs`: a measure in place of the column of `MAXA`, `MINA`, `AVERAGEA`, `MEDIAN`, `PERCENTILE.INC`; `FIRSTNONBLANK` and `LASTNONBLANK` of a table of several columns; `SELECTEDMEASURE()` outside an item; two forms of `TOPNSKIP`; a table as the last day of `OPENINGBALANCEYEAR`; `TOJSON` of dates, decimals, logical values and blanks; `TOCSV` of a fixed decimal number, a moment of the day, a text on several lines, and of dates and decimals in another culture.
+  - `USERCULTURE` in a role, a calculated table or column.
+- **Left: refused, a rule to learn.** `EARLIER` and `EARLIEST` over several row contexts; `PATH` with an identifier on two rows, or a parent a filter hides; securities at the last day of a short month, actual day counts, `ODDFPRICE` with a long first coupon, `ACCRINT` with `calc_method` FALSE; `T.DIST.2T`, `T.DIST.RT`, `T.INV` and `T.INV.2T` of 2.5 degrees (`T.DIST` takes them for 3); `BETA.DIST(1, 1, 1, FALSE())` and `BETA.DIST(0, 1, 3, FALSE())`; `LINESTX` over a blank, `LINEST` over a blank x; the last periods of `AMORDEGRC`.
 - **Where.** `crates/engine/src/preview_eval_{finance,bonds,stats,linest,outer,described,metadata}.rs`.
-- **Answered (Power BI Desktop 2.161.851.0, 2027-01-01, asked through the public client on its local port; `shop.bim`).** As ours: the five questions of `ISONORAFTER`; `XIRR` that does not converge and `EARLIER` without an outer row are refused by both. **Not as ours, to correct:**
-
-  | Question | Desktop | Ours |
-  |---|---|---|
-  | `BETA.DIST(0, 1, 1, FALSE())` | an error | 1 |
-  | `POISSON.DIST(1E11, 1E11, TRUE())` | 0.50000084104417408 | refused |
-  | `YIELD(DATE(2008,2,15), DATE(2016,11,15), 0.0575, 95.04287, 100, 2, 0)` | 0.065000006880731431 | 0.06500000688075465 |
-  | `ACOT(-2)` | 2.677945044588987 | refused |
-  | `VDB(10000, 1000, 5, 0.5, 1.5)` | 3200 | refused |
-  | `T.DIST(1, 2.5, TRUE())` | 0.80449889052211465 | refused |
-  | `BETA.DIST(0.5, 1.5, 2.5, TRUE())` | 0.71220659078919368 | refused |
-  | `XNPV` at 0.1 of 100 on 2025-01-01, then 200 on 2024-01-01 | 290.88535548268737 | refused |
-  | `AMORDEGRC(2400, DATE(2008,8,19), DATE(2008,12,31), 300, 1, 0.15, 1)` | 776 | refused |
-  | `COUNTROWS(ALLEXCEPT(Town, Town[Land]))` | 5 | refused |
-  | `LINEST(Sales[Amt], Sales[Qty], FALSE())` | 7.5648148148148149; 3.4116890816543628; 0.35328654525053321; 43.423712728882293; 4.9165188754060329; 9; 9270.6805555555547; 16970.569444444445 | refused |
-  | `TOCSV` of a date, 1.5, `TRUE()`, a blank, `a "b", c` | `2/29/2024,1.5,TRUE,,"a ""b"", c"` under `[d],[c],[b],[n],[q]` | refused |
-
-  `LINEST(Sales[Amt], Sales[Qty], TRUE())` there: -0.4583333333333337; 43.325; 3.8703152685250051; 15.577718462599073; 0.0017499255196989549; 32.840714060446373; 0.014023945016863503; 8; 15.125; 8628.1. `INFO.CALCDEPENDENCY()` answers there too, and lists the active relationships (`ACTIVE_RELATIONSHIP`, with the key columns as `CALC_COLUMN`).
+- **Done 2027-01-01** (lot `as-desktop-answers`; Desktop 2.161.851.0). The twelve questions that were not as ours are followed, but for the last digits of `YIELD`, and are cases of `tests/documented/desktop.json`; `LINEST` takes a blank y for 0. `INFO.CALCDEPENDENCY()` answers there, and lists the active relationships (`ACTIVE_RELATIONSHIP`, with the key columns as `CALC_COLUMN`): still refused here.
 - **Priority.** P3: none of them was met in a report; each refusal says its reason.
 - **Before 2027-01-01:** [the former entry](history/gaps-told.md#g442-dax-functions-still-refused-2026-12-23).
 
@@ -1713,18 +1722,6 @@ A full test run takes 35 to 60 minutes on GitHub's 4-core machines, half of it b
 - **Priority.** P2.
 - **Before 2027-01-01:** [the former entry](history/gaps-told.md#g436-the-servers-second-security-review-what-is-left-2026-12-23).
 
-### G545. Two readings of the `ALL` functions not observed (2026-12-24)
-
-- **What.** Two rules on filters over several columns that no page states. BIcraft follows one reading of each, by every way of evaluating.
-- **Why it matters.** Both change a figure: a share of what is selected, a list under pairs.
-- **Left, in Desktop's DAX query view.**
-  - **`ALLSELECTED` of several columns under a filter on another.** `crates/engine/tests/documented/shop.bim` converted to a PBIX: a slicer `Cal[Year] = 2024` and a table by `Town[Shop]` of `CALCULATE([Total], ALLSELECTED(Town[Land], Town[Shop]))` beside `ALLSELECTED(Town)`. Ours: the combinations left by every outer filter, as for one column (`crates/engine/src/preview_eval_context.rs`). Same value as `ALLSELECTED(Town)`: close; another: filters on other columns are not kept. In a query that lists the values, 2 says ours is right, 4 that they are not.
-  - **A filter over columns of several tables, and a table that leads to some of them only** (was G642). A star `Sales`, `Product[Class]`, `Store[Town]`: `EVALUATE CALCULATETABLE(VALUES(Product[Class]), TREATAS({("A", "Lyon"), ("B", "Oslo")}, Product[Class], Store[Town]))`, and `COUNTROWS(Product)` under the same. Ours: classes A and B, each table filtered by its part (`crates/engine/src/preview_eval_together.rs`). Every class: the part is not applied; only pairs that have sales: it is read through the facts.
-- **Known.** One column and a whole table: [what `ALLSELECTED` goes back to](formats/dax-functions.md#what-allselected-goes-back-to-2026-12-29). Pairs across a bridge were answered (2026-12-29).
-- **Answered (Power BI Desktop 2.161.851.0, 2027-01-01, asked through the public client on its local port).** The filter over columns of two tables is as ours (classes A and B, 2 rows of each). `ALLSELECTED(Town[Land], Town[Town])` beside `ALLSELECTED(Town)`: the same sums and counts under `Cal[Year] = 2008` in a table by town, as ours. **The list is not as ours:** under `Town[TK] IN {1, 3}`, `COUNTROWS(ALLSELECTED(Town[Land], Town[Town]))` is 5 there and 2 here: the filter on another column of the same table is not kept. Left: that rule.
-- **Priority.** P3.
-- **Before 2027-01-01:** [the former entry](history/gaps-told.md#g545-two-readings-of-the-all-functions-not-observed-2026-12-24).
-
 ### G510. The user guide: what following it left (2026-12-23)
 
 - **What.** [The user guide](guide/README.md) was followed page by page; what stopped it is corrected. Three things are left that nobody here can settle.
@@ -1739,9 +1736,9 @@ A full test run takes 35 to 60 minutes on GitHub's 4-core machines, half of it b
 ### G486. Two people's changes to one project, merged (2026-12-24)
 
 - **What.** Two people's changes to one project or `.pbix` merge by object and property, names followed ([diff.md](dev/diff.md#merging-branches)).
-- **Why it matters.** People rename the folders of a PBIR report to read them; the colleague's change to that page then becomes a conflict.
+- **Why it matters.** People rename the folders of a PBIR report to read them; the colleague's change to that page has to follow.
+- **Done (2027-01-01, lot `saves-and-projects`).** A page and a visual are matched by the `name` in their file, whatever their folder is called on each side, and keep the new folder, two that exchanged their names too (`folders_followed`, `crates/engine/src/merge_project.rs`). Two pages of one name, or two that would share a folder, are merged by folder as before. Test: `folders_renamed_by_hand_are_followed`.
 - **Left.**
-  - Match a page and a visual by the `name` in `page.json` and `visual.json`, where the folder has another name on one side (`crates/engine/src/merge_project.rs`), and keep the new folder. To see it fail: rename a page's folder on one side, move a visual of it on the other.
   - **In Desktop**: `bicraft-cli merge BASE OURS THEIRS -o OUT` of two copies of a synthetic project with a table renamed on one side and changed on the other, levels and calculation items numbered again, two fields added to one visual, a page kept by a conflict; the same of three PBIX. Opens without a message, with both changes?
 - **Priority.** P3.
 - **Before 2027-01-01:** [the former entry](history/gaps-told.md#g486-two-peoples-changes-to-one-project-merged-2026-12-24).
@@ -1761,8 +1758,7 @@ A full test run takes 35 to 60 minutes on GitHub's 4-core machines, half of it b
 - **What.** Text files as people and public offices write them are read, or remarked when a value may mean something else ([the rules](formats/data-sources.md#text-files-of-other-countries-g530-2026-12-24), [the page for people](guide/files.md)). 240 files drawn at random: each right or told; 333 public files agree with other readers. This row also holds what was left of G578 and G632.
 - **Why it matters.** A CSV is the first thing most people load, and a value read wrong without a word is found too late.
 - **Done (2027-01-01).** A code such as `00123` read as a number by a type step is told by every load, with its column and the code, whichever row it is in (`note_zeros`, `crates/data/src/stamp.rs`; text, JSON and Parquet files, databases, pages, and what the evaluator converts).
-- **Left, in BIcraft.**
-  - **Fixed width past 256 MiB.** `Csv.Document` with places as `Delimiter` is evaluated whole, so a larger file is refused with the reason, where the same file with commas streams. Teach the block path of `m/fastcsv.rs` a list of places, then `Text.Trim`. Climate and census files are so made. M.
+- **Done (2027-01-01), fixed width past 256 MiB.** `Csv.Document` with places as `Delimiter` is read in pieces (`eval/stream.rs`), and so is a text file in any code page of one byte a character (Windows-1250, 850…), which was held whole with commas too. Guarded by `a_file_of_fixed_width_is_read_in_pieces`.
 - **Left, waits for the owner.** Real files of Eurostat, INSEE, Destatis, ONS and the ECB: their hosts are refused by the network of the cloud sessions (tried again on 2026-12-31). Once allowed: list, load, compare each column's count, blanks and sum with Python's `csv`, as was done for the 333 others ([shapes found](formats/data-sources.md#shapes-of-real-files-g578-2026-12-24)). Keep no file. M.
 - **Left, to see in Power BI Desktop.** Its origin, separator and types for the files of the ten countries; whether it promotes years to headers, skips title lines, keeps `01` as text, types a column blank in its first 200 rows; that our fixed-width, `Percentage.Type` and missing-mark queries load there, and the format it gives a percentage; whether `Number.FromText` reads `12-`.
 - **Priority.** P2.
@@ -1948,13 +1944,13 @@ A full test run takes 35 to 60 minutes on GitHub's 4-core machines, half of it b
 - **What.** The time functions follow the reference over odd calendars (fiscal, ISO weeks, 52 and 53 weeks, days missing), imported and over a live source ([the readings](formats/dax-functions.md#odd-calendars)). Where the pages leave a doubt, a reading was taken.
 - **Why it matters.** Each reading that Desktop does not share is a wrong figure on that kind of calendar.
 - **Left, for Desktop**, on the models of `crates/engine/tests/odd_calendars/expected.json`:
-  - `DATESBETWEEN` and `DATESINPERIOD` from a start with a time (`NOW()`), and `DATEADD` over dates with times;
+  - `DATEADD` over dates with times;
   - `OPENINGBALANCEMONTH` when the table lacks the last day of the month before;
-  - `"2/29"` as a year's end; the year ends written with a month's name, and `3/6` in a model without a culture;
+  - `"2/29"` with a sale on a day of January: read as February 1 here, as Desktop's 136 says at least; `"3/6"` and `"Jun 30"` on an English Windows;
   - `FIRSTNONBLANK` over a date table that only an inactive relationship leaves dates out of.
 - **Answered (Desktop 2.161.851.0, 2026-12-28).** Last year over days that do not follow each other is refused, and so it is here; February 28 a month back and a year that ends on 2/28 are as ours.
 - **Where.** `time_intelligence`, `shift_blocks` in `crates/engine/src/preview_eval.rs`; `year_end_text` in `preview_eval_math.rs`.
-- **Answered (Power BI Desktop 2.161.851.0, 2027-01-01, asked through the public client on its local port; `shop.bim`).** `DATESINPERIOD` and `DATESBETWEEN` from a start with a time: as ours. **Not as ours:** `TOTALYTD([Total], Cal[Date], "2/29")` on 2008-03-31 is 136 there, 40 here; `"Jun 30"` is refused there ("Le type ne correspond pas"), 176.5 here; `"3/6"` is 176.5 there, 40 here. Left: those three, and what was not asked (`DATEADD` over dates with times, `OPENINGBALANCEMONTH`, `FIRSTNONBLANK`).
+- **Done 2027-01-01** (lot `as-desktop-answers`; Desktop 2.161.851.0). A start with a time was as ours. `"2/29"` is followed, and a month's name in another language than the culture's is refused. `"3/6"` (176.5, the 3rd of June) and `"Jun 30"` (refused) were asked of a French Windows, on a model in `en-US`: ours are the same on a model in `fr-FR`, and that of a reader in English on this one ([the readings](formats/dax-functions.md#odd-calendars)).
 - **Priority.** P3: what most calendars meet was asked.
 - **Before 2027-01-01:** [the former entry](history/gaps-told.md#g571-time-functions-what-only-desktop-can-settle-2026-12-24).
 
@@ -1991,32 +1987,16 @@ A full test run takes 35 to 60 minutes on GitHub's 4-core machines, half of it b
 
 ### G584. Every DAX function at its edges: what only Desktop can settle (2026-12-24)
 
-- **What.** 13,325 calls of 343 functions with blanks, zeros, extreme numbers, old dates, ties and empty groups are compared with the public pages ([how](dev/dax-oracle.md#every-function-at-its-edges)). 840 are settled by no page: the corpus (`crates/engine/tests/dax_edges/cases.json`, the cases `{"?": reason}`) only asks that every way gives one answer.
+- **What.** 13,325 calls of 343 functions with blanks, zeros, extreme numbers, old dates, ties and empty groups are compared with the public pages ([how](dev/dax-oracle.md#every-function-at-its-edges)). 815 are settled by no page, nor by an answer of Desktop: the corpus (`crates/engine/tests/dax_edges/cases.json`, the cases `{"?": reason}`) only asks that every way gives one answer.
 - **Why it matters.** Some are in ordinary reports: a maximum over an empty group, a rounding at the last digit.
-- **Left, in the DAX query view**, the likeliest first ([all of them, and what BIcraft gives](formats/dax-functions.md#every-function-at-its-edges)). Most need no table and go in one `EVALUATE ROW(…)`:
-  - `FLOOR(0.3, 0.1)`, `QUOTIENT(0.6, 0.2)`, `LEFT("abc", 1.7)`, `BITAND(12.9, 7)`, `ACOSH(BLANK())`, `HOUR(-0.25)`, `EDATE(BLANK(), 1)`;
-  - `MAXA` and `MINA` of a group without a value, `MEDIANX` over a blank, `RANK.EQ` of a value that is not there, `STDEV.S` of one amount;
-  - `GCD(9007199254740992, 1)`, `PERMUT(0, 0)`, `REPT("a", 0)`.
+- **Left, in the DAX query view** ([all of them, and what BIcraft gives](formats/dax-functions.md#every-function-at-its-edges)). First the neighbours of what was answered:
+  - `REPT("a", 1.7)`, `REPLACE("abcd", 1.7, 1.7, "x")`, `SUBSTITUTE("aaa", "a", "b", 1.7)`, `FIND("a", "aaa", 1.7)`, `TOPN(1.7, …)`, `INDEX(1.7, …)`: a whole number asked for is rounded by `LEFT`, `RIGHT` and `MID`, cut by these here. `LEFT("abcd", 2.5)`: 3 here, 2 if a half goes to the even number;
+  - `MEDIANX({BLANK()}, [Value])` (a blank here), `PERCENTILEX.INC({1, BLANK(), 4}, [Value], 0.5)` (blanks left out here); `ACOTH(BLANK())`;
+  - `DAY(-0.25)`, `FORMAT(-0.25, "hh:nn")`, `HOUR(dt"1899-12-29T06:00:00")`;
+  - a fraction of a second of more than three digits in a date literal, and whether it is kept in the value.
 - **Known.** Nine edges asked of Desktop 2.161.851.0 on 2026-12-28 are followed, `ROUND(1.005, 2)` and the deviation of one row among them (`tests/documented/desktop.json`).
 - **Where.** `crates/engine/src/preview_eval_math.rs`, `preview_eval_calc.rs`; `oracles/dax-edges/`. An answer like ours settles the case; another corrects that function.
-- **Also left** (G585 is joined to this entry).
-  - Date literals ([the rules](formats/dax-functions.md)): `DT"2024-02-29"`, `dt "2024-02-29"`, `dt"2024-02-29T6:07:08"`, `dt"1850-01-01"`, a fraction of a second, a zone.
-- **Answered (Power BI Desktop 2.161.851.0, 2027-01-01, asked through the public client on its local port).** As ours: `FLOOR`, `QUOTIENT`, `BITAND`, `EDATE`, `MAXA`, `MINA`, `RANK.EQ`, `STDEV.S`; `DT"2024-02-29"` and `dt"1850-01-01"` are accepted, `dt "…"` with a space and a `Z` refused. **Not as ours, to correct:**
-
-  | Question | Desktop | Ours |
-  |---|---|---|
-  | `LEFT("abc", 1.7)` | ab | a |
-  | `RIGHT("abc", 1.7)` | bc | c |
-  | `MID("abcdef", 1.7, 2.7)` | bcd | ab |
-  | `ACOSH(BLANK())` | an error | NaN |
-  | `HOUR(-0.25)` | 6 | 18 |
-  | `GCD(9007199254740992, 1)` | 1 | refused |
-  | `PERMUT(0, 0)` | 1 | refused |
-  | `REPT("a", 0)` | an empty text | blank |
-  | `MEDIANX({1, BLANK(), 4}, [Value])` | 1 | 2.5 |
-  | `MROUND(0.15, 0.1)` | 0.2 | 0.1 |
-  | `dt"2024-02-29T6:07:08"` | accepted | refused |
-  | `dt"2024-02-29T06:07:08.5"` | accepted, shown to the second | refused |
+- **Done 2027-01-01** (lot `as-desktop-answers`). Desktop 2.161.851.0 answered 24 questions; the twelve that were not as ours are followed by every way, and are cases of `tests/documented/desktop.json`. `oracles/dax-edges` has them too. `HOUR(-0.25)` being 6, `MINUTE` and `SECOND` read the same time.
 - **Priority.** P2.
 - **Before 2027-01-01:** [the former entry](history/gaps-told.md#g584-every-dax-function-at-its-edges-what-only-desktop-can-settle-2026-12-24).
 
@@ -2047,7 +2027,8 @@ A full test run takes 35 to 60 minutes on GitHub's 4-core machines, half of it b
   Tests: `whole_tests.rs` (the drawing of every row and the one of what is told are the same), `every_row_tests.rs` (45,000 rows).
 - **Left.**
   - **In Power BI**: call `fetchMoreData` (`crates/engine/src/chart_pack/base.ts`, `bvis/host.ts`) up to what it gives, and keep the note past it.
-  - **Marks past `MAX_PRIMS`** (20,000 in `bvis/host.ts` and `table_pack/host.ts`, 40,000 in `chart_pack/base.ts`) are cut without a word: a box plot of many boxes with hundreds of outliers each. Say it on the line under the drawing.
+  - Done (2027-01-01, branch `claude/own-visuals-exact`): in the packages, the marks past 20,000 (chart pack: 40,000) are counted on the line under the drawing, and the axes and words drawn after them stay (`the_marks_a_package_leaves_out_are_counted`). The Spec visual and the three of the table pack
+    have limits of their own that stop before theirs.
   - **In Desktop**: that `metadata.segment` is set past 30,000 rows, and that a visual of 30,000 rows draws in the time given.
 - **Priority.** P3.
 - **Before 2027-01-01:** [the former entry](history/gaps-told.md#g546-limits-still-without-a-word-2026-12-24).
@@ -2222,9 +2203,13 @@ A full test run takes 35 to 60 minutes on GitHub's 4-core machines, half of it b
   - The desktop app with its window, under Xvfb: a page of the report drawn, a measure added, saved, undone, drawn again, at 1 GB and 512 MB, on the three files. At 400 MB the one of 10 million rows is ended by the system.
   - `TOPN` over the 10 million rows by expressions: never ended by the system; refused by name at 512 MB, and at 1 GB for the first hundred by two expressions.
   - A server's import says in its warnings that the table cannot be held (`Reading::only_to_tell`), when the source tells how much of it was read.
+- **Done 2027-01-02** (lot `large-work-little-memory`; [figures](history/benchmarks-log.md#a-calculated-table-and-a-calculated-column-of-many-rows-2027-01-02)).
+  - **A calculated column of 30 million values** is saved in 3 GB, where decimal numbers needed 6 and texts were ended by the system at 3 and at 8. Below what it needs it is refused by name.
+  - **A redacted copy cleans, searches and checks the stored data by ranges**; it was decompressed whole. Done from 600 MB on for 30 million rows of two columns (800 before).
+  - **Texts made by an expression** look at the memory there is as they come, and before they are numbered. At 2 GB, 30 million of them were ended by the system.
 - **Left.**
-  - **A calculated column of 30 million nearly all different values** is refused under 4 GB after 7 to 11 s: values of 24 bytes with an index, then some 100 bytes a row (`into_coded`, `crates/engine/src/preview_eval_batch_callers.rs`). Goal: 3 GB. M.
-  - A redacted copy cleans and searches the data decompressed whole, twice its size beside the part (`without_deleted_rows`, `crates/pbix/src/metadata_save.rs`): read it by ranges, for a file larger than the memory. M.
+  - **A redacted copy writes its tables again a column at a time**: a column of long texts is read whole for it, and sets the least memory (1.9 GB for 1.5 million texts nearly all different). M.
+  - **A text column made of 30 million rows** whose memory does not hold it at once is asked for half after half, then refused for the room of the halves together, at 256 bytes a row (`halves_joined`, `preview_eval_batch_run.rs`): refused at 2.5 GB, done at 2.8. Halves joined by their texts, as `texts_of` holds them, would take less. S.
 - **Elsewhere.** A table that does not fit in memory while it is loaded: G50. Windows and macOS: G1120.
 - **Priority.** P2.
 - **Before 2027-01-01:** [the former entry](history/gaps-told.md#g506-large-files-on-a-machine-with-little-memory-2026-12-24).
@@ -2279,14 +2264,6 @@ A full test run takes 35 to 60 minutes on GitHub's 4-core machines, half of it b
 - **Priority.** P2.
 - **Before 2027-01-01:** [the former entry](history/gaps-told.md#g636-a-company-proxy-that-must-be-named-and-the-systems-certificates-2026-12-24).
 
-### G672. The merges of 24 December after eight, read again: what is left (2026-12-24)
-
-- **What.** A project opened over Desktop's `cache.abf` shows its stored rows under the names the model has now. When a rename rewrites the formula of a calculated column, that column and the calculated tables that read it are computed again, though their values are the same: the formulas are compared as text (`VertipaqStore::following`, `crates/engine/src/preview_store_names.rs`).
-- **Why it matters.** A calculated table whose DAX BIcraft refuses shows no rows after an innocent rename. The file keeps them, and Desktop's refresh gives them back.
-- **Left.** Compare the formulas after the renames, as an open PBIX does (`recalc::keeping_values`, used by `crates/engine/src/preview_stored.rs`). To see it fail: a project with a `cache.abf`, `Sales[Gross]` read by a calculated column, a calculated table over it that calls a refused function; `column.rename` of `Sales[Gross]`, then a question about the table. S to M.
-- **Priority.** P3.
-- **Before 2027-01-01:** [the former entry](history/gaps-told.md#g672-the-merges-of-24-december-after-eight-read-again-what-is-left-2026-12-24).
-
 ### G670. Aggregation tables: what they cannot be told to promise (2026-12-24)
 
 - **What.** Aggregation tables give the figures of the detail table ([how a hit is told](formats/model-objects.md#aggregation-hits-2026-12-20)), but for one thing the model does not say: an aggregation table related to a dimension by a key that no Group by entry maps may hold another key than the detail table's (the ship date for the order date). BIcraft answers from it, and `table.set_aggregations` warns since 2026-12-31.
@@ -2315,8 +2292,8 @@ A full test run takes 35 to 60 minutes on GitHub's 4-core machines, half of it b
 - **What.** Models that run and random reports are taken through chains of conversions (TMDL, TMSL, `.pbix`, `.pbit`, `model.bim`, both report layouts), edited, undone and saved in between; each file must still hold the model, the report, the rows and twenty answers, but for what the command announced (`crates/engine/tests/files/chains_tests.rs`, 200 chains in the gate, 3,000 at night). It found some ten losses in December, all corrected.
 - **Why it matters.** What is not drawn can be lost without a word.
 - **Left.**
-  - **Draw what is left out**: DirectQuery tables, ranges of a refresh policy, linguistic schemas over real names, diagrams (`diagram_layout: None` in `first`), DAX query tabs, Copilot files (`copilot: &[]`). In `testsupport/gen_run.rs` and `first`; the comparison is in `chains_tests.rs`. M.
   - **In Power BI Desktop**: a PBIX whose compatibility level a function raised, one with a calculated column of another formula, one with a column of a calendar removed, a calculated table with a column named `a]b` (how `sourceColumn` is written). Beside what G479 asks of such saves.
+- **Done (2027-01-01, lot `saves-and-projects`).** The chains draw tables queried live, tables in the ranges of their refresh policy, a linguistic schema over names of the model, layouts of the diagram, tabs of the DAX query view and of the TMDL view, and Copilot files, and compare each after every step (`testsupport/gen_run.rs`, `chains_tests.rs`). Found and corrected: a tab whose text starts with a byte order mark lost it in a project.
 - **Kept.** A PBIX from a model with entries in `dataSources`, or with a parameter that takes its values from a column, is refused by name. Tables and measures are listed in the order they were made.
 - **Priority.** P3.
 - **Before 2027-01-01:** [the former entry](history/gaps-told.md#g588-generated-files-through-every-format-and-back-what-is-left-2026-12-24).
@@ -2331,23 +2308,15 @@ A full test run takes 35 to 60 minutes on GitHub's 4-core machines, half of it b
 
 ### G649. The browser app left open for days: what is left (2026-12-24)
 
-- **Done (2026-12-24, branch `claude/window-for-hours`).** One page for days in Chromium
-  (`apps/bicraft-cli/tests/browser_control/day.rs`): files in tabs, edits, themes, the network cut and back. With five
-  files open (four with the control channel on) the page stopped answering for good: each document held an event stream,
-  the workspace's own tab included, and a browser opens six connections to a server over HTTP/1.1. The document shown alone has one now; those behind are read again
-  when they come back ([webui.md](history/webui.md), "Document tabs"). A tab whose view is gone opens a new one, unless it had unsaved edits.
-- **Left.**
-  - Browser pages share the six connections: six pages of the app on one server leave none for a request.
-    HTTP/2, which a proxy in front of `serve` gives, has no such limit. A page nobody sees could let go of its stream.
-  - The server takes a stream the browser closed for open until it writes to it twice, 30 seconds at the most, and
-    counts it among the 32 a reader may have.
-  - A document behind shows another editor's save (its unsaved mark, its rows) only once it comes back.
-  - A tab whose view went with unsaved edits still says 404; with `--recovery-dir` it could open the file again and offer them.
-  - The browser calls the app at each of its frames though nothing is drawn (eframe's loop); what that costs a laptop
-    was not measured.
-  - Not run in Firefox nor WebKit, which were not on the machine; nor a sleep of the computer.
-  - Settled: `a_frame_exports_what_its_token_allows` failed about one time in two in headless Chromium, whose page answers no more once it prints. The page around the frame tells it since, and the test passed sixteen times of sixteen on a busy machine (2027-01-01).
-- **Effort.** S to M. **Priority.** P2.
+- **Done (2026-12-24 to 2027-01-02).** Five files in tabs, a page nobody sees, a closed stream on `serve`, another editor's save in a tab behind and the edits of a tab whose view went ([browser-app.md](dev/browser-app.md#document-tabs-in-the-browser)).
+- **Done (2027-01-02, branch `claude/window-open-for-days`).**
+  - **Six windows side by side**: the pages of a server share four places for their streams, and one without a place looks every two seconds ([how](dev/browser-app.md#several-windows-side-by-side)), the app, a framed report and the HTML page alike. Without the places a request had no answer in 8 s; with them, 1 to 4 ms. `six_windows_side_by_side`, in Chromium and Firefox.
+  - **A closed stream is let go of at once** by `bicraft-cli view` and by the control channel too; they took it for open until the second write, 30 s at the most.
+  - **The HTML page** holds no stream while nobody sees it, as the app.
+  - **A window nobody touches**: the browser gave the app 60 frames a second with nothing to draw. Measured in headless Chromium (Linux, drawn by the processor, two rounds of 8 s each): 29 to 33 ms of processor a second for the whole browser, 11 in the page; 15 to 18 and 4 now, with ten frames a second ([how](dev/browser-app.md#a-window-nobody-touches)).
+  - **Firefox** (162, in a window under `xvfb-run`): 28 of 30 browser tests pass, `six_windows_side_by_side` and the tabs among them; that a window at rest has few frames there was not reached. The two others are in [G1535](#g1535-the-window-says-that-it-rests-before-the-page-has-what-a-command-changed-2027-01-02).
+- **Left.** WebKit, which was not on the machine; a sleep of the computer. Over plain HTTP from another computer a browser has no locks: nothing is shared there, and six windows still take all the connections.
+- **Effort.** S. **Priority.** P3.
 
 ### G676. Dates across time zones: what is left (2026-12-24)
 
@@ -2365,9 +2334,7 @@ A full test run takes 35 to 60 minutes on GitHub's 4-core machines, half of it b
 
 - **What.** What another program saves in an open file comes in beside the unsaved edits, and whose version stays of what both changed is chosen ([several-programs.md](dev/several-programs.md)).
 - **Why it matters.** Two programs on one file is how people work with Desktop, Git and OneDrive.
-- **Left, in BIcraft.**
-  - **An editor in the browser.** The app looks at its files (`crates/engine/src/watch.rs`); a server tells its tabs of its own writes only (`disk_changed`, `crates/mcp/src/http/readview.rs`). Look at the files of the workspaces somebody edits, and offer `file.take_changes` in the window as the desktop app does (`crates/ui/src/other_program.rs`). Nothing is lost today: the save is refused and says what to do. S.
-  - **A project written slowly.** After 300 ms without a change a state that reads is taken in, so a slow checkout or a cloud client shows parts. Wait longer while `.git/index.lock` is there, and take a project in only when two readings a little apart are the same. S.
+- **Done (2027-01-01, lot `saves-and-projects`).** The window of a server is told within seconds that another program changed the file, and brings the changes in as the desktop app does (`crates/mcp/src/http/outside.rs`, `view.changed_outside`). A project that is being written is taken in once it has been still for 1.5 s, and 10 s while Git holds its lock (`watch.rs`). Tests: `an_editor_hears_that_another_program_changed_the_file`, `a_file_changed_beside_the_server_is_brought_in`, `a_project_written_slowly_comes_in_whole`, `a_checkout_is_waited_for`.
 - **Left, to see.**
   - **Power BI Desktop** with the project open while BIcraft saves, and with a PBIX it holds; the same in a OneDrive or Dropbox folder, and from two computers on a shared one: the message at Desktop's next save, the names of conflict copies, whether rows stay (`crates/engine/src/disk.rs`).
   - **Windows**: a file held open without sharing, whose reading is tried seven times in a minute and whose replacement for a second; the save then fails whole.
@@ -2470,46 +2437,46 @@ A full test run takes 35 to 60 minutes on GitHub's 4-core machines, half of it b
 - **Tried and dropped.** Workers that mark the same bitmaps for a distinct count: 1.4 to 4 times slower than parts, with 2 to 4 threads. The least and the greatest value read off
   marks of the values of each group: no faster on four models, slower on one. Few combinations numbered in one reading of the rows instead of two (each row's combination kept where its number
   goes): up to a quarter faster with few combinations, up to a quarter slower on one thread with millions of them.
+- **Done (2027-01-02, branch `claude/quick-on-every-core`).** Two threads slower than one in a distinct count by month: each row's bit was written to a part of the bitmaps, which costs more than one thread that marks them. Each worker
+  now marks bitmaps of its own up to 8 MiB and, all the workers' together, 8 bytes a row (`own_bytes`, `crates/scan/src/distinct.rs`); it was 5 MiB and half a byte a row for each, whatever the threads. Drawn rows, `marked` alone: 3 M rows by 49 groups and 600,000 values 16.8 → 9.3 ms on 2 threads and 11.4 → 5.8 on 4,
+  by 365 groups and 100,000 values 16.0 → 8.8 and 8.4 → 5.8, 10 M rows by 49 and 1,000,000 60 → 28 and 29 → 15; one thread as before, and rows in the order of their groups. Left: past 8 MiB of bitmaps the parts are kept, since at 21 MiB and 10 M rows a worker's own take a fifth longer; measured on one processor with 2 MB of second-level cache a core.
 - **Left.** (1) 1 MB for `EVERY_GROUP_BYTES`, once measured on a processor whose second-level cache is smaller. S. (2) A running total by month is one scan since
-  [G804](history/gaps-done.md#g804-a-measure-that-keeps-other-rows-in-each-cell-asked-the-store-once-for-each-2026-12-25-closed-2027-01-01); cells whose filters it does not follow still make one each. M. (3) Done 2026-12-31 (branch `claude/slicer-clicked-again`): the next choices of a slicer are read from one scan by its column ([G960](#g960-many-askers-and-little-memory-with-the-plan-by-blocks-what-is-left-2026-12-28)). (4) An average for each of 1.2 million members by year: 8.4 million groups in one scan (0.2 s of 0.8), then the members of
-  each cell are listed and their values read one after the other, more than half of the time on one thread. M. A card of three values and small averages for each member are to be made faster. S. (5) A column's numbers by row take up to 4 bytes a row more, 8 for a deviation of Currency, kept until the memory is
-  asked for. S. (6) One table by columns of many values (17 → 20 ms) and
-  distinct counts by month (up to 12 %, on two questions) are slower with this change on 10 M rows; the steps are the same and the cause was not found. S. The rows ordered one by one are G800's.
+  [G804](history/gaps-done.md#g804-a-measure-that-keeps-other-rows-in-each-cell-asked-the-store-once-for-each-2026-12-25-closed-2027-01-01); cells whose filters it does not follow still make one each. M. (3) Done 2026-12-31 (branch `claude/slicer-clicked-again`): the next choices of a slicer are read from one scan by its column ([G960](#g960-many-askers-and-little-memory-with-the-plan-by-blocks-what-is-left-2026-12-28)). (4) Closed 2027-01-02, measured on three drawn models of 3 M rows: a card of three values under a slicer takes 0.6 to 1.4 ms on 4 threads for 0.4 to 1.4 of one value (one scan); an average for each of up to 1.5 million members by year 6 to 30 ms on 4 threads and 20 to 105 on one. (5) A column's numbers by row take up to 4 bytes a row more, 8 for a deviation of Currency, kept until the memory is
+  asked for. S. (6) One table by columns of many values (17 → 20 ms) is slower with this change on 10 M rows, the cause not found; on 2027-01-02 tables by three columns took 3.7 to 4.1 times less on 4 threads than on one. The distinct counts by month are done, below. S. The rows ordered one by one are G800's.
 - **Not measured.** 8 cores and more, cores of unlike speed, two threads a core, a second-level cache under 2 MB: `CORES.md` has the commands.
 - **Effort.** Given at each point (estimated). **Priority.** P2.
-
-### G835. Saving a table just imported reads its file again (2026-12-26)
-
-- **What.** A save of a `.pbix` takes the rows an import read, but only while the import still keeps them: the first question about the table takes them for itself (`read_rows.rs`, "They are given once"), and a save after it runs the table's query again.
-- **Why it matters.** Import a large file, look at a visual, save: the usual order is the slow one.
-- **Left.**
-  - `preview_store.rs` (`read_table`) gives its rows back to the save when every source has the size and time it had (`read_rows::reads`), the file the same to the byte as today's. Calculated columns, several partitions and the memory limit need the care a refresh takes. To see it fail: import a CSV, ask a sum, count the reads of the file during `file.save`.
-- **Priority.** P3.
-- **Before 2027-01-01:** [the former entry](history/gaps-told.md#g835-saving-a-table-just-imported-reads-its-file-again-2026-12-26).
 
 ### G852. A file opened cold: what is left (2026-12-26)
 
 - **What.** The first answers of a large `.pbix` just opened. Only the blocks a question reads are decoded ([how](dev/memory-and-files.md#only-the-blocks-a-query-reads)), and an answer waits for the check of what it read alone, where the file allows it.
 - **Why it matters.** Most files people open were saved by Desktop, and their blocks read one another.
 - **Left.**
-  - **Blocks that read one another.** Two drawn models of 5 M rows written so (`cargo run -p bicraft-pbix --example linked_blocks`), 30 first questions, 4 processors: 20.1 s for `events`, where the file BIcraft writes of the same rows takes 4.2. The blocks a column leads back to are decoded again for each column: nothing decoded for one column is kept for the next (`RangedDataModel`, `crates/xpress9/src/dec_ranges.rs`). To see it: count the blocks decoded for two columns asked one after the other. L.
-    Ruled out on 2026-12-31: the copy of the matches on every thread by tiles, the first source of each match noted at once, the next piece decoded during the copy.
-  - **A table visual** over a file just opened reads whole the columns that it shows in a few hundred rows. `TOPN(n, SELECTCOLUMNS(…))` reads them in its rows alone (`shown_alone`, `listed_in_rows`, `preview_eval_shownrows.rs`; test `a_list_reads_what_it_shows_in_its_rows_alone`), asked from `dax_query.rs` only. M.
+  - **Blocks that read one another.** Done 2027-01-01 (branch `claude/long-tables-again`): the blocks that columns lead back to are kept from one column and one question to the next, 128 MB at most (`LINKED_BYTES`, `crates/xpress9/src/dec_ranges.rs`; test `blocks_that_columns_lead_back_to_are_decoded_once_for_all_of_them`: 79 decoded for 414). Measured on one drawn model of 10 M rows:
+
+    | | Before | Now | The same rows, in BIcraft's file |
+    |---|--:|--:|--:|
+    | A page's table, file just opened | 0.81 to 0.87 s | 0.57 to 0.58 s | 0.5 s |
+    | Five questions in turn | 1,556 ms | 1,013 ms | 800 to 830 ms |
+    Left: what remains between the two is the copy of the matches, on one thread. Ruled out on 2026-12-31: that copy on every thread by tiles, the first source of each match noted at once, the next piece decoded during the copy. `events` (20.1 s for 4.2 on 30 first questions) was not timed again.
+  - **A table visual** over a file just opened reads whole the columns that it shows in a few hundred rows. Looked at again on 2027-01-01: it says how many rows it has, for which the columns it groups by are read whole in any case, so that those of its values alone could be read in its rows; on 10 M sales by three columns these take some 15 of 470 ms. Not made: little to gain. `TOPN(n, SELECTCOLUMNS(…))` reads them in its rows alone (`shown_alone`, `listed_in_rows`, `preview_eval_shownrows.rs`; test `a_list_reads_what_it_shows_in_its_rows_alone`), asked from `dax_query.rs` only. M.
   - **Not timed**: Windows, macOS, a slow disk, a file that Desktop itself saved. The file to make: 10 M rows, opened and saved once in Desktop, then `cargo xtask open-bench cold` on both.
 - **Floors of the format, not to be tried again.** A card reads its columns whole, and a block of 2 MiB is decoded whole since its checksum is that of all its bytes. The last two blocks take 4 to 7 ms of an opening: read at once they would take 2, for 1 to 2 MB more in every file. More decoding threads than processors gain nothing. Smaller blocks for the columns themselves gain nothing.
 - **Beside it.** Smaller blocks for the dictionaries wait for a trial in Desktop: G990.
 - **Also left** (G1128 is joined to this entry).
-  - **An amount multiplied by a column of few values**, at the first question: add up the amount, read as it was kept, for each value of the other column, without making the codes (`preview_eval_batch_asread.rs`, `crates/vertipaq/src/asread.rs`). M.
+  - **An amount multiplied by a column of few values**, at the first question: add up the amount, read as it was kept, for each value of the other column, without making the codes (`preview_eval_batch_asread.rs`, `crates/vertipaq/src/asread.rs`). Looked at on 2027-01-02: of a table just imported the two columns are multiplied row by row without a code since 2026-12-29 (`preview_eval_batch_products.rs`). Of a file just opened (three drawn models of 3 M rows, 4 threads) the
+    product takes 10.4, 17.4 and 15.4 ms for 7.8, 14.6 and 8.6 of the amount alone: the other column is read too, and decimal amounts are multiplied by pair of values (the third model). Little to gain but there. S (estimated).
 - **Priority.** P2.
 - **Before 2027-01-01:** [the former entry](history/gaps-told.md#g852-a-file-opened-cold-what-is-left-2026-12-26).
 
 ### G830. A hundred million rows: what BIcraft refuses, and what grows faster than the rows (2026-12-25)
 
-- **What.** A model of 100 million rows with texts loads, answers and is saved on 16 GB (8.2 GB at most, 48 s). Two limits stand just above.
+- **What.** A model of 100 million rows with texts loads, answers and is saved on 16 GB (8.2 GB at most, 48 s). One limit stands just above.
 - **Why it matters.** Who reaches them has hours of data behind: the first says it at the save, when the rows are loaded.
 - **Left.**
   - **A data part over 4 GiB.** `MAX_PART_BYTES` (`crates/opc/src/package.rs`) and `MAX_BACKUP_BYTES` (8 GiB, `crates/engine/src/preview.rs`): past them the model is read but not its rows, and a save of the model is refused (`DataModelTooLargeToWrite`, `crates/engine/src/pbix_struct.rs`); the report can be edited and saved. Since then a part is read by the blocks a question needs and written through a temporary file, so that the two limits may go with little: see what still takes the part as one `Vec` (`Part::bytes`), lift both under the memory limit, and try 150 M rows made by `cargo xtask open-bench set`. [pbix-package.md](formats/pbix-package.md#packages-over-4-gib-bicraft) has the rules. L.
+- **Done (2027-01-01).** The cells of a SQLite or DuckDB table count one step for 64 when its blocks are handed on, as a Parquet file's (`fastdb.rs`), and so do the rows a statement goes through (`local_sql/stream.rs`): 50 million rows of nine columns took 450 million steps of the 500 a query has, and take 7 million. Guarded by `blocks_given_on_are_counted_by_64_cells`.
   - **Cells counted as steps.** `crates/data/src/m/fastdb.rs` counts one evaluation step for each cell of a SQLite or DuckDB table, and a query may take 500 million: 50 million rows of nine columns are refused as "M evaluation took more than 500000000 steps". Count one for 64 cells when the blocks are handed on, as `fastparquet.rs` does. Test: a table and a limit lowered by the same share. S.
+- **Done (2027-01-01, lot `saves-and-projects`).** The data part of a PBIX is opened, asked, edited, refreshed and saved by its blocks whatever its size: what it may hold in memory (4 GiB, `may_hold` in `crates/engine/src/preview.rs`) and the 8 GiB of a backup decompressed whole no longer refuse a part that is read where it is. A part that is not written in such blocks is still refused, and so is a project's `cache.abf` over 4 GiB. Test, with both limits lowered to nothing: `a_part_too_large_to_hold_is_read_and_written_by_blocks`. Tried with a file of 180 million rows and a data part of 9.4 GiB, as much decompressed (numbers that do not compress), made one table of 30 million at a time: opened, asked, a measure added, a table renamed, saved, one table refreshed, asked again, 107 s in all under a memory limit of 4 GB, a sum the same as another program's. Not opened in Desktop.
 - **Priority.** P2. What is slow at that size: G1003. What a table takes while it loads: G506.
 - **Before 2027-01-01:** [the former entry](history/gaps-told.md#g830-a-hundred-million-rows-what-bicraft-refuses-and-what-grows-faster-than-the-rows-2026-12-25).
 
@@ -2540,11 +2507,11 @@ A full test run takes 35 to 60 minutes on GitHub's 4-core machines, half of it b
 - **What.** Rows an import read are saved without being read again, columns and segments are encoded side by side, checksums are made on every thread. G262 is joined to this entry.
 - **Why it matters.** Saving is what people wait for once a large model is loaded: 99 s for sixteen models of 10 million rows before, 28 % less now.
 - **Left.**
-  - Compress with one candidate a place (or none where the numbers hold few matches), then the check that each chunk reads back (`crates/xpress9/src/enc_lz77.rs`, `EncoderParams`). The stream stays valid XPress9 and the file may grow: measure both on the models of `engine-bench unseen`. Files with other parameters are opened in Desktop before it is the default, as blocks of other sizes were ([xpress9.md](formats/xpress9.md)).
-- **Ruled out.** More threads: the compression keeps every one busy. Fewer arenas: a fifth less memory, time not known.
+  - Nothing of the compression: see what is ruled out.
+- **Ruled out.** One candidate a place (2027-01-01): `Fast` looks at two since December. With one, the best of three runs on four cores: backups of 213 MB of numbers that do not compress, of 96 MB of sales and of 56 MB of texts take as long, 24 % and 20 % less, for parts of the same size, 2.2 % and 0.2 % larger. That is a few hundredths of a save, against bytes never seen in Desktop. Another way to search would be needed. More threads: the compression keeps every one busy. Fewer arenas: a fifth less memory, time not known.
 - **Also left** (G736 is joined to this entry).
-  - A refresh over the same rows decompresses the stored files to compare them (`holds`, `crates/abf/src/writer.rs`): keep a hash of each file instead. M.
-  - The refresh times of a project, and its storage statistics, are read by decompressing its whole `cache.abf`, again after each edit (`crates/engine/src/refresh_info.rs`, `storage::read_file`): read the blocks of the metadata alone. S.
+  - A refresh over the same rows decompresses the stored files to compare them (`holds`, `crates/abf/src/writer.rs`): keep a hash of each file instead. M. The checksum each chunk already says (CRC-32, G950) tells that a file differs without reading it, never that it is the same: 32 bits are too few to keep a file on. A longer hash has to live beside the file, in what this computer keeps.
+- **Done (2027-01-01, lot `saves-and-projects`).** The refresh times of a project, its storage statistics and the model its rows were written for are read from the blocks that hold them (`ranged`, `crates/pbix/src/storage.rs`), those of a PBIX too. Test: `the_rows_of_a_backup_are_not_read_for_its_times_and_sizes`.
 - **Priority.** P3.
 - **Before 2027-01-01:** [the former entry](history/gaps-told.md#g838-a-save-of-large-tables-what-is-left-2026-12-25).
 
@@ -2565,7 +2532,7 @@ A full test run takes 35 to 60 minutes on GitHub's 4-core machines, half of it b
 - **What.** Large tables, filtered and partitioned ones, views and queries are read by up to four connections that share a snapshot ([data-sources.md](formats/data-sources.md#postgresql)). What is held in memory and for whom: G1138.
 - **Why it matters.** Loading a fact table from a database is the longest wait of a first report.
 - **Left.**
-  - The rows of a column of many different values wait until the table is read, then are numbered (`GrowingColumn::settle`, `crates/vertipaq/src/growing.rs`): number them while the rest is read. It counts for a load into a file, no longer for the first answer. A table of 14 columns and 10 million rows into a `.pbix`: 12.7 s against 4.7 held.
+  - The rows of a column of many different values wait until the table is read, then are numbered (`GrowingColumn::settle`, `crates/vertipaq/src/growing.rs`): number them while the rest is read. It counts for a load into a file, no longer for the first answer. A table of 14 columns and 10 million rows into a `.pbix`: 12.7 s against 4.7 held. Not begun by `saves-and-projects` (2027-01-01): to be measured against a real server first, for numbering in several turns counts the values already known again each time.
   - Redshift and Vertica share the code and use one connection: a server of each, to read a table of some millions of rows and compare its values.
 - **Priority.** P3.
 - **Before 2027-01-01:** [the former entry](history/gaps-told.md#g854-loading-from-postgresql-what-is-left-2026-12-26).
@@ -2592,7 +2559,9 @@ A full test run takes 35 to 60 minutes on GitHub's 4-core machines, half of it b
 - **Left.**
   - (Done 2026-12-29, branch `claude/first-rows-016`.) The first rows of a table in the order of its own columns: [G992](history/gaps-done.md#g992-the-first-rows-of-a-large-grouping-with-the-plan-by-blocks-what-is-left-2026-12-28-closed-2027-01-01). The table of askers below is from before; it was not measured again.
   - Done 2026-12-31 (branch `claude/slicer-clicked-again`): a slicer clicked again no longer reads the rows, for sums, counts and averages ([how](history/storage-engine.md#a-slicer-clicked-again-engineby_choices-2026-12-31-g960-g810)). 3 M rows, 4 threads: a page of six visuals 15.6 to 16.9 ms a click before, 7.2 to 8.0 now.
-    Left: a distinct count, and a visual by the very column of a slicer, still read the rows (2.5 to 3.2 ms each there). For the second the scan without that filter is tried and does not serve; why was not found. S to M.
+    Done 2027-01-02 (branch `claude/quick-on-every-core`): distinct counts, `COUNTBLANK`, and several sums read in one scan, which was why a visual by a slicer's own column read the rows ([how](history/storage-engine.md#distinct-counts-and-several-sums-under-a-slicer-clicked-again-2027-01-02-g960)).
+    Left: a distinct count whose values by every choice would take more than 8 bytes a row (customers by region under a year and a category: 600,000 customers over 3 M rows), the least and the greatest of a column not put in order yet, medians and deviations, and a visual by columns of two tables whose
+    rows are listed from the facts read the rows at each click. S to M each.
   - Done since: measures that each read the two before in an `IF` are evaluated once each ([G957](history/gaps-done.md#g957-measures-that-read-the-one-before-twice-nested-take-two-seconds-by-blocks-2026-12-28-closed-2026-12-29)).
   - Seen on the way, not of this lot: `open_seed_tests::a_part_left_in_the_file_follows_it_or_fails` failed in two of ten runs of the engine's tests, one with the plan off and one with it on, and passes alone. A query answered `failed to fill whole buffer` where the test waits for words that say the file changed: the test writes the file
     again while the session that opened it may still read it (deduced, not shown). No wrong value, an unclear message. S.
@@ -2728,22 +2697,12 @@ A full test run takes 35 to 60 minutes on GitHub's 4-core machines, half of it b
 
 - **What.** The browser app replaces the hand-written page `crates/view/src/page.html`, which is no longer completed nor translated and says that it goes in 0.17.0. What G34, G315 and G552 asked of it is closed.
 - **Why it matters.** Two pages drawn by two programs are to be kept alike by tests until then.
+- **When.** The day of 0.17.0: the version is 0.16.3 on 2027-01-01, and the page is promised until then.
 - **Left.**
   - Remove `page.html`, `crates/engine/src/view_drawings.rs` where nothing else uses it, `--ui html` of `bicraft-cli view` and `serve` (with a message that names the app), the tests that compare the page with the renderer, and section "The older HTML page" of `docs/dev/interface.md`.
   - Keep what other parts use: the format strings' corpus (`format_strings_are_written_as_the_renderer_does`), the pictures of reports sent by mail or foretold on a phone.
 - **Priority.** P3.
 - **Before 2027-01-01:** [the former entry](history/gaps-told.md#g1030-what-the-docs-say-of-the-program-read-against-it-what-is-left-2026-12-28).
-
-### G1053. Roles and rows without a match: the questions for Desktop (2026-12-28)
-
-- **What.** Over two relationships that apply security both ways, one after the other, the far table keeps no blank member in BIcraft where the facts kept have no match in the table between; the facts stay in the totals. Read, not seen in Desktop. The other questions of roles were answered on 2026-12-29 and are as ours.
-- **Why it matters.** What a role shows. Ours hides, so nothing is told that should not be.
-- **Left**, on `crates/engine/tests/documented/linked.bim` (`bicraft-cli convert`): `Sales[Product]` to `Product[Id]` and `Product[Family]` to `Family[Id]` filtering both ways, "Apply security filter in both directions" on for the two, a role `Sales[Status] = "Lost"` whose one sale (100) has a product that `Product` does not hold.
-  As that role: `EVALUATE VALUES(Family[Name])` and `EVALUATE ROW("v", SUM(Sales[Qty]))`. Ours: no family, and 100. The other readings: a blank family beside the 100, or no 100.
-- **Where.** `crates/engine/src/preview_eval_rls.rs`; the answers go to `tests/documented/desktop.json`.
-- **Answered (Power BI Desktop 2.161.851.0, 2027-01-01, asked through the public client on its local port).** As the role "Lost": **one family, blank**, and 100. Ours: no family, and 100. Left: to show the blank member. Found beside it: Desktop refuses a model where a table that a role filters has a relationship with security both ways.
-- **Priority.** P3.
-- **Before 2027-01-01:** [the former entry](history/gaps-told.md#g1053-roles-and-rows-without-a-match-the-questions-for-desktop-2026-12-28).
 
 ### G1064. The publication of 0.16.0 rehearsed on Linux: what is left (2026-12-29)
 
@@ -2794,27 +2753,6 @@ A full test run takes 35 to 60 minutes on GitHub's 4-core machines, half of it b
 - **Kept.** `RANK` with two errors at once (a sort that overflows, a `MATCHBY` that does not tell the rows apart) names the second; no page says which.
 - **Priority.** P3.
 - **Before 2027-01-01:** [the former entry](history/gaps-told.md#g1060-the-plan-by-blocks-asked-with-the-sizes-that-ship-2026-12-29).
-
-### G1040. The engine on by default, run where no suite had run it: what is left (2026-12-29)
-
-- **What.** The plan by blocks answers everybody since 2026-12-28. Lot `switched-on-checked` ran what the rehearsal had not: one thread and two, small memory caps, the nightly comparisons, the browsers, a reader's gestures ([each run with its counts](history/batch-evaluation.md#on-by-default-what-no-suite-had-run-2026-12-29)).
-- **Corrected in the plan** (2026-12-29, branch `claude/switched-on-checked`).
-  - A calculated column that counts the rows of its own table (`COUNTROWS(T)`, `CALCULATE(COUNTROWS(T))`, `ISEMPTY(T)`) and comes first among its columns "depends on itself": the file could not be saved. The rows were counted by the first column, whatever it is (`Engine::counted_col`). The nightly chains of conversions show it, seeds 1129 and 2245,
-    but the list of nightly runs named the wrong crate and ran none: corrected too. Test: `a_calculated_column_that_counts_its_rows_does_not_depend_on_itself`.
-  - NaN was in no list held by a variable or made by a table function (`VAR L = {0, 2} RETURN 0 / 0 IN L`), where it is in one written in place, as `=` finds it equal to every number (what Desktop does is asked in [G942](history/gaps-done.md#g942-what-only-power-bi-desktop-can-say-of-the-answers-of-the-engine-2026-12-28-closed-2026-12-31)). Since 2026-12-29 it is in none, as Desktop answered. Test: `nan_is_in_no_list_of_numbers_however_it_is_held`.
-  - A table too large said "a join of too many rows": the error has the limit and what makes such tables. Test: `a_table_too_large_says_its_limit_and_what_makes_it`.
-- **Corrected in the evaluator**, the reference of the tests: a measure in `TOTALYTD`, `TOTALQTD` or `TOTALMTD` took the row of an iterator again as filters. The plan was right. Test: `a_total_to_date_is_the_calculate_it_stands_for`.
-- **Corrected with little memory** (2026-12-29, branch `claude/little-memory-fast`; [the measures](history/beyond-ram.md#gestures-under-a-limit-2026-12-29)).
-  - Measures nested by the thousand past 30 s under a budget: two causes. What was held was copied before each expression inside of another (variables, frames), for the square of the depth in time and in memory, under any budget or limit; a moment tells it now. And the stack was asked by 16 MB at a time: refused, each level asked those under it again. It is asked by 8, 4 or 2 MB
-    where there is no room for more, and its refusal is final. Tests: `deep_measures_under_a_budget_note_what_is_held_in_proportion`, `deep_measures_take_the_stack_there_is_room_for`.
-  - The save that read 16 times the names: it was the opening that follows it. Under a budget the data is opened with the file, and what the first page reads was looked for through the whole model, a measure at a time. Test: `a_pbix_opened_under_a_budget_reads_names_in_proportion_to_the_model`.
-  - A reservation that lacked a few bytes let go of every result kept: the largest go now, a quarter at least. Test: `a_small_want_leaves_the_small_results_kept`. What is left: [G1098](history/gaps-done.md#g1098-a-server-with-little-memory-what-is-left-2026-12-29-closed-2027-01-01).
-- **Left.**
-  - `(a, b) IN` a table where a value is NaN: not looked at in the plan. S.
-  - A top N answered by a DirectQuery source keeps one day more, as in [G629](history/gaps-done.md#g629-directquery-against-the-same-rows-imported-two-differences-the-long-comparisons-find-2026-12-24-closed-2027-01-01): `a_fake_source_answers_as_its_rows_imported`, seed 93565062, number 10. The nightly run is red on it.
-  - Three nightly tests do not end in their time on 4 cores of a cloud machine: `unseen_answers_match_the_general_evaluator` (seventeen models: 79 min beside other runs), `topn_over_a_grouping_under_small_caps_gives_the_same_rows` (14 min), `undo_gives_back_what_was_there_and_redo_the_changed_one` (over 10). The first two pass without a limit of time. To do: fewer rows, or more time. S.
-- **Where.** `crates/engine/src/preview_eval.rs` (`counted_col`, `total_to_date`), `preview_eval_batch_run.rs` (`X::In`), `xtask/src/heavy.rs`.
-- **Priority.** P2.
 
 ### G1088. Hostile questions to the plan by blocks: what is left (2026-12-29)
 
@@ -2868,26 +2806,49 @@ A full test run takes 35 to 60 minutes on GitHub's 4-core machines, half of it b
 
 - **What.** A table visual by columns of many values shows its first rows without making the others, in the order of its columns or from the largest sum, count, average or distinct count ([how](dev/engine.md#the-first-rows-of-many-groups)). Some orders and some values still need every group, and past the 5 million combinations evaluated at once the visual is refused.
 - **Why it matters.** A reader clicks a column's header to see the smallest values first, and gets a refusal; told in [limits.md](limits.md).
+- **Done (2027-01-01, branch `claude/long-tables-again`; [how](dev/engine.md#the-first-rows-of-many-groups)).**
+  - **From the least value** of an average, of a sum of numbers none negative, of a sum made row by row or of a ratio, and **from the largest** of these: the rows of the least or the largest numbers tell the groups, and no other is made (`preview_eval_leading_near.rs`). On a page, in an export, a window further down and `TOPN`.
+    The refusal of the entry was met for the sum by row alone: the average showed after 4 s.
+  - **Values of other days** beside a condition on a column shown, when it is the only one of the facts, and under a filter that reaches the calendar from a table of its own (`preview_eval_first_moved.rs`).
+  - **A matrix whose levels have filters of their own**, or under `NONVISUAL` (G686): its first rows were made alone already, but for a value that goes back to all the members selected (`ALLSELECTED`), which had every group made. Test `levels_with_filters_of_their_own_are_made_for_the_first_groups_alone`.
+  - **A measure with a `VAR`** followed by a plain `SUM(T[c])` was not seen to be blank without a row, so that every crossing was listed (`names_none`, `preview_eval_leading.rs`).
 - **Left.**
-  - **From the least value** of a sum, an average or a measure made row by row. The rows of one value of a column bound their groups from above, not from below (`cut_by_value`, `bound_of`, `preview_eval_leading.rs`). A least sum of numbers none negative is bounded by nothing but 0; an average by the least number of its rows. To see it fail: day, customer and product over 10 M sales, sorted from the least `AVERAGE`. M.
-  - **From the largest ratio or sum made row by row** (`DIVIDE([a], [b])`, `SUMX(T, T[q] * T[p])`): `parts_by_value` (`preview_eval_batch_leading.rs`) asks for a plain aggregation (`direct_agg`). A sum of products none negative is bounded as a plain sum is; a ratio by its largest numerator over its least denominator. M.
-  - **Values of other days** (`preview_eval_first_moved.rs`) where the visual has a condition on a column that the table shows, a calendar that another of its filters reaches, or dates that filter the other tables through the facts: every combination is listed, so refused past the limit. S to M.
+  - **A sum of numbers on both sides of zero**, a ratio whose divisor may be zero, and the largest sum of decimal numbers (not amounts) whose greatest number is on many rows: every group is made, and the visual is refused past some sixteen million rows. M.
+  - **Values of other days** under conditions on two of the facts' columns shown, or dates that filter the other tables through the facts: every combination is listed. M.
+- **Done (2027-01-02, lot `large-work-little-memory`).** **The largest sums of whole numbers or amounts**, though the greatest number is on many rows: the sums are told apart to the last unit, and those that tie by the first values of the column that orders them.
+  10 M sales: 2.7 s before, 1.45 now, and 1.14 for a window further down; 20 M: refused before, 2.45 s now; the largest amount 1.9 then 1.3 s. The largest average (0.52 s) and ratio (0.69) did not change. **Values of other days** beside two or three columns of the facts, one under a condition.
+  Not tried: more than 20 million rows.
 - **Kept.** Where a value may be an error in some group, every group is made, so that the error is told.
-- **Measured** (10 M sales, 4 cores): a table by day, customer and product opens in 0.26 to 0.5 s where the first rows are found; from the largest average 3.4 s; of the rows themselves from the largest sum some 20 s.
+- **Measured** (10 M sales of 1,461 days, 100,000 customers, 2,000 products, about a row for each group; release build without link-time optimisation, 4 cores, a file just opened, once each; `cargo run --release -p bicraft-engine --example long_tables_bench`), by day, customer and product:
+
+  | From | Before (s) | Now (s) |
+  |---|--:|--:|
+  | the least average | 4.0 | 0.54 |
+  | the largest average | 3.4 | 0.56 |
+  | the least sum of a quantity | 2.7 | 1.4 |
+  | the largest sum of a quantity | 2.4 to 3.0 | 2.7 |
+  | the least amount, made row by row | 49.5 | 0.61 |
+  | the largest amount | 6.0 | 1.9 |
+  | the least ratio | 52 | 0.64 |
+  | the largest ratio | not timed | 0.68 |
+  | the least margin | 4.4 | 1.9 |
+  | the least average, beside another value | 4.0 | 0.59 |
+
+  A window further down takes 0.3 to 1.5 s (1.7 to 4.8 before); the first hundred rows by `TOPN` from the least average, 126 ms.
 - **Where.** `preview_eval_leading.rs`, `preview_eval_first.rs`, `preview_eval_leading_shown.rs`. Tests: `preview_eval_batch_leading_tests.rs`, `preview_eval_first_tests.rs`.
-- **Also left** (G686, G746 is joined to this entry).
-  - **A matrix whose levels have filters of their own**, or under `NONVISUAL`: its first rows alone (`preview_eval_batch_leading.rs`, `preview_eval_batch_cells.rs`). M.
-  - **A table through a many-to-many relationship**: 59 ms for 18 at 1,000,000 rows (question 15 of `survey`, seed 7740613). M.
-  - **First rows with measures of two tables of facts, by long names mostly without a value, and by a dimension larger than its facts**: to be timed again first, their figures are those of the evaluator that left. M.
+- **Timed again on 2027-01-01** (G686, G746 joined to this entry): first rows with the plan, 1 M sales, 4 cores, the median of five with nothing kept (`long_tables_bench … several`). In the order of the columns nothing is left to shorten: 4.5 ms for customers and products, 13 to 16 through a many-to-many relationship, 11 to 17 with measures
+  of two tables of facts, 5 to 6 by 400,000 long names of which a fifth have a value (44 where about one in forty has), 5 for that dimension four times as large as its facts.
+- **Also left.**
+  - **From the largest value through a many-to-many relationship**: every group is made, 475 ms for 14 through a relationship of many to one, as a row is in several groups. With measures of two tables of facts, 190 ms. M.
 - **Priority.** P2: a gesture of every day, on tables of millions of rows.
 - **Before 2027-01-01:** [the former entry](history/gaps-told.md#g1176-long-tables-that-0160-refused-and-0152-shows-what-is-left-2026-12-29).
 
 ### G1180. Drawings that add up rows where Desktop's answer is not known (2026-12-29)
 
 - **What.** Waterfalls, donuts, combos and deep axes follow what Desktop drew on 2026-12-29, for sums and for measures that do not add up. BIcraft's own visuals say when a sum may not be the total ([render.md](dev/render.md)).
-- **Why it matters.** Names of five levels joined on one line are cut and hard to read on a bar chart.
+- **Why it matters.** Names of several levels joined on one line are cut and hard to read.
+- **Done (2027-01-02, branch `claude/images-icons-and-charts`).** A bar chart's axis of five levels, or with "Concatenate labels" off, has a column of names for each level (`a_bar_charts_deep_axis_has_a_column_of_names_for_each_level`); how wide Desktop makes them was not observed.
 - **Left.**
-  - A bar chart's axis of five levels, or with "Concatenate labels" off: a column of names for each level at the left, as `crates/render/src/axis_rows.rs` does under columns.
   - In Desktop: a column chart whose axis shows three, then four levels at once: one line (as here) or a row for each.
   - Over a continuous axis whose points are reduced, a window read past the first rows says that its lit part was not read.
 - **Priority.** P3.
@@ -2914,15 +2875,6 @@ A full test run takes 35 to 60 minutes on GitHub's 4-core machines, half of it b
   - A chart by city filtered by `Amount > 100`, and the same click lighting it up: ours finds the groups under what is lit, so a city that passes on the whole and not in its part has none lit.
 - **Priority.** P3.
 - **Before 2027-01-01:** [the former entry](history/gaps-told.md#g1183-a-click-in-another-visual-under-a-filter-on-the-first-n-2026-12-29).
-
-### G1190. A table with a row for every combination: what is left (2026-12-30)
-
-- **What.** A measure that has a value without a row (`AVERAGE(…) + 1`, `COALESCE(…, 0)`, a text, a rank) gives a table a row for every crossing. Past 5 million, a table whose columns of one table come apart in the visual's order (moment, sensor, pressure) is refused, at once, naming the measure and what to write.
-- **Why it matters.** The user sees a refusal where the first 1,000 rows could be read.
-- **Left.**
-  - Show its first rows, as where the columns stand together. `Walk::blocks` (`preview_eval_first.rs`) reads the rows of the table once for each combination of the columns before, though the pressures of a moment are the same for every sensor: one reading could give those of the first moments.
-- **Priority.** P3.
-- **Before 2027-01-01:** [the former entry](history/gaps-told.md#g1190-a-table-with-a-row-for-every-combination-what-is-left-2026-12-30).
 
 ### G1194. Questions that could end the program by their stack (2026-12-30)
 
@@ -3006,18 +2958,25 @@ A full test run takes 35 to 60 minutes on GitHub's 4-core machines, half of it b
 - **Why it matters.** A refused visual is an empty one; a row read costs the network.
 - **Left.**
   - **MariaDB and MySQL** group by a joined table's columns slowly: past a million combinations the rows are asked for. M. For the owner: a setting, off by default, that raises `tmp_table_size` and `max_heap_table_size` for BIcraft's own session. It is the one thing that helped (see below), and it takes the server's memory.
-  - **Under a role**: a filter that reads a measure, a comparison of two texts or of two exact decimals in one row, one-to-one relationships, roles that hide objects (`preview_eval_rls_exact.rs`, `preview_rls_groups.rs`; View as says which). M.
+  - **Under a role**: a condition on measures whose value by key is not that of the row (`ALL` of the key, `ALLEXCEPT`, `ALLSELECTED`, `ISFILTERED`, `USERELATIONSHIP`, functions not named in `preview_eval_rls_measures.rs`), one that rounds or compares a sum of doubles, a text or a date of the row beside a measure, a table without a key of whole numbers or texts; two amounts of a source that does not tell
+    how many decimals it holds (all but PostgreSQL, MySQL, MariaDB, SQL Server and Snowflake); two texts of more than 64 groups of alike ones; one-to-one relationships; roles that hide objects (`preview_eval_rls_exact.rs`, `preview_eval_rls_measures.rs`, `preview_rls_groups.rs`; View as says which). M.
+  - **A doubt under a role**: a condition on a sum of doubles sends the visual to the rows when the sum is within one part in 10^12 of the bound. The margin is taken on the result: where large amounts cancel out (`1e16`, `1` and `-1e16`, whose sum is 0 or 1 by the order), the source and the import may be farther apart than it, and `SUM(Sales[Weight]) > 0.5` may keep a product on one side and not on the other.
+    No drawn question showed it, and it was so for a plain measure before. To do: ask the sum of the absolute values beside it, and take the margin on that (`Asked::list`, `preview_eval_rls_measures.rs`). S.
   - **A median** where grouping costs more than sending the rows: by year, 3.1 to 5.8 s on PostgreSQL over ten million sales on one machine. The choice needs the speed of the network, which BIcraft does not measure. M.
 - **Run again (2027-01-01, branch `claude/figures-right-again`): no row is missing.** The expanded matrix without a value, by an imported calendar and a live table that no sale reaches (`BICRAFT_FUZZ_SEED=72002 BICRAFT_FUZZ_CASES=12` on PostgreSQL 16), has a year that only its total gives, and the seed's source was held to 60 rows: its totals are refused,
   which the matrix says. The comparison left the totals out of both answers then, and not the count of rows that goes with them; it does now.
 - **Did not happen (2027-01-01).** Composite measures refused past the number of cells: over three million sales on PostgreSQL 16, a sum over the clients of a condition on each one's total, by category (618,252 pairs), and the unit price by client and category are answered at the default limit, in 4 and 5 s. A measure with a value for every pair of millions is refused as it is over imported rows.
 - **Done (2027-01-01).** From groups now: calculation groups, the pairs of a client and a day, a median at the default limit, the queries of `dax.evaluate` written with `SUMMARIZE`, `ADDCOLUMNS`, `CALCULATETABLE` or several `EVALUATE`, queries under a role, and a role's filter that compares two columns of a row
   ([how](formats/model-objects.md#rows-with-their-number-g1096-2026-12-29)). The totals under two roles over Dual tables are the import's.
+- **Done (2027-01-02).** From groups, with the figures of the rows imported: a role's filter that compares a measure (`[Total] > 100`), two texts of a row, or two amounts of four decimals at most ([how](formats/model-objects.md)). Random roles agree on PostgreSQL 16, MariaDB 10.11 and SQL Server 2022. Corrected on the way: under a role such as
+  `Size >= 1`, a live table kept the rows that are no number (`NaN`), which the import leaves out as Desktop does (G942).
+- **Done (2027-01-02, lot `live-sources-same-answers`).** From groups, with the figures of the rows imported: a role's condition on what an expression makes of measures (`ROUND([Total] / 3, 0) >= 2`, `SUMX(VALUES(Dates[Year]), [Total]) > 50`, `CALCULATE([Total], …) > 4`, `[Total] > Products[Target]`), and queries written with `UNION`, `GENERATE` or `GENERATEALL`
+  ([roles](formats/model-objects.md#groups-under-a-role-2026-12-29), [queries](formats/model-objects.md#queries-from-groups-g1005-2026-12-31)). Over a million sales on PostgreSQL 16, each of 79 visuals under two such roles brought 1.36 M rows in 2.7 s; the median is now 20,027 and 30,294 rows, in 0.9 and 0.8 s ([the table](dev/directquery-visuals.md#under-a-role)). Compared with the same rows imported on PostgreSQL 16 and MariaDB 10.11: no difference.
 - **Ruled out.** `GROUPING SETS` for the levels of a visual: 5.7 s against 2.3 for the statements sent together on PostgreSQL 16, and MariaDB has none.
   On MariaDB 10.11, three million sales grouped by the category and the client of two joined tables (618,252 groups): over 50 s with the 16 MB of memory its temporary tables have by default, 41 s with 64 MB, 7.3 s with 512 MB; `SQL_BIG_RESULT` 46 s, the facts' own two keys first 33 s, the join alone 2.5 s (2027-01-01).
 - **Elsewhere.** Long tables: G1176.
 - **Also left** (G1005, G1116 is joined to this entry).
-  - **A query no visual could ask** that is none of the above (`GENERATE`, `UNION`, a table of several variables) reads the columns it names of each live table, and is refused past `max_rows` (`preview_dq_query.rs`, `dax_query.rs`). M.
+  - **A query no visual could ask** that is none of the above (a table of several variables, `SELECTCOLUMNS`, a `UNION` of values of two types or of the combinations of two facts) reads the columns it names of each live table, and is refused past `max_rows` (`preview_dq_query.rs`, `dax_query.rs`). M.
 - **Priority.** P2.
 - **Before 2027-01-01:** [the former entry](history/gaps-told.md#g1096-what-a-visual-over-directquery-still-reads-many-rows-for-2026-12-29).
 
@@ -3026,10 +2985,13 @@ A full test run takes 35 to 60 minutes on GitHub's 4-core machines, half of it b
 - **What.** Files, folders and connectors' tables go through the steps in pieces, and sorts, groups, pivots and merges set rows aside on the disk ([data-sources.md](formats/data-sources.md#tables-read-in-pieces)).
 - **Why it matters.** A folder of large files is the usual way to hold years of data; what is refused or held whole there ends a refresh.
 - **Done (2027-01-01).** The wrong first row of a right anti merge (seed 90050 of `files_read_in_pieces_give_the_evaluators_table`) came from a function of a merge's cell that was given null for its table; it is right since the function is given the table (`eval/blocks.rs`, guarded by `a_function_of_a_merged_cell_is_given_its_table`). The seed passes, and fails with that part taken out.
+- **Done (2027-01-01), the same day.**
+  - A file of a folder over `max_bytes` (256 MiB, less under a memory limit) goes through *Combine files* in pieces; it was refused (`large_file`, `pieces.rs`; guarded by `a_large_file_of_a_folder_is_read_in_pieces`).
+  - Files of two drives, or with a level of their own, are read in pieces with the firewall on when no order of the requests could be refused ([how](formats/data-sources.md#tables-read-in-pieces)); guarded by `files_of_two_places_are_read_in_pieces` and levels drawn in `files_read_in_pieces_give_the_evaluators_table`, where a refusal had to stay the evaluator's, its step included.
+  - The evaluator's errors name the file of a folder too, to the person and not to `try`.
 - **Left.**
-  - One file of a folder over `max_bytes` (256 MiB, less under a memory limit) is refused, where the same file alone is read in regions: give `Folder.Files` the readers of `eval/stream.rs`.
-  - Files of two drives, or with a privacy level of their own, are evaluated whole when the firewall is on.
-  - An error of a query given back to the evaluator does not name the file it comes from.
+  - A query of a connector goes to the evaluator whole when the firewall is on: `Firewall::agreed` takes files alone, for what a connector's table carries is settled when it is asked. Seen in the code. M.
+  - Without an expand (`Table.Combine(T[File])`), an error does not name its file, and a file over `max_bytes` is refused with its size. S.
 - **Where.** `crates/data/src/m/eval/pieces.rs`, `eval/pieces/plan.rs`, `eval/stream.rs`.
 - **Priority.** P3.
 - **Before 2027-01-01:** [the former entry](history/gaps-told.md#g1074-queries-of-large-files-evaluated-a-piece-at-a-time-what-is-left-2026-12-29).
@@ -3039,9 +3001,14 @@ A full test run takes 35 to 60 minutes on GitHub's 4-core machines, half of it b
 - **What.** Row functions, lookups and the steps of the menus run by blocks on every thread ([data-sources.md](formats/data-sources.md#steps-by-blocks)). What does not is right and slower. G248 is joined to this entry.
 - **Why it matters.** A custom column written with such a form over millions of rows is waited for.
 - **Left.**
-  - A table looked up by conditions that are not comparisons joined by `and` (an `or`, a function of a column) goes through the whole column for each row, about 1 µs a row for a table of 200 (`crates/data/src/m/lib/lookup.rs`). Make an `or` of indexed comparisons the union of their rows, first.
-  - `Record.TransformFields`, `Record.Field` of a name computed, and a row held inside another function (`List.Accumulate`) are called on the workers, 1 to 10 µs a row (`eval/carried.rs`).
-  - A file the evaluator reads itself (under 32 MiB, or a query given back to it) is read with the columns no step reads; an error in one of them must still be told first.
+  - A row held inside another function (`List.Accumulate`), and a `Record.TransformFields` by a function that reads the whole row, are called on the workers, 1 to 10 µs a row (`eval/carried.rs`).
+  - A table looked up by a comparison other than an equality of a function of a column (`Date.Year([From]) <= r[Year]`), and a list made of a column by a function for each row (`List.Contains(List.Transform(T[Code], Text.Lower), [Code])`), are gone through for each row.
+  - A CSV file under 32 MiB is read with the columns no step reads, as its bytes are gone through anyway.
+- **Done (2027-01-02).** An equality with a function of a row of the other table (`Text.Lower([Code]) = r[Code]`) is looked up in the column it makes (`Made`, `lookup.rs`); a `Record.TransformFields` of the row or of a record written there is written field by field (`changed`, `eval/blocks.rs`). Before and after, the same values:
+  - lookups: 100,000 sales of a CSV file by 200 rates in lower case 1.26 → 0.12 s, by their year 0.74 → 0.10, 2,000 sales by 10,000 clients of two fields 2.28 → 0.02; 20,000 rows of a SQLite file by 300 names 0.47 → 0.12; 5,000 rows of a DuckDB file by 2,000 numbers 0.99 → 0.15;
+  - records: 100,000 of the CSV file 0.19 → 0.10 s, 200,000 of the SQLite file 0.34 → 0.20, 400,000 of the DuckDB file 0.64 → 0.34; a lookup by a column itself is as before.
+  - Guarded by `rows_looked_up_by_a_value_are_not_gone_through`, `a_record_with_changed_fields_is_written_field_by_field` and the drawn steps of `row_functions_over_drawn_tables_are_the_evaluators`.
+- **Done (2027-01-01).** An `or` of equalities is looked up by the index of each column (`equalities`, `lookup.rs`); `Record.Field` and `Record.FieldOrDefault` of the row by a computed name are compiled (`Node::Pick`, `eval/blocks.rs`); a Parquet file of 4 MiB or more leaves out the columns no step reads when they are half of them at least, by the path of the larger files. What is broken in a column that no step reads is then not told, as for these.
 - **Ruled out.** A connector's table looked up in a row function may be asked of the source a row at a time: reading it once would change what is asked; `Table.Buffer` or a merge takes the fast way.
 - **Priority.** P3.
 - **Before 2027-01-01:** [the former entry](history/gaps-told.md#g1044-row-functions-what-is-still-computed-a-row-at-a-time-2026-12-28).
@@ -3131,13 +3098,14 @@ A full test run takes 35 to 60 minutes on GitHub's 4-core machines, half of it b
   and once per run of the program); the first page is 0.5 s, the data 0.14 s, the 2,000 commands of the pages the rest. Only the page shown is asked and drawn.
 - **Done (2027-01-01, branch `claude/our-charts-finished`).** Every axis and short label of BIcraft's visuals has the currency, the unit or the percent sign of its measure ([chart-pack.md](formats/chart-pack.md#units-of-an-axis)); display units leave a percentage a percentage; the value axis of a combo chart has the room of its last ticks;
   in a narrow Sankey the name of a middle step stands along its node. Tests: `a_number_on_an_axis_keeps_its_unit`, `both_drawers_write_the_same_units`, `a_combo_chart_gives_its_value_axis_the_room_of_its_last_ticks`.
+- **Done (2027-01-02, branch `claude/images-icons-and-charts`).** A title or a subtitle of any visual goes on under its first line where its "Text wrap" asks (`titleWrap`): at most four lines and half of the visual; `visual.set_title {wrap}` and the Format pane set it (`a_title_wraps_where_its_setting_asks`). Without the setting it is cut, as before: what Desktop does then was not looked at.
 - **Left.**
   - Not opened in Power BI Desktop. Its titles, the buttons of the contents and the variants of its own visuals are the first things to look at there. S.
   - **Done (2027-01-01, branch `claude/power-bi-visuals-drawn`)**; settings of Power BI's visuals that BIcraft's renderer did not draw, met while choosing the variants and left out of them (the report does not use them yet): a KPI's direction, trend and distance to the goal, a map's theme and its names on the points, the gap between the columns of a ribbon chart, a logarithmic X axis of a scatter chart, the values of a matrix on rows. Met since, while giving the pages their colours: the colour of the names on a treemap (white, so light tiles cannot be used), the colour of a KPI's trend without a goal, the size of the figures on a funnel, the font of the axes and figures of a bar or line chart,
     and the colour of a ribbon chart's axis (grey on every ground, so it has only light grounds). A KPI writes its goal at a fixed 11 px and the button slicer its names at 8 pt: their pages are 960 wide instead of 1280, where they read larger.
   - Under a dark theme (Done (2027-01-01, branch `claude/power-bi-visuals-drawn`)): the names of a treemap read on a dark tile as on a light one, and the gridlines are a quiet step from the background where the theme leaves them out. The figures inside stacked bars take the theme's background colour whatever the fill, as Power BI Desktop 2.161.732.0 draws them: they are white where only the visuals, not the theme, are dark.
   - What Power BI's own cards write for a percentage under display units is not looked at; BIcraft's visuals keep it a percentage. S, the owner's Desktop.
-  - Met in `gallery-sells-016`: BIcraft Spec writes a percentage as 0.99 beside its bars (the report counts seats instead); a title of Power BI's visuals is cut where `titleWrap` would give it two lines; the text and the colours of the button slicer's tiles are fixed; the names of towns under a map are 9 px
+  - Met in `gallery-sells-016`: BIcraft Spec writes a percentage as 0.99 beside its bars (the report counts seats instead); the text and the colours of the button slicer's tiles are fixed; the names of towns under a map are 9 px
     (its page is 960 wide). On a phone, a few names of rings, turned axes and dates are shortened. S each.
   - At the width of a phone, the Bold look of the dumbbell chart brings its labels close together. S.
   - The labels of BIcraft Map in thousands or millions leave the currency of the measure out. S.
@@ -3150,10 +3118,14 @@ A full test run takes 35 to 60 minutes on GitHub's 4-core machines, half of it b
 - **What.** `visual.export_data` (CSV, XLSX) of the rows behind a visual. It makes the rows it writes and counts the others (`preview_eval_first.rs`, `preview_eval_chosen.rs`), in any order of columns and by one or several values.
 - **Why it matters.** An export past a visual's own rows is how people take figures to a workbook; a refusal gives them nothing.
 - **Left.**
-  - **First rows of a live source.** For an export of 30,000 rows, or See records, the rows are all read: no `ORDER BY` with a limit is sent (`preview_records.rs`, `preview_dq*.rs`). A million sales over PostgreSQL, 2.7 to 3 s; 10,000 records of a million 1.4 s, nearly all of it the reading. Only where the source orders as BIcraft does: numbers and dates first. M.
-  - **A sort by a value whose ties follow a column with repeated keys** (a month's name sorted by a number that two names share) is refused past the cap: the walk of the blank groups wants an order without ties (`walk.strict()`). M.
-  - **A sort by several values, one of them ascending, over more than 2,000,000 groups** (`MAX_COUNTED`) is refused, and by one value ascending evaluates the groups in order to find the blank ones. S to M.
-  - **Under a calculation group, or where the rows filter the calendar both ways**, every cell is looked at (`rows_behind`, `rows_shifted` give nothing). M.
+  - **First rows of a live source.** In the order of a text, of a value or of a column that few values tell, an export has every group sent, and See records every row; so does a page's own table, which shows how many rows it has and their total. M.
+  - **Under an item of a calculation group, or where the rows filter the calendar both ways**, every cell is looked at (`rows_behind`, `rows_shifted` give nothing). M.
+- **Done (2027-01-01, branch `claude/long-tables-again`).**
+  - See records, and a query of a table's rows, ask a live source for the first ones in the order of a number or a date, and for how many there are ([how](formats/model-objects.md#first-rows-g1114), `preview_dq_firsts.rs`).
+    PostgreSQL 16 on this machine, 1,020,000 sales: 1,000 of them in 0.04 to 0.1 s in any of these orders, under a filter or not; the table read whole took 1.5 s at first, and 0.25 to 0.4 s once held.
+  - An export of a live visual in the order of a number or a day asks for its first groups alone (`first_groups`, `preview_dq_having.rs`): 30,000 rows by day, product and customer of the same sales in 1.3 to 1.9 s, where the rows were read and took 13 to 15.
+  - Where the values that order the rows are all that these show, none is without one: no blank group is looked for, whatever the ties and the number of groups (`value_of_each`, `preview_eval_first.rs`). Beside other values, past 2,000,000 groups or where the column that orders the ties has repeated keys (a month's name sorted by a number that two names share), every value is made at once instead (`of_every_value`); the second was refused past the cap.
+  - A calculation group that no filter, column nor measure of the visual names leaves its rows found as in a model that has none (`preview_eval_calc_aside.rs`): every crossing of the columns was listed.
 - **Kept.** A measure blank nearly everywhere (last year's value over a first year of data) is evaluated at each combination until 120 s: only evaluating a group tells that it is blank. The file then holds the first rows of the order, and the answer says it stopped.
 - **Measured.** 10 M sales, 4 threads: a sum and its month before 1 s, 16 measures 18 s. An XLSX of 150,000 rows with long texts 5.2 s, two thirds of it the measures.
 - **Harness.** `crates/engine/examples/export_bench.rs`. Tests: `preview_eval_first_tests.rs`, `rows_sorted_by_several_fields_are_those_of_the_whole`.
@@ -3190,8 +3162,7 @@ A full test run takes 35 to 60 minutes on GitHub's 4-core machines, half of it b
   (3) Files opened from a real slow disk were not measured: the disk of a cloud machine is a fast one.
   (4) Done on 2027-01-01: the SQL of *largest rows under a slicer* keeps the rows whose value is blank, so that the question counts again.
   (5) Done on 2027-01-01: the table of two versions is made by the public folder alone (`run/scripts/two_versions.py`), and `run.py --before BICRAFT-CLI` does all of it. One thread was measured at 10 M rows on 2027-01-01, two seeds, three models, beside the public page, which was not changed; what is left of (2) is one machine, a virtual one, and Linux alone.
-  (6) Whether Power BI Desktop rounds each product of a fixed decimal and a decimal number on a half as BIcraft does was not asked (`freight` 28, seed 935102).
-- **Answered for (6) (Power BI Desktop 2.161.851.0, 2027-01-01, asked through the public client on its local port).** On ten amounts 0.0001, 0.0003 … 0.0019 (`Hlf[a]`): `SUMX(Hlf, Hlf[a] * 0.5)` and `SUMX(Hlf, Hlf[a] / 2)` are 0.0054 there and 0.0055 here; by 0.125, 0.0012 and by 0.45, 0.0045, in both; `SUMX(Sales, Sales[Qty] * CURRENCY(0.0001) * 0.5)` 0.0017 there, 0.0018 here. Each row alone is rounded as here (0.0001, 0.0002, 0.0003 …), so the sum is not that of its rows there.
+  (6) Answered by Desktop on 2027-01-01: the sums of halves of amounts are not ours; the rule found and what it asks for are [G1497](#g1497-the-products-of-amounts-that-sumx-adds-up-are-rounded-otherwise-in-power-bi-desktop-2027-01-01).
 - **Priority.** P3 for what is left.
 
 ### G1265. One visual identity for all of BIcraft's visuals (2026-12-30)
@@ -3223,8 +3194,10 @@ A full test run takes 35 to 60 minutes on GitHub's 4-core machines, half of it b
   - Power BI's own visuals have no pattern, outline or shadow on their marks, no bar ends and no item that stands out. Kept so (decided by the maintainers on 2026-12-31): Desktop would not draw them.
   - BIcraft draws the container's shadow (`dropShadow`) of Power BI's own visuals only in a report that has an identity; drawing every report's asks for a look at Desktop first. S.
   - The Data labels card keeps its own font row beside All values, which sets them all: the nearer setting wins, as elsewhere in the pane. Kept: taking it away would take a setting from reports that use it.
-  - An identity given to one visual hides its container's title for its own, and Plain given to that visual or to the report does not show it again (`switch_title` in `crates/engine/src/identity.rs` keeps nothing of what was; seen on 2027-01-01). S.
-- **Seen on the way, not corrected**: in the Spec visual, a legend with more entries than its row shows its scroll bar over the lower edge of its names. It did before this work.
+- **Done (2027-01-01, branch `claude/own-visuals-exact`).**
+  - A title that the drawing took from its container comes back, as it was, with Plain given to the visual or to the report, with another identity without a title, and when the drawing's own title is switched off; what was is kept with the report (`titles`). A copy of
+    such a visual, and a report saved before this, get the report's default title back. Tests: `a_title_comes_back_when_the_identity_that_hid_it_goes`, `a_copied_visual_has_its_title_back`, `a_plain_visual_under_the_reports_identity_keeps_the_words_of_its_title`.
+  - The scroll bar of a legend in a row is 3 px lower, clear of the names, in the Spec visual and in the Dumbbell, in both drawers; the chart pack's was right. Test: `a_legends_scroll_bar_is_clear_of_its_names`.
 - **Where.** `crates/render/src/identity.rs`, `crates/engine/src/identity.rs`, `crates/engine/src/visual_runtime/{identity,marks,frame}.ts`, `crates/ui/src/identity_ui.rs`, `crates/visuals/identities/`; tests in `identity_tests.rs` (render, engine), `identity_drawing_tests.rs`, `identity_ui_tests.rs`.
 - **Priority.** P3.
 
@@ -3291,31 +3264,9 @@ A full test run takes 35 to 60 minutes on GitHub's 4-core machines, half of it b
 - **Where.** `crates/render/src/chart_pack/ring.rs`; `crates/engine/src/chart_pack/ring*`, `arcs.ts`; tests in `ring_tests.rs` (render, engine).
 - **Priority.** P3.
 
-### G1056. The type of `COALESCE`, `DIVIDE` and `LOOKUPVALUE` of two number types (2026-12-28)
-
-- **What.** An expression has [one type](formats/dax-functions.md#one-type-for-an-expression), whichever result it takes. For these questions neither Microsoft's pages nor Desktop's recorded answers say which. BIcraft gives the first answer: each value keeps its own type.
-- **Why it matters.** It shows past the fourth decimal, once such a value is divided.
-- **Left**, each with `EVALUATE ROW("x", …)`; an amount divided has four decimals.
-
-  | | Question | Ours | The other reading |
-  |---|---|---|---|
-  | 1 | `COALESCE(2, CURRENCY(3)) / 7` | 0.285714… | 0.2857 |
-  | 2 | `COALESCE(IF(1 > 2, 1.5), CURRENCY(3)) / 7` | 0.4286 | 0.428571… |
-  | 3 | `COALESCE(CURRENCY(3), 1.5) / 7` | 0.4286 | 0.428571… |
-  | 4 | `DIVIDE(1, 0, CURRENCY(3)) / 7` | 0.4286 | 0.428571… |
-  | 5 | `DIVIDE(CURRENCY(1), 2, 1.5) / 7` | 0.0714 | 0.071428… |
-  | 6 | `LOOKUPVALUE(T[amount], T[key], 99, 2) / 7`, no row having 99 | 0.285714… | 0.2857 |
-  | 7 | `(IF(1 > 2, TRUE(), 2) + CURRENCY(1)) / 7` | 0.4286 | the truth and the 2 are one type |
-  | 8 | `MAXX({1, 2}, IF([Value] = 1, 4611686018427387905, CURRENCY(3)))` | that number | an error: no amount holds it |
-  | 9 | `AVERAGEX(Sales, RELATED(Prod[Price]) + Sales[Qty])`, a Currency price blank on every row, quantities 1, 1, 2 | 1.3333, imported and in DirectQuery | 1.3333333333333333 |
-- **Where.** `given_type` (`crates/engine/src/preview_eval_tables.rs`) for 1 to 5, 7 and 8; `looked_up` (`preview_eval_batch_functions.rs`) for 6.
-- **Answered (Power BI Desktop 2.161.851.0, 2027-01-01, asked through the public client on its local port).** 5 and 7 as ours. **1 and 6: 0.2857. 2, 3 and 4: 0.42857142857142855. 8: 3.** So one type is given to the whole expression, decided before the values are known: with `COALESCE(2, CURRENCY(3))` an amount, with a decimal number among the results a decimal number. Left: 9, not asked, and the correction.
-- **Priority.** P3.
-- **Before 2027-01-01:** [the former entry](history/gaps-told.md#g1056-the-type-of-coalesce-divide-and-lookupvalue-of-two-number-types-2026-12-28).
-
 ### G1293. The filters of a page under the thumb: what is left (2026-12-31)
 
-- **What.** On a phone a report has one bar, its page laid out for it, pills and sheets for its filters, and a list of the server's reports ([browser.md](browser.md#on-a-phone), [how](dev/interface.md#on-a-phone)). All of it was tried in Chromium with emulated fingers.
+- **What.** On a phone a report has one bar, its page laid out for it, pills and sheets for its filters, and a list of the server's reports ([browser.md](browser.md#on-a-phone), [how](dev/browser-app.md#on-a-phone)). All of it was tried in Chromium with emulated fingers.
 - **Why it matters.** Most readers of a shared report open it on their phone first.
 - **Left.**
   1. *On real phones*, an iPhone and an Android: the notch, Safari's bar at the foot and its own swipes, the keyboard on screen (Safari does not give its room back to the page), Firefox, the time until the page shows and until it answers.
@@ -3338,13 +3289,13 @@ A full test run takes 35 to 60 minutes on GitHub's 4-core machines, half of it b
 - **Left.**
   - **Not seen in Power BI Desktop**: the five cards, and the zones carried by a theme's `visualStyles`. S, the owner's Desktop.
   - **Done (2026-12-31, branch `claude/our-visuals-tell`)**: Power BI's own Format pane says it on the zone's card, *Chart zone (not enough room)* (`a_zone_without_room_is_said_on_its_card`, the nineteen).
-  - The names of a Line / Area+ stand at its lines' ends by default: it has a legend to place only once that is switched off, or in a narrow visual. So do those of a BIcraft Ring beside it, until its labels go to the legend. S, a word in the pane.
+  - The names of a Line / Area+ stand at its lines' ends by default: it has a legend to place only once that is switched off, or in a narrow visual. So do those of a BIcraft Ring beside it, until its labels go to the legend. S. Done (2027-01-01, branch `claude/own-visuals-exact`): a legend's zone without a legend is said, in BIcraft's pane and on Power BI's card.
   - The axes' titles have no zone apart from the axes' names: a title goes with the names it is of. S if one is asked for.
   - The Slope chart, the Venn, the Sankey, the Org Chart, the Gauge, the Card, the List slicer, the Matrix, the Calendar, the Map and the Ring have their whole drawing in the chart's zone, not an axis: `zones.align` lines up their boxes. S for the Slope and the Matrix.
   - **Done (2026-12-31)**: a legend on several rows, or in a column at one side, in a zone or not, scrolls by lines: wheel, thumb and keys, its title in place over a column. The bar lies in the visual's margin, so nothing moves.
     Tests: `a_legend_on_several_lines_scrolls_to_every_entry`, `a_legend_in_a_column_scrolls_down_in_the_packaged_visuals`, `the_typescript_legends_match_the_rust_ones`.
   - During a gesture the outline moves and the drawing follows at its end. S.
-  - Letters set closer together (the title of the Poster identity, in pixels) stay so when the title gets smaller: at 12 px its words nearly touch, with a zone and without. S.
+  - Done (2027-01-01, branch `claude/own-visuals-exact`): the space between a title's letters follows its size when it is written smaller, with a zone and without (`the_letters_of_a_smaller_title_are_as_much_closer`).
 - **Where.** `crates/render/src/zones.rs`, `identity.rs` (the settings, the title), `crates/engine/src/visual_runtime/zones.ts`, `crates/engine/src/zones.rs`, `crates/ui/src/zones_ui.rs`; tests in `zones_drawing_tests.rs`, `zones_tests.rs`, `zones_ui_tests.rs`.
 - **Priority.** P3.
 
@@ -3374,9 +3325,9 @@ A full test run takes 35 to 60 minutes on GitHub's 4-core machines, half of it b
 ### G1335. The documentation, read by people: what is left (2026-12-31)
 
 - **What.** The documentation is short, found from indexes, and a check keeps it so (`xtask/src/page_length.rs`).
-- **Why it matters.** Two pages for who works on the code are four sittings long; a link from another site to a moved page is dead.
+- **Why it matters.** A link from another site to a moved page is dead.
+- **Done (2027-01-01).** `engine.md` and `interface.md` are cut by subject: [the column store](dev/column-store.md), [kept results and limits](dev/kept-results.md), [the browser app and the phone](dev/browser-app.md), [the snapshot and the viewer server](dev/viewer.md). No page of the code passes 700 lines and `LONG_CODE` is empty.
 - **Left.**
-  - Cut `docs/dev/engine.md` (from text to rows; the column store and its questions; kept results and limits) and `docs/dev/interface.md` (shells; snapshot and viewer server; look). Comments of the code name their sections: `cargo xtask docs` finds them (`xtask/src/comment_links.rs`), then empty `LONG_CODE`.
   - For the owner: a page of one line at the most linked old addresses (`docs/dev/mcp.md`, `docs/dev/server-mode.md`, `docs/dev/kubernetes.md`, `docs/history/webui.md`), since GitHub does not redirect inside a repository.
 - **Priority.** P3.
 - **Before 2027-01-01:** [the former entry](history/gaps-told.md#g1335-the-documentation-read-by-people-what-is-left-2026-12-31).
@@ -3389,10 +3340,9 @@ A full test run takes 35 to 60 minutes on GitHub's 4-core machines, half of it b
 - **Done (2027-01-01), texts.** Filters, lists, groups, sorts and joins of texts are answered by Spark, Hive and Impala, which compare them by their bytes. Spark fills a `CHAR` with spaces and may hold a collation: its columns' types are asked first, and each comparison has an exact one beside it ([how](formats/hiveserver2.md#sql-and-folding)).
 - **Done (2027-01-01), servers.** A statement given up, or past its time, is gone from Hive (TCP and HTTP) and from Impala, which went on with it for up to a quarter of an hour: it keeps the session of a connection that is closed. Impala with a password of an LDAP directory signs in; a long answer, which it then sends in several pieces, was refused and is read; a wrong password, on which it hangs up, is told. Random DirectQuery visuals of Hive and Impala show what the rows imported do.
 - **Done (2027-01-01), keys and sums.** A key looked for in an empty list matches no row, on every connector. A join by doubles finds `-0.0` beside `0.0` on Hive and ClickHouse, and is read on Impala and BigQuery, where two `NaN` are not equal. A whole-number sum past 64 bits is a number on Spark, Hive, Impala and Databricks, where Spark refused it.
+- **Done (2027-01-02).** A condition on a measure, and a first N by one, are applied to the groups by Spark, Hive and Impala (`folds_having`), and seen on a real Spark 4.3.0: the same visuals as the rows imported. Sums of whole numbers past 64 bits are numbers on Db2, BigQuery and SAP HANA too, not met on their servers.
 - **Left.**
   - **MariaDB accounts of `ed25519`** are refused by the method's name (`crates/mysql/src/conn.rs`). The password takes the place of the key's seed, at any length, which `aws-lc-rs` does not allow: it takes either curve arithmetic written here or the crate `curve25519-dalek` (BSD-3-Clause). Recommended: the crate, behind this one method. S, the owner's choice: a dependency.
-  - The groups of Spark, Hive and Impala are not filtered nor cut at the source by a condition on a measure (`CONNECTORS`, `crates/engine/src/preview_dq_having.rs`): all of them come. Right, and slower.
-  - Sums past 64 bits are not looked at on Db2 and BigQuery, which may refuse them (`RemoteQuery::wide_sums` is not read there).
   - `oracles/real-servers/oracle.sh` and `exasol.sh` are written and wait for somebody who reads and accepts the terms of the images.
 - **Priority.** P3.
 - **Before 2027-01-01:** [the former entry](history/gaps-told.md#g1307-the-database-connectors-met-by-real-servers-what-is-left-2026-12-31).
@@ -3409,7 +3359,7 @@ A full test run takes 35 to 60 minutes on GitHub's 4-core machines, half of it b
 
 ### G1309. A served report opens on a phone: what is left (2026-12-31)
 
-- **What.** On a phone a served report is read about a second after the tap, drawn by the server until the app is there (`crates/view/src/first.rs`; [interface.md](dev/interface.md#the-first-page-on-a-phone)), and a reader goes from one report of a server to another ([server-mode.md](dev/server-mode.md#the-reports-of-a-workspace)). Everything was seen in Chromium with simulated fingers.
+- **What.** On a phone a served report is read about a second after the tap, drawn by the server until the app is there (`crates/view/src/first.rs`; [interface.md](dev/browser-app.md#the-first-page-on-a-phone)), and a reader goes from one report of a server to another ([server-mode.md](dev/server-mode.md#the-reports-of-a-workspace)). Everything was seen in Chromium with simulated fingers.
 - **Why it matters.** A reader judges the whole by the first ten seconds on their phone.
 - **Left.**
   - **The first touch.** The app is 5.6 MB compressed, 5.5 s of the 8.0 to 8.4 s before a touch is answered (processor slowed four times, 9 Mb/s; 2.8 to 3.3 s on a second visit). A module for readers alone, without the editors, the formula bar and Power Query, is the next step; `cargo xtask webui` and `apps/bicraft-web`. L.
@@ -3421,10 +3371,14 @@ A full test run takes 35 to 60 minutes on GitHub's 4-core machines, half of it b
 
 ### G1361. How fast BIcraft's visuals draw (2026-12-31)
 
-- **What.** Every visual is drawn within [the limits](dev/visuals-speed.md#limits) up to 10,000 rows. But a click, a filter or a setting draws the whole page again, one visual after the other: 90 ms for ten visuals over 1,000 rows, 123 to 166 ms over 10,000 with a Scatter+ among them (Linux, 4 slow cores).
-- **Why it matters.** The wait is that of the page, not of the visual that changed; the browser app draws on its only thread.
+- **What.** Every visual is drawn within [the limits](dev/visuals-speed.md#limits) up to 10,000 rows. A change of every visual of a page draws them one after the other: 90 ms for ten visuals over 1,000 rows, 123 to 166 ms over 10,000 with a Scatter+ among them (Linux, 4 slow cores).
+- **Why it matters.** A filter still changes every visual of its page; the browser app draws on its only thread.
+- **Done (2027-01-02, branch `claude/images-icons-and-charts`).** The window keeps the picture of each visual and draws again only those whose data, settings, size or ground changed (`crates/render/src/kept_visuals.rs`, `a_page_of_kept_visuals_is_the_page_drawn_anew`). On a page of ten, one setting changed is drawn in 12 ms where the whole page takes 110 (1,000 rows), 35 ms for 250 (10,000) and 38 for 240 (100,000).
+- **Done (2027-01-02, branch `claude/window-open-for-days`).** A filter of the page or of the report, and a theme that styles one type of visual, draw again the visuals that they change, and no other: the filter cards, the theme's name and its styles by type made all of them new.
+  On a page of ten, a filter that changes two: 86 to 87 ms before and 21 to 22 now over 1,000 rows, 192 to 236 and 68 to 103 over 10,000, 177 to 179 and 80 to 82 over 100,000 (`cargo xtask visuals-speed --only "page of ten" --runs 9`, both builds in turns, twice; the other columns are as they were).
+  The Performance analyzer draws each visual while it records: a refresh that changed no figure gave 0 ms (`the_performance_analyzer_times_the_pages_drawing`).
 - **Left.**
-  1. Keep each visual's picture while its data, its settings and its size hold, or draw several at once. In the way: the fonts' caches belong to one thread (`FontBook`), and the text of a low-density screen is drawn over what lies under it (`Canvas::layer`), so visuals that overlap depend on one another. M. Aim: a click that changes one visual of ten costs about that visual.
+  1. What changes every visual (a filter on all of them, a theme's colours, another size) draws them one after the other. Several at once: the fonts' caches belong to one thread (`FontBook`). M.
   2. For Desktop: the packages since 2.4.1.0 change their drawing in place and their scripts are made small; none was opened there. Filter, select, resize, undo, and a page with several of them.
 - **Kept.** Two drawings are over the aim and within the limit ([figures](dev/visuals-speed.md#the-renderer-2026-12-31)): BIcraft's matrix over 10,000 rows (54 ms for 50) and five lines that cross the whole plot at each of 10,000 points (75 ms).
 - **Where.** `crates/render/src/lib.rs`, `crates/ui/src/pages.rs`, `xtask/src/visuals_speed.rs`.
@@ -3434,15 +3388,12 @@ A full test run takes 35 to 60 minutes on GitHub's 4-core machines, half of it b
 ### G1355. An image of one's own as a fill and as a ground: what is left (2026-12-31)
 
 - **What.** Marks, a visual's ground and a page's background take an image of one's own laid as a mosaic, or a small icon or logo in one ink ([visual-identity.md](formats/visual-identity.md#an-image-of-ones-own)).
-- **Why it matters.** The owner asked for both; an author meets the first three points below at the first try.
-- **Left, in BIcraft.**
-  1. A photo taken with the phone upright can lie on its side: the turn a JPEG notes (EXIF orientation) is not followed. Read it before the image is drawn anew as PNG (`crates/engine/src/patterns.rs`); seen with any JPEG of orientation 6. S.
-  2. The page's format dialog has no field for the mosaic nor the motif: they are JSON boxes of the command's form (`background_mosaic`, `background_motif` of `page.format`). A page made larger afterwards stretches its picture; with the settings kept, it could be laid again. S.
-  3. An image is brought down to 512 px on its longer side: drawn once over a large ground it is soft. A second, larger weight for grounds. M.
-  4. A visual copied in Power BI itself to another report leaves its image behind: its marks are plain and nothing says why. Say it in the visual. S.
-  5. A motif for one value alone is chosen by the command; the Format pane gives one to each value by its words, or none. S.
-  6. In a minimal calendar over an identity's ground, without a first colour of its own, the empty days are `#EFEFEF` in the renderer and the ground's own shade in the packaged visual (`crates/render/src/chart_pack/calendar.rs`, `own`). S.
-- **Left, for Desktop.** That a theme's `*` style reaches a custom visual's `idImages`, that texts of 120,000 characters (images) and 30,000 (motifs) are kept through a save, that a page takes the picture of a mosaic, and the motifs in a PDF it exports.
+- **Why it matters.** The owner asked for both; what is left is to be seen in Power BI Desktop.
+- **Done (2027-01-01, branch `claude/own-visuals-exact`).** A visual whose image is not in its report names it on the line under its drawing (`an_image_the_report_does_not_hold_is_named`); the empty days of a minimal calendar take the shade of an identity's ground in both drawers (`the_empty_days_take_the_ground_of_an_identity`).
+- **Done (2027-01-02, branch `claude/images-icons-and-charts`).** A page's pattern has its rows in the window of the page's format, and is laid again when the page's size changes, or its colour under a small motif: its settings and its image are kept in the picture itself
+  ([how](formats/visual-identity.md#a-page-and-power-bis-own-visuals)). The image of a ground keeps up to 1,600 px. *For one value…* of the Format pane gives a motif to one value alone. The turn of a photograph was followed already, since `claude/map-and-identity`: the test stays. Tests: `a_mosaic_follows_the_size_of_its_page`,
+  `a_page_takes_a_motif_in_one_picture`, `a_ground_keeps_a_larger_picture`, `a_photo_held_upright_is_kept_upright`, `page_background_and_size`, `a_motif_is_chosen_in_the_pane_by_colour_and_by_value`.
+- **Left, for Desktop.** That a theme's `*` style reaches a custom visual's `idImages`, that a ground's text of 387,000 characters, those of 120,000 (images) and 30,000 (motifs) are kept through a save, that a page takes the picture of a mosaic, and the motifs in a PDF it exports.
   Were the `*` style not to reach them, `patterns::put` would write the images under each visual's type.
 - **Where.** `crates/render/src/pictures.rs`, `motif.rs`, `crates/engine/src/patterns.rs`, `motifs.rs`, `crates/engine/src/visual_runtime/pictures.ts`, `motifs.ts`, `crates/ui/src/pattern_ui.rs`, `motif_ui.rs`, `rich.rs`.
 - **Priority.** P3.
@@ -3450,36 +3401,27 @@ A full test run takes 35 to 60 minutes on GitHub's 4-core machines, half of it b
 
 ### G1356. An image in the plot area of Power BI's own visuals (2026-12-31)
 
-- **What.** The published theme schema gives the plot area of fifteen of Power BI's own visuals an image (`plotArea.image`: name, address, `Normal`, `Fit` or `Fill`). BIcraft keeps it in the file, and neither draws nor writes it.
-- **Why it matters.** A chart made in Desktop over a drawing (a map of a shop, a target) shows its points over nothing here, and nothing says so.
+- **What.** The published theme schema gives the plot area of fifteen of Power BI's own visuals an image (`plotArea.image`: name, address, `Normal`, `Fit` or `Fill`). BIcraft draws it and writes it.
+- **Why it matters.** A chart over a drawing (a map of a shop, a target): an image a little off its place tells another thing.
+- **Done (2027-01-02, branch `claude/images-icons-and-charts`).** Drawn under the gridlines with the plot's colour (`crates/render/src/plot_ground.rs`), written by `image.set` `part` `plot_area` and the Format pane, with a mosaic ([visual-options.md](formats/visual-options.md#the-plot-areas-image)).
+  Tests: `a_chart_is_drawn_over_the_image_of_its_plot_area`.
 - **Left.**
-  1. Draw it under the gridlines, in the renderer (`crates/render/src/charts.rs`): the image is a registered resource of the report, as a page's background is. S to M.
-  2. Write it: `plotArea.image` in `visual.format` (`crates/engine/src/visual_props.rs`) and the Format pane, with a mosaic laid to the plot's size by `lay_mosaic` (`crates/engine/src/rich.rs`). M.
-  3. For Desktop: how each of the three ways scales the image, and to which rectangle (the plot, or the plot with its axes).
+  1. The older HTML page (`--ui html`) draws charts without it; that page goes in 0.17.0 (G1030).
+  2. For Desktop: how each of the three ways scales the image, and to which rectangle (the plot, or the plot with its axes).
 - **Priority.** P3.
 - **Before 2027-01-01:** [the former entry](history/gaps-told.md#g1356-an-image-in-the-plot-area-of-power-bis-own-visuals-2026-12-31).
 
 ### G1357. An icon that goes with a value (2026-12-31)
 
 - **What.** Seventeen of BIcraft's visuals put an icon beside each value, by name or by a rule on the figure ([visual-identity.md](formats/visual-identity.md#icons)).
-- **Why it matters.** What the window cannot do, an author who uses no command does not find.
-- **Left, in BIcraft.**
-  1. The window *Icons of the values* (`crates/ui/src/value_icons_ui.rs`) offers the Lucide set only; `visual.icons` also takes one of the report's images (`{"image": name}`). S.
-  2. The rules by the figure (`under`, `over`, `between`, `under_target`, `over_target`) have no place in that window. S.
-  3. `column`, the icon's name read from a column, is read when the command runs: after a refresh that changes it, the icons are the old ones until the command runs again. Keep the column and read it at a refresh, or say it. S.
+- **Why it matters.** A list of icons that Desktop cut short would take them all away.
+- **Done (2027-01-02, branch `claude/images-icons-and-charts`).** The window *Icons of the values* offers the report's images and a file, and has the rules by the figure; `column` is kept and read again at each refresh, which leaves the icons chosen by hand and says what it could not read (a column since renamed).
+  Tests: `images_and_rules_by_the_figure_are_set_in_the_window`, `a_refresh_reads_the_icons_of_the_column_again`.
 - **Left, for Desktop.** That it keeps and gives back a text property of 30,000 characters (`idIcons.list`), and the icons of a packaged visual in its pane and in a PDF it exports.
 - **Where.** `crates/engine/src/value_icons.rs`, `crates/ui/src/value_icons_ui.rs`, `crates/render/src/value_icons.rs`.
 - **Priority.** P3.
 - **Before 2027-01-01:** [the former entry](history/gaps-told.md#g1357-an-icon-that-goes-with-a-value-2026-12-31).
 
-### G1370. The word under a ring's total is cut while there is room (2026-12-31)
-
-- **What.** The word under a ring's total is cut with an ellipsis where a smaller size would hold: `docs/images/visuals/icons-ring.png`, first ring, reads "Producti…".
-- **Why it matters.** It is the one word that says what the large figure is.
-- **Left.** In `middle` (`crates/render/src/chart_pack/ring.rs`) the name has the size of the other names and is cut by `room::name` to two thirds of the hole. Try smaller sizes, down to the smallest text BIcraft draws, before it is cut; the same in its twin `crates/engine/src/chart_pack/ring.ts`, then draw the pictures again. Check the gauge and the card for the same.
-  A test: a hole where the word holds at a smaller size shows it whole, in both.
-- **Priority.** P3. S.
-- **Before 2027-01-01:** [the former entry](history/gaps-told.md#g1370-the-word-under-a-rings-total-is-cut-while-there-is-room-2026-12-31).
 
 ### G1331. What the choices of 2026-12-31 leave to see (2026-12-31)
 
@@ -3524,21 +3466,6 @@ A full test run takes 35 to 60 minutes on GitHub's 4-core machines, half of it b
 - **Priority.** P3: nothing is known to be wrong.
 - **Before 2027-01-01:** [the former entry](history/gaps-told.md#g1345-a-report-made-by-somebody-who-had-only-the-program-what-is-left-2026-12-31).
 
-### G1340. Seen in the code while its pages were written again (2026-12-31)
-
-- **What.** Small faults seen while the code's pages were written. None changes an answer.
-- **Why it matters.** A check that looks at the wrong thing lets a real fault through.
-- **Left.**
-  1. `REPORT_THEME_SCHEMA_VERSION` (`crates/versions/src/lib.rs`) says `2.157`; the file kept is `crates/visuals/schemas/reportThemeSchema-2.159.json`. `cargo xtask schema-watch` compares with the wrong one and the commands give it. A test should read the version from the file's name. S.
-  2. Eight smoke tests (`tests/fuzz_smoke.rs` of access, hive, oracle, parquet, powerpivot, rdata, rdl, xpress8) have loops of their own instead of `testsupport/smoke.rs`, so the variables for more inputs, a replay or seeds do nothing there, and the night run (`LONG_RUNS`, `xtask/src/heavy.rs`) has none of them nor most connectors. S.
-  3. The `.facts` files kept between sessions have one test of a damaged file (`crates/engine/src/preview_facts_tests.rs`) and no fuzzing. S.
-  4. `LEFT` in `crates/engine/src/preview_eval_batch_catalogue_tests.rs` tolerates refusals of functions that are answered now (`ISINT64`, `ISDOUBLE`, `ISCURRENCY`…: `preview_eval_batch_plan.rs`): one that stopped being answered would not be seen. S.
-  5. `METHODS` in `crates/ui/src/control.rs`, what `ui methods` tells an agent, leaves out `logo`, `buildTab` and `play` of `ui.set`. S.
-  6. `publish_unless` (`apps/bicraft-cli/src/view_cmd.rs`) makes the drawings of the older HTML page at each publication, also when only the browser app is served. Goes with that page in 0.17.0 (G1030). S.
-  7. Comments behind the code: "compensated sums" (`crates/engine/src/preview_eval_storage.rs`, `crates/scan/src/lib.rs`: the sums are exact); `crates/render/src/lib.rs` ("depends on no other bicraft crate": it has five); `view_cmd.rs` (`mcp --view` read-only); `crates/fhir/tests/fuzz_smoke.rs` (its target exists, `fuzz/fuzz_targets/fhir_answers.rs`). S.
-- **Priority.** P3.
-- **Before 2027-01-01:** [the former entry](history/gaps-told.md#g1340-seen-in-the-code-while-its-pages-were-written-again-2026-12-31).
-
 ### G1405. The showcase reports: what is left (2026-12-31)
 
 - **What.** Five templates in which BIcraft's own visuals lead ([templates.md](dev/templates.md#the-showcase)) were checked in BIcraft alone.
@@ -3548,71 +3475,13 @@ A full test run takes 35 to 60 minutes on GitHub's 4-core machines, half of it b
 - **Priority.** P3.
 - **Before 2027-01-01:** [the former entry](history/gaps-told.md#g1405-the-showcase-reports-what-is-left-2026-12-31).
 
-### G1406. Five visuals ignore the fixed format of a measure (2026-12-31)
-
-- **What.** A share whose measure has the format `0%` is labelled `0.24` by BIcraft Bullet; Spec writes `7` and `6.10` side by side for a measure in `0.0`, and `2,017` for a year whose column is in `0`. Histogram, Box Plot and Dumbbell take the same path. Only a dynamic format string is followed, value by value.
-- **Why it matters.** Every share and every amount with a currency is written otherwise than in the card beside it.
-- **Left.**
-  - Give the layouts the column's format when a value has none of its own, in the labels and on the value axis: `own`, near `has_own_formats`, in `crates/render/src/bvis.rs`, `formats` in `spec.rs`, and their twins `crates/engine/src/bvis/common.ts` and `spec_visual/visual.ts`.
-  - Golden cases of the five visuals, then a test that walks every BIcraft visual with a measure in `0%`.
-- **Meanwhile.** A dynamic format string on the measure gives the right text.
-- **Priority.** P2.
-- **Before 2027-01-01:** [the former entry](history/gaps-told.md#g1406-five-visuals-ignore-the-fixed-format-of-a-measure-2026-12-31).
-
-### G1407. Settings a careful page misses (2026-12-31)
-
-- **What.** Met while composing the showcase reports; each would serve any report.
-- **Why it matters.** The author has to go round each with a calculated column or a sentence.
-- **Left.**
-  - **Box Plot, order of the boxes.** A sort by the measure orders the boxes by their best sample, not by the middle value drawn. `crates/render/src/bvis_box.rs`, `crates/engine/src/bvis/box_plot.ts`.
-  - **Card, ranking.** The column of the gap to the first cannot be left out in a wide visual (`wg`, `crates/render/src/chart_pack/ranking.rs`, `table_pack/ranking.ts`).
-  - **Calendar Heatmap.** A limit of the author's (20 and 45 µg) marked on the legend. `crates/render/src/chart_pack/calendar.rs`.
-  - **Histogram, durations.** The axis writes 3.5 for 3 h 30. `crates/render/src/bvis_histogram.rs`.
-- **Done (2027-01-01, branch `claude/figures-right-again`).** A histogram whose size makes more than 200 classes takes the least multiple of it that makes 200 or fewer, so that the classes stay on the steps of the data and none has false peaks. Both drawers, BIcraft Histogram 2.6.1.0; `widened_bins_fall_on_the_steps_asked`.
-- **Priority.** P3.
-- **Before 2027-01-01:** [the former entry](history/gaps-told.md#g1407-settings-a-careful-page-misses-2026-12-31).
-
-### G1409. Seen in the code while the pages of commands, visuals and tests were written again (2026-12-31)
-
-- **What.** Points seen when the pages of commands, visuals and tests were read beside the code. Each was read again on 2027-01-01 and is still so.
-- **Why it matters.** On a server, a dry run makes another caller's edit refused.
-- **Left.**
-  - **A dry run changes the revision**: `Session::execute` (`lib.rs`) leaves out `probe` and not `is_dry(params)` where it adds one to `revision`. To see it fail: a command with `dry_run: true`, then another caller's command with the `expected_revision` read before.
-  - **`report.custom_visuals`** says `current` by the version alone (`report_json`, `builtin_visuals.rs`), where `ensure` replaces a package whose bytes differ.
-  - **`SOURCE.txt`** missing in `crates/engine/tests/`: `dax_queries`, `dax_coverage`, `dax_leftovers`, `dax_rls`, `visual_calculations`, `calc_tables`, `table_functions`.
-  - **Comments behind the code**: `chart_pack.rs` ("seven custom visuals", "at most one field"), `crates/mcp/src/http/viewer.rs` ("never the browser cookie", which the owner's embed routes take), `crates/dax/tests/oracle.rs`, `visual_extras.rs` (`min_measure`, `max_measure`).
-- **Priority.** P3.
-- **Before 2027-01-01:** [the former entry](history/gaps-told.md#g1409-seen-in-the-code-while-the-pages-of-commands-visuals-and-tests-were-written-again-2026-12-31).
-
-### G1371. Five browser tests fail in Chromium (2026-12-31)
-
-- **What.** `shift_f10_opens_a_visuals_menu_at_every_press_in_a_browser`, `the_app_has_its_keys_before_the_browser`, `the_page_says_what_the_focus_reached_in_a_browser` and `the_panes_are_elements_of_the_page_in_a_browser` open `visuals.pbip` of the layout oracle, which has a group saved by BIcraft 0.9.0: the window "Import notes" covers the page and takes their keys.
-- **Why it matters.** The nightly browser job would be red from its first run, and a true fault of the keyboard would hide behind it.
-- **Left.** `pressed_page` in `apps/bicraft-cli/tests/browser_control.rs` opens a file without notes, or closes them before the first key: `ui.close` of the control channel has no word for that window (`crates/ui/src/control.rs`), which an agent lacks too. Seen in Chromium: `cargo test -p bicraft-cli --test browser_control -- --ignored chromium::` with `BICRAFT_CHROMIUM` and the app built by `cargo xtask webui`.
-- **Priority.** P3.
-- **Before 2027-01-01:** [the former entry](history/gaps-told.md#g1371-five-browser-tests-fail-in-chromium-2026-12-31).
-
-### G1389. `GROUPBY` over a branch of amounts and whole numbers (2026-12-31)
-
-- **What.** Over a column of `SELECTCOLUMNS` that is a whole number in some rows and an amount in others (`IF(…, Sales[Qty], Sales[Amount])`), the pass over blocks knows the type of the column, an amount, and the general evaluator that of each value.
-- **Why it matters.** The same question says that a figure is past the largest amount on one path and not on the other, and an average has four decimals on the first only, which is right.
-- **Done (2027-01-01, branch `claude/figures-right-again`).** The last digit: an amount that is a whole number past 2^53 is written as one, in an answer and in a visual (`wide_whole`, `crates/engine/src/preview_currency.rs`; `a_large_whole_amount_keeps_its_last_digit`). `SUMX(CURRENTGROUP(), [v])` of the one row -9007199254740993 gives it back, where it gave …994.
-- **Left.**
-  - Give the values of such a column its type in the general evaluator too: `BICRAFT_FUZZ_SEED=27182818 BICRAFT_FUZZ_CASES=1500`, `rows_read_in_one_pass_answer_as_the_general_evaluator` and `a_plan_held_to_roles_answers_as_the_general_evaluator`. Question 8 of G1056 asks Desktop what such a number becomes beside an amount: an error there would settle this too. S.
-- **Settled.** `AVERAGEX(CURRENTGROUP(), [v] * [n])` with four decimals is right: a whole number beside an amount is an [amount](formats/dax-functions.md#one-type-for-an-expression).
-- **Seen again (2027-01-01): a variable under calculation groups** has the type of what it holds. `SUMX(WINDOW(…), [Units] - m)` past 2^53 keeps its last digit, the variable made around the rows or in each (`a_variable_under_calculation_groups_keeps_the_last_digit`), and the seed of G492 (`BICRAFT_FUZZ_SEED=710231`,
-  `members_among_the_others_answer_under_calculation_groups_and_roles`) passes: nothing is left of it.
-- **Priority.** P3.
-- **Before 2027-01-01:** [the former entry](history/gaps-told.md#g1389-groupby-over-a-branch-of-amounts-and-whole-numbers-2026-12-31).
-
 ### G1403. Scatter charts of many points (2026-12-31)
 
 - **What.** Up to 10,000 points each is drawn, past them a heat map of every row ([many-points.md](dev/many-points.md)), in Power BI's scatter chart and in BIcraft Scatter+.
-- **Why it matters.** The cases below show a part of the points; the first says so, the second does not.
-- **Left, in BIcraft.**
-  1. A scatter chart with a play axis, small multiples, "Show value as" or a visual calculation keeps its first rows, as many as Power BI shows, and says so (`asked`, `crates/engine/src/preview_scatter.rs`, gives up on them). M.
-  2. On an axis whose start or end is set, the cells past it are not drawn and nothing says how many points they hold (`crates/render/src/heat.rs`). Count them as the other cuts are. S.
-  3. `general.dataVolume` set by a theme alone is not read (`volume`, the same file). S.
+- **Why it matters.** An author must know which points are shown, here and in Power BI.
+- **Done (2027-01-01).** The points of the cells past a set end of an axis are counted under the heat map (`points_past_the_end_of_an_axis_are_counted`, lot `own-visuals-exact`); the number of points that a theme sets (`visualStyles`, `general.dataVolume`) is read as the chart's own, which wins (lot `tidied-up`).
+- **Done (2027-01-02, branch `claude/images-icons-and-charts`).** A play axis, "Show value as" and visual calculations have a heat map of every row, at the values shown; the small multiples a file may give one (Power BI offers none on a scatter chart) a sample in which each panel keeps its own points ([many-points.md](dev/many-points.md)).
+  A heat map in each panel is not drawn. Tests: `points_worked_out_later_are_a_heat_map_of_every_row_too`, `each_small_multiple_keeps_its_own_points`.
 - **Left, for Desktop.**
   1. What `general.dataVolume` holds: BIcraft reads it as the number of points, as the public theme schema words it. A file saved there with the setting changed tells.
   2. That Desktop leaves the annotation `BIcraft_ScatterDrawing` in a file it saves.
@@ -3620,19 +3489,6 @@ A full test run takes 35 to 60 minutes on GitHub's 4-core machines, half of it b
 - **Kept.** Each of more than 10,000 points asked for one by one passes the limits of time: the chart says "slow to draw" and the heat map is one click away ([figures](dev/visuals-speed.md#ten-thousand-points-2026-12-31)).
 - **Priority.** P3.
 - **Before 2027-01-01:** [the former entry](history/gaps-told.md#g1403-scatter-charts-of-many-points-2026-12-31).
-
-### G1404. Visuals still drawn from their first 1,000 rows (2026-12-31)
-
-- **What.** These visuals say "First rows only: 1,000 / 5,000" ([the table](dev/render.md#limits-of-the-built-in-charts)), but Power BI shows more or other rows.
-- **Why it matters.** A map of 3,000 towns shows those whose names come first; a Gantt leaves out its last tasks.
-- **Left.**
-  - **Maps by the names of places** (map, filled map, Azure map, shape map): Power BI samples 3,500 bubbles. The places are known once the names are found, in the renderer: the engine gives more rows, or finds them itself.
-  - **Gantt** (1,000 tasks), **matrix without rows**, **waterfall without a breakdown**: a window read as one scrolls, as the bar chart's.
-- **Done (2027-01-01, branch `claude/figures-right-again`).** A pie, a donut, a funnel, a treemap and a ribbon chart have one part more, *Other (4,000)*, whose value is asked of the engine over the groups not given: shares are of the whole, a distinct count or an average of the others is theirs. It selects nothing
-  (`crates/engine/src/preview_rest.rs`, `data.rest`; `preview_rest_tests.rs`, `rest_tests.rs`, `the_others_of_a_pie_are_under_its_filter`). Where the engine cannot give it, "First rows only" as before.
-- **Where.** `PreviewLimits::for_visual` in `crates/engine/src/preview.rs`, `crates/render/src/further.rs`, `crates/render/src/maps.rs`. BIcraft's own visuals: G546.
-- **Priority.** P3.
-- **Before 2027-01-01:** [the former entry](history/gaps-told.md#g1404-visuals-still-drawn-from-their-first-1000-rows-2026-12-31).
 
 ### G1385. A page that refreshes by itself: what is left (2026-12-31)
 
@@ -3645,16 +3501,6 @@ A full test run takes 35 to 60 minutes on GitHub's 4-core machines, half of it b
 - **Where.** `crates/engine/src/live_refresh.rs`, `direct_query.rs`.
 - **Priority.** P3.
 - **Before 2027-01-01:** [the former entry](history/gaps-told.md#g1385-a-page-that-refreshes-by-itself-what-is-left-2026-12-31).
-
-### G1447. Commits left on their branches after a join: what each holds (2026-12-31)
-
-- **What.** Every branch with a commit left after its join was read on 2026-12-31, and what was right is brought. Two changes of speed are left.
-- **Why it matters.** Milliseconds on distinct counts of few rows by many groups; seconds on a large Parquet file with `datetimezone` columns.
-- **Left.**
-  - Distinct counts by lists where more than 16 bytes of bitmap a row (and 1 MiB) would be nearly empty: `sparse_bitmaps`, `crates/engine/src/preview_eval_storage.rs`, commit 64dc4355 of `twice-as-fast-joins`, ten lines. Taken only for a gain on three unlike data sets.
-  - A `datetimezone` column of a Parquet file is read a value at a time by the evaluator (`cells`, `crates/data/src/m/lib/parquet.rs`); the branch `load-unlike-files` gave a date at offset 0 a cell of its own.
-- **Priority.** P3.
-- **Before 2027-01-01:** [the former entry](history/gaps-told.md#g1447-commits-left-on-their-branches-after-a-join-what-each-holds-2026-12-31).
 
 ### G1448. Generated files and files of other programs: what only Desktop can settle (2026-12-31)
 
@@ -3669,16 +3515,6 @@ A full test run takes 35 to 60 minutes on GitHub's 4-core machines, half of it b
 - **Where.** `crates/data/src/m/written.rs`, `convert.rs`, `lib/parquet.rs`; `crates/tmdl/src/write.rs`; generators in `testsupport/`.
 - **Priority.** P3.
 - **Before 2027-01-01:** [the former entry](history/gaps-told.md#g1448-generated-files-and-files-of-other-programs-what-only-desktop-can-settle-2026-12-31).
-
-### G1449. The ready-made reports in the fonts they name: what is left (2027-01-01)
-
-- **What.** Two drawings seen while the ready-made reports were given room for the fonts they name.
-- **Why it matters.** Both are in what a visitor looks at first.
-- **Left.**
-  - **A figure past its card.** Page 40 of `examples/inspiration.json`, Comic look: `3,091` passes the edge in DejaVu Sans Bold, which stands for Arial Black on Linux. Render the page with the fonts of Linux alone; the figure of a card should shrink to its room, whatever the font. Look for the cause in the card's drawer before the example.
-  - **A name cut with room beside it.** `examples/visual-patterns.json`: the legend beside the ring writes *Succulents* shortened. Its width is asked in `crates/render/src/chart_pack/ring.rs` (`side_legend::width`); Power BI's drawing must agree.
-- **Priority.** P3.
-- **Before 2027-01-01:** [the former entry](history/gaps-told.md#g1449-the-ready-made-reports-in-the-fonts-they-name-what-is-left-2027-01-01).
 
 ### G1427. Answers that fresh drawn questions find wrong (2027-01-01)
 
@@ -3704,36 +3540,22 @@ A full test run takes 35 to 60 minutes on GitHub's 4-core machines, half of it b
 - **Where.** Form 3: `crates/engine/src/preview_eval_batch_fold.rs` (to be confirmed). The nightly run: `xtask/src/heavy.rs`.
 - **Effort.** S each (estimated). **Priority.** P3, once P1: what is left is a question for Power BI Desktop and the nightly run.
 
-### G1481. Members without a sale are slow to count by the key of a many-to-many relationship (2027-01-01)
+### G1486. The Windows part of the nightly run stops at its time limit: what is left (2027-01-01)
 
-- **What.** `SUMMARIZECOLUMNS(Sales[Member], "a", COUNTROWS(FILTER(Team, ISBLANK(CALCULATE(SUM(Sales[Qty]))))))`, `Sales` and `Team` related many-to-many by `Member`: 6 s over 6,000 sales and 120 members, and refused over 20,000 sales and 300 members (the limit of work of a query). `ISEMPTY(RELATEDTABLE(Sales))` and `NOT ISBLANK` are as slow; `... < 2` in place of `ISBLANK` is quick. Measured on the programs of 0.16.1 and 0.16.2, on 4 slow cores.
-- **Want.** As quick as the comparison with a number. The figures are right.
-- **Where.** `crates/engine/src/preview_eval_batch_*.rs` (the judgement of members; to be confirmed).
-- **Effort.** S to M (estimated). **Priority.** P2: a question of reports, where a visual says that it takes too long.
-
-### G1486. Drawn questions of the nightly run that differ, and its Windows part that stops at its time limit (2027-01-01)
-
-- **What.** The nightly run of 2027-01-01 on 0.16.2 found, each with its seed:
-  1. `the_plan_asks_no_more_beside_aggregation_tables`, 268742665: no row where the rule gives two, `[M] - t`, for groups without rows.
-  2. `user_defined_aggregations…`, 1514057761 and 1514057818: a total said to be missing.
-  3. `drawn_roles_over_a_fake_source…`, 286654599: to be read.
-  4. `a_question_stopped_anywhere…`: seeds already known.
-  5. On Windows: parts stopped at their time limit, and four tests of the desktop window that failed (`hover_shots`, `import_notes_shots`, `redact_shots`, `a_crash_leaves_edits_the_next_window_recovers`).
-  6. The newest stable Rust finds five more lints in the engine (`as_mut_slice` four times, a closure of `bool::then`).
-- **Want.** 1 to 3 read again with their seeds on the current tree, corrected where a visual can ask the like, and the seeds kept; the Windows part within its limit; no lint of the newest Rust.
-- **Where.** The tests named, in `crates/engine` and `crates/engine-tests`; `apps/bicraft-desktop`; `.github/workflows/nightly.yml`.
-- **Effort.** M (estimated). **Priority.** P2: 1 to 3 may be figures.
-
-### G1482. Answers of databases and services that may be cut or read otherwise (2027-01-01)
-
-- **What.** Seen in the code of the clients while it was read again ([G1032](history/gaps-done.md#g1032-a-second-reading-of-what-0160-changes-2026-12-28-closed-2027-01-01)), and not proven. In the order of what they could do to a report:
-  1. Rows left out without a word: a Salesforce report of more than 2,000 rows, which the service cuts; `SHOW` of Snowflake past 10,000 names; an error inside an answer of Delta Sharing or Cost Management that is not at its top.
-  2. Another figure: a DirectQuery filter on a `datetime` of SQL Server with a fraction of a second; `real` of PostgreSQL, 0.1 or 0.10000000149 by the format of the answer; a `NaN` in a table joined at Snowflake; `a` grouped with `A` by a Redshift that ignores case; sums of whole numbers past 64 bits at Azure Data Explorer (Databricks and Hive: corrected with [G1307](#g1307-the-database-connectors-met-by-real-servers-what-is-left-2026-12-31)).
-  3. A statement of Databricks sent again after the line broke: a native query that writes would do it twice.
-  4. A text kept under the model's language by a question still running when the language changes.
-- **Want.** Each tried against the service's documentation, the fake server of the crate or an open engine: corrected with a test, or struck from the list. What the service cuts is said to the user.
-- **Where.** `crates/salesforce`, `snowflake`, `deltasharing`, `sqlserver`, `postgres`, `databricks`, `kusto`, `hive`; `crates/engine/src/preview_language_tests.rs`.
-- **Effort.** M (estimated). **Priority.** P2: silent where it is true.
+- **What.** The nightly run of 2027-01-01 on 0.16.2 had parts stopped at their 120 minutes on Windows. Its other findings (three drawn questions, four tests of the window, lints) are corrected: below.
+- **Done in the workflow (2027-01-02), to be seen on the next nightly run.** Windows Defender leaves the build alone, as in `tests.yml`; Windows has five parts; the last Linux part draws the window with a graphics card in software (`mesa-vulkan-drivers`).
+- **Left, to be seen:** whether `a_crash_leaves_edits_the_next_window_recovers` fails on Windows again. It passes on Linux, 30 times in a row beside a build. What it says when it fails was not kept here; a wait of a minute that ends too soon is likely, for two other tests of the window did so beside the engine's tests. The waits are of three minutes now.
+- **Where.** `.github/workflows/nightly.yml`; `xtask/src/heavy.rs` (`share`); `apps/bicraft-desktop/src/tests/recovery_tests.rs`.
+- **Effort.** S (estimated). **Priority.** P3, once P2: no figure is in doubt any more.
+- **Done (2027-01-02, lot `drawn-questions-settled`).**
+  1. `the_plan_asks_no_more_beside_aggregation_tables`, seed 268742665, `VAR t = [Units] EVALUATE SUMMARIZECOLUMNS(Prod[Id], Sales[Paid], "v0", [Share], "v1", [Share] - t)`: two rows is right, and was BIcraft's answer. `Prod` is imported and has no row; the sales stay at their source, so their relationship to it is limited and gives it no blank member ([Learn](https://learn.microsoft.com/power-bi/transform-model/desktop-relationships-understand#limited-relationships)). The aggregation tables are imported, and theirs is a regular one: the keys that `Prod` lacks give it a blank member.
+     `[Share] - t` is a blank less 173 there, for each of the two values of `Paid`: two rows at -173. The comparison was wrong: it asked an imported model without these tables. It has them now.
+  2. `user_defined_aggregations_answer_as_the_detail_table`, seeds 1514057761 and 1514057818: no figure was wrong. Past the number of groups that a total is filtered by (a million; 50 in the tests), a total is not computed, and the rows stand for it where they add up to it. Answered by an aggregation table they add up too, and the visual said that the total was missing: the tables grouped by were looked for around the detail table, not the one that answered (`adding` in `preview_eval_adds.rs`, which tables, matrices, charts and waterfalls all ask).
+  3. `drawn_roles_over_a_fake_source_keep_the_rows_of_its_tables_imported`, seed 286654599: the role reads `RELATED(Cat[Rank])` through a limited relationship, which is an error; every question is refused on both sides, and no row is shown. The table read to judge the role was not told, and the test took it for a table read without a condition. It is told now.
+  4. Each seed is a test, seen failing before: `a_summary_gives_an_imported_table_its_blank_member`, `a_total_that_rows_of_an_aggregation_table_add_up_to_is_not_missing`, `a_role_that_fails_tells_what_was_read_for_it`.
+  5. The tests of the window. `redact_shots` and `import_notes_shots` looked for words that the window no longer has; `hover_shots` read the page that the file was closed on, which it opens on since G936. Five more were out of date since (`buttons`, `mobile`, `maps`, `shapes`: the tabs of the format pane; `kept`: the version of a kept table), and `workbook` and `redact` needed a system with dialogs. All are corrected; the window itself was right.
+  6. Two of the three Windows parts compiled the engine with the limits that ship in the middle of their lists, then again as before: four builds of the engine and of all that holds it. These runs are together now, first in one part: one build more. The comparisons of figures are still asked first.
+  7. Rust 1.101 finds no lint in the engine, its tests, the drawing and `xtask`: the five named, and five more in the last two.
 
 ### G1479. What a visual shows, beside its query: what is left (2027-01-01)
 
@@ -3750,75 +3572,47 @@ A full test run takes 35 to 60 minutes on GitHub's 4-core machines, half of it b
   - **A tooltip that is zero, lit by a click in a combo chart with a legend**: bars `[Until]` by `Land[Zone]`, line `[Zone]`, tooltip `[Plus]` (`[Total] + 0`), filtered by a measure. In the zone that the click leaves without a sale the query says 0 and the chart has nothing. Found on 2027-01-01 by three more measures in the drawn cases, on the code before G1487 too. S.
 - **Priority.** P3: nothing shown by default is known to be wrong.
 
-### G1453. A filter on a measure of the report, and a sort by one, cannot be made here (2027-01-01)
+### G1453. A filter on a measure of the report: what Desktop writes (2027-01-01)
 
-- **What.** A filter on a measure kept in the report (`report_measure.add`), or a sort by one, that a file has is applied; `visual.filter`, `visual.set_sort` and the Filters pane make none: "no measure named". Seen while G1399 was closed.
+- **What.** A measure kept in the report (`report_measure.add`) is taken by the commands wherever they name a measure of the model, and is written with the report as its source. What Power BI Desktop writes in the `From` of a filter on one was not seen.
 - **Why it matters.** The author of a report over a published model has no other measures.
-- **Left.** Resolve a field of the report's own where these commands look a measure up (`resolve`, `crates/engine/src/visual_props.rs`), write it with the source `{"Schema": "extension"}` as Desktop's bindings have it, and offer it in the pane. What Desktop writes in the `From` of such a filter is to be read from a file it saved. S.
+- **Done (2027-01-02, lot `small-things-authors-meet`).** Before, `visual.filter`, `visual.set_sort` and the Filters pane answered "no measure named".
+  - **One place** (`crates/engine/src/report_measures_bind.rs`): an edit is made on a copy where the report's measures are the model's, then what it wrote of them gets its source ([pbir.md](formats/pbir.md#filters)). So filters, top N, sorts, conditional formats, titles and subtitles by a measure, a goal line and error bars,
+    the mobile layout, `report.apply` and `report.extract` follow, and a reader's sort and filter (`view.interact`, within what a server's roles show). Without a model in the session too.
+  - **Looked at one by one** and corrected: a button's address and tooltip by a measure (`visual.set_action`), a figure in a text box, a sparkline, the colour of a BIcraft visual by a measure. Right before: fields bound to a visual (`visual.bind`).
+    Right before, as fields bound: a tooltip's fields, the goal of a KPI or a gauge. Right to take columns alone: page and report filters, drillthrough and tooltip pages. Right to refuse: field parameters and quick measures, which are of the model and cannot read the report.
+  - **Found on the way and corrected**: a title, a button, a text box, a goal line or the end of an axis that such a measure gives had no value, in a file made elsewhere too (`bound_values.rs`); all read the expression by one function now (`own::named`).
+  - **In the app**: these measures are in the Data pane under their table, with a menu of their own, so they are dragged onto the Filters pane or a well; they are in the forms, the conditional formatting, the analytics lines and the figures of a text box.
+  - **Tests**: `report_measures_named_tests.rs` (each command writes and shows what it does of a measure of the model), `a_measure_of_the_report_filters_a_visual_from_the_data_pane`.
+- **Left.** In Desktop, on a report over a published model or with a local model: a visual filtered by a measure of the report, and a top N by one; save as PBIR and read the `From` (`Schema`, its place, one alias or two). Then open one of ours. Needs Desktop. XS.
+  The commands that do not take one yet are [G1527](#g1527-three-commands-that-do-not-take-a-measure-of-the-report-2027-01-02).
 - **Priority.** P3.
-
-### G1441. A file shown in the browser whose save says that no model is open, once (2027-01-01)
-
-- **Seen.** One of two whole runs of `chromium::a_page_open_for_days` with its usual numbers: `file.save` on a tab of `bicraft-cli serve` that showed its three pages was answered "no model is open (run file.open or model.new first)". The window said that nothing was unsaved. The other run, and those with the seeds 77 and 4242, pass.
-- **Not known.** The cause, and whether a change not saved could be lost the same way. The actions before it were a refresh, the network cut for 1.5 s and back, and a change of view: read in the test's log, the view may have been asked while its session was opened again.
-- **Want.** Run the test in a loop with the server's log kept; the save waits for the session that opens again, or the page says that it does.
-- **Where.** `apps/bicraft-cli/tests/browser_control/day.rs`, the document views of `crates/mcp/src/http`, `apps/bicraft-web/src/web.rs`.
-- **Effort.** M. **Priority.** P2, until it is known that nothing is lost.
 
 ### G1437. The least text of a group, and every column of the rows of one identifier: what is left (2027-01-01)
 
 - **What.** Two kinds of questions the bench did not ask until 2027-01-01 ([G832](history/gaps-done.md#g832-the-bench-asks-the-forms-of-questions-it-lacked-and-opens-each-file-cold-what-is-left-2026-12-26-closed-2027-01-01)) take BIcraft far longer than their work asks. Right answers; 1 M rows, one thread, measured.
 - **Left.**
-  1. `SUMMARIZECOLUMNS(T[G], "a", MIN(T[Text]), "b", AVERAGEX(T, LEN(T[Text])))` over a text of many values: 295 and 268 ms (two drawn models), 0.72 s over the 9.6 M rows of a real set. The length is one of each distinct text and could be made once; the least could be looked for among the ids, once the dictionary is in order. Which of the two takes the time was not looked at. M (estimated).
-  2. `SELECTCOLUMNS(CALCULATETABLE(T, T[Id] = x), …)` with a dozen columns, a few rows: 9 ms a question on two threads, the mean of sixteen models. Where the time goes was not looked at. S to M (estimated).
+  1. `SUMMARIZECOLUMNS(T[G], "a", MIN(T[Text]), "b", AVERAGEX(T, LEN(T[Text])))` over a text of many values: 295 and 268 ms (two drawn models), 0.72 s over the 9.6 M rows of a real set. Looked at on 2027-01-02, over a drawn million of nearly as many texts (development build, four threads busy elsewhere): 58 ms for both, 51 for the length alone and 4 for the least alone, which is looked for among the ids already. The length is made once for each distinct text already (`Op::Len` in `preview_eval_batch_blocks.rs`), so what takes the time is to read a million texts where they are compressed; where the store knew how long each is, they would not be read. M (estimated).
+  2. `SELECTCOLUMNS(CALCULATETABLE(T, T[Id] = x), …)` with a dozen columns, a few rows: 9 ms a question on two threads, the mean of sixteen models. Looked at on 2027-01-02 in the same way: 20 ms the first time the columns are read and 3 ms after, of which 1 finds the rows; one column in the place of twelve takes as long after the first time. So the time is that of columns opened for the first time, all their rows for four. S to M (estimated).
+     Tried on 2027-01-02 and dropped: the columns shown read in the rows kept alone, as `TOPN` has them (`shown_alone`). One customer's rows, file just opened: 12 M rows 169 → 143 ms on 4 threads and 449 → 362 on one, but 3 M rows 47, 28 and 83 → 54, 28 and 79 on 4, a column being one or two blocks there; where the filter keeps thousands of rows, up to
+     14 % longer, since how many is known too late to read the columns beside the filter's. The column of the identifier, read whole, is most of the time.
 - **Where.** `crates/engine/src/preview_eval_text.rs`, `preview_eval_batch_fold.rs` (1), the lists of rows of the plan by blocks (2); the questions: `xtask/src/engine_unseen/forms.rs` (`Lengths`, `WholeRows`).
 - **Priority.** P3.
 
-### G1483. Groups of a table without a key that filter within their own rows are refused (2027-01-01)
-
-- **What.** `SUMMARIZECOLUMNS(Sales[Tag], "a", COUNTROWS(FILTER(SUMMARIZE(Team, Team[Squad], Team[Size]), ISBLANK(CALCULATE(SUM(Sales[Qty]), SUMMARIZE(Team, Team[Squad], Team[Size]))))))`, `Team` related many-to-many, without a key, is told "not supported by bicraft's DAX evaluator: a value of rows it does not come from", or "a row that is not there". Right without the filter inside, outside of the iterator, in a card, and for a table with a key (`Prod`).
-- **How often.** 7 of 4,800 drawn questions on members without a sale; no report was seen to send it. Versions up to 0.16.2 have the former evaluator to fall back on, which 0.16.3 has not (not asked of them).
-- **Found by** `preview_eval_batch_absent_tests.rs`, which leaves the form out; seeds 20270101008, 20270101062 and 20270101129 with it.
-- **Where.** `Keeps::Several` in `crates/engine/src/preview_eval_batch_lists.rs` refuses the lists, and the rows are then asked one by one; what loses them there is to be found.
-- **Effort.** S (estimated). **Priority.** P3: an answer refused, never a wrong one.
-
 ### G1489. What Power BI Desktop answers to `ALLSELECTED` beside pairs, where the questions of G1487 do not tell (2027-01-01)
 
-- **The questions.** On `crates/engine/tests/documented/shop.bim`, with PAIRS as in [G1487](history/gaps-done.md#g1487-a-filter-on-pairs-of-columns-of-two-tables-is-undone-by-allselected-of-one-of-them-where-the-query-has-groups-2027-01-01-closed-2027-01-01), by land and year. Each has the answer that BIcraft gives now, which is a choice:
-  1. *Answered on 2027-01-01:* `CALCULATE([Total], FILTER(ALLSELECTED(Cal[Date]), Cal[Date] <= MAX(Cal[Date])))`, the running total most people write, is 316.5 for France in 2009 in Desktop too, as ours (five ways of writing it, in G1487).
-  2. `COUNTROWS(ALLSELECTED(Cal))` by `Town[Town]` in place of the land: a town is no column of the pairs, and every year is there. `CALCULATE([Total], ALLSELECTED(Cal))` has the years of the town's land.
-  3. Under PAIRS and a slicer of one land, grouped by year alone: the years of the pairs of that land. Without a group: those of every pair, as `VALUES(Cal[Year])` there.
-  4. `SUMX(VALUES(Town[Land]), CALCULATE([Total], ALLSELECTED(Cal)))` under PAIRS: a land iterated takes the place of the lands of the pairs, which are cut in two as before.
-  5. `FILTER(ALLSELECTED(Cal), …)` by land under `FILTER(Sales, Sales[Qty] > 1)` as a filter: the days are not narrowed by what the land sold.
+- **What is left.** On `crates/engine/tests/documented/shop.bim`, PAIRS being those of [G1487](history/gaps-done.md#g1487-a-filter-on-pairs-of-columns-of-two-tables-is-undone-by-allselected-of-one-of-them-where-the-query-has-groups-2027-01-01-closed-2027-01-01), Power BI Desktop 2.161.851.0 on 2027-01-01 says what no rule gives. Rows: groups, `[Total]`, then what is asked.
+
+  | Question | Setting of the model | Desktop | BIcraft |
+  |---|---|---|---|
+  | `SUMX(VALUES(Town[Land]), CALCULATE([Total], ALLSELECTED(Cal)))` under PAIRS, by land | none, *automatic*, *coalesced* | DE 96, **136**; FR 276.5, 276.5 | DE 96, 96; FR 276.5, 316.5 |
+  | the same by land and year | each of the three | DE 2008, 96, **136**; FR 2007, 170.5, **276.5**; FR 2009, 106, **276.5** | DE 96; FR 316.5 twice |
+  | `COUNTROWS(FILTER(ALLSELECTED(Cal), TRUE()))` under `FILTER(Sales, Sales[Qty] > 1)`, by land and year | *independent* | DE **3**; FR 6 each year | 6 in each |
+
+  The first two are *the years of the cell's land, for every land of the pairs* (136 is 2008 of DE and FR; NO, 7 in 2009, is not in 276.5). By year the same words would give 412.5, where Desktop has the land of the year. Told by whether the land is a group they fit; nothing says why. They are cases of `tests/documented/desktop.json`, marked `open`: the test says when one is given.
+- **Done.** Ten of fourteen answers on branch `claude/pairs-answered-by-desktop`, then the rest by the model's value filter behavior ([G1501](history/gaps-done.md#g1501-filters-on-columns-of-one-table-are-not-made-one-as-the-models-value-filter-behavior-says-2027-01-01-closed-2027-01-01), where the answers are), on `claude/filters-as-the-model-says`: in a cell, a filter on several columns has the rows of the cell alone, unless the model is *independent*. The rule: [dax-functions.md](formats/dax-functions.md#filters-given-to-a-query-and-the-models-value-filter-behavior-2027-01-01).
 - **Left in BIcraft**: a running total over `ALLSELECTED(Cal)` under pairs asks for its days member by member (`T::Shown`, `table_one_by_one`), about half a millisecond each: 128 ms for 629 cells asked twice. To be made for all the members at once. S.
-- **Answered by Power BI Desktop (2.161.851.0, 2027-01-01)**, asked on its local port; N is `COUNTROWS(ALLSELECTED(Cal))`, M `CALCULATE([Total], ALLSELECTED(Cal))`, rows with their groups, the total, then what is asked:
-
-  | Question | Desktop | BIcraft |
-  |---|---|---|
-  | 2. N and M by `Town[Town]` | Bonn 96, 1096, 96; Lyon 130, 1096, 130; Nice 146.5, 1096, 146.5 | same |
-  | 2. N and M by town and year | the same figures; rows Bonn 2008, Lyon 2007 and 2009, Nice 2007 and 2009 | the same figures, and four rows more: the years that the pairs do not give the town's land |
-  | 3. by year, slicer FR | 2007, 170.5, 730, 276.5; 2009, 106, 730, 276.5 | the same, and a row 2008 without a total |
-  | 3. by year, slicer DE | 2008, 96, 366, 96 | the same, and rows 2007 and 2009 without a total |
-  | 3. without a group, FR, then DE | 276.5, 1096, 276.5; 96, 1096, 96 (three years in `VALUES(Cal[Year])`) | same |
-  | 4. without a group | 372.5, **412.5** | same |
-  | 4. by land | DE 96, **136**; FR 276.5, **276.5** | DE 96, 96; FR 276.5, 316.5 |
-  | 4. by year | 2007, 170.5, **316.5**; 2008, 96, **96**; 2009, 106, **316.5** | 412.5 for each year |
-  | 4. by land and year | DE 2008, 96, **136**; FR 2007, 170.5, **276.5**; FR 2009, 106, **276.5** | DE 96; FR 316.5 twice |
-  | 5. rows of `FILTER(ALLSELECTED(Cal), TRUE())` by land | DE 2; FR 4 | 6 for both |
-  | 5. the same by land and year | DE 2008, 2; FR 2007, 2008 and 2009, 4 each | 6, and rows DE 2007 and DE 2009 without a total |
-  | 5. running total `CALCULATE([Total], FILTER(ALLSELECTED(Cal), Cal[Date] <= MAX(Cal[Date])))` by land | DE 96; FR 136.5 | same |
-  | 5. the same by land and year | DE 2008, 96; FR 2007, 80.5; FR 2008, **40**; FR 2009, **16** | FR 2008, 120.5; FR 2009, 136.5; rows DE 2007 (blank) and DE 2009 (96) more |
-
-  Asked of BIcraft before [G1494](history/gaps-done.md#g1494-by-day-and-land-under-a-filter-on-pairs-of-a-land-and-a-year-the-days-of-pairs-left-out-have-a-row-2027-01-01-closed-2027-01-01) was corrected: the rows too many are those of that entry, to be asked again. Nothing was corrected here.
-- **Want.** The answers as cases of `tests/documented/desktop.json`, then the rule in [dax-functions.md](formats/dax-functions.md#what-allselected-goes-back-to-2026-12-29) told for them.
-- **Priority.** P3: what is left takes unusual measures, under a filter on a measure.
-
-### G1459. Undo after a save as a project gives a removed table back without its rows (2027-01-01)
-
-- **What.** An undo past a save of a `.pbix` gives the rows back since [G478](history/gaps-done.md#g478-undo-gives-back-exactly-what-was-there-2026-12-23-closed-2027-01-01). Saved as a project (`.pbip`) instead, the session goes on from the project, and what was kept of the `.pbix` goes (`sync`, `crates/engine/src/history.rs`): the table removed before is back without its rows. The `.pbix` still has them. Read in the code, not tried.
-- **Why it matters.** Rarely: the former file stays where it was.
-- **Left.** Say it at the undo, as `without_rows` does for a `.pbix`, or keep the rows beside the project's `cache.abf`. S.
-- **Priority.** P3.
+- **Priority.** P3: what is left takes unusual measures, which no visual writes.
 
 ### G1490. The report's base theme changes BIcraft's own visuals in Power BI Desktop, over the identity (2027-01-01)
 
@@ -3843,32 +3637,38 @@ A full test run takes 35 to 60 minutes on GitHub's 4-core machines, half of it b
   (`labelColor` of the legend, which `theme_fluent2.rs` has, was not passed.)
 - **Decided (the lead's choice, 2027-01-01, can be undone).** What the author chose, an identity or a setting of the visual, wins over the base theme; the theme serves only what is not set.
 - **Done (2027-01-01).** `identity.apply` says the identity by the older settings too, in the theme under each visual's type or in the one visual, and takes them away with it ([visual-identity.md](formats/visual-identity.md#over-the-base-theme)); test, seen failing without it: `an_identity_wins_over_the_base_theme`. The two examples in Desktop, light and dark pages: no gridline behind the histogram, the legend of the Marimekko at the top, the labels of the axes readable on the dark ground, the legend of the ring where the ring puts it. Two identities for a whole report (Comic and Night) there: as `render`
-- **Left.**
-  1. `render` and the app give BIcraft's visuals the base theme's `visualStyles`, so that they show what Desktop shows for a visual **without** an identity (legend at the bottom, no axis title, a subtitle). Check on the examples, in Desktop.
-  2. An identity put on a report before 0.16.3 has its settings there once it is applied again: nothing says so to its author.
-- **Priority.** P2: a visual without an identity looks a little otherwise in Power BI than here; nothing is unreadable.
+- **Done (2027-01-02, branch `claude/as-the-author-saw-it`).** `render` and the app give BIcraft's visuals what the theme sets for every visual, as the table says: the properties our capabilities declare, where neither the visual nor its type sets them
+  (`theme::with_styles`, [visual-identity.md](formats/visual-identity.md#over-the-base-theme)). A visual without an identity has its legend at the bottom, no axis title and the title and subtitle that Power BI writes ("by Kind and Country"). The sizes of a theme's texts are left aside, as they come as texts there.
+  The places where the author chose and the base theme won: what a BIcraft Spec says of its legend, axes and gridlines is said in the visual too (`visual.set_spec`), and `report.update_visuals` says over the base theme the identities and the specs of an earlier BIcraft
+  (`said_over_theme` in its answer); every report made before 2.7.0.0 is told to run it.
+- **Left, for Desktop.**
+  1. The same file there and here: a page of our visuals without an identity, a Spec with a legend at the right and axis titles.
+  2. The boxes of the Box plot lost their outline there; here they keep it. No setting of the table explains it.
+  3. Whether the sizes of a *custom* theme reach our visuals as numbers; they are left aside here.
+- **Priority.** P3: to be seen again; nothing known is drawn otherwise but the outline of a box.
 
 ### G1493. Small differences of the showcase reports in Power BI Desktop (2027-01-01)
 
 - **What.** The five showcase reports and Inspiration, opened in Power BI Desktop 2.161.851.0 in French on 2027-01-01, every page, beside `render`. All open and every visual draws. What is not as here:
-  - **Text boxes too low**: a scroll bar or a cut last line in coffee, city-air, museum, annual-letter and the titles of Inspiration. Left: a little more height in the templates, and a check by the renderer with Desktop's line height.
-  - **Marathon**: the filter pane is dark with dark text.
   - **Inspiration, "Colonnes et courbe"**: the columns of the combo chart keep the default blue there.
   - **Inspiration**: the value chosen in a slicer ("Vital") is selected in `render` and not in Desktop.
-  - **Museum**: "Exhibition" stays in English in the French report.
   - Labels of the treemap and of bars placed otherwise; the matrix of annual-letter, page 2, a little otherwise.
-  - The format pane of the ring and others: "Arrondi (%) (%)", the unit written twice.
-  - **A small ring** (318 x 178, a share in its centre): Desktop has the line "Sommes qui peuvent différer du vrai total : 1…" cut short, or "+1" alone under the identity Comic, which says nothing to a reader; `render`, which has the total, has no line.
-  - The English reports, seen the same day: the same text boxes, nothing else.
 - **Not a fault.** Power BI's own maps are switched off in that Desktop, so their places are empty.
+- **Done (2027-01-02, branch `claude/as-the-author-saw-it`).**
+  - **Text boxes.** A line of a text box has the height of its font, as in Desktop (Segoe UI 1.33 times its size, where every font had 1.25; `text_lines.rs`), in the renderer and in the HTML page. A box whose text is too tall is noted by `report.render`, and a test
+    asks it of every template, in both languages, on a page and on a phone. The check finds the reports that showed a scroll bar there; 2 px to spare are asked, which Museum lacked. 92 boxes of eight reports have their height, and those of their phone pages.
+  - **Marathon** gives its filter pane its own colours; a test asks 4.5:1 of every template.
+  - **The names of the fields** are written in the visuals in the language of the template, for Desktop shows a field under its name in the model.
+  - **"(%) (%)"**: Power BI writes the unit of a slider after its name; the name has none any more.
+  - **The line of a ring**: a name of which one letter was left is no longer written, and where the words have no room it says "Approximate total" and not "+1".
+- **Left, for Desktop.** The five reports and Inspiration opened again there.
 - **Priority.** P3: looks.
 
 ### G1495. Which groups Power BI Desktop lists beside pairs, where its answers of G1494 do not tell (2027-01-01)
 
 - **Waits for Desktop.** On `crates/engine/tests/documented/shop.bim`, with a value that every group has (`"n", COUNTROWS(ALL(Sales))`). Each has the answer that BIcraft gives now, which is a choice:
-  1. `SUMMARIZECOLUMNS(Cal[Year], PAIRS, TREATAS({"FR"}, Town[Land]), …)`, PAIRS being those of [G1487](history/gaps-done.md#g1487-a-filter-on-pairs-of-columns-of-two-tables-is-undone-by-allselected-of-one-of-them-where-the-query-has-groups-2027-01-01-closed-2027-01-01): grouped by one table of the pairs alone, a filter on the other table narrows nothing. 2007, 2008 and 2009.
-  2. `SUMMARIZECOLUMNS(Good[Item], Cal[Year], TREATAS({("Tools", 2007), ("Wood", 2008)}, Kind[Kind], Cal[Year]), …)`: the item leads to its kind and is no column of its table. Every item beside every year of a pair, as a filter on `Kind[Kind]` alone does not narrow the items.
-  3. `SUMMARIZECOLUMNS(Sales[Qty], Cal[Date], TREATAS({(1, 2007), (2, 2008)}, Sales[Qty], Cal[Year]), …)`: a quantity sold in the year of its pair has every day of that year, those when it was not sold too; one never sold in that year has none.
+  1. `SUMMARIZECOLUMNS(Good[Item], Cal[Year], TREATAS({("Tools", 2007), ("Wood", 2008)}, Kind[Kind], Cal[Year]), …)`: the item leads to its kind and is no column of its table. Every item beside every year of a pair, as a filter on `Kind[Kind]` alone does not narrow the items.
+  2. `SUMMARIZECOLUMNS(Sales[Qty], Cal[Date], TREATAS({(1, 2007), (2, 2008)}, Sales[Qty], Cal[Year]), …)`: a quantity sold in the year of its pair has every day of that year, those when it was not sold too; one never sold in that year has none.
 - **Why it matters.** Such a group has a row only by a measure that gives a value without its sales (a running total, a share of everything).
 - **Want.** The answers as cases of `tests/documented/desktop.json`, then the rule in [dax-functions.md](formats/dax-functions.md#filters-windows-and-roles-as-desktop-answers-2026-12-28) told for them.
 - **Priority.** P3.
@@ -3876,29 +3676,155 @@ A full test run takes 35 to 60 minutes on GitHub's 4-core machines, half of it b
 ### G1500. A page given a colour is lighter in Power BI Desktop (2027-01-01)
 
 - **What.** `page.format` with `background_color` `#1F1F1F` alone writes the colour without a `transparency`. Power BI Desktop (2.161.851.0, 2027-01-01) then shows the page `#3B3B3B`; `render` shows `#1F1F1F`. With `transparency` 0, as the pages of `examples/visual-motifs.json`, the colour is the one asked.
-- **Left.** Write `transparency` 0 beside a colour when the page has none, as Desktop does when its reader picks a colour (to check there), and `render` draws a page without it as Desktop.
+- **Done (2027-01-02, branch `claude/as-the-author-saw-it`).** A colour given to a page or its wallpaper (`page.format`), to its filter pane or the pane's cards (`page.format_filter_pane`), says `transparency` 0 where the page says none; with the colour it goes. A page
+  whose file gives a colour alone, under a Fluent 2 base theme, is drawn with an eighth of white: `#1F1F1F` is `#3B3B3B`. Looked at too, and right: the container of a visual and its plot area, whose transparency the base theme says; the page of an identity, of a pattern and of every template,
+  which say 0.
+- **Left, for Desktop.** That a second colour is as light there (one was seen: 12.5 % is what gives it exactly); a page with a colour alone and an image, and one without a base theme, are drawn as before.
 - **Priority.** P3: a shade, seen on dark pages. S.
-
-### G1510. A click on a slicer takes longer at ten million rows (2027-01-01)
-
-`cargo xtask bench everyday`, 0.16.2 and 0.16.3 in turn on one machine (4 threads of a Xeon Platinum 8573C), two runs each, medians of five:
-the slowest of three clicks takes 54 and 56 ms, then 74 and 75, at ten million rows; 18 then 20 at a million; 13 and 12 at a hundred
-thousand. The other acts are the same within 5 %. Memory while reading: 506 then 552 MB. At a hundred million rows, 0.16.3 alone: 0.60 s.
-The cause is not known: which question of the page takes the time, then which change between the two.
 
 ### G1511. The packaged scripts slower than in 0.16.2 (2027-01-01)
 
-`cargo xtask visuals-speed` with a Chromium, 0.16.2 and 0.16.3 in turn on one machine, twice. BIcraft Scatter+ draws every one of its 10,000
-points since 0.16.3 (370 marks before): 198 to 202 ms for the first drawing shown (limit 200), 103 after a filter (limit 100), 115 after a
-change of size. *Show the points*, the same drawing, was over the limit in 0.16.2 too. The others stay far under the limits, but 109
-measures of 462 are slower by more than a tenth and a millisecond, often by a third: list slicer, matrix, dumbbell, ring, spec, bullet, map (first drawing 103
-then 150 ms, loading 18 then 49), and the hover of Line / Area+ (0.7 then 12 ms). In the renderer, the ring alone (5.6 then 7.3).
+`cargo xtask visuals-speed` with a Chromium, 0.16.2 and 0.16.3 in turn on one machine, twice: BIcraft Scatter+, which draws every one of its 10,000 points since 0.16.3 (370 marks before), passed the limits, and 109
+measures of 462 were slower by more than a tenth and a millisecond.
 
-### G1514. Edits kept and not offered at once (2027-01-01)
+- **Done (2027-01-01, branch `claude/as-quick-as-0162`; the scripts are 2.6.2.0).** What they shared: each number of a tooltip or of a name was turned into its 15 digits twice, and its format read again for each (`format.ts`). Then, for
+  all: new elements are copies, a filter leaves the marks that stay (`sheet.ts`), the line under the pointer is a drawing of its own (`near.ts`; 42 ms of painting a move, and none), the ids of *Other* and of a cell are made when it is chosen.
+  The map reads its smaller towns and its near outlines when they are needed. Figures and method: [visuals-speed.md](dev/visuals-speed.md#the-packaged-scripts-after-0163-2027-01-01).
+- **Left.**
+  - Scatter+ at 10,000 points is under the limits, not at the aims of 100 ms for a first drawing and 50 after a filter: 178 and 66 on a cloud machine (222 and 107 before). Some 110 ms of the first are Chromium's, making, styling (38 ms) and painting 10,000 elements; less asks for fewer elements, and
+    each point is one the keyboard and a screen reader reach.
+  - The map's script takes 31 ms to load for 17 (38 before): it carries 3.3 MB of text, for 1.2, since it knows small towns and postal codes. Loaded and drawn it is there sooner than in 0.16.2. The other scripts are a tenth longer, and load 1 to 2 ms later.
+  - A click takes 1 to 3 ms more on the dumbbell, the bullet and the box plot: the keyboard goes on from there.
+- **Priority.** P3: nothing passes a limit. S for the map (its text packed), M for fewer elements.
 
-`http_recovery::an_expired_view_keeps_its_edits_and_the_file_offers_them_back` failed once on Windows, `offers` and `held` empty. An idle
-view goes in two times (`crates/mcp/src/http/viewer.rs`): it leaves the list, then its session is dropped, which brings its journal to the
-disk, removes the holder file and frees the lock. Who opens the file in between finds the journal held, and the offers are read at the
-opening alone. Nothing is lost: the journal stays, and the next opening offers it whole, a save in between or not
-(`edits_not_offered_at_once_are_offered_at_the_next_opening`, 15 times on Linux and on Windows). This is the likely cause, read in the code and not
-reproduced. To do: keep who opens waiting until the sessions that go are gone, or read the offers again; a test with the drop held back.
+### G1503. What Power BI Desktop was not asked of the value filter behavior (2027-01-01)
+
+- **Waits for Desktop.** The rule of [G1501](history/gaps-done.md#g1501-filters-on-columns-of-one-table-are-not-made-one-as-the-models-value-filter-behavior-says-2027-01-01-closed-2027-01-01) is followed as it is worded where no answer tells. On `crates/engine/tests/documented/catalog.bim` (no setting) and `shop.bim`, each with what BIcraft gives now:
+  1. **Two years and two colours, by year**: `SUMMARIZECOLUMNS('Catalog'[Year], TREATAS({2023, 2024}, 'Catalog'[Year]), TREATAS({"Red", "Blue"}, 'Catalog'[Colour]), "a", [every year])`. Both parts of the rule: 2023 has both colours, 11111; 2024 has Red alone, 111. Without the second part, 11111 twice.
+  2. **Three columns**: the same with `TREATAS({"A"}, 'Catalog'[Product])` and no group, for 2024: Red A is the only product, so 11.
+  3. **A group on a column that the filter does not have**: by product under the year and the colours, `CALCULATE([m], ALL('Catalog'[Year], 'Catalog'[Product]))`: Red, 111, for A and for B. By month under PAIRS of a land and a year, `CALCULATE([Total], ALL(Cal))`: every pair's lands, 412.5.
+  4. **Two tables that lead one to the other** (a product and its kind, `Good` and `Kind` of `shop.bim`), a filter on each: two filters.
+  5. **A filter of the filters pane** (visual, page, report) beside a slicer on the same table, and a filter on a measure beside a slicer: one filter.
+  6. **A role's filter** on one column and a slicer on another of the same table: the role hides rows and is no filter of the query.
+  7. **DirectQuery**: as the same rows imported.
+  8. **The part that a click lights up**, the click on a column of the slicer's table: two filters, for the click is one of a `CALCULATE`.
+- **Why it matters.** A figure that no error signals, in a report whose measure takes a filter away.
+- **Want.** The answers as cases of `tests/documented/desktop.json`, in the words of its `says`.
+- **Priority.** P3: nothing is known to be wrong.
+
+### G1469. A KPI has a row for a value that its indicator lacks, where SQL has none (2027-01-01)
+
+- **What.** `pages_show_what_sql_gives` (`bicraft-engine-tests`, suite `report`) fails on `day-0163` at 263c88ebf for one of its 483 cases, `sensors 1.L3 KPI`: indicator `[Alerts per reading]`, trend `Alert[Severity]`, goal `[Total weight]`. The page has a third row, `high`, without an indicator and with the goal (325), which no severity filters. The figures written from SQL have `low` and `mid` alone.
+- **Why it matters.** A KPI says the value of its last row: with `high` in the trend it could be a blank one. Here the values told are not compared, the rows being apart first.
+- **Left.** Which of the two is right: a query of the three fields has the row, as a table would, and only Power BI Desktop says whether a KPI keeps it. Then correct `cases.json` or the rows of a KPI. Seen by lot `long-tables-again`, which changed nothing of it: the same on its base. S.
+- **Priority.** P2: a suite of the gate fails.
+
+### G1497. The products of amounts that `SUMX` adds up are rounded otherwise in Power BI Desktop (2027-01-01)
+
+- **What.** On ten amounts 0.0001, 0.0003 … 0.0019 (`crates/engine/tests/documented/halves.bim`), `SUMX(Hlf, Hlf[a] * 0.5)` and `SUMX(Hlf, Hlf[a] / 2)` are 0.0054 in Power BI Desktop 2.161.851.0 (2027-01-01) and 0.0055 here; `SUMX(Sales, Sales[Qty] * CURRENCY(0.0001) * 0.5)` on `shop.bim` is 0.0017 there, 0.0018 here. By 0.125 and by 0.45 both agree, and so does each row alone.
+- **The rule found** (worked out, it gives the five sums): within `SUMX`, the amount is read as a decimal number, multiplied or divided, then rounded: `round((units / 10000 * x) * 10000)`, each step in doubles. So 0.0003 × 0.5 is 1.4999999999999998 ten-thousandths, and rounds down. A row alone is computed on the units, and is exact.
+- **Why it matters.** More than was written here. A half needs no amount of three or four decimals: a price in cents by a rate of three decimals falls on one half the time. Worked out (2027-01-02) on 200,000 prices drawn between 0.01 and 100,000: by 0.825 the rule gives another ten-thousandth in 18% of the rows,
+  by 0.0725 in 10%, by 0.055 in 6%, by 0.125 in 3%, the smaller one (by 0.0725 in six of ten); by 0.9, 0.15, 1.2, 0.196 or a third, in none. If the rule holds there, `SUMX(Sales, Sales[Price] * 0.825)` over a million sales is some 18 less in Desktop, of tens of billions.
+- **Looked at again and left as it is (2027-01-02, lot `small-things-authors-meet`): the paths cannot be made to agree on what is known.**
+  - Desktop answered for a product or a quotient written in `SUMX`, and for a row alone, which differ. It was not asked of the forms in between, which BIcraft reads as the same sum: a measure inside the iterator, a variable, an `IF`, `a * x + b * y`, the sum of an added column. Each evaluator turns one into another to read the rows once. To follow the five sums alone would give one figure for `SUMX(T, T[a] * 0.5)` and another for `SUMX(T, [Half])`, and an `AVERAGEX` that is not its sum over its rows.
+  - No expression of DAX says the rule, so it cannot be one rewriting before all the paths: `SUMX(Hlf, CURRENCY(CONVERT(Hlf[a], DOUBLE) * 0.5))` is 0.0049 here, for `CURRENCY` rounds the exact double. It is a new operation in the plan (`preview_eval_batch_numbers.rs`), the store's blocks and vectors (`times`, `Do::TimesReal`, `Do::OverCur`), the judge of the tests and the M sent to a source.
+  - Over DirectQuery nothing would read every row: the product is sent as doubles already (`Binder::round`, `preview_dq_row.rs`), and could be sent so. But Desktop writes its own SQL there and the source rounds, so that its answer is not that of an import, and was not asked.
+- **Left: asked of Desktop first**, on `halves.bim`, each beside 0.0054 (the rule) and 0.0055 (ours): `SUMX(Hlf, [Half])` with `Half = MAX(Hlf[a]) * 0.5`; `SUMX(Hlf, VAR x = Hlf[a] * 0.5 RETURN x)`; `SUMX(Hlf, IF(Hlf[a] > 0, Hlf[a] * 0.5))`; `SUMX(ADDCOLUMNS(Hlf, "h", Hlf[a] * 0.5), [h])`; `SUMX(FILTER(Hlf, Hlf[a] > 0), Hlf[a] * 0.5)`;
+  `SUMX(Hlf, Hlf[a] * 0.5 + Hlf[a] * 0.5)` (0.0108 or 0.011); `AVERAGEX(Hlf, Hlf[a] * 0.5) * 10` and `MAXX(FILTER(Hlf, Hlf[a] = 0.0003), Hlf[a] * 0.5)` (0.0001 or 0.0002); a rate held by a column; and prices of two decimals by 0.825. Then the first over DirectQuery to SQL Server. With these, M: one operation, in the places above.
+- **Priority.** P2 (P3 before 2027-01-02): a figure that an everyday rate touches, by less than one part in a billion.
+
+### G1498. What the answers of 2027-01-01 leave to ask (2027-01-01)
+
+- **Waits for Desktop.** Each has the answer that BIcraft gives now. On `crates/engine/tests/documented/shop.bim`, but for the last two:
+  1. `CALCULATETABLE(ROW("v", COUNTROWS(ALLSELECTED(Town[Town]))), Town[TK] IN {1, 3})`: 2, where two columns give 5 ([G545](history/gaps-done.md#g545-two-readings-of-the-all-functions-not-observed-2026-12-24-closed-2027-01-01)).
+  2. A window function without a relation, `ORDERBY(Cal[Year], Cal[Month])`, under a filter on `Cal[Date]`: its months are those of the dates kept.
+  3. `CALCULATETABLE(ROW("v", COUNTROWS(ALLSELECTED(Good[Item], Good[Tint]))), Kind[Kind] = "Tools")`: 2, the filter on another table being kept.
+  4. `LOOKUPVALUE(Good[Cost], Good[IK], 99, 1.5) / 7`: 0.214285…, a decimal number ([G1056](history/gaps-done.md#g1056-the-type-of-coalesce-divide-and-lookupvalue-of-two-number-types-2026-12-28-closed-2027-01-01)). `AVERAGEX(Sales, RELATED(Good[Cost]) + Sales[Qty])` where every cost is blank: four decimals.
+  5. On `lost.bim`, as two roles at once, "Lost" and one that keeps `Sales[Qty] = 1`: whether the blank family is listed. Not listed here ([G1053](history/gaps-done.md#g1053-roles-and-rows-without-a-match-the-questions-for-desktop-2026-12-28-closed-2027-01-01)).
+- **Why it matters.** A list one row longer, or the digits past the fourth decimal.
+- **Want.** The answers as cases of `tests/documented/desktop.json`, then the rule.
+- **Priority.** P3.
+
+### G1516. An aggregation table answers for a detail table whose relationship is limited, with other figures for the blank member (2027-01-02)
+
+- **What.** The facts stay at their source, a dimension and the aggregation tables are imported. The relationship of the aggregation table to the dimension is regular, that of the facts is limited (two sources). A key that the dimension lacks is then under its blank member where an aggregation table answers, and under no member where the facts do ([Learn](https://learn.microsoft.com/power-bi/transform-model/desktop-relationships-understand#limited-relationships)). The same visual has other figures by who answers.
+- **Seen**, by 2,400 drawn questions of `the_plan_asks_no_more_beside_aggregation_tables` (`BICRAFT_FUZZ_SEED=20270102 BICRAFT_FUZZ_CASES=2400`): 26 of them differ, in 13 of 200 models. The code before the lot `drawn-questions-settled` differs on 51: these but one, and those that its comparison judged wrongly. The live answer of that one (20270229, number 4) is the same before and after. Three, small:
+  - 20270137, number 3: `EVALUATE ADDCOLUMNS(VALUES(Cat[Name]), "v0", [Lines])` gives 259 for the blank name, where the sales that lead to one are 198. Read apart: `Cat`, `Prod` and `Cal` are imported; with the aggregation tables the source is asked for nothing and the blank name has 259, without them it is asked for rows and has 198, as the same model imported.
+  - 20270137, number 7: a column chart of `[Lines]` by `Cal[Date]` has a column without a date, 66 sales. The sales themselves show none.
+  - 20270294, number 0: `SUMMARIZECOLUMNS(Prod[Name], Prod[Id], "v0", DISTINCTCOUNT(Sales[Tag]))` has one row, a blank with 8, for none.
+- **Who is right is not known.** Learn says that hits based on relationships "require regular relationships", and not whether that of the detail table is one of them. BIcraft asks it of the aggregation table alone (`same_filters` in `crates/engine/src/preview_user_aggs.rs`: `reaches(…, false)`).
+- **Waits for Desktop:** such a model, the facts in DirectQuery, the products and the summary imported, a product key missing among the products: the rows of a table by product, and whether the summary is hit.
+- **To do.** If it is not hit: `true` in the place of `false`, and the facts are asked. It is the safer answer, as the one of the facts; it is slower for whoever imported the dimensions instead of setting them to Dual, hence not changed without an answer.
+- **Beside it**, without a figure in doubt: one of the 26 differs by the words of an error alone (20270131, number 5), and two questions under roles are an error over imported tables and answered live, for what fails is not needed there (20270364, number 4: a role that fails beside one that lets every row in; 20270202, number 1: an amount too large in a group that the filter leaves out).
+- **Where.** `crates/engine/src/preview_user_aggs.rs`; the comparison: `preview_eval_dq_asked_tests.rs`, `preview_eval_dq_roles_tests.rs`.
+- **Effort.** S (estimated). **Priority.** P2: a figure that no error signals, where keys are missing in an imported dimension.
+
+### G1519. Unsaved edits that another process, or a long command, still holds are not offered at once (2027-01-02)
+
+- **What.** On one server, who opens a file while a view of theirs goes waits for its session to be gone, 10 seconds at most (G1514, `crates/mcp/src/http/leaving.rs`). Two cases are left. A command that runs on for longer than that in a closed tab holds the journal; and while a new server process starts beside the one that stops, on the same `--recovery-dir`, the journal is the old one's until it ends. In both the file opens without the offer, `recovery.list` names the journal as `held`, and the next opening offers it whole.
+- **Also.** Signing out closes the page's own view and the tabs the page lets go of; a tab it could not tell of (a browser that stopped) keeps its session, and its edits, until `--view-idle`, four times as long with edits. Who signs in again before that is told that another tab has them.
+- **Left.** Read the offers again when a journal that was held as the file opened is free. S.
+- **Priority.** P3: nothing is lost. Read in the code, not seen.
+
+### G1521. What Google Analytics gathers or leaves out of a report is not said (2027-01-02)
+
+- **What.** The Data API says in the answer's `metadata` when rows were gathered under `(other)` (`dataLossFromOtherRow`), when a report is made from a sample (`samplingMetadatas`) and when small groups are left out (`subjectToThresholding`). `crates/webdata/src/google_analytics.rs` reads none of them: seen in the code, not met.
+- **Why it matters.** Such a report is not the whole of what the property holds, and nobody is told.
+- **Want.** The three told at a load and a preview, as a Salesforce report past 2,000 rows is since [G1482](history/gaps-done.md#g1482-answers-of-databases-and-services-that-may-be-cut-or-read-otherwise-2027-01-01-closed-2027-01-02) (`Source::cut`), after a reading of the Data API's page (*ResponseMetaData*).
+- **Effort.** S. **Priority.** P3.
+
+### G1527. Three commands that do not take a measure of the report (2027-01-02)
+
+- **What.** `visual.heat_grid` (`measure: "[Plus]"`, `Plus` kept in the report) says that it "must be a measure"; `visual.analyze` (`measure`, `fields`) and `visual.replace_fields` (`to`) say "no measure named". Read in the code while [G1453](#g1453-a-filter-on-a-measure-of-the-report-what-desktop-writes-2027-01-01) was done.
+- **Why it matters.** Small: such a measure can be put on a matrix, formatted, filtered and sorted without them.
+- **Also.** A page of a DirectQuery report that Desktop refreshes when a measure changes: where that measure is the report's, it is not asked (`watch`, `live_refresh.rs`).
+- **Left.** The first two ask figures of a visual that they make, where the measure must have its source (`read_cells` of `heat_grid.rs`; `chosen_measure` of `visual_analyze.rs`); the third compares the fields of a visual with the model (`target`, `field_swap.rs`). `Own` of `report_measures_bind.rs` gives all three the model to read and the source to write. S.
+- **Priority.** P3.
+
+### G1528. The greatest of two texts that sort alike is the one or the other (2027-01-02)
+
+- **What.** `EVALUATE CALCULATETABLE(ADDCOLUMNS(VALUES(Team[Squad]), "v0", LEN(MAX(Sales[Tag]))), FILTER(Sales, Sales[Tag] <= "X"))`, over sales whose `Tag` is `strasse`, `1` and `straße`: 7 by the plan, 6 by the judge of the tests. The two words have the same place in the order of texts of the model, so either is the greatest; only their length, or a text shown, tells them apart.
+- **Found** by `every_fast_path_answers_as_the_general_evaluator` with `BICRAFT_FUZZ_SEED=1229716 BICRAFT_FUZZ_CASES=1500` (its model 1229771, question 1, under a role), while [G1389](history/gaps-done.md#g1389-groupby-over-a-branch-of-amounts-and-whole-numbers-2026-12-31-closed-2027-01-02) was closed, which has no part in it: no column made in the question, no amount.
+- **Why it matters.** Hardly: two spellings of one word in a column, and a measure that reads the greatest.
+- **Left.** Choose one rule for `MIN` and `MAX` of texts that sort alike (the first row's, as a column keeps the first spelling), in the plan and in the judge, and ask Power BI Desktop: `MAX` over `strasse` then `straße`, and the reverse. S.
+- **Priority.** P3.
+
+### G1525. Rows that tie entirely come in another order in the first rows than in the whole table, where a column is sorted by another (2027-01-02)
+
+- **What.** In a table visual with a column sorted by another whose values repeat, rows of equal places may not come in the same order when the first rows are made alone and when the whole table is: a page further down could then show a row twice and leave one out (not seen, read from the cause).
+- **To see it.** `BICRAFT_FUZZ_CASES=800 BICRAFT_FUZZ_SEED=424242 cargo test -p bicraft-engine --lib rows_of_equal_places_come_in_one_order`: 11 tables differ, of the models drawn from 424298 and 424311. The same with the code of before this lot; the 240 tables of the usual seed agree.
+- **Where.** The last key of a tie, in `preview_eval_leading.rs` and `preview_eval_first.rs`; the test is in `preview_eval_first_tests.rs`.
+- **Priority.** P3: the values are right, and no row is lost when the whole table is shown. S.
+
+### G1531. A difference of a difference loses its last digits when a live source computes it (2027-01-02)
+
+- **What.** In an iterator sent to a source, `a - (b - c)` is written as `a + -b + c` (`terms`, `crates/engine/src/preview_dq_row.rs`). Beside a double the three are added as doubles from the left, where the rows imported take `b - c` first. Past 2^53 the figure is another: `SUMX(Sales, Sales[Weight] - (Sales[Qty] - Sales[Qty]))` over one sale of weight -8 and quantity
+  4,611,686,018,427,387,905 is -8 imported and 0 from the source. Smaller numbers differ by their last digits at most.
+- **Found by** `a_fake_source_answers_as_its_rows_imported`, `BICRAFT_FUZZ_SEED=15310013`, number 6; the only difference of 888 cases drawn from that seed on. The 2,400 cases of each of the seeds that the test draws by itself show none. Seen on the fake PostgreSQL server; the statement is the same on a real one.
+- **To do.** Keep the parentheses where the terms are of two kinds, and a blank counted as 0 as now. Look at `a + (b - c)` and at the iterators of a role's condition, which are written by the same code. S (estimated).
+- **Priority.** P3: whole numbers past 2^53 beside a double.
+
+### G1532. A table whose query names a parameter that was removed answers with its older rows in the session, and with an error once opened again (2027-01-02)
+
+- **What.** `model.remove_unused {"force": true}`, then `expression.remove {"name": "RangeEnd", "force": true}` on the test's PBIX whose table `Log` is refreshed by a range: `EVALUATE 'Log'` gives no row and a warning in the session ("the rows of Log are older than the model"), and "The import RangeEnd matches no exports" in a new session over the saved file.
+- **Found by** the nightly run of `undo_gives_back_what_was_there_and_redo_the_changed_one` (`BICRAFT_FUZZ_CASES=1095`), case 710 of seed 1, start 4; the 1,094 other sequences pass. It fails so on `next` at 53a928e44 too.
+- **To do.** Say which of the two is right: a table that can no longer be refreshed keeps the rows it has, with the warning, or has the error. Then one answer, in the session and after it is opened again. S (estimated). **Where.** the warning `older_rows`, and where a saved file's tables are read.
+- **Priority.** P3: both say that something is wrong; the nightly run is red on it.
+
+### G1533. A short loop shared with workers that sleep takes milliseconds on some systems (2027-01-02)
+
+- **What.** Seen while G960 was done: 18 bitmaps of 75 KB put together, 0.1 ms of one thread, took 3 ms when shared with the workers, on 2 and 4 threads alike, in every question of a session whose workers were asleep (Linux 6.18, 4 processors of a virtual machine). A possible cause, not shown: the system starts a woken worker on the processor of the
+  thread that waits for it, for a slice of its time.
+- **Done.** Bitmaps are put together and counted on one thread under 2 MiB (`SHARED_WORDS`, `crates/scan/src/distinct.rs`): 3.1 → 0.65 ms in that question.
+- **Left.** The other short loops of `crates/scan/src/pool.rs`: `worth` decides for some by the steps, others share whatever their length. A loop of two empty tasks after 0.1 to 2 ms of rest takes 44 to 50 µs at the median and 63 at most of nineteen in twenty on the same machine with nothing beside it; while a build ran, one in twenty took 2.3 to 4.2 ms. So the 3 ms need something more that a session has and that loop has not: to be found first, then measured on Windows and macOS. M (estimated).
+- **Where.** `crates/scan/src/pool.rs` (`by_turns`, `linger`, `worth`).
+- **Priority.** P2.
+
+### G1535. The window says that it rests before the page has what a command changed (2027-01-02)
+
+- **What.** In the browser a command is answered (`Update::Ran`) as its page asks for the new snapshot, and `ui.wait` (`idle`, `crates/ui/src/control.rs`) does not know that it is on its way. For a moment the window says that it rests, with the state from before.
+- **Seen** in Firefox 162, at each of four runs: a file just opened or saved is not yet so for the next step (`a_page_open_for_days`), and a page just added is not there to turn to (`the_page_by_gesture`). Both fail alike with the shared places and the held-back frames of the lot `window-open-for-days` taken out. The cause was read in the code, and no correction tried.
+- **Also.** Firefox's clock goes by whole milliseconds: the Performance analyzer shows 0 ms for a visual drawn in less. The test allows it there.
+- **Why it matters.** An agent that waits and then acts can act on what was; a person sees the new state a moment later.
+- **Want.** `idle` is false from the answer of a command that changed something to the snapshot that follows it. S.
+- **Priority.** P3.

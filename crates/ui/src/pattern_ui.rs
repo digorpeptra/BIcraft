@@ -108,6 +108,25 @@ pub fn row(ui: &mut Ui, l: Lang, key: &str, name: &str, cur: &Value, held: &[Hel
     out
 }
 
+/// Image `h` small and whole, kept while the window shows it.
+pub fn small(ctx: &egui::Context, h: &Held) -> Option<TextureHandle> {
+    let id = egui::Id::unique(("bicraft-pattern-small", &h.id));
+    if let Some(t) = ctx.data(|d| d.get_temp::<Option<TextureHandle>>(id)) {
+        return t;
+    }
+    let set = json!({"repeat": "whole"});
+    let texture = bicraft_render::pictures::mosaic(&h.bytes, &set, 48.0, 48.0)
+        .ok()
+        .and_then(|png| tiny_skia::Pixmap::decode_png(&png).ok())
+        .map(|pm| {
+            let size = [pm.width() as usize, pm.height() as usize];
+            let img = ColorImage::from_rgba_premultiplied(size, pm.data());
+            ctx.load_texture("bicraft-pattern-small", img, TextureOptions::LINEAR)
+        });
+    ctx.data_mut(|d| d.insert_temp(id, texture.clone()));
+    texture
+}
+
 /// The sample last drawn, kept while nothing it shows changes.
 #[derive(Clone)]
 struct Drawn {

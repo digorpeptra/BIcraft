@@ -43,6 +43,8 @@ pub(super) struct Among {
     pub(super) parts: MadeOf,
     /// The rows of the column's own table that the lists are, by which its columns are added up without the lists.
     pub(super) rows: Option<OwnRows>,
+    /// It says the rows of a cell (`preview_eval_as_one.rs`).
+    pub(super) of_cell: bool,
 }
 
 /// Rows of the table `home`, each in the table of its cell.
@@ -309,6 +311,7 @@ impl Run<'_, '_, '_> {
             from,
             parts: None,
             rows: None,
+            of_cell: false,
         })
     }
 
@@ -453,7 +456,7 @@ impl Run<'_, '_, '_> {
                 Part::Among(new.clone()),
             ),
         };
-        let led = old.led && new.led;
+        let (led, of_cell) = (old.led && new.led, old.of_cell && new.of_cell);
         let from = Origin::met(old.from, new.from);
         among.push(Among {
             col: new.col,
@@ -465,6 +468,7 @@ impl Run<'_, '_, '_> {
             led,
             parts,
             rows: None,
+            of_cell,
         });
         Ok(())
     }
@@ -590,6 +594,7 @@ impl Run<'_, '_, '_> {
                 led: false,
                 parts: None,
                 rows: None,
+                of_cell: false,
             });
         }
         let up = Some((Rc::clone(f), None));
@@ -647,6 +652,7 @@ impl Run<'_, '_, '_> {
             led: false,
             parts: None,
             rows: None,
+            of_cell: false,
         }))
     }
 

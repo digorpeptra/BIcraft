@@ -320,10 +320,10 @@ translated to safe Rust and adapted (guards against non-finite input, bounded lo
 
 | | |
 |---|---|
-| Component | The SCRAM sign-in of `lib/protocol/auth/SCRAMSHA256.js` and the field lists of `lib/protocol/data/Fields.js`, at commit `5a54d9086ddc7cf04bd744257a71a7289102fcf4` |
+| Component | The SCRAM sign-in of `lib/protocol/auth/SCRAMSHA256.js` and the field lists of `lib/protocol/data/Fields.js`, at commit `5a54d9086ddc7cf04bd744257a71a7289102fcf4`; the large objects of `lib/protocol/Reader.js`, `Lob.js`, `data/ReadLobRequest.js` and `data/ReadLobReply.js`, release 2.31.1 |
 | Upstream | <https://github.com/SAP/node-hdb> |
 | License | Apache-2.0. Copyright SAP SE. |
-| Used in | `crates/hana/src/auth.rs` and `crates/hana/src/proto.rs` (docs/formats/hana.md): the server's proof and its check, the byte order of the client proof's field count, the field length indicators. Only these facts are used; no code is copied. |
+| Used in | `crates/hana/src/auth.rs`, `proto.rs`, `types.rs` and `conn.rs` (docs/formats/hana.md): the server's proof and its check, the byte order of the client proof's field count, the field length indicators, the descriptor of a large object and the request and answer that read it. Only these facts are used; no code is copied. |
 
 ## Jackcess, a Java library for Access databases (Apache-2.0, facts only)
 
@@ -365,7 +365,7 @@ translated to safe Rust and adapted (guards against non-finite input, bounded lo
 
 | | |
 |---|---|
-| Component | The thin-mode protocol sources under `src/oracledb/impl/thin/` (packets, capabilities, messages, the O5LOGON sign-in, the type encodings) and the `DATA_TYPES` table of `src/oracledb/impl/thin/messages/data_types.pyx`, at commit `91355e451d771dc6783a477256fe2a69be6dbd51` |
+| Component | The thin-mode protocol sources under `src/oracledb/impl/thin/` (packets, capabilities, messages, the O5LOGON sign-in, the type encodings) and the `DATA_TYPES` table of `src/oracledb/impl/thin/messages/data_types.pyx`, at commit `91355e451d771dc6783a477256fe2a69be6dbd51`; the definition of the columns of large objects, release 26.2.0 |
 | Upstream | <https://github.com/oracle/python-oracledb> |
 | License | UPL-1.0 OR Apache-2.0, used here under Apache-2.0. Copyright Oracle and/or its affiliates. |
 | Used in | `crates/oracle/src/proto.rs`, `auth.rs`, `conn.rs`, `types.rs` and `fake.rs` (docs/formats/oracle.md): the TNS packet layouts, the TTC message and function codes, the capability bytes, the field versions, the O5LOGON key derivations, the value encodings, and the data-types table as numbers. Only these facts are used; no code is copied. |

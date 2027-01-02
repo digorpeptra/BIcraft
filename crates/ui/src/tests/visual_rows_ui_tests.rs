@@ -1053,6 +1053,86 @@ fn the_buttons_over_a_table_sort_and_filter_it() {
     assert!(h.state().prefs.panes.filters);
 }
 
+/// A click in the middle of the first region of visual `d` whose action `of` takes.
+fn press_first(h: &mut Harness<'_, App>, of: impl Fn(&HitAction) -> bool) -> egui::Rect {
+    let r = {
+        let app = h.state();
+        let (Some(placed), Some((_, Ok(img)))) = (app.placed, app.shown.as_ref()) else {
+            panic!("not drawn");
+        };
+        let hit = img.hits.iter().find(|x| x.visual == "d" && of(&x.action));
+        let (x, y, w, hh) = hit.unwrap_or_else(|| panic!("no such region")).shape.bounds();
+        let at = placed.rect.min + egui::vec2(x, y) * placed.zoom;
+        egui::Rect::from_min_size(at, egui::vec2(w, hh) * placed.zoom)
+    };
+    h.hover_at(r.center());
+    h.step();
+    for pressed in [true, false] {
+        h.event(Event::PointerButton {
+            pos: r.center(),
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+        h.step();
+    }
+    steps(h, 3);
+    r
+}
+
+/// The reader types in the search box of BIcraft's List slicer where it is drawn: the box takes the click, the text and the
+/// focus in its place, and the values that hold the text are under it.
+#[test]
+fn our_slicer_takes_its_search_in_place() {
+    let mut h = app_with(|| {
+        let field = json!([{"role": "field", "field": "Big[N]"}]);
+        let mut s = session_of(120, &[("d", "bicraftListSlicer", field)]);
+        let page = s.report.as_ref().unwrap().pages[0].name.clone();
+        let on = json!([{"object": "search", "property": "show", "value": true}]);
+        s.execute(
+            "visual.format",
+            &json!({"page": page, "visual": "d", "objects": on}),
+        )
+        .unwrap();
+        s
+    });
+    let drawn = press_first(&mut h, |a| matches!(a, HitAction::Popup(_)));
+    let typed = h.get_by_label("Search the values").rect();
+    assert!(
+        (typed.min - drawn.min).length() < 6.0 && (typed.width() - drawn.width()).abs() < 12.0,
+        "{typed:?} over {drawn:?}"
+    );
+    h.event(Event::Text("11".into()));
+    steps(&mut h, 3);
+    assert_eq!(h.state().popup.as_ref().unwrap().search, "11");
+    // (the slicer's own first items stay under the list)
+    let found: Vec<i64> = listed(&h).into_iter().filter(|n| *n > 9).collect();
+    assert_eq!(found, [11, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119]);
+}
+
+/// A click on the header of a value sorts BIcraft's Matrix by it, from its highest, in the report while it is edited; a second
+/// click turns the sort.
+#[test]
+fn a_header_of_our_matrix_sorts_the_report() {
+    let mut h = app_with(|| {
+        let fields = json!([{"role": "Rows", "field": "Big[R]"}, {"role": "Values", "field": "Sum(Big[N])"}]);
+        session_of(300, &[("d", "bicraftMatrix", fields)])
+    });
+    let sorts = |a: &HitAction| matches!(a, HitAction::Send { action, .. } if action["action"] == "sort" && action["direction"] != "asc");
+    press_first(&mut h, sorts);
+    settle(&mut h);
+    let of = |h: &Harness<'_, App>| {
+        crate::focus::visual_of(h.state(), "d").unwrap()["sort"][0]["descending"].clone()
+    };
+    assert_eq!(of(&h), true);
+    let turned = |a: &HitAction| matches!(a, HitAction::Send { action, .. } if action["action"] == "sort" && action["field"] != "Big[R]");
+    press_first(&mut h, turned);
+    settle(&mut h);
+    assert_eq!(of(&h), false);
+    let snap = h.state().loaded.as_ref().unwrap();
+    assert_eq!(snap.snap["dirty"]["report"], true, "the report was not changed");
+}
+
 /// Opens slicer `d`'s list, as a click on its box does.
 fn open_list(h: &mut Harness<'_, App>) {
     let spec = {

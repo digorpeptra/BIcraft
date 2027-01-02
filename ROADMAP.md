@@ -27,7 +27,7 @@ as in [target-app-parity.md](docs/history/target-app-parity.md#top-20-missing-fe
 | **Viewer** (2026-12-23) | BIcraft app (desktop and browser) **48 of 56**, weighted 94%; HTML viewer of `bicraft-cli view` 33 of 56, weighted 77%; `bicraft-cli render` 27 of 33, weighted 92% | measured: `cargo xtask parity` |
 | **Desktop UI controls covered** (2026-12-23) | **72%** of 1488 in-scope controls of Desktop 2.160 | measured: `cargo xtask parity` over the 2.160 inventory (controls counted in Desktop as a black box) |
 | Engine commands (2026-12-23) | **368**, each with its button | measured: `cargo xtask parity` counts `COMMANDS` in `crates/engine/src/commands.rs` |
-| Open gaps | <!-- OPEN-GAPS -->**244**: P0 0, P1 3, P2 62, P3 179<!-- /OPEN-GAPS --> | measured: rows of [docs/gaps.md](docs/gaps.md) by priority, written by `cargo xtask plan-check --write` |
+| Open gaps | <!-- OPEN-GAPS -->**234**: P0 0, P1 1, P2 57, P3 176<!-- /OPEN-GAPS --> | measured: rows of [docs/gaps.md](docs/gaps.md) by priority, written by `cargo xtask plan-check --write` |
 | Connectors that run | **82** of about 211 in Desktop 2.160's Get data | measured: the 2.160 inventory ([gaps.md](docs/gaps.md) G21) |
 | **Ready for real work, agent** (CLI, MCP) | **~80%** (was ~70% on 2026-11-18) | estimated: the written formula of [target-app-parity.md](docs/history/target-app-parity.md#readiness) on today's measured inputs |
 | **Ready for real work, person in the app** | **~75%** (was ~70% on 2026-11-18) | estimated: same section, discounted by the 2.160 inventory |
@@ -166,7 +166,7 @@ decide what a release holds.
 | 10 | Files that change place, pass 4 GiB or are changed by two programs | G50, G588, G830, G838, G684 | 38 |
 | 11 | Queries over large files and local databases, more connectors met in containers | G21, G261, G161, G1074, G1044 | 51 |
 | 12 | Pictures, icons and settings of Power BI's charts | G1355, G1356, G1357, G92, G1403 | 50 |
-| 13 | Tests, comments and pages behind the code; the old HTML page taken out in 0.17.0 | G1030, G1340, G1409 | 29 |
+| 13 | Tests, comments and pages behind the code: done on 2027-01-01. Left: the old HTML page, taken out in 0.17.0 | G1030 | 29 |
 | **Total** | | | **556** |
 
 Hours are **estimated** from the size of each part.

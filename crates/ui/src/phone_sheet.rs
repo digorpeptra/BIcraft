@@ -1,4 +1,4 @@
-//! The sheets of a phone (docs/dev/interface.md, "On a phone"): they come from its foot, half its height or whole,
+//! The sheets of a phone (docs/dev/browser-app.md, "On a phone"): they come from its foot, half its height or whole,
 //! pulled by their handle, and hold the page's filters, the list of its pages, or what a reader may take away.
 //!
 //! Role: edit filter page (ui)

@@ -416,6 +416,31 @@ fn credentials_are_never_shown() {
     assert!(server.requests().is_empty());
 }
 
+/// A statement whose answer is lost may have run: one that reads is asked again, one that may write is not.
+#[test]
+fn a_statement_that_may_write_is_sent_once() {
+    for (sql, sent) in [("INSERT INTO t VALUES (1)", 1), ("SELECT 1 AS x", 2)] {
+        let server = FakeServer::start(Warehouse {
+            lose_first: 1,
+            ..warehouse()
+        });
+        let c = connector(&server, Some(TOKEN), settings());
+        let q = format!(
+            "let S = Databricks.Catalogs(\"{HOST}\", \"/sql/1.0/warehouses/{}\"), \
+             D = S{{[Name = \"main\", Kind = \"Database\"]}}[Data] in Value.NativeQuery(D, \"{sql}\")",
+            warehouse().warehouse_id
+        );
+        let r = load_m_with(&q, &options(&c));
+        assert_eq!(server.statements().len(), sent, "{sql}: {r:?}");
+        if sent == 1 {
+            assert!(
+                matches!(&r, Err(Error::Connector(m)) if m.contains("may have run")),
+                "{r:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn throttling_is_retried() {
     let server = FakeServer::start(Warehouse {

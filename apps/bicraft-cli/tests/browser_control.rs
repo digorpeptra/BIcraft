@@ -99,6 +99,8 @@ in_each_browser!(chromium Chromium, firefox Firefox, webkit WebKit; {
     two_editors_for_a_day,
     a_page_open_for_days,
     documents_nobody_looks_at,
+    six_windows_side_by_side,
+    what_is_done_while_a_file_opens_again,
     the_page_by_gesture,
     a_frames_figures_are_the_engines_under_each_role,
     the_first_click_counts,
@@ -234,7 +236,12 @@ impl Browser {
         std::fs::create_dir_all(profile.join("downloads")).unwrap();
         match self {
             Browser::Chromium(exe) => {
-                let more = ["--lang=en-US", "--force-renderer-accessibility"];
+                // (a test opens windows side by side)
+                let more = [
+                    "--lang=en-US",
+                    "--force-renderer-accessibility",
+                    "--disable-popup-blocking",
+                ];
                 let browser = chromium(exe, profile, "about:blank", &more);
                 Box::new(cdp::Tab::open(browser, profile, url))
             }
@@ -617,6 +624,9 @@ fn pressed_page(which: Which, tmp: &TempDir) -> Option<(Kill, Agent, Box<dyn Pag
         shots: shots_dir(tmp, "keys"),
     };
     agent.wait_ready();
+    // the fixture has a group saved by BIcraft 0.9.0: what its reader has to say of it is shown over the page
+    let state = agent.call("ui.close", json!({"what": "dialog"}));
+    assert_eq!(state["dialog"], false, "{state}");
     page.eval("document.getElementById('bicraft_canvas').focus()");
     Some((server, agent, page))
 }
@@ -818,7 +828,7 @@ fn the_panes_are_elements_of_the_page_in_a_browser(which: Which) {
         "(window.tab = [...{WINDOW}.querySelectorAll('h2')].find(e => e.textContent === 'Page tabs')
          .nextElementSibling.nextElementSibling, window.tab.focus(), window.tab.click())"
     ));
-    page.until("window.tab.getAttribute('aria-pressed') === 'true'");
+    page.until("window.tab.getAttribute('aria-current') === 'true'");
     assert!(
         page.eval(&format!(
             "{WINDOW}.textContent.includes('Report page: ' + window.tab.textContent)"
@@ -994,7 +1004,13 @@ fn the_performance_analyzer_times_the_pages_drawing(which: Which) {
                 .filter(|e| e["cause"] == cause)
                 .collect();
             let whole = |e: &Value| {
-                e["render_ms"].as_f64().is_some_and(|x| x > 0.0)
+                // (Firefox's clock goes by whole milliseconds: a small visual takes none of them)
+                let least = if which == Which::Firefox {
+                    0.0
+                } else {
+                    f64::MIN_POSITIVE
+                };
+                e["render_ms"].as_f64().is_some_and(|x| x >= least)
                     && e["evaluation_ms"].as_f64().is_some_and(|x| x >= 0.0)
             };
             if mine.len() >= least && mine.iter().all(whole) {
@@ -1008,7 +1024,7 @@ fn the_performance_analyzer_times_the_pages_drawing(which: Which) {
     let all = timed("refresh", 10);
     agent.shot("perf-1-refreshed.png");
     let took: f64 = all.iter().filter_map(|e| e["render_ms"].as_f64()).sum();
-    assert!(took < 60_000.0, "{took} ms");
+    assert!(took > 0.0 && took < 60_000.0, "{took} ms");
     // a filter has the visuals evaluated again, without Refresh
     run(
         "page.filter",
@@ -1028,9 +1044,19 @@ fn find<'a>(v: &'a Value, name: &str) -> Option<&'a Value> {
     }
 }
 
+/// What a tab asks while its view opens again ([`tabs`]).
+fn what_is_done_while_a_file_opens_again(which: Which) {
+    tabs::what_is_done_while_a_file_opens_again(which);
+}
+
 /// Documents behind, and a page nobody sees ([`tabs`]).
 fn documents_nobody_looks_at(which: Which) {
     tabs::documents_nobody_looks_at(which);
+}
+
+/// Six windows of one server, all seen ([`tabs`]).
+fn six_windows_side_by_side(which: Which) {
+    tabs::six_windows_side_by_side(which);
 }
 
 /// One page left open for days ([`day`]).

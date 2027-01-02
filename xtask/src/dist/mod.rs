@@ -39,7 +39,7 @@ usage: cargo xtask dist [--out DIR] [--only windows|linux|macos] [--no-build] [-
   --updates      Linux: the AppImage says where its next version is, and its .zsync file is written
                  beside it, to publish with it (docs/dev/releasing.md)
   --webui DIR    the browser app bundle to embed (default: built by `cargo xtask webui`;
-                 docs/dev/interface.md). Release binaries always embed it: a binary without it fails.
+                 docs/dev/browser-app.md). Release binaries always embed it: a binary without it fails.
 ";
 
 /// The target triples of the release archives (release.yml's build matrix), for
@@ -232,7 +232,7 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
         .map(PathBuf::from)
         .ok_or("cargo metadata: no target_directory")?;
 
-    // the browser app (docs/dev/interface.md, "Building and embedding"): built once, embedded in every release binary
+    // the browser app (docs/dev/browser-app.md, "Building and embedding"): built once, embedded in every release binary
     if opts.build && opts.webui.is_none() {
         let opt = super::webui::named_wasm_opt().is_some();
         opts.webui = Some(super::webui::bundle(Some(target_dir.join("webui-dist")), opt)?);
@@ -345,7 +345,7 @@ fn build_program(t: Target, opts: &Opts, program: &'static str, target_dir: &Pat
     let mut c = super::cargo();
     c.args(args);
     if let Some(w) = &opts.webui {
-        // the browser app is part of every release binary (docs/dev/interface.md, "Building and embedding")
+        // the browser app is part of every release binary (docs/dev/browser-app.md, "Building and embedding")
         c.env("BICRAFT_WEBUI_DIR", w);
     }
     c.env("BICRAFT_REQUIRE_WEBUI", "1");
@@ -388,7 +388,7 @@ fn package(t: Target, opts: &Opts, out: &Path, version: &str, target_dir: &Path)
     let version_line = version_of(&cli_path)?;
     if !super::webui::binary_embeds(&cli_path)? {
         return Err(format!(
-            "dist: {} has no browser app (build it with BICRAFT_WEBUI_DIR, docs/dev/interface.md)",
+            "dist: {} has no browser app (build it with BICRAFT_WEBUI_DIR, docs/dev/browser-app.md)",
             cli_path.display()
         ));
     }

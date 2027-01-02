@@ -208,13 +208,22 @@ impl Run<'_, '_, '_> {
                 _ => Ok(None),
             },
             T::Window(w, pick) => self.window_between(w, pick, f),
-            // (the same under other filters: whose rows they are does not change)
-            T::Calc(c, of) if matches!(of.as_ref(), T::Filter(..) | T::Top(..) | T::Window(..)) => {
-                let (inner, failing) = self.calculated_t(c, of, f)?;
-                match failing {
-                    None => self.between(of, &inner),
-                    Some(_) => Ok(None),
+            // (the filters choose the rows; what is computed in them is under those of `f`)
+            T::Calc(c, of) => {
+                let own = match of.as_ref() {
+                    T::Filter(_, own, _) | T::Top(_, _, own, _) => *own,
+                    T::Window(w, _) => w.rows,
+                    _ => return Ok(None),
+                };
+                let (under, failing) = self.calculated_t(c, of, f)?;
+                if failing.is_some() {
+                    return Ok(None);
                 }
+                let Some(b) = self.between(of, &under)? else {
+                    return Ok(None);
+                };
+                let (inner, t) = self.opened(b.t, own, f, &Needs::default())?;
+                Ok(Some(Between { t, inner, ..b }))
             }
             // (a variable not made yet is the same table where it is read)
             T::Slot(s) => match self.slots.get(*s).cloned().flatten() {
@@ -692,6 +701,7 @@ impl Run<'_, '_, '_> {
             from,
             parts: None,
             rows: None,
+            of_cell: false,
         }))
     }
 }

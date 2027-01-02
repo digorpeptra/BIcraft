@@ -2837,6 +2837,8 @@ impl Eval<'_> {
                         let with_table: Vec<Option<Expr>> = std::iter::once(arg(args, 0).cloned())
                             .chain(args.iter().cloned())
                             .collect();
+                        // (`MEDIAN` leaves the blanks out, which `MEDIANX` takes for 0)
+                        let over = if up == "MEDIAN" { up } else { over };
                         Asked::of(over, &with_table, true)
                     }
                     Some((over, true)) => Asked::of(over, args, true),

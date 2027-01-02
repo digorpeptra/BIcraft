@@ -303,7 +303,7 @@ fn mark_spellings(visual: &mut Value, same: TextIdentity) {
 
 /// Tells the web page what it has no way to compute, the order and the identity of texts
 /// ([`mark_orders`]'s fields, and the values a selection or a colour names written as the rows
-/// spell them, docs/dev/interface.md, "The older HTML page"). `culture`: the model's language.
+/// spell them, docs/dev/viewer.md, "The older HTML page"). `culture`: the model's language.
 pub fn mark_texts(visual: &mut Value, culture: Option<&str>) {
     mark_spellings(visual, TextIdentity::for_culture(culture));
     mark_orders(visual, culture.unwrap_or_default());
@@ -360,7 +360,7 @@ fn mark_wholes(visual: &mut Value) {
 }
 
 /// Tells the web page the order this renderer lists a visual's values in, which a browser has no
-/// way to compute (docs/dev/interface.md, "The older HTML page"): `data.columns[].order` on the grouping columns of
+/// way to compute (docs/dev/viewer.md, "The older HTML page"): `data.columns[].order` on the grouping columns of
 /// texts
 /// (dates aside) or with a sort-by column, `"rows"` when the rows come in the order of the values,
 /// else the first row of each value in that order; and
@@ -527,6 +527,8 @@ pub struct Ctx<'a> {
     pub scroll: HashMap<String, usize>,
     /// The room the ground and the title leave a visual of ours with a zone set (`crate::zones`).
     pub(crate) area: std::cell::Cell<Option<[f64; 4]>>,
+    /// The image under the plot of the visual being drawn ([`crate::plot_ground`]).
+    pub(crate) plot_image: std::cell::RefCell<Option<std::sync::Arc<crate::imgs::Image>>>,
     /// The visuals whose zones are told ([`crate::PageImage::zones`]).
     pub(crate) zones_of: Vec<String>,
     /// Its layouts are run by zones though none is set, to tell where they are.
@@ -815,6 +817,7 @@ impl<'a> Ctx<'a> {
             gantt: HashMap::new(),
             scroll: HashMap::new(),
             area: std::cell::Cell::new(None),
+            plot_image: std::cell::RefCell::new(None),
             zones_of: Vec::new(),
             probe: std::cell::Cell::new(false),
             whole_trees: false,
@@ -1027,6 +1030,8 @@ pub struct Col {
     /// Set by [`settle_formats`] when its values have formats of their own.
     pub own: Option<OwnFmts>,
     pub func: String,
+    /// The column an implicit aggregation reads ("Pct" of "Sum of Pct"), unless the report renames it.
+    pub bare: Option<String>,
     /// A sparkline column's look (its cells are drawn as small charts).
     pub spark: Option<SparkStyle>,
     /// A grouping column ordered by a model sort-by column: each value's sort key (by
@@ -1225,8 +1230,12 @@ fn field_col(f: &Value, ctx: &Ctx<'_>) -> Col {
     } else {
         sk(f, "caption")
     };
-    let name = match ctx.agg_name(func, shown) {
-        Some(a) if !n.is_empty() && sk(f, "label").is_empty() => a,
+    let of_agg = ctx.agg_name(func, shown).filter(|_| !n.is_empty());
+    let label = sk(f, "label");
+    let bare = (kind == "aggregation" && of_agg.as_ref().is_some_and(|a| label.is_empty() || label == a))
+        .then(|| clip(shown, 200));
+    let name = match of_agg {
+        Some(a) if label.is_empty() => a,
         _ => field_label(f),
     };
     Col {
@@ -1238,6 +1247,7 @@ fn field_col(f: &Value, ctx: &Ctx<'_>) -> Col {
         fmt,
         own: None,
         func: func.to_string(),
+        bare,
         spark: None,
         sort_keys: None,
         image: matches!(kind, "measure" | "column") && ctx.images.contains(&(t.to_string(), n.to_string())),
@@ -1280,6 +1290,7 @@ fn data_col(c: &Value, fields: &[Value], ctx: &Ctx<'_>) -> Col {
             fmt: ctx.fmts_by_name.get(name).cloned().unwrap_or_default(),
             own: None,
             func: String::new(),
+            bare: None,
             spark: None,
             sort_keys: None,
             image: false,
@@ -1337,6 +1348,7 @@ fn data_col(c: &Value, fields: &[Value], ctx: &Ctx<'_>) -> Col {
         ),
         own: None,
         func: base.func,
+        bare: base.bare,
         image: base.image,
         place: base.place,
         spark: (sk(c, "kind") == "sparkline").then(|| SparkStyle {
@@ -1638,6 +1650,8 @@ pub struct Dataset {
     pub gradient: Option<GradientLegend>,
     /// `data.scatter`: what a scatter chart of many points says of all of them.
     pub(crate) crowd: Option<crate::crowd::Crowd>,
+    /// How many of a map's places are found nowhere, when the data gives some of its rows.
+    pub(crate) missed_places: usize,
     /// How each column's values display, worked out once ([`Dataset::shown_as`]).
     pub(crate) shown: Shown,
 }
@@ -2211,6 +2225,10 @@ pub fn dataset(v: &Value, ctx: &Ctx<'_>) -> Dataset {
                 analytics: Analytics::of(d),
                 gradient: gradient_legend(get(d, "gradient_legend")),
                 crowd: crate::crowd::Crowd::of(get(d, crate::crowd::KEY)),
+                missed_places: get(d, "missed_places")
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .unwrap_or(0),
                 shown: Shown::default(),
                 row_colors: crate::bvis::fills_of(get(d, "row_colors")),
                 hl: lit(get(d, "highlights"), most_rows(d)),
@@ -2524,6 +2542,8 @@ pub struct TitleF {
     pub color: Rgb,
     /// The colour behind the line (`title.background`), when one is set.
     pub background: Option<Rgb>,
+    /// A text wider than its line goes on under it (`titleWrap`).
+    pub wrap: bool,
     pub align: Align,
     pub font: FontSpec,
     pub text: String,
@@ -2612,7 +2632,7 @@ pub struct Fmt {
     /// Container padding (top, bottom, left, right) when the report or theme sets it.
     pub padding: Option<(f32, f32, f32, f32)>,
     /// The snapshot `format` itself, for the renderer formatting keys (labels, lines, card,
-    /// gauge, pie: docs/dev/interface.md "Formatting keys for the renderer").
+    /// gauge, pie: docs/dev/viewer.md "Formatting keys for the renderer").
     pub raw: Value,
     /// The visual's drill hierarchy (`drill` in the snapshot, `Null` without one).
     pub drill: Value,
@@ -2748,6 +2768,7 @@ pub fn vis_format(v: &Value, kind: &str, ctx: &Ctx<'_>) -> Fmt {
                 .or_else(|| Rgb::from_value(get(&ctx.title_class, "color")))
                 .unwrap_or(ctx.classic_ink(ctx.classes.fg, CLASSIC_TITLE, ctx.fg)),
             background: Rgb::from_value(get(t, "background")),
+            wrap: get(t, "wrap") == &Value::Bool(true),
             align: align_of(sk(t, "alignment")),
             font: {
                 let mut f = font_of(t, true);
@@ -2766,6 +2787,7 @@ pub fn vis_format(v: &Value, kind: &str, ctx: &Ctx<'_>) -> Fmt {
             size: clampf(nk(sub, "font_size", 10.0) as f32, 5.0, 72.0) * PT,
             color: Rgb::from_value(get(sub, "color")).unwrap_or(ctx.muted),
             background: None,
+            wrap: get(sub, "wrap") == &Value::Bool(true),
             align: align_of(sk(sub, "alignment")),
             font: font_of(sub, false),
             text: clip(sk(sub, "text"), 300),

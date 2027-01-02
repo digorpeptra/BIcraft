@@ -36,7 +36,7 @@
 //! tips are `crate::key_tips`, the shortcuts list (Shift+?) `crate::shortcuts_list`. Pure view
 //! state: nothing here runs a command.
 
-use egui::{Context, Event, FocusDirection, Id, Key, LayerId, Order, Rect, Stroke, StrokeKind};
+use egui::{Context, Event, FocusDirection, Id, Key, LayerId, Modifiers, Order, Rect, Stroke, StrokeKind};
 
 use crate::App;
 use crate::theme::Tokens;
@@ -89,6 +89,8 @@ pub struct KeyboardUi {
     pub keyboard: bool,
     /// The open dialogs, bottom first, with the control focused before each opened.
     dialogs: Vec<(LayerId, Option<Id>)>,
+    /// The control channel closes the dialog on top: Escape is pressed for it in the next frame drawn.
+    pub(crate) close_top: bool,
     /// The control focused at the end of the previous frame.
     last_focus: Option<Id>,
     /// Tab or Shift+Tab was pressed on a control of a section: where it goes from there.
@@ -757,6 +759,20 @@ fn popup_id() -> Id {
 pub fn escape(ctx: &Context) -> bool {
     ctx.input(|i| i.key_pressed(Key::Escape))
         && !ctx.data(|d| d.get_temp::<bool>(popup_id()).unwrap_or(false))
+}
+
+/// Escape pressed for who has no key at hand: the window left open while the pages turn, the control channel. It
+/// closes the dialog on top the way its reader does, whichever it is.
+pub fn press_escape(ctx: &Context) {
+    ctx.input_mut(|i| {
+        i.events.push(Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+    });
 }
 
 /// Whether a text box had the focus at the end of the previous frame (egui drops it on Escape

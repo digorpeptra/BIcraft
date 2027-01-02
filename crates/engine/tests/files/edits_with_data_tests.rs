@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use bicraft_engine::Session;
+use bicraft_model::DataType;
 use bicraft_pbix::structural::DataModelEditor;
 use bicraft_vertipaq::CellValue;
 use serde_json::{Value, json};
@@ -1883,4 +1884,124 @@ fn drawn_over_keys(step: i64, first: i64) {
     let after = stored(&path);
     assert_eq!(drawn["Orders[Client]"], after["Orders[Client]"], "{step}");
     assert_ne!(drawn["Orders[Due]"], after["Orders[Due]"], "{step}");
+}
+
+fn cells(s: &mut Session, query: &str) -> Value {
+    run(s, "dax.evaluate", json!({"query": query}))["results"][0]["rows"].clone()
+}
+
+/// A column of a calculated table whose type is inferred takes the new type of the column it is, through the
+/// tables made from one another, in one step to undo; one declared keeps its own (G479).
+#[test]
+fn a_column_of_a_calculated_table_follows_the_type_of_its_source() {
+    for file in ["types.pbix", "types.pbip"] {
+        let dir = TempDir::new("engine-inferred-types");
+        let path = dir.join(file);
+        let mut s = Session::new();
+        run(&mut s, "model.new", json!({"name": "M"}));
+        run(
+            &mut s,
+            "table.import",
+            json!({"name": "T", "m": "#table(type table [k = text, x = text], {{\"a\", \"1\"}, {\"b\", \"20\"}})"}),
+        );
+        for (name, from) in [("T2", "T"), ("T3", "T2"), ("Kept", "T")] {
+            // (a table is computed over the rows of a file)
+            let made = dir.join("made.pbix");
+            run(&mut s, "file.save_as", json!({"path": made, "overwrite": true}));
+            let dax = format!("SELECTCOLUMNS({from}, \"x\", {from}[x])");
+            run(&mut s, "table.import", json!({"name": name, "dax": dax}));
+        }
+        // a type somebody declared
+        let kept = s
+            .model
+            .as_mut()
+            .unwrap()
+            .tables
+            .iter_mut()
+            .find(|t| t.name == "Kept");
+        let kept = kept.unwrap().columns.iter_mut().find(|c| c.name == "x").unwrap();
+        kept.extra.shift_remove("isDataTypeInferred");
+        run(&mut s, "file.save_as", json!({"path": path}));
+        let mut s = open(&path);
+        let types = |s: &Session| -> Vec<DataType> {
+            let m = s.model.as_ref().unwrap();
+            ["T", "T2", "T3", "Kept"]
+                .iter()
+                .map(|n| m.tables.iter().find(|t| t.name == *n).unwrap())
+                .map(|t| t.columns.iter().find(|c| c.name == "x").unwrap().data_type)
+                .collect()
+        };
+        let (text, whole) = (DataType::String, DataType::Int64);
+        assert_eq!(types(&s), [text; 4], "{file}");
+        run(
+            &mut s,
+            "column.set",
+            json!({"table": "T", "name": "x", "data_type": "int64"}),
+        );
+        assert_eq!(types(&s), [whole, whole, whole, text], "{file}");
+        let sums = "EVALUATE ROW(\"a\", SUM(T2[x]), \"b\", SUM(T3[x]))";
+        assert_eq!(cells(&mut s, sums), json!([{"[a]": 21, "[b]": 21}]), "{file}");
+        run(&mut s, "file.save", json!({"backup": false}));
+        let mut again = open(&path);
+        assert_eq!(types(&again), types(&s), "{file}");
+        assert_eq!(cells(&mut again, sums), json!([{"[a]": 21, "[b]": 21}]), "{file}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(types(&s), [text; 4], "{file}");
+    }
+}
+
+/// A rename of a column keeps the stored rows of the calculated tables over a calculated column that reads it, in
+/// a project over its `cache.abf` as in a PBIX: computed again, one that BIcraft cannot evaluate would show none
+/// (G672). `RAND` tells rows read from rows computed.
+#[test]
+fn a_rename_does_not_compute_calculated_tables_again() {
+    for file in ["drawn.pbix", "drawn.pbip"] {
+        let dir = TempDir::new("engine-rename-drawn");
+        let mut s = Session::new();
+        run(&mut s, "model.new", json!({"name": "M"}));
+        run(
+            &mut s,
+            "table.import",
+            json!({"name": "Sales", "m": "#table(type table [Gross = number], {{10}, {20}})"}),
+        );
+        run(
+            &mut s,
+            "column.add",
+            json!({"table": "Sales", "name": "Net", "data_type": "double", "expression": "Sales[Gross] * 0.5"}),
+        );
+        run(
+            &mut s,
+            "table.import",
+            json!({"name": "Drawn", "dax": "ADDCOLUMNS(VALUES(Sales[Net]), \"r\", RAND())"}),
+        );
+        run(&mut s, "file.save_as", json!({"path": dir.join("drawn.pbix")}));
+        let path = dir.join(file);
+        if file.ends_with("pbip") {
+            run(&mut s, "file.save_as", json!({"path": path}));
+        }
+        let mut s = open(&path);
+        let drawn = "EVALUATE Drawn ORDER BY Drawn[Net]";
+        let was = cells(&mut s, drawn);
+        let renamed = |s: &mut Session| {
+            run(
+                s,
+                "column.rename",
+                json!({"table": "Sales", "name": "Gross", "new_name": "Total"}),
+            );
+            let m = s.model.as_ref().unwrap();
+            let net = m.tables[0].columns.iter().find(|c| c.name == "Net").unwrap();
+            assert!(net.expression.as_ref().unwrap().contains("Total"), "{net:?}");
+        };
+        renamed(&mut s);
+        assert_eq!(cells(&mut s, drawn), was, "{file}");
+        run(&mut s, "file.save", json!({"backup": false}));
+        assert_eq!(cells(&mut open(&path), drawn), was, "{file}, saved");
+        // another formula computes them again
+        run(
+            &mut s,
+            "column.set",
+            json!({"table": "Sales", "name": "Net", "expression": "Sales[Total] * 0.5 + 0"}),
+        );
+        assert_ne!(cells(&mut s, drawn), was, "{file}");
+    }
 }

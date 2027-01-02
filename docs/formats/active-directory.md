@@ -1,9 +1,11 @@
 # Active Directory connector (`crates/ldap`)
 
-Status: implemented 2026-12-15 (G21). **It has not been tried against a real domain controller
-or compared with Power BI Desktop.** No domain was available, so the LDAP client is implemented
-from the sources below and tested only against the scripted LDAP server of
-`crates/ldap/src/fake.rs`.
+Status: implemented 2026-12-15 (G21). **It has not been tried against a Windows domain controller
+or compared with Power BI Desktop.** The LDAP client is implemented from the sources below and tested against the scripted
+LDAP server of `crates/ldap/src/fake.rs` and a directory of Samba 4.19, run as a program (2027-01-01,
+`crates/ldap/tests/real_directory.rs`, `oracles/real-servers/samba.sh`): LDAPS and a password, the domain, its categories,
+1,700 people over four pages and a group of them all. Samba gives the 1,700 members whole, where [MS-ADTS] has a domain
+controller give them by ranges.
 
 It runs `ActiveDirectory.Domains(forestRootDomainName)`, the function of Power Query's Active
 Directory connector, in BIcraft's Power Query evaluator over LDAP v3. It is opt-in like the other
@@ -95,7 +97,8 @@ BER lengths of more than four bytes, indefinite lengths and multi-byte tags are 
 reads at most 100 000 pages of 500 entries and the evaluator's row cap; the domains at most
 10 000, the schema's classes at most 100 000. Each exchange has the command timeout (2 minutes)
 and the connection the connect timeout (15 s). A Notice of Disconnection, an answer to another
-message or a paged results cookie sent back twice is an error. The BER reader and the messages are
+message, or an empty page with the cookie of the page before, is an error. The same cookie with entries is none: RFC 2696
+leaves it to the server, and Samba names the whole search by one. The BER reader and the messages are
 fuzzed (`crates/ldap/tests/fuzz_smoke.rs`).
 
 ## Not done

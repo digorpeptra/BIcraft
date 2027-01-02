@@ -1,5 +1,6 @@
 //! The names of a category axis of several levels, a row for each level: the innermost level's names under
-//! the categories, then each outer level's, once under the categories it holds, parted from its neighbour.
+//! the categories, then each outer level's, once under the categories it holds, parted from its neighbour. Beside
+//! bars, a column for each level, the innermost the nearest to them.
 //! Role: render text layout
 
 use crate::axes::line_h;
@@ -52,6 +53,58 @@ impl Rows {
         self.outer.len() as f32 * line_h(px) * ROW
     }
 
+    /// How wide the columns of the outer levels are beside bars, the nearest first: as their names are, `most` at
+    /// most together.
+    pub fn columns(&self, ctx: &Ctx<'_>, px: f32, most: f32) -> Vec<f32> {
+        let widest = |paths: &Vec<Vec<String>>| {
+            let mut names: Vec<&str> = paths
+                .iter()
+                .filter_map(|p| p.first())
+                .map(String::as_str)
+                .collect();
+            names.dedup();
+            let wide = names.iter().take(400).map(|n| crate::charts::tw(ctx, n, px));
+            wide.fold(0.0f32, f32::max) + px
+        };
+        let all: Vec<f32> = self.outer.iter().map(widest).collect();
+        let sum: f32 = all.iter().sum();
+        let k = if sum > most { most / sum } else { 1.0 };
+        all.into_iter().map(|w| w * k).collect()
+    }
+
+    /// Draws the outer columns leftwards from `right`, as wide as `columns` says, for the categories `shown`, each
+    /// `step` high and centred at `y_of`; the lines that part two members go to `plot`, the foot of the bars.
+    pub fn draw_beside(
+        &self,
+        cv: &mut Canvas,
+        ctx: &Ctx<'_>,
+        shown: &std::ops::Range<usize>,
+        (step, px, ink): (f32, f32, Rgb),
+        y_of: &dyn Fn(usize) -> f32,
+        (right, plot, columns): (f32, f32, &[f32]),
+    ) {
+        let mut x1 = right;
+        for (paths, wide) in self.outer.iter().zip(columns) {
+            let x0 = x1 - wide;
+            // the last name written, for those too close to be read
+            let mut free = f32::NEG_INFINITY;
+            for (from, last) in runs(paths, shown) {
+                let (y0, y1) = (y_of(from) - step / 2.0, y_of(last) + step / 2.0);
+                let y = (y0 + y1) / 2.0;
+                if y - line_h(px) * 0.4 >= free {
+                    let name = paths.get(from).and_then(|p| p.first()).map_or("", String::as_str);
+                    let t = fit(ctx, name, wide - px * 0.6, px);
+                    tx(cv, ctx, x1 - px * 0.6, y, &t, px, ink, Anchor::End);
+                    free = y + line_h(px) * 0.4;
+                }
+                if last.saturating_add(1) < shown.end && y1 - y0 > px * 0.5 {
+                    cv.line(x0, y1, plot, y1, ctx.grid, 1.0, None);
+                }
+            }
+            x1 = x0;
+        }
+    }
+
     /// Draws the outer rows from `top` down, for the categories `shown`, each `step` wide and centred at
     /// `x_of`; the lines that part two members go up to `plot`, the foot of the plot.
     pub fn draw(
@@ -66,16 +119,9 @@ impl Rows {
         let high = line_h(px) * ROW;
         for (row, paths) in self.outer.iter().enumerate() {
             let y = top + row as f32 * high;
-            let mut from = shown.start;
-            while from < shown.end {
-                let of = paths.get(from);
-                let held = (from..shown.end)
-                    .take_while(|c| paths.get(*c) == of)
-                    .count()
-                    .max(1);
-                let last = from.saturating_add(held - 1);
+            for (from, last) in runs(paths, shown) {
                 let (x0, x1) = (x_of(from) - step / 2.0, x_of(last) + step / 2.0);
-                let name = of.and_then(|p| p.first()).map_or("", String::as_str);
+                let name = paths.get(from).and_then(|p| p.first()).map_or("", String::as_str);
                 let t = fit(ctx, name, x1 - x0 - px * 0.4, px);
                 tx(
                     cv,
@@ -87,11 +133,24 @@ impl Rows {
                     ink,
                     Anchor::Middle,
                 );
-                from = last.saturating_add(1);
-                if from < shown.end {
+                if last.saturating_add(1) < shown.end {
                     cv.line(x1, plot, x1, y + high, ctx.grid, 1.0, None);
                 }
             }
         }
     }
+}
+
+/// The first and the last category of each member of a level, among those `shown`.
+fn runs(paths: &[Vec<String>], shown: &std::ops::Range<usize>) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut from = shown.start;
+    while from < shown.end {
+        let of = paths.get(from);
+        let held = (from..shown.end).take_while(|c| paths.get(*c) == of).count();
+        let last = from.saturating_add(held.saturating_sub(1));
+        out.push((from, last));
+        from = last.saturating_add(1);
+    }
+    out
 }

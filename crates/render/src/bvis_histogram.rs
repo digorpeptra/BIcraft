@@ -4,7 +4,7 @@
 
 use super::{
     Data, FormatUnit, Opts, PAD, Unit, Units, axis_domain, density, gutter_extra, lang_in, names_of, path,
-    plot_back, row_extra, scale, text_at, unit_of_roles, x_axis, y_grid, y_labels,
+    plot_back, row_extra, scale, text_at, tick_text, unit_of_roles, x_axis_said, y_grid, y_labels,
 };
 use crate::inks::Ink;
 use crate::look::mix;
@@ -16,6 +16,73 @@ pub const MAX_BINS: usize = 200;
 const STEPS: usize = 64;
 /// Points of the density curve.
 const CURVE_POINTS: usize = 64;
+
+/// What the values count when they are durations, whose axis is then in hours and minutes.
+pub const TIMES: [&str; 5] = ["none", "days", "hours", "minutes", "seconds"];
+/// The seconds between two ticks of an axis of durations; over the last, 1, 2 or 5 of a power of ten of days.
+const TICKS: [f64; 19] = [
+    1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 900.0, 1800.0, 3600.0, 7200.0, 10_800.0,
+    21_600.0, 43_200.0, 86_400.0, 172_800.0,
+];
+
+/// The seconds of one of the values of option `bins.time`; `None` when they are numbers.
+pub(crate) fn seconds_of(time: &str) -> Option<f64> {
+    match time {
+        "days" => Some(86_400.0),
+        "hours" => Some(3600.0),
+        "minutes" => Some(60.0),
+        "seconds" => Some(1.0),
+        _ => None,
+    }
+}
+
+/// Whether `x` is no whole number.
+pub(crate) fn not_whole(x: f64) -> bool {
+    x - x.floor() > 1e-9
+}
+
+/// `s` seconds as hours and minutes, `3:30`, and with `fine` their seconds, `3:30:05`.
+pub(crate) fn duration_text(s: f64, fine: bool) -> String {
+    let all = if fine {
+        s.abs().round()
+    } else {
+        (s.abs() / 60.0).round() * 60.0
+    };
+    let hours = (all / 3600.0).floor();
+    let rest = all - hours * 3600.0;
+    let minutes = (rest / 60.0).floor();
+    let sign = if s < 0.0 && all > 0.0 { "-" } else { "" };
+    let end = if fine {
+        format!(":{:02.0}", rest - minutes * 60.0)
+    } else {
+        String::new()
+    };
+    format!("{sign}{hours:.0}:{minutes:02.0}{end}")
+}
+
+/// The axis of durations from `lo` to `hi`, values of `unit` seconds: about `marks` ticks on whole seconds, minutes,
+/// hours or days.
+fn duration_axis(lo: f64, hi: f64, unit: f64, marks: f64) -> crate::spec::Domain {
+    let least = (hi - lo) * unit / marks.max(1.0);
+    let step = TICKS.into_iter().find(|t| *t >= least).unwrap_or_else(|| {
+        let days = least / 86_400.0;
+        let ten = 10f64.powf(days.log10().floor());
+        let n = [1.0, 2.0, 5.0]
+            .into_iter()
+            .find(|n| n * ten >= days)
+            .unwrap_or(10.0);
+        n * ten * 86_400.0
+    });
+    let step = step / unit;
+    let first = (lo / step - 1e-9).ceil();
+    let n = ((hi / step + 1e-9).floor() - first + 1.0).clamp(0.0, 100.0) as usize;
+    crate::spec::Domain {
+        lo,
+        hi,
+        step,
+        ticks: (0..n).map(|i| (first + i as f64) * step).collect(),
+    }
+}
 
 /// The bins: their start, width, count and the counted weight of each.
 #[derive(Debug, Clone, PartialEq)]
@@ -243,7 +310,11 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     let marks = ((w - 2.0 * PAD - 36.0) / 40.0)
         .floor()
         .clamp(5.0, k.since(10.0, 5.0));
-    let xd = domain(&[], false, Some(b.start), Some(end), marks);
+    let time = seconds_of(o.choice("bins", "time", &TIMES));
+    let xd = match time {
+        Some(unit) => duration_axis(b.start, end, unit, marks),
+        None => domain(&[], false, Some(b.start), Some(end), marks),
+    };
     let ys: Vec<f64> = heights.iter().chain(&curve).copied().collect();
     let ax = o.axis(true);
     let yd = axis_domain(&ax, &ys, true);
@@ -365,19 +436,12 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
         lang,
         &FormatUnit::default(),
     );
-    x_axis(
-        out,
-        &k,
-        &ln.axis,
-        &xd,
-        left,
-        right,
-        bottom,
-        w,
-        &tx,
-        lang,
-        &unit_of_roles(d, &k, &["values"], lang),
-    );
+    let unit = unit_of_roles(d, &k, &["values"], lang);
+    let said = |v: f64| match time {
+        Some(s) => duration_text(v * s, not_whole(xd.step * s / 60.0)),
+        None => tick_text(&tx, &xd, v, lang, &unit),
+    };
+    x_axis_said(out, &k, &ln.axis, &xd, left, right, bottom, w, &tx, &said);
     xt.below(out, &k, left, right, h - PAD);
     yt.beside(out, &k, top, bottom);
 }

@@ -186,3 +186,109 @@ fn a_slicers_next_choices_read_no_row() {
         "{read_again} of {asked} questions read the rows again"
     );
 }
+
+/// What each kind of visual shows under slicers clicked one choice after the other, the slicers' own columns among those it
+/// groups by: what the evaluator gives, no row being read after the first choices, for several sums read at once and for
+/// distinct values too (G960).
+#[test]
+fn every_kind_of_value_follows_a_slicer_without_the_rows() {
+    let mut r = Rng(20_270_102);
+    let mut sp = spec(&mut r);
+    (sp.rows, sp.days) = (40_000, 800);
+    let seed = r.next();
+    for value in [
+        "[CA]",
+        "[Qte]",
+        "[Lignes]",
+        "AVERAGE(Ventes[Montant])",
+        "COUNTBLANK(Ventes[Quantite])",
+        "[CA] + 2 * [Qte]",
+        "DISTINCTCOUNT(Ventes[ProduitKey])",
+        "DISTINCTCOUNTNOBLANK(Ventes[Quantite])",
+        "DISTINCTCOUNT(Ventes[Date])",
+    ] {
+        for by in [
+            "",
+            "Magasin[Region], ",
+            "Produit[Categorie], ",
+            "Calendrier[Annee], ",
+        ] {
+            let (mut s, mut apart) = (model(&sp, seed), model(&sp, seed));
+            let order = match by.trim_end_matches(", ") {
+                "" => String::new(),
+                by => format!(" ORDER BY {by}"),
+            };
+            for k in 0..10u64 {
+                let (year, first) = (2021 + k.div_ceil(2) % 3, 1 + k / 2 % 4);
+                let q = format!(
+                    "EVALUATE SUMMARIZECOLUMNS({by}TREATAS({{{year}}}, Calendrier[Annee]), \
+                     TREATAS({{\"C0{first}\", \"C0{}\"}}, Produit[Categorie]), \"v\", {value}){order}",
+                    first % 4 + 1
+                );
+                let asked = json!({"query": q, "detail": true});
+                let got = s.execute("dax.evaluate", &asked).unwrap();
+                let want = evaluate(&mut apart, &q, false).unwrap();
+                let rows = |v: &Value| v["results"][0]["rows"].clone();
+                assert!(same(&rows(&want), &rows(&got)), "{q}\n{want}\n{got}");
+                let requests = got["detail"]["requests"].as_array().unwrap();
+                let facts = requests.iter().filter(|x| x["table"] == "Ventes");
+                let read: u64 = facts.filter_map(|x| x["rows_scanned"].as_u64()).sum();
+                assert!(
+                    k < 3 || read == 0,
+                    "choice {k}: {q}\n{read} rows read\n{requests:#?}"
+                );
+            }
+        }
+    }
+}
+
+/// A visual grouped by a month or a category, under a slicer of another table clicked several times after the other pages of its
+/// report were shown, whose scans are kept too: the second choice reads the rows once, not for a scan by every choice and again
+/// for its own, and the next ones read none (G1510).
+#[test]
+fn a_grouped_visual_reads_the_rows_once_for_all_the_choices() {
+    let mut r = Rng(20_270_101);
+    let mut sp = spec(&mut r);
+    sp.rows = 40_000;
+    let seed = r.next();
+    for by in [
+        "Calendrier[Mois]",
+        "Calendrier[Annee]",
+        "Produit[Categorie]",
+        "Calendrier[Annee], Calendrier[Mois]",
+    ] {
+        let (mut s, mut apart) = (model(&sp, seed), model(&sp, seed));
+        for other in [
+            "Calendrier[Date]",
+            "Produit[Categorie]",
+            "Ventes[Quantite]",
+            "Calendrier[Annee]",
+            "Calendrier[Mois]",
+            "Produit[ProduitKey]",
+        ] {
+            let q = format!("EVALUATE SUMMARIZECOLUMNS({other}, \"ca\", [CA])");
+            evaluate(&mut s, &q, true).unwrap();
+        }
+        for (k, regions) in ["R1\", \"R2", "R2\", \"R3", "R1\", \"R3", "R3\", \"R4"]
+            .into_iter()
+            .enumerate()
+        {
+            let q = format!(
+                "EVALUATE SUMMARIZECOLUMNS({by}, TREATAS({{\"{regions}\"}}, Magasin[Region]), \"ca\", [CA])"
+            );
+            let asked = json!({"query": q, "detail": true});
+            let got = s.execute("dax.evaluate", &asked).unwrap();
+            let want = evaluate(&mut apart, &q, false).unwrap();
+            let rows = |v: &Value| v["results"][0]["rows"].clone();
+            assert!(same(&rows(&want), &rows(&got)), "{q}\n{want}\n{got}");
+            let requests = got["detail"]["requests"].as_array().unwrap();
+            let facts = requests.iter().filter(|x| x["table"] == "Ventes");
+            let read: u64 = facts.filter_map(|x| x["rows_scanned"].as_u64()).sum();
+            let most = if k < 2 { sp.rows } else { 0 };
+            assert!(
+                read <= most,
+                "choice {k} by {by}: {read} rows read\n{requests:#?}"
+            );
+        }
+    }
+}

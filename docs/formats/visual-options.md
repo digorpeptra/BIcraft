@@ -253,6 +253,16 @@ rendering and checks the first is drawn and the second not (controls: `textSlice
 `basicShape`, drawn both ways). Desktop 2.158.1304.0: 15 of 15 stateful samples drawn as BIcraft
 writes them and ignored without selector, both controls drawn.
 
+## The plot area's image
+
+`plotArea` of fifteen of Power BI's visuals (bar, column, clustered, 100 %, line, area, combo, ribbon, waterfall and scatter charts: the public report theme schema) takes a colour (`color`,
+`colorTransparency`), an image (`image`: `name`, `url`, `scaling` `Normal`, `Fit` or `Fill`) and the image's `transparency`.
+
+- **Drawn** under the gridlines, over the plot without its axes, each panel of small multiples its own. `Normal` keeps the image's size in the middle, `Fit` stretches it to the plot, `Fill` gives it the plot's width:
+  as a page's background. Which rectangle Desktop takes, and how it scales, was not observed.
+- **Written** by `image.set` with `part` `plot_area` and by the Format pane (Plot area › Image). `mosaic` repeats the image over the room a chart of that size leaves its plot,
+  in one picture ([how it is kept](visual-identity.md#a-page-and-power-bis-own-visuals)); a visual made larger afterwards stretches it.
+
 ## Open questions
 
 - Text sizes: the theme schema caps every `fontSize` at 60, but Desktop renders an 80 pt card

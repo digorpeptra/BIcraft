@@ -18,6 +18,13 @@ pub enum Image {
     Svg(Box<resvg::usvg::Tree>),
 }
 
+impl std::fmt::Debug for Image {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (w, h) = self.size();
+        write!(f, "Image({w} x {h})")
+    }
+}
+
 impl Image {
     /// Natural size in CSS pixels.
     pub fn size(&self) -> (f32, f32) {

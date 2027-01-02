@@ -10,8 +10,9 @@
 //! record that is not whole or whose checksum does not match: its page was not yet overwritten.
 //! A journal without a header (emptied or zeroed when the transaction ended) changes nothing.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
+use crate::changes::Changes;
 use crate::{Error, Result, corrupt};
 
 const MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
@@ -36,6 +37,12 @@ fn checksum(nonce: u32, page: &[u8]) -> u32 {
 /// `None` when the journal undoes nothing. A journal of a transaction over several files, which
 /// names another file that decides, is [`Error::Unsupported`].
 pub fn apply_journal(db: &[u8], journal: &[u8]) -> Result<Option<Vec<u8>>> {
+    let undone = undone(db.len() as u64, journal)?;
+    Ok(undone.map(|c| c.applied(db, journal)))
+}
+
+/// The pages the journal puts back in a database of `db_len` bytes; `None` when it undoes nothing.
+pub(crate) fn undone(db_len: u64, journal: &[u8]) -> Result<Option<Changes>> {
     let header = |at: usize| -> Option<[u32; 5]> {
         (journal.get(at..at.checked_add(8)?)? == MAGIC).then_some(())?;
         let mut f = [0u32; 5];
@@ -64,8 +71,9 @@ pub fn apply_journal(db: &[u8], journal: &[u8]) -> Result<Option<Vec<u8>>> {
     }
     let (page, sector) = (page_size as usize, sector as usize);
     let record = page + 8;
-    let mut out = db.to_vec();
-    let mut restored = HashSet::new();
+    let mut restored: HashMap<u32, usize> = HashMap::new();
+    // how far the pages reach
+    let mut len = db_len;
     let mut at = 0usize;
     'segments: while let Some([count, nonce, ..]) = header(at) {
         at = at.saturating_add(sector);
@@ -80,27 +88,26 @@ pub fn apply_journal(db: &[u8], journal: &[u8]) -> Result<Option<Vec<u8>>> {
             if no == 0 || u32_at(sum, 0) != Some(checksum(nonce, content)) {
                 break 'segments;
             }
+            let from = at.saturating_add(4);
             at += record;
             // the first copy of a page is the one before the transaction; a page past the
             // database's old end is cut off below
-            if no > pages || !restored.insert(no) {
+            if no > pages || restored.contains_key(&no) {
                 continue;
             }
-            let start = (no as usize - 1).saturating_mul(page);
-            let end = start.saturating_add(page);
+            let end = u64::from(no) * u64::from(page_size);
             // no page lies further than the image and the journal hold together
-            if end > db.len().saturating_add(journal.len()) {
+            if end > db_len.saturating_add(journal.len() as u64) {
                 return Err(corrupt(format!("rollback journal page {no}")));
             }
-            if out.len() < end {
-                out.resize(end, 0);
-            }
-            if let Some(dst) = out.get_mut(start..end) {
-                dst.copy_from_slice(content);
-            }
+            len = len.max(end);
+            restored.insert(no, from);
         }
         at = at.next_multiple_of(sector);
     }
-    out.truncate((pages as usize).saturating_mul(page));
-    Ok(Some(out))
+    Ok(Some(Changes {
+        page,
+        pages: restored,
+        len: len.min(u64::from(pages) * u64::from(page_size)),
+    }))
 }

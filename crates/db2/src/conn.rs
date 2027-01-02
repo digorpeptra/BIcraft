@@ -19,6 +19,7 @@
 //!
 //! Role: connect connector
 
+use std::collections::VecDeque;
 use std::io::{BufReader, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
@@ -30,7 +31,7 @@ use rustls::{ClientConfig, ClientConnection, StreamOwned};
 
 use crate::ccsid;
 use crate::ddm::{self, Ddm, PRODUCT, cp, dss, io_error, protocol};
-use crate::types::{self, Described, Fd, Rep, Row, Short, Slot, Sqlca};
+use crate::types::{self, Described, Due, Fd, Kind, Rep, Row, Short, Slot, Sqlca};
 
 /// What [`open`] needs.
 pub struct Target<'a> {
@@ -58,6 +59,9 @@ pub const PACKAGE: &str = "SYSSH200";
 pub const CONSISTENCY_TOKEN: &[u8; 8] = b"SYSLVL01";
 /// The query block size asked for.
 pub const BLOCK: u32 = 32767;
+
+/// `RTNEXTDTA`: the large objects of all the rows of a block come with it.
+const RTNEXTALL: u8 = 0x02;
 
 /// An open, authenticated connection.
 pub struct Conn {
@@ -187,6 +191,89 @@ pub fn open(t: &Target<'_>) -> Result<Conn, ConnectError> {
     Ok(c)
 }
 
+/// The rows of an open query, handed on as their bytes arrive: a row may span two blocks, and waits for its large
+/// objects, which follow its block. One row's large objects are held at a time.
+struct Rows {
+    /// A column holds large objects.
+    large: bool,
+    slots: Vec<Slot>,
+    rep: Rep,
+    max_value: usize,
+    max_rows: usize,
+    /// The start of a row whose end comes with the next block.
+    pending: Vec<u8>,
+    /// Rows read and not handed on: the first waits for the next large object.
+    waiting: VecDeque<(Vec<RemoteValue>, VecDeque<Due>)>,
+    kept: usize,
+    /// The end of the answer was read.
+    ended: bool,
+}
+
+impl Rows {
+    /// A query block (`QRYDTA`).
+    fn block(
+        &mut self,
+        data: &[u8],
+        columns: &[RemoteColumn],
+        sink: RowSink<'_>,
+    ) -> Result<(), ConnectError> {
+        self.pending.extend_from_slice(data);
+        let mut fd = Fd::new(&self.pending, self.rep);
+        while fd.rest() > 0 && !self.ended {
+            let (row, due) = match types::row(&mut fd, &self.slots, self.max_value) {
+                Ok(Row::Values(v)) => (v, Vec::new()),
+                Ok(Row::Waiting(v, due)) => (v, due),
+                Ok(Row::Skip) => continue,
+                Ok(Row::End) => {
+                    self.ended = true;
+                    continue;
+                }
+                Ok(Row::Error(ca)) => return Err(sql_error(&ca)),
+                Err(Short::More) => break,
+                Err(Short::Bad(m)) => return Err(protocol(m)),
+            };
+            if self.kept >= self.max_rows {
+                return Err(ConnectError::new(
+                    ConnectErrorKind::Limit,
+                    format!("{PRODUCT}: the query returned more than {} rows", self.max_rows),
+                ));
+            }
+            self.kept += 1;
+            if due.is_empty() && self.waiting.is_empty() {
+                sink(columns, row)?;
+            } else {
+                self.waiting.push_back((row, due.into()));
+            }
+        }
+        let used = fd.pos;
+        self.pending.drain(..used.min(self.pending.len()));
+        Ok(())
+    }
+
+    /// A large object (`EXTDTA`): the next one the first row waits for.
+    fn object(
+        &mut self,
+        data: &[u8],
+        columns: &[RemoteColumn],
+        sink: RowSink<'_>,
+    ) -> Result<(), ConnectError> {
+        let Some((row, due)) = self.waiting.front_mut() else {
+            return Err(protocol("a large object (EXTDTA) no row waits for"));
+        };
+        if let Some(d) = due.pop_front()
+            && let Some(cell) = row.get_mut(d.at)
+        {
+            *cell = d.read(data).map_err(rep_error)?;
+        }
+        while self.waiting.front().is_some_and(|(_, due)| due.is_empty()) {
+            if let Some((row, _)) = self.waiting.pop_front() {
+                sink(columns, row)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Conn {
     /// DDM characters of `text`: UTF-8 once the Unicode manager is agreed, else EBCDIC.
     fn ddm(&self, text: &str) -> Result<Vec<u8>, ConnectError> {
@@ -222,9 +309,20 @@ impl Conn {
 
     /// The objects of the reply chain to the last command.
     fn reply(&mut self) -> Result<Reply, ConnectError> {
+        self.reply_to(&mut |_, data| Ok(Some(data)))
+    }
+
+    /// [`Conn::reply`] showing each object to `taken` as it arrives: what it returns is kept in the reply, and only
+    /// that counts towards the largest one.
+    fn reply_to(
+        &mut self,
+        taken: &mut dyn FnMut(u16, Vec<u8>) -> Result<Option<Vec<u8>>, ConnectError>,
+    ) -> Result<Reply, ConnectError> {
         let mut out = Vec::new();
         let mut total = 0usize;
-        for _ in 0..100_000 {
+        // (an object taken is counted by who takes it: a server cannot send more than it waits for)
+        let mut structures = 0usize;
+        while structures < 100_000 {
             let d = ddm::read_dss(&mut self.io, self.max_reply)?;
             if !matches!(d.kind, dss::REPLY | dss::OBJECT) {
                 return Err(protocol("a data stream structure that is not a reply"));
@@ -232,19 +330,24 @@ impl Conn {
             if d.corr != self.corr {
                 return Err(protocol("a reply to another request"));
             }
-            total = total.saturating_add(d.data.len());
-            if total > self.max_reply {
-                return Err(ConnectError::new(
-                    ConnectErrorKind::Limit,
-                    format!("{PRODUCT}: an answer larger than {} bytes", self.max_reply),
-                ));
-            }
+            let kept = out.len();
             for (code, data) in ddm::objects(&d.data)? {
-                out.push((code, data.to_vec()));
+                let Some(data) = taken(code, data.to_vec())? else {
+                    continue;
+                };
+                total = total.saturating_add(data.len());
+                if total > self.max_reply {
+                    return Err(ConnectError::new(
+                        ConnectErrorKind::Limit,
+                        format!("{PRODUCT}: an answer larger than {} bytes", self.max_reply),
+                    ));
+                }
+                out.push((code, data));
             }
             if !d.chained {
                 return Ok(out);
             }
+            structures += usize::from(out.len() > kept || d.data.is_empty());
         }
         Err(protocol("a reply chain that does not end"))
     }
@@ -261,7 +364,10 @@ impl Conn {
             }
         }
         for (code, data) in reply {
-            if matches!(*code, cp::SQLCARD | cp::SQLDARD | cp::QRYDSC | cp::QRYDTA) {
+            if matches!(
+                *code,
+                cp::SQLCARD | cp::SQLDARD | cp::QRYDSC | cp::QRYDTA | cp::EXTDTA
+            ) {
                 continue;
             }
             let severity = ddm::param_u16(data, cp::SVRCOD)?.unwrap_or(0);
@@ -286,6 +392,11 @@ impl Conn {
     /// The reply to the last command, failed with its error if it carries one.
     fn checked_reply(&mut self) -> Result<Reply, ConnectError> {
         let r = self.reply()?;
+        self.checked(r)
+    }
+
+    /// `r`, failed with its error if it carries one.
+    fn checked(&self, r: Reply) -> Result<Reply, ConnectError> {
         match self.error_of(&r)? {
             Some(e) => Err(e),
             None => Ok(r),
@@ -557,51 +668,37 @@ impl Conn {
                 nullable: w.nullable,
             });
         }
-        let mut pending: Vec<u8> = Vec::new();
+        let mut rows = Rows {
+            large: slots.iter().any(|s| matches!(s.kind, Kind::Lob { .. })),
+            slots,
+            rep: self.rep,
+            max_value: self.max_value,
+            max_rows,
+            pending: Vec::new(),
+            waiting: VecDeque::new(),
+            kept: 0,
+            ended: false,
+        };
         let mut closed = false;
-        let mut kept = 0usize;
-        let mut reply = r;
+        for (code, data) in &r {
+            match *code {
+                cp::QRYDTA => rows.block(data, &columns, sink)?,
+                cp::EXTDTA => rows.object(data, &columns, sink)?,
+                cp::ENDQRYRM => closed = true,
+                _ => {}
+            }
+        }
         loop {
-            for (code, data) in reply {
-                match code {
-                    cp::QRYDTA => pending.extend_from_slice(&data),
-                    cp::ENDQRYRM => closed = true,
-                    _ => {}
-                }
-            }
-            let mut fd = Fd::new(&pending, self.rep);
-            let mut ended = false;
-            while fd.rest() > 0 {
-                match types::row(&mut fd, &slots, self.max_value) {
-                    Ok(Row::Values(v)) => {
-                        if kept >= max_rows {
-                            return Err(ConnectError::new(
-                                ConnectErrorKind::Limit,
-                                format!("{PRODUCT}: the query returned more than {max_rows} rows"),
-                            ));
-                        }
-                        kept += 1;
-                        sink(&columns, v)?;
-                    }
-                    Ok(Row::Skip) => {}
-                    Ok(Row::End) => {
-                        ended = true;
-                        break;
-                    }
-                    Ok(Row::Error(ca)) => return Err(sql_error(&ca)),
-                    Err(Short::More) => break,
-                    Err(Short::Bad(m)) => return Err(protocol(m)),
-                }
-            }
-            let used = fd.pos;
-            pending.drain(..used.min(pending.len()));
-            if closed && !ended && !pending.is_empty() {
+            if closed && !rows.ended && !rows.pending.is_empty() {
                 return Err(protocol("a message ended early"));
             }
-            if ended || closed {
+            if !rows.waiting.is_empty() {
+                return Err(protocol("a row without its large object (EXTDTA)"));
+            }
+            if rows.ended || closed {
                 break;
             }
-            if pending.len() > self.max_reply {
+            if rows.pending.len() > self.max_reply {
                 return Err(ConnectError::new(
                     ConnectErrorKind::Limit,
                     format!("{PRODUCT}: a row larger than {} bytes", self.max_reply),
@@ -614,13 +711,28 @@ impl Conn {
                 more = more.bytes(cp::QRYINSID, id);
             }
             more = more.u16(cp::MAXBLKEXT, 0xFFFF);
+            if rows.large {
+                // (those of every row of the block; by default a block would hold one row)
+                more = more.u8(cp::RTNEXTDTA, RTNEXTALL);
+            }
             self.send(&more, None)?;
-            reply = self.checked_reply()?;
+            let mut moved = false;
+            let reply = self.reply_to(&mut |code, data| {
+                match code {
+                    cp::QRYDTA if data.is_empty() => return Ok(Some(data)),
+                    cp::QRYDTA => {
+                        moved = true;
+                        rows.block(&data, &columns, sink)?;
+                    }
+                    cp::EXTDTA => rows.object(&data, &columns, sink)?,
+                    _ => return Ok(Some(data)),
+                }
+                Ok(None)
+            })?;
+            let reply = self.checked(reply)?;
+            closed = reply.iter().any(|(c, _)| *c == cp::ENDQRYRM);
             // an empty block would have the client ask again forever
-            if !reply
-                .iter()
-                .any(|(c, d)| *c == cp::ENDQRYRM || (*c == cp::QRYDTA && !d.is_empty()))
-            {
+            if !closed && !moved {
                 return Err(protocol("a continued query without data or end"));
             }
         }

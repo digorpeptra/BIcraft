@@ -79,6 +79,8 @@ pub enum ImageTarget {
         object: String,
         prop: String,
     },
+    /// The icon of the value chosen in the window of the values' icons (`crate::value_icons_ui`).
+    ValueIcon,
 }
 
 /// The text box being edited in place.
@@ -214,8 +216,10 @@ pub struct ActionForm {
 pub struct ImageForm {
     pub sel: VisualSel,
     pub scaling: String,
-    /// Of a button: its `part` (fill or icon) and its state.
+    /// Of a button: its `part` (fill or icon) and its state. Of a chart: `plot_area`, without a state.
     pub button: Option<(String, String)>,
+    /// How the image of a chart's plot area is laid (`crate::page_ground_ui`), and how it was.
+    pub laid: (Value, Value),
 }
 
 /// The page format window's values (the snapshot's at opening; only what changed is sent).
@@ -232,6 +236,8 @@ pub struct PageForm {
     pub width: f32,
     pub height: f32,
     pub valign: String,
+    /// How the background's image is laid (`crate::page_ground_ui`).
+    pub laid: Value,
     pub start: Box<Option<PageForm>>,
 }
 
@@ -434,6 +440,8 @@ pub fn measures(app: &App) -> Vec<String> {
             }
         }
     }
+    let own = crate::panes::report_measures(&l.snap).into_iter();
+    out.extend(own.map(|(_, n, _)| crate::panes::measure_text(&n)));
     out.sort();
     out.dedup();
     out
@@ -487,7 +495,8 @@ pub fn intercept(app: &mut App, id: &str, params: &Value) -> bool {
         {
             let Some(sel) = sel else { return false };
             let of = vtype(app, &sel);
-            if of.eq_ignore_ascii_case("actionButton") {
+            let plot = params.get("part").and_then(Value::as_str) == Some(PLOT);
+            if plot || of.eq_ignore_ascii_case("actionButton") {
                 let given =
                     |k: &str, def: &str| params.get(k).and_then(Value::as_str).unwrap_or(def).to_string();
                 open_button_image(app, &sel, &given("part", "fill"), &given("state", "default"));
@@ -514,6 +523,7 @@ pub fn intercept(app: &mut App, id: &str, params: &Value) -> bool {
                 sel,
                 scaling,
                 button: None,
+                laid: (Value::Null, Value::Null),
             });
             true
         }
@@ -531,19 +541,30 @@ pub fn intercept(app: &mut App, id: &str, params: &Value) -> bool {
     }
 }
 
-/// Opens the image window on the `part` (fill or icon) of a button in `state`.
+/// The part of a chart that lies under its plot.
+const PLOT: &str = "plot_area";
+
+/// Opens the image window on the `part` (fill or icon) of a button in `state`, or on a chart's plot area.
 pub fn open_button_image(app: &mut App, sel: &VisualSel, part: &str, state: &str) {
+    let state = if part == PLOT { "" } else { state };
     let at = match state {
+        "" => "/format/plot_area/image_fit".to_string(),
         "default" => format!("/button/{part}_image/fit"),
         s => format!("/button/states/{s}/{part}_image/fit"),
     };
-    let scaling = snap_visual(app, &sel.page, &sel.visual)
+    let drawn = snap_visual(app, &sel.page, &sel.visual);
+    let scaling = drawn
         .and_then(|v| v.pointer(&at).and_then(Value::as_str).map(str::to_string))
         .unwrap_or_else(|| "fit".into());
+    let laid = drawn
+        .and_then(|v| v.pointer("/format/plot_area/laid").cloned())
+        .filter(|_| part == PLOT)
+        .unwrap_or(Value::Null);
     app.cmd.rich.image = Some(ImageForm {
         sel: sel.clone(),
         scaling,
         button: Some((part.to_string(), state.to_string())),
+        laid: (laid.clone(), laid),
     });
 }
 
@@ -553,6 +574,7 @@ fn has_button_image(app: &App, f: &ImageForm) -> bool {
         return false;
     };
     let at = match state.as_str() {
+        "" => "/format/plot_area/image".to_string(),
         "default" => format!("/button/{part}_image"),
         s => format!("/button/states/{s}/{part}_image"),
     };
@@ -678,6 +700,13 @@ fn bookmark_list(app: &App) -> Vec<(String, String)> {
         .collect()
 }
 
+/// How the image of page `p`'s background is laid; null: as it is.
+fn laid_of(p: &Value) -> Value {
+    p.pointer("/background_image/laid")
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
 fn open_page_format(app: &mut App, page: &str) {
     let p = snap_page(app, page).unwrap_or(Value::Null);
     let n = |k: &str, d: f64| p.get(k).and_then(Value::as_f64).unwrap_or(d);
@@ -710,6 +739,7 @@ fn open_page_format(app: &mut App, page: &str) {
             .and_then(Value::as_str)
             .unwrap_or("top")
             .to_string(),
+        laid: laid_of(&p),
         start: Box::new(None),
     };
     *f.start = Some(f.clone());
@@ -815,8 +845,10 @@ pub fn send_image(
             run(app, "image.set", p, Step::Committed);
         }
         ImageTarget::Button { sel, part, state } => {
-            let mut p =
-                json!({"page": sel.page, "visual": sel.visual, "name": name, "part": part, "state": state});
+            let mut p = json!({"page": sel.page, "visual": sel.visual, "name": name, "part": part});
+            if !state.is_empty() {
+                p["state"] = json!(state);
+            }
             if let Some(d) = data {
                 p["data"] = json!(d);
             }
@@ -836,6 +868,7 @@ pub fn send_image(
             }
             run(app, "page.format", p, Step::Committed);
         }
+        ImageTarget::ValueIcon => crate::value_icons_ui::brought(app, name, data, path),
         ImageTarget::Pattern { sel, object, prop } => {
             // (the command names an image as its file, or as the report does)
             let value = if crate::motif_ui::is(&object, &prop) {
@@ -1590,8 +1623,10 @@ fn image_window(app: &mut App, ctx: &egui::Context) {
     let mut close = false;
     let (mut apply, mut replace, mut remove) = (false, false, false);
     let has = f.button.is_none() || has_button_image(app, &f);
+    let plot = f.button.as_ref().is_some_and(|b| b.0 == PLOT);
     let title = match f.button.as_ref().map(|b| b.0.as_str()) {
         Some("icon") => l.t("Button icon", "Icône du bouton"),
+        Some(PLOT) => l.t("Plot area image", "Image de la zone de tracé"),
         Some(_) => l.t("Button image", "Image du bouton"),
         None => l.t("Image", "Image"),
     };
@@ -1606,6 +1641,13 @@ fn image_window(app: &mut App, ctx: &egui::Context) {
                 let name = ui.label(l.t("Scaling", "Mise à l'échelle")).id;
                 scaling_combo(ui, l, "bicraft-image-scaling", name, &mut f.scaling);
             });
+            if plot {
+                egui::Grid::new("bicraft-image-laid")
+                    .num_columns(2)
+                    .show(ui, |ui| {
+                        crate::page_ground_ui::rows(ui, l, &mut f.laid.0, has, false);
+                    });
+            }
             let primary = widgets::Primary {
                 label: l.t("Apply scaling", "Appliquer la mise à l'échelle"),
                 enabled: has,
@@ -1638,10 +1680,14 @@ fn image_window(app: &mut App, ctx: &egui::Context) {
         let mut p = json!({"page": f.sel.page, "visual": f.sel.visual});
         if let Some((part, state)) = &f.button {
             p["part"] = json!(part);
-            p["state"] = json!(state);
+            if !state.is_empty() {
+                p["state"] = json!(state);
+            }
         }
         if remove {
             p["remove"] = json!(true);
+        } else if f.laid.0 != f.laid.1 {
+            p["mosaic"] = f.laid.0.get("mosaic").cloned().unwrap_or_default();
         } else {
             p["scaling"] = json!(f.scaling);
         }
@@ -1993,6 +2039,8 @@ fn page_window(app: &mut App, ctx: &egui::Context) {
     let mut apply = false;
     let mut pick: Option<bool> = None;
     let mut remove: Option<bool> = None;
+    let there = snap_page(app, &f.page).unwrap_or(Value::Null);
+    let image = there.get("background_image").is_some();
     egui::Window::new(l.t("Page format", "Format de la page"))
         .id(Id::unique("bicraft-page-format"))
         .open(&mut open)
@@ -2067,6 +2115,10 @@ fn page_window(app: &mut App, ctx: &egui::Context) {
                                     sc,
                                 );
                                 ui.end_row();
+                                if background && crate::page_ground_ui::rows(ui, l, &mut f.laid, image, true)
+                                {
+                                    pick = Some(true);
+                                }
                             });
                     });
                     ui.separator();
@@ -2150,8 +2202,15 @@ fn page_window(app: &mut App, ctx: &egui::Context) {
         let mut p = json!({"page": page});
         p[k] = Value::Null;
         run(app, "page.format", p, Step::Committed);
+        if background {
+            f.laid = Value::Null;
+        }
     }
     if apply {
+        // (an image chosen or taken away while the window was open)
+        if let Some(start) = f.start.as_mut() {
+            start.laid = laid_of(&there);
+        }
         if let Some(p) = page_changes(&f) {
             run(app, "page.format", p, Step::Committed);
         }
@@ -2203,6 +2262,7 @@ pub fn page_changes(f: &PageForm) -> Option<Value> {
     if f.valign != start.valign {
         p.insert("vertical_alignment".into(), json!(f.valign));
     }
+    p.extend(crate::page_ground_ui::changes(&start.laid, &f.laid));
     if p.is_empty() {
         return None;
     }
@@ -2240,6 +2300,7 @@ mod tests {
             width: 1280.0,
             height: 720.0,
             valign: "top".into(),
+            laid: Value::Null,
             start: Box::new(None),
         };
         *f.start = Some(f.clone());

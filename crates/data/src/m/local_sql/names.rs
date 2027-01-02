@@ -607,6 +607,42 @@ fn function(name: &str) -> Option<&'static str> {
         "year" => "\"year\"",
         "month" => "\"month\"",
         "day" => "\"day\"",
+        "extract" => "main.date_part",
+        "date_part" => "date_part",
+        "datepart" => "datepart",
+        "date_diff" => "date_diff",
+        "datediff" => "datediff",
+        "decade" => "\"decade\"",
+        "century" => "\"century\"",
+        "millennium" => "\"millennium\"",
+        "quarter" => "\"quarter\"",
+        "week" => "\"week\"",
+        "weekofyear" => "weekofyear",
+        "isoyear" => "isoyear",
+        "yearweek" => "yearweek",
+        "dayofweek" => "dayofweek",
+        "weekday" => "weekday",
+        "isodow" => "isodow",
+        "dayofyear" => "dayofyear",
+        "dayofmonth" => "dayofmonth",
+        "hour" => "\"hour\"",
+        "minute" => "\"minute\"",
+        "second" => "\"second\"",
+        "epoch" => "epoch",
+        "epoch_ms" => "epoch_ms",
+        "dayname" => "dayname",
+        "monthname" => "monthname",
+        "last_day" => "last_day",
+        "make_date" => "make_date",
+        "left" => "\"left\"",
+        "right" => "\"right\"",
+        "split_part" => "split_part",
+        "contains" => "contains",
+        "starts_with" => "starts_with",
+        "prefix" => "prefix",
+        "ends_with" => "ends_with",
+        "suffix" => "suffix",
+        "median" => "median",
         _ => return None,
     })
 }
@@ -757,6 +793,9 @@ fn frame(f: &Frame) -> Option<String> {
 
 /// A subquery as DuckDB prints it.
 fn query(q: &Query, out: &mut String) -> Result<(), String> {
+    if q.ctes.iter().any(|c| c.recursive) {
+        return Err("WITH RECURSIVE".into());
+    }
     for (i, c) in q.ctes.iter().enumerate() {
         out.push_str(if i == 0 { "WITH " } else { ", " });
         ident(&c.name, out);
@@ -1092,6 +1131,27 @@ fn print(e: &Expr, out: &mut String) -> Result<(), String> {
             expr,
             pattern,
             insensitive,
+            escape: Some(escape),
+            not,
+        } => {
+            out.push_str(match (not, insensitive) {
+                (false, false) => "main.like_escape(",
+                (true, false) => "main.not_like_escape(",
+                (false, true) => "main.ilike_escape(",
+                (true, true) => "main.not_ilike_escape(",
+            });
+            print(expr, out)?;
+            out.push_str(", ");
+            print(pattern, out)?;
+            out.push_str(", ");
+            print(&Expr::Str(escape.clone()), out)?;
+            out.push(')');
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            insensitive,
+            escape: None,
             not,
         } => {
             out.push('(');

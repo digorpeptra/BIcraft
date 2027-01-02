@@ -21,7 +21,7 @@ use super::map_density::{self as density, Asked, Field, Grid, Scale};
 use super::map_own::{self, Own};
 use super::map_plan::{PLANS, Plan, Pose, Shape, great_circle, wrapped};
 use super::{
-    Out, PAD, cell_label, cell_num, cell_text, circle, compact, fit, highlighted, hl_num, lang_of, legend,
+    Out, PAD, cell_label, cell_num, cell_text, circle, fit, highlighted, hl_num, lang_of, legend,
     legend_aside, legend_foot, legend_place, legend_row, legend_title, line, look_of, named, opt_bool,
     opt_color, opt_enum, opt_num, options_of, other_ink, places_of, poly, rect, rows_of, text_in,
 };
@@ -32,7 +32,7 @@ use crate::legends::Key;
 use crate::look::{Look, Tint, contrast, mix, text_w, width_units};
 use crate::places::{self, Beside, Meaning, Miss, Place};
 use crate::regions::regions;
-use crate::spec::{Prim, TextOpts, dressed, r2, unit_text};
+use crate::spec::{Prim, TextOpts, dressed, r2};
 
 /// Most rows read.
 pub use crate::cuts::MAX_ROWS;
@@ -1743,7 +1743,16 @@ fn drawn(input: &Value, d: &MapData, w: f64, h: f64) -> Out {
         &lit.label,
     );
     let tg = text_in(input, "legend", k.name, &k.label);
-    let write = |v: f64, most: f64| unit_text(&tl, v, most, lang, compact(v, None, lang));
+    // (a number of places is no amount)
+    let places =
+        !sized || style == "density" && opt_enum(o, "densityBy", &["sum", "count"], "sum") == "count";
+    let format = if places {
+        ""
+    } else {
+        super::format_in(input, VALUE)
+    };
+    let unit = super::unit_of(input, format, lang);
+    let write = |v: f64, most: f64| unit.label(&tl, v, most, lang, unit.short(v, format, lang));
     let place = legend_place(input, "Top", w, h);
     let dense = style == "density";
     // the density, over the map as it is with its legend in a row

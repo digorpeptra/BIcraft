@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::{GIVEN, MAGIC, TEST_ON, TOLD, fill_now, load, write};
+use super::super::crc_file::Out;
+use super::{GIVEN, MAGIC, TEST_ON, TOLD, fill_now, load, write, write_columns};
 use crate::Session;
 use crate::preview::Agg;
 use crate::preview::general::V;
@@ -588,6 +589,31 @@ fn a_damaged_or_hostile_file_of_facts_gives_nothing_and_goes() {
     assert!(!kept(vec![(Agg::Count, V::Num(11.0))]));
     assert!(!kept(vec![(Agg::Distinct, V::Num(1.5))]));
     assert!(!kept(vec![(Agg::Sum, V::Num(1.0)), (Agg::Sum, V::Num(2.0))]));
+}
+
+/// What follows the head of a file, for [`super::super::fuzz`]: an answer of each type, and each count.
+pub(crate) fn seed() -> Vec<u8> {
+    let key = |c: &str| ("sales".to_string(), c.to_string());
+    let whole = vec![
+        (Agg::Sum, V::whole(-7)),
+        (Agg::Max, V::whole(i64::MAX)),
+        (Agg::Avg, V::Num(-2.5)),
+        (Agg::Count, V::Num(9.0)),
+        (Agg::CountBlank, V::Num(1.0)),
+        (Agg::Distinct, V::Num(4.0)),
+        (Agg::DistinctNoBlank, V::Num(3.0)),
+        (Agg::CountRows, V::Num(10.0)),
+    ];
+    let others = vec![
+        (Agg::Min, V::Date(45_000.25)),
+        (Agg::Max, V::Bool(true)),
+        (Agg::Sum, V::Cur(1_234_500)),
+        (Agg::Median, V::Blank),
+    ];
+    let columns = [(key("qty"), (10, whole)), (key("day"), (10, others))];
+    let mut w = Out::new(Vec::new(), u64::MAX);
+    write_columns(&mut w, &columns.into_iter().collect()).unwrap();
+    w.finish().unwrap()
 }
 
 /// Under a budget that holds one column, what was found of the others still answers, and none is read again.

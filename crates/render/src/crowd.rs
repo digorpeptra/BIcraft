@@ -92,6 +92,8 @@ pub struct Asked {
     pub log: [bool; 2],
     /// Rows kept whatever is drawn: those of the highest Y, for their labels.
     pub top: usize,
+    /// The column of its small multiples: each panel keeps its own points, and none is a heat map.
+    pub part: Option<usize>,
     /// The visual cuts the rows it is given into cells itself: only more of them are cut here.
     pub cuts_itself: bool,
 }
@@ -354,12 +356,15 @@ pub fn of_rows(a: &Asked, rows: &dyn Rows) -> Option<Found> {
     let p = Points::of(a, rows);
     let n = p.len();
     let heat = match a.drawing {
+        _ if a.part.is_some() => false,
         Drawing::Heat => !a.cuts_itself || n > a.shown,
         Drawing::Points => false,
         Drawing::Auto => n > a.many,
     };
     let most = match a.drawing {
         Drawing::Points => MOST,
+        // (the panels share as many as one chart can draw in time)
+        _ if a.part.is_some() => MANY,
         _ => a.shown,
     };
     if n == 0 || (!heat && n <= most) {
@@ -375,7 +380,10 @@ pub fn of_rows(a: &Asked, rows: &dyn Rows) -> Option<Found> {
     }
     let top = p.top(a.top);
     if !heat {
-        let mut kept = sample(&p, most, a.log);
+        let mut kept = match a.part {
+            Some(part) => sample_by(&p, rows, part, most, a.log),
+            None => sample(&p, most, a.log),
+        };
         kept.extend(top);
         kept.sort_unstable();
         kept.dedup();
@@ -446,7 +454,7 @@ pub fn of_rows(a: &Asked, rows: &dyn Rows) -> Option<Found> {
         .collect();
     let colors: Vec<Option<f64>> = cells
         .values()
-        .map(|c| (c.color.1 > 0).then(|| c.color.0 / c.color.1 as f64))
+        .map(|c| (c.color.1 > 0).then_some(c.color.0 / c.color.1 as f64))
         .collect();
     let mut told = told(
         a,
@@ -572,6 +580,67 @@ fn sample(p: &Points, most: usize, log: [bool; 2]) -> Vec<usize> {
     kept.sort_unstable();
     kept.dedup();
     kept
+}
+
+/// As [`sample`], of each part of the points that column `part` tells: a part has its share of `most`, and as many as
+/// if all were as large when it has fewer.
+fn sample_by(p: &Points, rows: &dyn Rows, part: usize, most: usize, log: [bool; 2]) -> Vec<usize> {
+    let mut parts: HashMap<_, Vec<usize>> = HashMap::new();
+    for k in 0..p.len() {
+        parts.entry(rows.cell(p.row(k), part).id()).or_default().push(k);
+    }
+    let each = (most / parts.len().max(1)).max(1);
+    let mut kept = Vec::new();
+    for l in parts.into_values() {
+        let share = most.saturating_mul(l.len()) / p.len().max(1);
+        if l.len() <= share.max(each) {
+            kept.extend(l);
+            continue;
+        }
+        let own = Points {
+            rows: l.clone(),
+            unplaced: 0,
+            x: l.iter().map(|k| p.at(*k).0).collect(),
+            y: l.iter().map(|k| p.at(*k).1).collect(),
+        };
+        let of = sample(&own, share.max(each), log);
+        kept.extend(of.into_iter().map(|k| own.row(k)));
+    }
+    kept
+}
+
+/// At most `most` of the points `placed` (each its row, its X and its Y), spread over the plot as a sample is: their
+/// rows, in their order.
+pub fn spread(placed: &[(usize, f64, f64)], most: usize) -> Vec<usize> {
+    if placed.len() <= most {
+        return placed.iter().map(|p| p.0).collect();
+    }
+    let p = of_placed(placed);
+    sample(&p, most, [false; 2])
+        .into_iter()
+        .map(|k| p.row(k))
+        .collect()
+}
+
+fn of_placed(placed: &[(usize, f64, f64)]) -> Points {
+    Points {
+        rows: placed.iter().map(|p| p.0).collect(),
+        unplaced: 0,
+        x: placed.iter().map(|p| p.1).collect(),
+        y: placed.iter().map(|p| p.2).collect(),
+    }
+}
+
+/// What is said of a sample of `drawn` of the points `placed`, which are `points` in all.
+pub fn told_sample(placed: &[(usize, f64, f64)], points: usize, drawn: usize) -> Value {
+    let p = of_placed(placed);
+    json!({
+        "mode": "sample",
+        "points": points,
+        "x": extent(&p.x),
+        "y": extent(&p.y),
+        "drawn": drawn,
+    })
 }
 
 /// Side of the squares in which only the last point drawn answers, in pixels.

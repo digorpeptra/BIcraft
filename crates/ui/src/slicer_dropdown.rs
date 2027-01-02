@@ -178,13 +178,21 @@ pub fn list(
     let edit = crate::text_box::TextEdit::singleline(&mut p.search)
         .char_limit(200)
         .hint_text(l.t("Search", "Rechercher"))
-        .desired_width(if sheet { ui.available_width() } else { 240.0 });
+        .desired_width(match p.over {
+            _ if sheet => ui.available_width(),
+            Some(o) => o.width().max(120.0),
+            None => 240.0,
+        });
     let edit = if sheet {
         edit.min_size(egui::Vec2::splat(crate::phone::THUMB))
     } else {
         edit
     };
     let r = ui.add(edit);
+    // (over the box the reader clicked: they type at once)
+    if p.fresh && p.over.is_some() && !sheet {
+        r.request_focus();
+    }
     let name = l.t("Search the values", "Rechercher les valeurs");
     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, name));
     let query = p.search.trim().to_string();

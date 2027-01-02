@@ -391,6 +391,24 @@ fn count_arg<'c, 'a: 'c>(
     Ok(x.trunc() as i64)
 }
 
+/// [`count_arg`] of `LEFT`, `RIGHT` and `MID` ([`pieces::nearest`]).
+fn nearest_arg<'c, 'a: 'c>(
+    r: &mut impl Reads<'c, 'a>,
+    args: &[Option<Expr>],
+    i: usize,
+    default: i64,
+    s: &Scope,
+) -> Result<i64, Fail> {
+    let Some(e) = arg(args, i) else {
+        return Ok(default);
+    };
+    let x = num(&r.scalar(e, s)?)?.unwrap_or(0.0);
+    if !x.is_finite() || x.abs() > 1.0e9 {
+        return dax_error("a number out of range");
+    }
+    Ok(pieces::nearest(x) as i64)
+}
+
 /// Evaluates a function [`handles`] accepts.
 pub(super) fn function<'c, 'a: 'c, R: Reads<'c, 'a>>(
     r: &mut R,
@@ -424,14 +442,14 @@ pub(super) fn function<'c, 'a: 'c, R: Reads<'c, 'a>>(
         "LEN" => Ok(V::Num(pieces::length(&text(r)?) as f64)),
         "LEFT" | "RIGHT" => {
             let t = Cow::Owned(text(r)?);
-            let n = count_arg(r, args, 1, 1, s)?;
+            let n = nearest_arg(r, args, 1, 1, s)?;
             let cut = if up == "LEFT" { pieces::left } else { pieces::right };
             Ok(V::Text(cut(t, n)?.into_owned()))
         }
         "MID" => {
             let t = Cow::Owned(text(r)?);
-            let start = count_arg(r, args, 1, 1, s)?;
-            let n = count_arg(r, args, 2, 0, s)?;
+            let start = nearest_arg(r, args, 1, 1, s)?;
+            let n = nearest_arg(r, args, 2, 0, s)?;
             Ok(V::Text(pieces::mid(t, start, n)?.into_owned()))
         }
         "TRIM" => Ok(V::Text(pieces::trimmed(Cow::Owned(text(r)?)).into_owned())),
@@ -459,8 +477,8 @@ pub(super) fn function<'c, 'a: 'c, R: Reads<'c, 'a>>(
             let t = text(r)?;
             let n = count_arg(r, args, 1, 0, s)?;
             let made = pieces::repeated(&t, n)?;
-            r.eng().tick_text(made.as_ref().map_or(0, String::len))?;
-            Ok(made.map_or(V::Blank, V::Text))
+            r.eng().tick_text(made.len())?;
+            Ok(V::Text(made))
         }
         "CONCATENATE" => {
             let a = r.scalar(need(args, 0, up)?, s)?;
@@ -655,7 +673,8 @@ pub(super) fn time_part(up: &str, v: &V) -> Result<V, Fail> {
     let Some(x) = num(v)? else {
         return Ok(V::Blank);
     };
-    let secs = seconds_into(x);
+    // (of a number, no date: `Moment::of_number`)
+    let secs = seconds_into(if matches!(v, V::Date(_)) { x } else { x.abs() });
     Ok(V::Num(match up {
         "HOUR" => secs / 3600,
         "MINUTE" => secs / 60 % 60,

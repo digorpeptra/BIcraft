@@ -10,9 +10,11 @@ use serde_json::{Value, json};
 
 use super::table::{BAR, Scroll, carded, scroll_bar, value_text, value_text_as, whole};
 use super::{
-    Out, PAD, cell_num, est, lang_of, opt_color, opt_enum, opt_num, outlined, own_format, poly, rect,
+    Out, PAD, cell_num, est, lang_of, opt_bool, opt_color, opt_enum, opt_num, outlined, own_format, poly,
+    rect,
 };
 use crate::clear::wrapped;
+use crate::identity::{wider, wider_in};
 use crate::look::{Look, mix, text_w};
 use crate::room;
 use crate::spec::{Prim, TextOpts, dressed, text};
@@ -239,7 +241,7 @@ pub(super) fn layout(
             }
         })
         .collect();
-    // the columns: the rank, the name, the places, the value, the gap; in a narrow visual the gap
+    // the columns: the rank, the name, the places, the value, the gap when it is asked for; in a narrow visual the gap
     // gives way first, then the places
     let mut vs = if own > 0.0 {
         own
@@ -247,20 +249,33 @@ pub(super) fn layout(
         (rh * 0.42).clamp(12.0, 22.0)
     };
     let small = k.name.min(vs);
+    // (the letters of an identity's font are wider than the layouts take one to be)
+    let (fv, fl) = (wider_in(k, "values", t.values), wider_in(k, "names", t.labels));
+    let (fnm, fk) = (wider_in(k, "names", t.names), wider(k, "names"));
     let widest =
         |f: &dyn Fn(&Row) -> &str, size: f64| list.iter().map(|r| est(f(r), size)).fold(0.0, f64::max);
-    let chip = (widest(&|r| &r.rank, k.name) + 12.0).max(ROW.min(rh));
-    let named = |s: &str| if head > 0.0 { est(s, ls).min(110.0) } else { 0.0 };
+    let chip = (widest(&|r| &r.rank, k.name) * fk + 12.0).max(ROW.min(rh));
+    let named = |s: &str| {
+        if head > 0.0 {
+            (est(s, ls) * fl).min(110.0)
+        } else {
+            0.0
+        }
+    };
     let (places, to_first) = (word(lang, "Places"), word(lang, "Gap to the first"));
-    let mut wv = widest(&|r| &r.value, vs).max(named(field));
-    let mut wg = widest(&|r| &r.gap, small).max(named(to_first));
-    let moves = widest(&|r| &r.moved, small);
+    let mut wv = (widest(&|r| &r.value, vs) * fv).max(named(field));
+    let mut wg = if opt_bool(o, "rankGap", true) {
+        (widest(&|r| &r.gap, small) * fk).max(named(to_first))
+    } else {
+        0.0
+    };
+    let moves = widest(&|r| &r.moved, small) * fk;
     let mut wm = if moves > 0.0 {
         (moves + MARK + 4.0).max(named(places))
     } else {
         0.0
     };
-    let least_name = widest(&|r| &r.name, ns).min(ns * 0.55 * 8.0);
+    let least_name = widest(&|r| &r.name, ns).min(ns * 0.55 * 8.0) * fnm;
     let left = rw - chip - 2.0 * 10.0;
     let takes = |c: f64| if c > 0.0 { c + COL } else { 0.0 };
     if least_name + takes(wm) + takes(wv) + takes(wg) > left {
@@ -272,14 +287,18 @@ pub(super) fn layout(
     // its title is written whole where the names leave it the room
     if wg > 0.0 && head > 0.0 {
         let free = left - least_name - takes(wm) - takes(wv) - COL;
-        wg = wg.max(est(to_first, ls).min(free));
+        wg = wg.max((est(to_first, ls) * fl).min(free));
     }
-    wv = wv.min((left - ns * 0.55 * 4.0 - COL).max(left * 0.4)).max(0.0);
+    // (figures of a size set larger than their column leave the names as much as the others do)
+    let kept = if own > 0.0 {
+        least_name
+    } else {
+        ns * 0.55 * 4.0 * fnm
+    };
+    wv = wv.min((left - kept - COL).max(left * 0.4)).max(0.0);
     // a value too wide for its column is written smaller, before it is cut
-    let long = widest(&|r| &r.value, 1.0).max(0.55);
-    if own <= 0.0 {
-        vs = vs.min((wv / long - 0.01).max(8.0));
-    }
+    let long = widest(&|r| &r.value, 1.0).max(0.55) * fv;
+    vs = vs.min((wv / long - 0.01).max(8.0));
     let end = rw - 10.0;
     let x_value = end - takes(wg);
     let x_moves = x_value - wv - takes(wm);
@@ -288,7 +307,7 @@ pub(super) fn layout(
     if head > 0.0 {
         let y = top + ls / 2.0 + 1.0;
         let mut title = |x: f64, s: &str, room: f64, a: &'static str| {
-            let s = room::name(s, ls, room);
+            let s = room::name(s, ls, room / fl);
             if !s.is_empty() {
                 out.prims
                     .push(dressed(text_w(x, y, s, ls, &k.text, a, 0.0, 400), t.labels));
@@ -343,7 +362,7 @@ pub(super) fn layout(
             0.0,
             700,
         ));
-        let name = room::name(&r.name, ns, wn);
+        let name = room::name(&r.name, ns, wn / fnm);
         if !name.is_empty() {
             out.prims.push(dressed(
                 text_w(x_name, y, name, ns, &k.label, "start", 0.0, 600),
@@ -376,7 +395,7 @@ pub(super) fn layout(
                 600,
             ));
         }
-        let value = room::name(&r.value, vs, wv);
+        let value = room::name(&r.value, vs, wv / fv);
         if !value.is_empty() {
             let p = dressed(text_w(x_value, y, value, vs, &k.label, "end", 0.0, 700), t.values);
             out.prims.push(valued(input, o, r.row, p));

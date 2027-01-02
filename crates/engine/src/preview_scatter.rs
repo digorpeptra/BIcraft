@@ -115,25 +115,94 @@ pub(crate) fn drawing(v: &Visual) -> Drawing {
 
 /// How many points Power BI shows of its scatter chart `v`: its General card's number of data points (the
 /// public theme schema's `general.dataVolume`, "Adjust the data point limit for this chart"), else its usual
-/// one.
+/// one. The one a theme sets is written in the chart evaluated ([`with_theme`]).
 pub(crate) fn volume(v: &Visual) -> usize {
-    let n = v
-        .visual_extra
+    match set_volume(v) {
+        Some(n) if n >= 1.0 => (n as usize).min(crowd::MANY),
+        _ => crowd::USUAL,
+    }
+}
+
+/// The number of data points the scatter chart `v` has of its own.
+fn set_volume(v: &Visual) -> Option<f64> {
+    v.visual_extra
         .get("objects")
         .and_then(|o| o.get("general"))
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .find_map(|e| e.pointer("/properties/dataVolume/expr/Literal/Value")?.as_str())
-        .and_then(|t| t.trim_end_matches(['L', 'D']).parse::<f64>().ok());
-    match n {
-        Some(n) if n >= 1.0 => (n as usize).min(crowd::MANY),
-        _ => crowd::USUAL,
-    }
+        .and_then(|t| t.trim_end_matches(['L', 'D']).parse::<f64>().ok())
 }
 
-/// What `v` asks for its points; `None` for a visual that is no scatter chart nor a map of places, or whose places are not told by
-/// one row each: small multiples, a play axis, values worked out after the evaluation.
+/// The number of data points that `theme` sets for Power BI's scatter chart `v`, which has none of its own.
+pub(crate) fn theme_volume(v: &Visual, theme: Option<&crate::theme::Theme>) -> Option<u32> {
+    if !is_classic(v) || set_volume(v).is_some() {
+        return None;
+    }
+    let said = crate::theme::visual_sources(v, theme, "general");
+    let n = said.into_iter().rev().find_map(|(entry, from_theme)| {
+        crate::theme::entry_value(entry, "dataVolume", from_theme, theme)?.as_f64()
+    })?;
+    (n >= 1.0).then_some((n as usize).min(crowd::MANY) as u32)
+}
+
+/// The scatter chart `v` with the number of data points its theme sets, as if it were its own: what evaluates a
+/// chart has no theme at hand. `None`: the chart as it is.
+pub(super) fn with_theme(v: &Visual, theme: Option<&crate::theme::Theme>) -> Option<Visual> {
+    let n = theme_volume(v, theme)?;
+    let mut v = v.clone();
+    let objects = v.visual_extra.entry("objects").or_insert_with(|| json!({}));
+    let general = objects
+        .as_object_mut()?
+        .entry("general")
+        .or_insert_with(|| json!([]));
+    let set = json!({"properties": {"dataVolume": {"expr": {"Literal": {"Value": format!("{n}L")}}}}});
+    general.as_array_mut()?.push(set);
+    Some(v)
+}
+
+/// Chooses what scatter chart `v` draws among the rows `part` of its result, all of them, once the values that are
+/// worked out after the evaluation ("Show value as", visual calculations) are there, and writes it in `d`. The rows a click asks for are left as
+/// [`finish_data`] leaves them.
+pub(super) fn chosen_later(
+    st: &mut State,
+    v: &Visual,
+    part: &mut every::Part,
+    d: &mut Value,
+) -> Result<(), String> {
+    let (Some(a), Some(o)) = (asked(v), d.as_object_mut()) else {
+        return Ok(());
+    };
+    let whole = o.get("total_rows").and_then(Value::as_u64) == u64::try_from(part.rows.count()).ok();
+    let want = st.scatter_want.take();
+    if !whole {
+        return Ok(());
+    }
+    let all = || (0..part.rows.count()).collect::<Vec<_>>();
+    let (rows, told) = match &want {
+        Some(Want::Part(p)) => (p.rows(&a, &part.rows)?, Value::Null),
+        Some(_) => (all(), Value::Null),
+        None => drawn(v, &a, &part.rows).map_or_else(|| (all(), Value::Null), |f| (f.rows, f.told)),
+    };
+    for key in every::DRESSED {
+        o.remove(key);
+    }
+    let (first, dressed) = part.window(&rows);
+    o.insert("rows".into(), first);
+    dressed.put(o);
+    o.insert("truncated".into(), json!(false));
+    if told.is_object() {
+        o.insert(crowd::KEY.into(), told);
+    }
+    if matches!(want, Some(Want::Every)) {
+        let none = columns::ColumnRows::of_rows(Vec::new(), 0, 0);
+        st.scatter_rows = none.map(|none| std::mem::replace(&mut part.rows, none));
+    }
+    Ok(())
+}
+
+/// What `v` asks for its points; `None` for a visual that is no scatter chart nor a map of places.
 pub(crate) fn asked(v: &Visual) -> Option<Asked> {
     let own = pack(v);
     // (a map's bubbles at the places two measures give: Power BI samples them as a scatter chart's)
@@ -145,10 +214,8 @@ pub(crate) fn asked(v: &Visual) -> Option<Asked> {
         return None;
     }
     let at = |role: &str| v.fields.iter().position(|b| b.role.eq_ignore_ascii_case(role));
-    if v.fields.iter().any(|b| b.show_as.is_some())
-        || (own.is_none() && ["Play", "Rows", "PathID"].iter().any(|r| at(r).is_some()))
-        || viscalc::split(v).is_some_and(|s| s.has_calculations())
-    {
+    // (the points of a path are joined: none is left out)
+    if own.is_none() && at("PathID").is_some() {
         return None;
     }
     let options = own.map(|d| crate::chart_pack::options(d, v));
@@ -180,6 +247,7 @@ pub(crate) fn asked(v: &Visual) -> Option<Asked> {
         radius: number("hexSize", 4.0, 40.0, crowd::RADIUS),
         log: ["xLog", "yLog"].map(|k| options.as_ref().and_then(|o| o.get(k)) == Some(&Value::Bool(true))),
         top: if own.is_some() { LABELS } else { 0 },
+        part: at("Rows").filter(|_| own.is_none()),
         cuts_itself: own.is_some(),
     })
 }
@@ -251,7 +319,7 @@ pub(super) fn every_row(
     let why = d.get("reason").and_then(Value::as_str);
     let rows = rows.ok_or_else(|| why.unwrap_or("its rows are not kept").to_string())?;
     // (as its fields are at the level it is drilled to, which its rows follow)
-    Ok((at_drill_level(v).unwrap_or_else(|| v.clone()), rows))
+    Ok((as_evaluated(s, v).unwrap_or_else(|| v.clone()), rows))
 }
 
 fn rows_of(
@@ -275,7 +343,7 @@ fn rows_of(
         utc_offset: filters::utc_offset(s),
     };
     let applied = filters::collect(report, page, v, now);
-    let drilled = at_drill_level(v);
+    let drilled = as_evaluated(s, v);
     let v = drilled.as_ref().unwrap_or(v);
     let mut rows = None;
     let made = catch_unwind(AssertUnwindSafe(|| {
@@ -331,6 +399,12 @@ pub(crate) fn light(
     }
 }
 
+/// Visual `v` of page `page` of `report`.
+fn find<'a>(report: &'a Report, page: &str, v: &str) -> Option<&'a Visual> {
+    let p = report.pages.iter().find(|p| p.name == page)?;
+    p.visuals.iter().find(|x| x.name == v)
+}
+
 /// The highlighted part of each row of `data`, and how many points of each cell are lit.
 fn lighted(
     s: &Session,
@@ -338,6 +412,14 @@ fn lighted(
     (page, v): (&str, &str),
     data: &Value,
 ) -> Result<(Vec<Value>, Vec<usize>), String> {
+    if let Some(v) = find(lit, page, v).filter(|v| asked(v).is_none() && places::kind(v).is_some()) {
+        let (v, some) = every_row(s, lit, (page, &v.name))?;
+        let given = data.get("rows").and_then(Value::as_array);
+        return Ok((
+            places::lit(&v, given.map_or(&[], Vec::as_slice), &some),
+            Vec::new(),
+        ));
+    }
     let (v, every) = every_row(s, report, (page, v))?;
     let (_, some) = every_row(s, lit, (page, &v.name))?;
     let a = asked(&v).ok_or("the visual has no points")?;

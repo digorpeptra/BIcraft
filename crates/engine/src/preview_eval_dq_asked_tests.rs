@@ -293,32 +293,40 @@ fn summarize(p: &mut Pair<'_>, d: &Data) -> bool {
         all.tables.push(t);
     }
     p.v.write(&p.typed, &all);
-    for (t, (name, _, keys, _, related)) in all.tables.iter().skip(d.tables.len()).zip(&these) {
-        let query = p.v.query("public", name);
-        run(
-            &mut p.dq,
-            "table.add",
-            json!({"name": name, "partition": {"source_type": "m", "expression": query}}),
-        );
-        for c in &t.columns {
+    // (beside the source and beside its tables imported: a summary that is related to an imported table gives it a blank member for
+    // the keys that it does not hold, which the sales themselves, of another source, do not)
+    for (s, live) in [(&mut p.dq, true), (&mut p.imported, false)] {
+        for (t, (name, _, keys, _, related)) in all.tables.iter().skip(d.tables.len()).zip(&these) {
+            let query = p.v.query("public", name);
             run(
-                &mut p.dq,
-                "column.add",
-                json!({"table": name, "name": c.name, "data_type": c.ty, "source_column": c.name}),
+                s,
+                "table.add",
+                json!({"name": name, "partition": {"source_type": "m", "expression": query}}),
             );
+            for c in &t.columns {
+                run(
+                    s,
+                    "column.add",
+                    json!({"table": name, "name": c.name, "data_type": c.ty, "source_column": c.name}),
+                );
+            }
+            let ends = [("Date", "Cal[Date]"), ("Prod", "Prod[Id]")];
+            for (c, to) in ends.into_iter().filter(|(c, _)| *related && keys.contains(c)) {
+                let mut ends = json!({"from": format!("{name}[{c}]"), "to": to});
+                let (table, _) = to.split_once('[').unwrap();
+                if !live && crate::storage_mode::limited("import", p.typed.mode(table)) {
+                    ends["from_cardinality"] = json!("many");
+                    ends["to_cardinality"] = json!("many");
+                    ends["cross_filter"] = json!("single");
+                }
+                run(s, "relationship.add", ends);
+            }
         }
-        let ends = [("Date", "Cal[Date]"), ("Prod", "Prod[Id]")];
-        for (c, to) in ends.into_iter().filter(|(c, _)| *related && keys.contains(c)) {
-            let ends = json!({"from": format!("{name}[{c}]"), "to": to});
-            run(&mut p.dq, "relationship.add", ends);
+        if live {
+            map_aggregations(s, MOST);
         }
+        run(s, "model.refresh", json!({"allow_connectors": [p.v.connector]}));
     }
-    map_aggregations(&mut p.dq, MOST);
-    run(
-        &mut p.dq,
-        "model.refresh",
-        json!({"allow_connectors": [p.v.connector]}),
-    );
     true
 }
 
@@ -349,6 +357,14 @@ fn the_plan_asks_no_more_of_a_fake_source() {
 }
 
 /// The sales at the source, tables imported beside them that summarize them.
+fn beside_aggregations(r: &mut Draw, k: u64) -> Asked {
+    match k % 3 {
+        0 => Asked::Query(covered_query(r)),
+        1 => Asked::Visual(summarized(r)),
+        _ => any(r, k / 3),
+    }
+}
+
 #[test]
 fn the_plan_asks_no_more_beside_aggregation_tables() {
     let most = Load {
@@ -360,11 +376,20 @@ fn the_plan_asks_no_more_beside_aggregation_tables() {
         (0x1004_B001, 60),
         Some(most),
         true,
-        &|r, k| match k % 3 {
-            0 => Asked::Query(covered_query(r)),
-            1 => Asked::Visual(summarized(r)),
-            _ => any(r, k / 3),
-        },
+        &beside_aggregations,
+    );
+}
+
+/// A model that the nightly run drew (G1486): imported products, none of them, under sales at the source and their summaries. A
+/// measure less a constant has a value for the blank product, which the summaries give, of each value of `Paid`.
+#[test]
+fn a_summary_gives_an_imported_table_its_blank_member() {
+    asks_no_more(
+        &[Server::fake()],
+        (268_742_665, 1),
+        None,
+        true,
+        &beside_aggregations,
     );
 }
 

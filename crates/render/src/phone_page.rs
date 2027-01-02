@@ -1,7 +1,7 @@
-//! The page a phone shows its reader (docs/dev/interface.md, "On a phone"): the mobile layout its author made,
+//! The page a phone shows its reader (docs/dev/browser-app.md, "On a phone"): the mobile layout its author made,
 //! else the page laid out again ([`crate::recompose`]), with the row its filters' pills stand on. The app
 //! (`bicraft-ui`) draws it, and so does a server for the picture a phone shows while the app is loading
-//! (docs/dev/interface.md, "The first page on a phone"): both ask here, so that the one stands where the other was.
+//! (docs/dev/browser-app.md, "The first page on a phone"): both ask here, so that the one stands where the other was.
 //!
 //! Role: infer report page (ui)
 

@@ -305,11 +305,49 @@ fn listings_and_filters_fold_into_bound_sql() {
         ])
     );
     let st = server.statements();
-    assert!(st.contains(&"SHOW DATABASES".to_string()), "{st:?}");
+    assert!(st.contains(&"SHOW DATABASES LIMIT 10000".to_string()), "{st:?}");
     assert!(
-        st.contains(&"SHOW SCHEMAS IN DATABASE \"SALES\"".to_string()),
+        st.contains(&"SHOW SCHEMAS IN DATABASE \"SALES\" LIMIT 10000".to_string()),
         "{st:?}"
     );
+}
+
+/// A statement whose answer is lost is sent again under the same id, by which Snowflake does not run it twice.
+#[test]
+fn a_statement_sent_again_keeps_its_id() {
+    let server = FakeServer::start(Account {
+        lose_first: 1,
+        ..account()
+    });
+    let c = connector(&server, Some(TOKEN), settings());
+    load_m_with(&query("ORDERS", ",\n    R = T"), &options(&c)).unwrap();
+    let posts: Vec<String> = (server.requests().into_iter())
+        .filter(|r| r.method == "POST")
+        .map(|r| r.path)
+        .collect();
+    assert_eq!(posts[1], format!("{}&retry=true", posts[0]));
+    assert!(posts[2..].iter().all(|p| !p.starts_with(&posts[0])), "{posts:?}");
+}
+
+/// The service lists 10,000 names at most: the next ones are asked for after the last of them.
+#[test]
+fn every_name_of_a_long_listing_comes() {
+    let mut a = account();
+    let it = a.tables["SALES.PUBLIC.ORDERS"].clone();
+    for i in 0..20_000 {
+        a.tables.insert(format!("MANY.it's {i:05}\\.T"), it.clone());
+    }
+    let server = FakeServer::start(a);
+    let c = connector(&server, Some(TOKEN), settings());
+    let q = "let S = Snowflake.Databases(Server, \"COMPUTE_WH\"){[Name = \"MANY\"]}[Data], \
+             N = List.Distinct(S[Name]) in #table({\"n\", \"last\"}, {{List.Count(N), List.Last(N)}})";
+    let t = load_m_with(q, &options(&c)).unwrap();
+    assert!(
+        matches!(&col(&t, "last")[0], CellValue::Text(n) if **n == *"it's 19999\\"),
+        "{:?}",
+        col(&t, "last")
+    );
+    assert!(format!("{:?}", col(&t, "n")[0]).contains("20000"));
 }
 
 #[test]

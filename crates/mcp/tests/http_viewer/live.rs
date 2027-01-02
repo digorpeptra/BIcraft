@@ -375,3 +375,48 @@ fn editors_read_on_while_the_report_is_refreshed() {
     });
     assert_eq!(measure(a, ed, "Total"), 600.0);
 }
+
+/// A page without a stream looks at the first word of one (G649): it tells whether the page has the newest state.
+#[test]
+fn a_look_says_whether_there_is_something_new() {
+    let dir = workspace("looks");
+    let t = tokens();
+    let server = start(&dir, config(&t));
+    let a = server.addr();
+    shop(a, &t.editor);
+    let auth = bearer(&t.editor);
+    let p = page(a, &auth);
+    // (until its data is there, each look asks for it again)
+    let at = || {
+        let mut s = TcpStream::connect(a).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        write!(
+            s,
+            "GET /w/a/view/api/events?v={} HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth}\r\n",
+            p.vid
+        )
+        .unwrap();
+        let (mut out, mut buf) = (String::new(), [0u8; 4096]);
+        loop {
+            let n = s.read(&mut buf).unwrap();
+            assert!(n > 0, "the stream ended: {out}");
+            out.push_str(&String::from_utf8_lossy(&buf[..n]));
+            if let Some(data) = out.split("data: ").nth(1).and_then(|d| d.split_once("\n\n")) {
+                let event: Value = serde_json::from_str(data.0).unwrap();
+                return event["at"].as_str().map(str::to_string);
+            }
+        }
+    };
+    let started = std::time::Instant::now();
+    let known = loop {
+        state(a, &auth, &p);
+        if let Some(at) = at() {
+            break at;
+        }
+        assert!(started.elapsed() < Duration::from_secs(60), "its data never came");
+    };
+    assert_eq!(at().as_ref(), Some(&known), "nothing changed");
+    let twice = json!({"name": "Total", "expression": "2 * SUM(Sales[Amount])"});
+    run(a, &t.editor, "measure.set", twice);
+    assert_ne!(at(), Some(known));
+}

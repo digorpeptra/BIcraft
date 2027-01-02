@@ -236,6 +236,23 @@ fn the_row_limit_is_sent_as_limit_hint_and_stops_the_files() {
     assert!(body.contains("\"limitHint\":1000000"), "{body}");
 }
 
+/// The call's row limit cuts a table: it is told, unless the query asked for no more rows.
+#[test]
+fn a_table_past_the_row_limit_says_so() {
+    let srv = fake::start(script()).unwrap();
+    let c = connector(TOKEN, settings());
+    let orders = ["sales", "eu", "orders"];
+    let mut src = open(&c, &srv, Some(2.0));
+    fetch(src.as_mut(), &orders, None).unwrap();
+    let said = src.cut().unwrap();
+    assert!(said.contains("2 rows") && said.contains("rowLimitHint"), "{said}");
+    fetch(src.as_mut(), &orders, Some(1)).unwrap();
+    assert_eq!(src.cut(), None);
+    let mut src = open(&c, &srv, None);
+    fetch(src.as_mut(), &orders, None).unwrap();
+    assert_eq!(src.cut(), None);
+}
+
 #[test]
 fn partition_columns_take_each_files_values() {
     let file = |name: &str, n: &[i64]| {

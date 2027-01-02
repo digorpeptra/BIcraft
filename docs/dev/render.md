@@ -232,11 +232,11 @@ a paragraph's direction comes from its first letter. What is left: [G254](../gap
 
 `draw_visual` in `lib.rs` draws the header.
 
-- An automatic title over an empty subtitle splits: "Total" above "by Region". One without a "by" part has no subtitle.
+- An automatic title over an empty subtitle splits, on a chart or a visual of ours: "Total" above "by Region". One without a "by" part has no subtitle.
 - **The subtitle and the divider belong to the title.** With the title off, none of them is drawn, whatever the theme shows.
 - Under Fluent 2 the divider crosses the whole visual inside its border, in `FLUENT2_DIVIDER`.
 - A Fluent 2 table or matrix writes its title on the line of its buttons, and the grid does not move, unless a subtitle or a divider is drawn.
-- A Fluent 2 KPI has its own title line, by the title's size (`FLUENT2_KPI_TITLE_LINES`); every other visual keeps the usual one.
+- A Fluent 2 KPI has its own title line, by the title's size (`FLUENT2_KPI_TITLE_LINES`); every other visual keeps the usual one. Where "Text wrap" (`titleWrap`) is on, a title or a subtitle goes on over at most four lines and half of the visual.
 
 ## Charts with axes
 
@@ -448,9 +448,8 @@ placeholder. All the rules: [maps](../formats/maps.md).
 
 ### Text boxes, shapes, buttons and navigators
 
-A run keeps its size, weight and colour (14 px without a size, under Fluent 2), and a line of several styles is wrapped and ordered as one. Hover, press and disabled looks come from the
-snapshot (`states.rs`, [buttons](../formats/buttons.md)); a disabled button without a look of its own is dimmed. A shape's outline, when not set, is its fill darkened. A page navigator
-without a style takes Desktop's Fluent 2 colours (`fluent2_nav`), its labels on two lines at most, then cut.
+A run keeps its size, weight and colour (14 px without a size, under Fluent 2), and a line of several styles is wrapped and ordered as one. **A line is as tall as its font says** (`text_lines.rs`), as in Power BI Desktop; a box that lacks the room of its text and 2 px more is noted: Desktop shows a scroll bar.
+Hover, press and disabled looks come from the snapshot (`states.rs`, [buttons](../formats/buttons.md)); a disabled button without a look of its own is dimmed. A shape's outline, when not set, is its fill darkened. A page navigator without a style takes Desktop's Fluent 2 colours (`fluent2_nav`), its labels on two lines at most, then cut.
 
 ### Custom visuals
 
@@ -539,9 +538,9 @@ filtered by a measure totals the groups that the filter keeps.
 | Visual | Limit | Past it |
 |---|---|---|
 | table, multi-row card, slicer, matrix with rows, bar, column, line, area, combo, waterfall with a breakdown | the snapshot's 1,000 rows | windows are read as one scrolls ([Many rows](#many-rows)) |
-| scatter; map at a latitude and a longitude | 10,000 points; 3,500 bubbles | a heat map of every row; a sample ([Charts of many points](many-points.md)) |
-| pie, donut, funnel, treemap, ribbon | the snapshot's 1,000 rows | one part more, *Other (4,000)*, whose value is asked of the engine (`data.rest`, `preview_rest.rs`); "First rows only" where it cannot be given |
-| map by names, Gantt, any other | the snapshot's 1,000 rows | "First rows only" |
+| scatter; map, by names or at a latitude and a longitude | 10,000 points; 3,500 bubbles | a heat map of every row; a sample ([Charts of many points](many-points.md)) |
+| pie, donut, funnel, treemap, ribbon, waterfall without a breakdown | the snapshot's 1,000 rows | one part more, *Other (4,000)*, whose value is asked of the engine (`data.rest`, `preview_rest.rs`); "First rows only" where it cannot be given |
+| Gantt (Power BI shows 1,000 too), any other; shape map | the snapshot's 1,000 rows; 5,000 | "First rows only" |
 | KPI | 30,000 steps | "First rows only" |
 | chart with a legend or many values | `data::MAX_SERIES` (60) | "Series not drawn" |
 | table, matrix | `data::MAX_FIELDS` (200) columns or values | "Columns not drawn" |
@@ -551,7 +550,7 @@ filtered by a measure totals the groups that the filter keeps.
 
 ### Limits of BIcraft's own visuals
 
-They are given 30,000 rows (`cuts::MAX_ROWS`, the most Power BI gives a visual at once), the Spec visual 1,000; four of them show [the figures of every row](many-points.md#figures-of-every-row). Past their own limits:
+They are given 30,000 rows (`cuts::MAX_ROWS`, the most Power BI gives a visual at once), the Spec visual 1,000; four of them show [the figures of every row](many-points.md#figures-of-every-row), and the List slicer and the cards of a category [read on](#many-rows) as they scroll. In Power BI a package draws 20,000 marks (the chart pack 40,000) and counts the others, its axes and words apart. Past their own limits:
 
 | Visual | Limit | Past it |
 |---|---|---|

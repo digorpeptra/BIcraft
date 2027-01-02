@@ -174,7 +174,11 @@ fn object_array(items: Vec<Value>, max_rows: usize) -> Result<(Vec<Column>, Vec<
 /// is a JSON object with an `error` object.
 pub fn read_error(data: &[u8]) -> Option<String> {
     let o = object(data).ok()?;
-    let e = o.get("error")?;
+    Some(error_text(o.get("error")?))
+}
+
+/// The code and message of the `error` object `e`, with its details'; of an error of another shape, its JSON.
+pub(crate) fn error_text(e: &Value) -> String {
     let part = |v: &Value| {
         let text = |n: &str| {
             v.get(n)
@@ -201,7 +205,10 @@ pub fn read_error(data: &[u8]) -> Option<String> {
     if !details.is_empty() {
         out = format!("{out} ({})", details.join("; "));
     }
-    (!out.is_empty()).then_some(out)
+    if out.is_empty() {
+        out = e.to_string().chars().take(300).collect();
+    }
+    out
 }
 
 /// The M column of a Resource Graph column.

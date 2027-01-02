@@ -1,0 +1,3 @@
+canvas_editing.json: where Power BI Desktop 2.161.851.0 (Store, French user interface) left the visuals of a page of ours that
+were moved and resized, 2026-12-18. The project is synthetic and bicraft-cli wrote it; the boxes were read from the page shown,
+as a black box. No file of Desktop is kept. `source` in the file says the way (docs/dev/interface.md, "Editing on the canvas").

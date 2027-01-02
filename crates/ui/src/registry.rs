@@ -10,7 +10,7 @@
 //! same.
 //!
 //! Whether a button is enabled comes from the session: every snapshot carries the reasons the
-//! editor's disabled commands give (`commands.disabled`, `docs/dev/interface.md`, "What a snapshot holds"), computed by
+//! editor's disabled commands give (`commands.disabled`, `docs/dev/viewer.md`, "What a snapshot holds"), computed by
 //! `Session::command_enabled` where the session runs (the desktop's engine, the server), and the
 //! UI adds the read-only role on top ([`enabled`]).
 
@@ -317,7 +317,7 @@ impl Cmd {
 }
 
 /// The registry's chords a browser never hands to a page (Ctrl+N opens a browser window), with
-/// the chord the app takes instead there (docs/dev/interface.md, "Keyboard in the browser"). F5 is not
+/// the chord the app takes instead there (docs/dev/browser-app.md, "Keyboard in the browser"). F5 is not
 /// here: the browser shell stops the browser's reload, so F5 stays F5.
 pub const BROWSER_CHORDS: &[(&str, &str)] = &[("Ctrl+N", "Alt+N")];
 

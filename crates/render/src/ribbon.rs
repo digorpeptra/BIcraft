@@ -391,6 +391,7 @@ pub fn ribbon_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_>
         place_legend(cv, ctx, f, &items(ser), &cd.legend_name, b);
     }
     let y = |v: f64| bb - tk.f(v) * (bb - t0);
+    crate::plot_ground::draw(cv, ctx, f, (l, t0, r - l, bb - t0));
     if axis {
         for (k, t) in tk.ticks.iter().enumerate() {
             if f.y.gridlines {

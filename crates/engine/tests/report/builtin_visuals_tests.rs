@@ -61,6 +61,11 @@ fn metadata_path() -> String {
 
 /// Rewrites the version inside the embedded `.pbiviz.json` (a build of another BIcraft).
 fn set_embedded_version(s: &mut Session, version: &str) {
+    edit_embedded(s, |doc| doc["visual"]["version"] = json!(version));
+}
+
+/// Changes the embedded `.pbiviz.json`.
+fn edit_embedded(s: &mut Session, change: impl FnOnce(&mut Value)) {
     let r = s.report.as_mut().unwrap();
     let res = r
         .resources
@@ -68,7 +73,7 @@ fn set_embedded_version(s: &mut Session, version: &str) {
         .find(|x| x.path == metadata_path())
         .unwrap();
     let mut doc: Value = serde_json::from_slice(&res.bytes).unwrap();
-    doc["visual"]["version"] = json!(version);
+    change(&mut doc);
     res.bytes = doc.to_string().into_bytes();
 }
 
@@ -136,6 +141,19 @@ fn an_older_build_is_replaced_and_a_newer_one_kept() {
     let out = add(&mut s, "bicraftSpec", json!([]));
     assert_eq!(out["installed"], true, "an older build is replaced");
     assert_eq!(spec_entry(&mut s)["embedded_version"], SPEC_PACKAGE_VERSION);
+    assert_eq!(spec_entry(&mut s)["current"], true);
+    // another build's of this very version: not this one's, and the next visual added replaces it
+    edit_embedded(&mut s, |doc| {
+        doc["visual"]["description"] = json!("Another build")
+    });
+    let other = spec_entry(&mut s);
+    assert_eq!(
+        (&other["embedded_version"], &other["current"]),
+        (&json!(SPEC_PACKAGE_VERSION), &json!(false)),
+        "{other}"
+    );
+    assert_eq!(add(&mut s, "bicraftSpec", json!([]))["installed"], true);
+    assert_eq!(spec_entry(&mut s)["current"], true);
     set_embedded_version(&mut s, "99.0.0.0");
     let out = add(&mut s, "bicraftSpec", json!([]));
     assert_eq!(out["installed"], false, "a newer build is kept");

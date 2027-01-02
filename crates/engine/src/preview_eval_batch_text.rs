@@ -44,6 +44,12 @@ const LEAST: Seam = Seam::new("batch::text::LEAST", limit(1 << 11, 16)).among(&[
 /// Tasks between two looks at the memory and at a cancellation.
 const WAVE: usize = 64;
 
+/// The bytes that numbering the texts of a row takes beside them: a hash, a place and a part, then its code.
+const NUMBERED: usize = 18;
+
+/// Bytes of texts from which that is counted.
+const LOOKED_AT: usize = 64 << 20;
+
 /// Deepest expression computed so: another one goes operator by operator.
 const MAX_DEPTH: usize = 2 * bicraft_dax::MAX_DEPTH + 8;
 
@@ -1100,15 +1106,24 @@ impl Run<'_, '_, '_> {
                 Part::of(&whole, from, from.saturating_add(task).min(n))
             })
         };
+        // (what the last ones took is about what the next ones do)
+        let (mut last, mut all) = (0usize, 0usize);
         for wave in (0..tasks).step_by(WAVE) {
             let some = WAVE.min(tasks.saturating_sub(wave));
+            self.fits_in_fact(last)?;
             let made = pool::map(some, |t| one(wave.saturating_add(t)))
                 .unwrap_or_else(|| (0..some).map(|t| one(wave.saturating_add(t))).collect());
             let Some(made) = made.into_iter().collect::<Option<Vec<Part>>>() else {
                 return refuse("texts too long to be numbered");
             };
-            self.step_rows(some.saturating_mul(task), made.iter().map(Part::bytes).sum())?;
+            last = made.iter().map(Part::bytes).sum();
+            all = all.saturating_add(last);
+            self.step_rows(some.saturating_mul(task), last)?;
             parts.extend(made);
+        }
+        // (the texts stay where they are, beside what tells them apart and the code of each row)
+        if all >= LOOKED_AT && parts.iter().any(|p| matches!(p.of, Kept::Texts(_))) {
+            self.fits_in_fact(n.saturating_mul(NUMBERED))?;
         }
         match column(n, parts, &whole.known) {
             Some(c) => Ok(c),
