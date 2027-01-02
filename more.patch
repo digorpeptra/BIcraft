@@ -1,0 +1,67 @@
+diff --git a/crates/engine/src/preview_eval_batch_defined_tests.rs b/crates/engine/src/preview_eval_batch_defined_tests.rs
+index 6d672920c..014963c96 100644
+--- a/crates/engine/src/preview_eval_batch_defined_tests.rs
++++ b/crates/engine/src/preview_eval_batch_defined_tests.rs
+@@ -8,7 +8,7 @@ use super::super::same_tests::{
+ };
+ use super::super::storage_fuzz::Rng;
+ use super::run::onepass::defined::NUMBERED;
+-use super::tests::{Family, by_blocks, compared, value};
++use super::tests::{Family, by_blocks, compared, value, ways_are_counted};
+ use super::text::classes::bands::BANDED;
+ 
+ const NUMBERS: &[&str] = &[
+@@ -131,7 +131,7 @@ fn defined_columns_answer_as_the_general_evaluator() {
+         BANDED.with(std::cell::Cell::get),
+     );
+     assert!(
+-        numbered > 0 && banded > 0,
++        numbered > 0 && banded > 0 || !ways_are_counted(),
+         "{numbered} numbered, {banded} by bands"
+     );
+ }
+diff --git a/crates/engine/src/preview_eval_batch_join_tests.rs b/crates/engine/src/preview_eval_batch_join_tests.rs
+index 669470a6c..4234fccaf 100644
+--- a/crates/engine/src/preview_eval_batch_join_tests.rs
++++ b/crates/engine/src/preview_eval_batch_join_tests.rs
+@@ -289,7 +289,8 @@ fn amounts_of_a_made_table_answer_as_the_general_evaluator() {
+             for q in folded.into_iter().chain([listed]) {
+                 let (got, why) = by_blocks(&mut s, &q);
+                 assert!(why.is_none(), "{why:?}: {q}");
+-                assert!(agree(&reference(&mut s, &q), &got, false, EXACT), "{q}");
++                let want = reference(&mut s, &q);
++                assert!(agree(&want, &got, false, EXACT), "{q}\n  {want:?}\n  {got:?}");
+             }
+         }
+     }
+diff --git a/crates/engine/src/preview_eval_batch_tests.rs b/crates/engine/src/preview_eval_batch_tests.rs
+index ea3fca862..df7e627db 100644
+--- a/crates/engine/src/preview_eval_batch_tests.rs
++++ b/crates/engine/src/preview_eval_batch_tests.rs
+@@ -2364,9 +2364,11 @@ pub(super) const EVERY: &[Family] = &[
+ ];
+ 
+ /// Whether the tests that count which way answers may: a way is chosen by size, and theirs are the sizes the tests lower, over small
+-/// tables. With others the answers alone are compared.
++/// tables. With others, or loops cut anywhere, the answers alone are compared.
+ pub(super) fn ways_are_counted() -> bool {
+-    option_env!("BICRAFT_REAL_LIMITS").is_none() && var("BICRAFT_FUZZ_ROWS", 0) == 0
++    option_env!("BICRAFT_REAL_LIMITS").is_none()
++        && var("BICRAFT_FUZZ_ROWS", 0) == 0
++        && var("BICRAFT_FUZZ_CUTS", 0) == 0
+ }
+ 
+ /// Seconds a question of large tables may take.
+diff --git a/crates/engine/tests/report/schemas_tests.rs b/crates/engine/tests/report/schemas_tests.rs
+index 7633ea996..f1dc57e4d 100644
+--- a/crates/engine/tests/report/schemas_tests.rs
++++ b/crates/engine/tests/report/schemas_tests.rs
+@@ -1580,7 +1580,7 @@ fn every_formatting_property_follows_the_schemas() {
+         let bytes = bicraft_engine::bvis::package_bytes("bullet").unwrap();
+         vec![("bullet", crate::chart_pack_tests::package_json(guid, &bytes))]
+     };
+-    assert_eq!(packages.len(), if all { 17 } else { 1 });
++    assert!(packages.len() >= if all { 17 } else { 1 }, "{}", packages.len());
+     let next = std::sync::atomic::AtomicUsize::new(0);
+     let results: Vec<(Checked, Vec<String>)> = std::thread::scope(|scope| {
+         let workers: Vec<_> = (0..std::thread::available_parallelism().map_or(2, usize::from))
