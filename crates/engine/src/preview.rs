@@ -683,6 +683,9 @@ struct State {
     /// Calculated columns being computed now ([`Ctx::computed`]), by lower-cased (table,
     /// column): a column that reads itself again fails instead of recursing.
     computing: std::collections::HashSet<(String, String)>,
+    /// The one of `computing` whose rows are being filled, when it is a column: the row it is computed for is no
+    /// filter on it ([`Ctx::fills`]).
+    filling: Option<(String, String)>,
     /// Calculated columns computed by [`Ctx::computed`], by lower-cased (table, column): (the
     /// model hash and data generation they were computed at, their values).
     computed: HashMap<(String, String), Computed>,
@@ -5009,6 +5012,9 @@ fn wants_room(why: &str) -> bool {
     bicraft_mem::Refused::is_said_in(why) || why.contains(general::NO_ROOM)
 }
 
+/// What the error of a calculated column or table that needs itself says.
+const ON_ITSELF: &str = "depends on itself";
+
 /// Whether what `m` refuses was short of memory or time, which the same may not be another time: it is not kept.
 fn may_pass(m: &Miss) -> bool {
     let (Miss::Unavailable(why) | Miss::Error(why)) = m;
@@ -5087,6 +5093,20 @@ fn compute_inner(
 pub(crate) const PAST_CURRENCY: &str = "past_currency";
 
 impl State {
+    /// Once nothing is being computed, forgets the columns and tables that failed for needing one that was: they may be
+    /// computed now that it is.
+    fn forget_cycles(&mut self) {
+        if !self.computing.is_empty() {
+            return;
+        }
+        let failed = |m: &Miss| {
+            let (Miss::Unavailable(why) | Miss::Error(why)) = m;
+            why.contains(ON_ITSELF)
+        };
+        self.computed.retain(|_, (_, c)| !c.as_ref().is_err_and(failed));
+        self.literal.retain(|_, (_, t)| !t.as_ref().is_err_and(failed));
+    }
+
     /// Says that the value `name` of the visual being evaluated is past what a Currency holds.
     fn note_past(&mut self, name: &str) {
         if !self.past_currency.iter().any(|n| n == name) {
@@ -6251,10 +6271,7 @@ impl Ctx<'_> {
         // no column has an empty name: the key is the table itself
         let key = (t.name.to_lowercase(), String::new());
         if self.st.computing.contains(&key) {
-            return Err(Miss::Error(format!(
-                "calculated table '{}' depends on itself",
-                t.name
-            )));
+            return Err(Miss::Error(format!("calculated table '{}' {ON_ITSELF}", t.name)));
         }
         if self.st.computing.is_empty() {
             self.st.too_deep = false;
@@ -6269,6 +6286,7 @@ impl Ctx<'_> {
         }
         self.s.tell_loading(&t.name);
         self.st.computing.insert(key.clone());
+        let filling = self.st.filling.take();
         let model = self.calculated_model();
         let limits = PreviewLimits {
             rows_per_visual: MAX_COMPUTED_ROWS,
@@ -6300,6 +6318,8 @@ impl Ctx<'_> {
             }
         });
         self.st.computing.remove(&key);
+        self.st.filling = filling;
+        self.st.forget_cycles();
         self.st.defining = self.st.defining.saturating_sub(1);
         // the model this table was computed from: `State::sync` drops it with the next one
         let made = self.st.made(self.s, &key.0, None);
@@ -6613,6 +6633,27 @@ impl Ctx<'_> {
         }
     }
 
+    /// Whether `table[column]` is a calculated column that nothing holds: [`Self::column_raw`] would compute it.
+    fn column_waits(&self, table: &str, column: &str) -> bool {
+        let lower = table.to_lowercase();
+        let Some((_, Ok(t))) = self.st.literal.get(&lower) else {
+            return false;
+        };
+        let name = column.to_lowercase();
+        !t.columns.contains_key(&name)
+            && !t.waiting.contains_key(&name)
+            && !matches!(self.st.computed.get(&(lower, name)), Some((_, Ok(_))))
+            && model_table(self.model, table)
+                .and_then(|t| t.columns.iter().find(|c| c.name.same_name(column)))
+                .is_some_and(|c| c.expression.is_some())
+    }
+
+    /// Whether `table[column]` is the calculated column being computed now.
+    fn fills(&self, table: &str, column: &str) -> bool {
+        (self.st.filling.as_ref())
+            .is_some_and(|(t, c)| *t == table.to_lowercase() && *c == column.to_lowercase())
+    }
+
     /// Calculated column `table[column]` that the data does not hold, computed: its expression
     /// once per row, with that row as the row context and no filter (`preview_eval_rows.rs`).
     /// Kept until the model or the data changes; a column that needs itself fails.
@@ -6635,9 +6676,10 @@ impl Ctx<'_> {
         };
         if !self.st.computing.insert(key.clone()) {
             return Err(Miss::Error(format!(
-                "calculated column '{table}'[{column}] depends on itself"
+                "calculated column '{table}'[{column}] {ON_ITSELF}"
             )));
         }
+        let filling = self.st.filling.replace(key.clone());
         // (the rows that roles keep may be told by this column: they are those of the session's clock, whatever time
         // the caller names)
         let at = moment::At::of(self.s);
@@ -6654,6 +6696,7 @@ impl Ctx<'_> {
                 custom_data: None,
                 at,
                 computing: self.st.computing.clone(),
+                filling: self.st.filling.clone(),
                 ..dq::isolated(self.st)
             };
             Ctx {
@@ -6667,6 +6710,8 @@ impl Ctx<'_> {
             self.compute_rows(table, column, &expression, ty)
         };
         self.st.computing.remove(&key);
+        self.st.filling = filling;
+        self.st.forget_cycles();
         let r = r.map(Arc::new);
         // (stopped because its caller left, or for want of memory or time that another may have, it says nothing of
         // the column)

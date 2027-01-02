@@ -858,6 +858,33 @@ fn project_schema(s: &mut Session, p: &Value) -> Result<Value, String> {
     Ok(out)
 }
 
+/// The warning of a refresh that could not compute `not_computed`, calculated tables and columns; `None`: it computed all.
+fn incomplete(not_computed: &[Value]) -> Option<String> {
+    /// The names said; the others are counted.
+    const NAMED: usize = 5;
+    let name = |v: &Value| {
+        let table = v.get("table").and_then(Value::as_str).unwrap_or_default();
+        match v.get("column").and_then(Value::as_str) {
+            Some(c) => format!("'{table}'[{c}]"),
+            None => format!("'{table}'"),
+        }
+    };
+    let names: Vec<String> = not_computed.iter().take(NAMED).map(name).collect();
+    let more = not_computed.len().saturating_sub(NAMED);
+    let more = if more > 0 {
+        format!(" and {more} more")
+    } else {
+        String::new()
+    };
+    (!names.is_empty()).then(|| {
+        format!(
+            "the refresh is incomplete: {}{more} could not be computed and hold no values; what reads them fails \
+             (the reasons are in not_computed)",
+            names.join(", ")
+        )
+    })
+}
+
 /// What to say of a refresh that wrote nothing.
 fn unrefreshed(why: String) -> String {
     format!("nothing was refreshed: {why}")
@@ -1750,6 +1777,7 @@ pub(crate) fn refresh_project(
     warnings.extend(policy_warnings);
     warnings.extend(unread);
     warnings.extend(shelf.told());
+    warnings.extend(incomplete(&not_computed));
     warnings.extend(git);
     if s.dirty {
         warnings.push(

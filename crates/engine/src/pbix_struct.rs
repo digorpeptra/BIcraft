@@ -2622,6 +2622,23 @@ fn normalize(v: CellValue, t: DataType) -> CellValue {
     }
 }
 
+/// Whether a column of type `t` holds `values` as their digits: whole numbers, each of them, in a column of texts
+/// (docs/formats/groups.md). Numbers beside texts stay what they are, and do not fit.
+fn held_as_digits(values: &[CellValue], t: DataType) -> bool {
+    let whole = |v: &CellValue| {
+        matches!(v, CellValue::Null | CellValue::Int(_))
+            || matches!(normalize(v.clone(), DataType::Int64), CellValue::Int(_))
+    };
+    t == DataType::String && values.iter().all(whole)
+}
+
+fn digits(v: CellValue) -> CellValue {
+    match normalize(v, DataType::Int64) {
+        CellValue::Int(n) => CellValue::Text(n.to_string()),
+        v => v,
+    }
+}
+
 /// Whether a column of type `t` can be stored with values.
 fn is_storable(t: DataType) -> bool {
     !matches!(t, DataType::Variant | DataType::Binary | DataType::Unknown)
@@ -2630,6 +2647,14 @@ fn is_storable(t: DataType) -> bool {
 /// Evaluated values converted to the column type (`Unknown`: inferred). Values that do not
 /// convert exactly are an error.
 pub(crate) fn coerce(values: Vec<CellValue>, t: DataType) -> Result<(Vec<CellValue>, DataType), String> {
+    let values = match held_as_digits(&values, t) {
+        true => values.into_iter().map(digits).collect(),
+        false => values,
+    };
+    coerce_as_they_are(values, t)
+}
+
+fn coerce_as_they_are(values: Vec<CellValue>, t: DataType) -> Result<(Vec<CellValue>, DataType), String> {
     let t = if t == DataType::Unknown {
         infer_type(&values)
     } else {
@@ -2708,9 +2733,14 @@ pub(crate) fn coerce_typed(values: &CodedColumn, t: DataType) -> Result<(CodedCo
         .map_err(|e| format!("its values do not fit in memory: {e}"))?;
     let mut failed = None;
     let out = values.map_distinct(|d| {
+        let as_digits = held_as_digits(d, t);
+        let own = |v: &CellValue| match as_digits {
+            true => digits(v.clone()),
+            false => v.clone(),
+        };
         d.iter()
             .enumerate()
-            .map(|(code, v)| match coerce(vec![v.clone()], t) {
+            .map(|(code, v)| match coerce_as_they_are(vec![own(v)], t) {
                 Ok((one, _)) => one.into_iter().next().unwrap_or(CellValue::Null),
                 Err(e) => {
                     let row = u32::try_from(code).ok().and_then(|c| values.first_row(c));

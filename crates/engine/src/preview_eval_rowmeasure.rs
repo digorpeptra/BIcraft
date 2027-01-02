@@ -451,8 +451,10 @@ impl Engine<'_, '_> {
         }
         let mut datas = Vec::new();
         for c in self.table_cols(t) {
-            // (the columns a context transition filters by)
-            if let Ok(d) = self.col(c) {
+            // (the columns a context transition filters by: a calculated one not computed yet tells no more rows apart)
+            if !self.not_computed(c)
+                && let Ok(d) = self.col(c)
+            {
                 datas.push(d);
             }
         }

@@ -795,3 +795,117 @@ fn large_tables_of_a_project_wait_on_the_disk() {
     assert_eq!((&a["[a]"], &a["[b]"]), (&json!(2 * ids), &json!(7 * ids)), "{a}");
     assert_eq!(std::fs::read_dir(&waits).unwrap().count(), 0);
 }
+
+/// A project of Sales rows and of the calculated columns `columns` of Sales, with no source to reach.
+fn sales_with(dir: &TempDir, columns: &[(&str, &str, &str)]) -> Session {
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Shop"}));
+    let m = "#table(type table [Day = date, Region = text, Amount = Int64.Type], \
+             {{#date(2024, 3, 1), \"North\", 10}, {#date(2024, 7, 9), \"South\", 5}, \
+             {#date(2025, 2, 2), \"North\", 7}, {#date(2025, 2, 2), \"North\", 7}})";
+    run(
+        &mut s,
+        "source.load",
+        json!({"tables": [{"name": "Sales", "m": m}]}),
+    );
+    for (name, data_type, e) in columns {
+        run(
+            &mut s,
+            "column.add",
+            json!({"table": "Sales", "name": name, "data_type": data_type, "expression": e}),
+        );
+    }
+    run(&mut s, "project.new", json!({"dir": dir.path(), "name": "Shop"}));
+    s
+}
+
+/// A calculated table on the one side of a fact reads a calculated column of that fact: the column, then the table, then
+/// what reads both are computed by one refresh. Two rows of the fact are equal, so that no column tells its rows.
+#[test]
+fn a_refresh_computes_a_fact_column_before_the_calculated_table_it_leads_to() {
+    let dir = TempDir::new("engine-refresh-led");
+    let mut s = sales_with(
+        &dir,
+        &[
+            (
+                "In region",
+                "int64",
+                "CALCULATE(SUM(Sales[Amount]), ALLEXCEPT(Sales, Sales[Region]))",
+            ),
+            ("Size", "string", "IF(Sales[In region] > 6, \"big\", \"small\")"),
+            (
+                "Before",
+                "int64",
+                "VAR d = Sales[Day] RETURN CALCULATE(SUM(Sales[Amount]), ALL(Sales), Sales[Size] = \"big\", Sales[Day] < d)",
+            ),
+            // (its row is a filter on every column but the amount, and but itself)
+            (
+                "At 7",
+                "int64",
+                "CALCULATE(SUM(Sales[Amount]), Sales[Amount] = 7)",
+            ),
+        ],
+    );
+    run(
+        &mut s,
+        "table.import",
+        json!({"name": "Places",
+               "dax": "ADDCOLUMNS(DISTINCT(Sales[Region]), \"Big\", CALCULATE(COUNTROWS(Sales), Sales[Size] = \"big\"))"}),
+    );
+    run(
+        &mut s,
+        "relationship.add",
+        json!({"from": "Sales[Region]", "to": "Places[Region]"}),
+    );
+    let r = run(&mut s, "model.refresh", json!({}));
+    assert_eq!(r["not_computed"], json!([]), "{r}");
+    let q = eval(
+        &mut s,
+        "EVALUATE ROW(\"most\", MAX(Sales[In region]), \"least\", MIN(Sales[In region]), \"big\", SUM(Places[Big]), \"before\", MAX(Sales[Before]), \"at 7\", SUM(Sales[At 7]))",
+    );
+    let row = &q["results"][0]["rows"][0];
+    assert_eq!(
+        [
+            &row["[most]"],
+            &row["[least]"],
+            &row["[big]"],
+            &row["[before]"],
+            &row["[at 7]"]
+        ],
+        [&json!(24), &json!(5), &json!(3), &json!(10), &json!(28)],
+        "{q}"
+    );
+}
+
+/// A calculated column declared as text holds the whole numbers its formula gives, written as text.
+#[test]
+fn a_text_column_takes_the_whole_numbers_of_its_formula() {
+    let dir = TempDir::new("engine-refresh-number-as-text");
+    let mut s = sales_with(&dir, &[("Twice", "string", "Sales[Amount] * 2")]);
+    let r = run(&mut s, "model.refresh", json!({}));
+    assert_eq!(r["not_computed"], json!([]), "{r}");
+    let q = eval(
+        &mut s,
+        "EVALUATE ROW(\"kept\", COUNTROWS(FILTER(Sales, Sales[Twice] = FORMAT(Sales[Amount] * 2, \"0\"))), \"all\", COUNTROWS(Sales))",
+    );
+    let row = &q["results"][0]["rows"][0];
+    assert_eq!(row["[kept]"], row["[all]"], "{q}");
+}
+
+/// A refresh that could not compute a column says that it is incomplete, and names the column.
+#[test]
+fn a_refresh_that_lacks_a_column_says_so() {
+    let dir = TempDir::new("engine-refresh-lacking");
+    let mut s = sales_with(&dir, &[("Plain", "int64", "Sales[Amount] + 1")]);
+    let t = s.model.as_mut().unwrap().table_mut("Sales").unwrap();
+    for c in t.columns.iter_mut().filter(|c| c.name == "Plain") {
+        c.expression = Some("Sales[Plain] + 1".into());
+    }
+    let r = run(&mut s, "model.refresh", json!({}));
+    assert_eq!(r["not_computed"][0]["column"], "Plain", "{r}");
+    let said = |w: &Value| {
+        w.as_str()
+            .is_some_and(|w| w.contains("incomplete") && w.contains("'Sales'[Plain]"))
+    };
+    assert!(r["warnings"].as_array().unwrap().iter().any(said), "{r}");
+}

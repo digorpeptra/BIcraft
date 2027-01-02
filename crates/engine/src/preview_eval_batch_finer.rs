@@ -786,7 +786,8 @@ impl Run<'_, '_, '_> {
         // (or only where the row is a filter itself, which leads to one value of them)
         let mut keys = Vec::new();
         for c in self.eng.value_cols(home) {
-            if self.eng.row_each(c)? {
+            // (none is computed for it: a calculated column would need itself)
+            if !self.eng.not_computed(c) && self.eng.row_each(c)? {
                 keys.push(c);
             }
         }
