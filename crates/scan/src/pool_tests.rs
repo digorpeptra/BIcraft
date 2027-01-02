@@ -1,5 +1,5 @@
 //! The worker pool: results in order, panics caught, the background pool kept apart, and the
-//! micro-benches behind its design (`docs/dev/storage-engine.md`, "Worker pool"):
+//! micro-benches behind its design (`docs/dev/engine.md`, "The worker pool"):
 //! `cargo test --release -p bicraft-scan pool_ -- --ignored --nocapture`.
 
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
@@ -511,4 +511,92 @@ fn pool_every_worker_gives_back_what_it_keeps() {
         }
     });
     ends(&met.into_inner().unwrap());
+}
+
+/// A value that nobody ends making holds whoever waits for it no longer than their caller or their time (G879), on one thread or in
+/// a loop; when its maker fails, one of those who wait makes it.
+#[test]
+fn who_waits_for_a_value_leaves_when_told_to_stop() {
+    let release = AtomicBool::new(false);
+    let cell: OnceLock<u32> = OnceLock::new();
+    let making = AtomicBool::new(false);
+    std::thread::scope(|sc| {
+        let maker = sc.spawn(|| {
+            *cell.once(|| {
+                making.store(true, Ordering::SeqCst);
+                while !release.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                7
+            })
+        });
+        while !making.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        for in_a_loop in [false, true] {
+            let since = Instant::now();
+            let stop = Stop::when(move || since.elapsed() > Duration::from_millis(100));
+            let waited = stoppable(stop, || match in_a_loop {
+                true => map(4, |_| *cell.once(|| 8)).map_or(0, |v| v.iter().sum()),
+                false => *cell.once(|| 8),
+            });
+            assert_eq!(waited, Err(Stopped), "in a loop: {in_a_loop}");
+        }
+        release.store(true, Ordering::SeqCst);
+        assert_eq!(maker.join().unwrap(), 7);
+    });
+    assert_eq!(*cell.once(|| 8), 7);
+
+    let cell: OnceLock<u32> = OnceLock::new();
+    let making = AtomicBool::new(false);
+    std::thread::scope(|sc| {
+        let fails = sc.spawn(|| {
+            catch_unwind(AssertUnwindSafe(|| {
+                *cell.once(|| {
+                    making.store(true, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(50));
+                    resume_unwind(Box::new("no value"));
+                })
+            }))
+            .is_err()
+        });
+        while !making.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        assert_eq!(*cell.once(|| 9), 9);
+        assert!(fails.join().unwrap());
+    });
+}
+
+/// A long question that others come beside leaves them one processor, for a while; alone, or short, it has all it would have. (Of one
+/// thread's own questions: the switch and the counts are the process's.)
+#[test]
+fn a_long_question_leaves_a_processor_to_those_that_come_beside_it() {
+    share();
+    let release = AtomicBool::new(false);
+    std::thread::scope(|sc| {
+        // (another question runs all along)
+        sc.spawn(|| {
+            question(|| {
+                while !release.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            })
+        });
+        while ASKING.load(Ordering::SeqCst) == 0 {
+            std::thread::yield_now();
+        }
+        question(|| {
+            assert_eq!(left_to_others(3), 3, "short");
+            std::thread::sleep(LONG);
+            assert_eq!(left_to_others(3), 2);
+            assert_eq!(left_to_others(1), 1, "never the last");
+            question(|| assert_eq!(left_to_others(3), 2, "a part of the same"));
+            std::thread::sleep(Duration::from_millis(LEAVES_FOR + 50));
+            // (the pool's other tests ask no question)
+            assert_eq!(left_to_others(3), 3, "nobody came since");
+        });
+        release.store(true, Ordering::SeqCst);
+    });
+    assert_eq!(left_to_others(3), 3, "outside a question");
 }

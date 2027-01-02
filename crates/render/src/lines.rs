@@ -22,7 +22,7 @@ const MAX_COLUMNS: usize = 20;
 /// Most entries of `data.lines` (a small multiple, legend value and value column each).
 const MAX_ENTRIES: usize = 20_000;
 /// Most lines of one visual read.
-const MAX_LINES: usize = 50;
+const MAX_LINES: usize = 500;
 /// Largest value a point holds, as `data::chart_data` bounds it.
 const MAX_VALUE: f64 = 1e15;
 
@@ -104,7 +104,7 @@ pub(crate) fn fit(points: impl Iterator<Item = (f64, f64)>, at: f64) -> Option<T
 pub enum Cell<'a> {
     Blank,
     Num(f64),
-    /// A date and time: seconds since serial 0 (1899-12-30).
+    /// A date and time: microseconds since serial 0 (1899-12-30).
     Date(i64),
     Text(&'a str),
     Bool(bool),
@@ -112,7 +112,7 @@ pub enum Cell<'a> {
 
 /// What tells a category, a legend value or a small multiple apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum Id<'a> {
+pub(crate) enum Id<'a> {
     Blank,
     Num(u64),
     Date(i64),
@@ -121,7 +121,7 @@ enum Id<'a> {
 }
 
 impl<'a> Cell<'a> {
-    fn id(self) -> Id<'a> {
+    pub(crate) fn id(self) -> Id<'a> {
         match self {
             Cell::Blank => Id::Blank,
             // 0 and -0 are one value
@@ -136,7 +136,7 @@ impl<'a> Cell<'a> {
     fn place(self) -> Option<f64> {
         match self {
             Cell::Num(x) => Some(x).filter(|x| x.is_finite() && x.abs() < MAX_VALUE),
-            Cell::Date(s) => Some(s as f64 / 86_400.0),
+            Cell::Date(s) => Some(s as f64 / 86_400_000_000.0),
             _ => None,
         }
     }

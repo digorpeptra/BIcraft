@@ -1,5 +1,5 @@
 //! `x IN list` in the condition of a `FILTER` over a model table, written as comparisons
-//! (`docs/dev/storage-engine.md`, "Lists in a condition"; G643).
+//! (`docs/dev/engine.md`, "Conditions on one column"; G643).
 //! Role: convert dax-expression row
 //!
 //! `FILTER(Entry, VALUE(LEFT(Entry[Debit] & "", 1)) IN D)`, `D` a variable that holds a table, or
@@ -15,6 +15,7 @@
 //! empty one or one that cannot be evaluated here stays an `IN`.
 
 use bicraft_dax::ast::Expr;
+use bicraft_model::NameCase;
 
 use super::once::Bound;
 use super::{Bind, Engine, Env, Scope, V, need, reads_data};
@@ -79,7 +80,7 @@ impl Engine<'_, '_> {
         let Expr::Name { name, .. } = src else {
             return None;
         };
-        if s.env.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
+        if s.env.iter().any(|(n, _)| n.same_name(name)) {
             return None;
         }
         self.table_id(name)?;

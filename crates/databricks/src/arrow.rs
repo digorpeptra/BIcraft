@@ -18,6 +18,8 @@ use serde_json::Value;
 
 use crate::types;
 
+/// The ticks of 100 ns, which an Arrow moment is read in, of a millisecond.
+const TICKS_PER_MS: i64 = 10_000;
 const MS_PER_DAY: i64 = 86_400_000;
 
 /// Why a file was not read.
@@ -221,7 +223,8 @@ fn write(
             let (year, month, day) = civil(d).ok_or_else(|| bad(cell))?;
             RemoteValue::Date { year, month, day }
         }
-        (CellRef::Timestamp(ms), RemoteType::DateTime) => {
+        (CellRef::Timestamp(ticks), RemoteType::DateTime) => {
+            let ms = ticks.div_euclid(TICKS_PER_MS);
             let (year, month, day) = civil(ms.div_euclid(MS_PER_DAY)).ok_or_else(|| bad(cell))?;
             RemoteValue::DateTime {
                 year,
@@ -229,6 +232,7 @@ fn write(
                 day,
                 millis: u32::try_from(ms.rem_euclid(MS_PER_DAY)).map_err(|_| bad(cell))?,
             }
+            .finer(u16::try_from(ticks.rem_euclid(TICKS_PER_MS)).unwrap_or(0))
         }
         (CellRef::Bytes(b), RemoteType::Binary) => RemoteValue::Binary(b.to_vec()),
         _ => return Err(bad(cell)),

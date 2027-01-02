@@ -11,53 +11,29 @@
 //!
 //! Role: connect connector
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use bicraft_salesforce::{SalesforceConnector, Token};
 use serde_json::{Value, json};
 
 use crate::Session;
+use crate::credentials_kept::{Kept, KeptBy};
 use crate::params::{allow, opt_bool, opt_str};
 
-/// Most login URLs a session keeps a token for.
-const MAX_LOGINS: usize = 1000;
-
 /// Access tokens by login URL, shared by the connectors of the session.
-#[derive(Clone, Default)]
-pub struct SalesforceTokens(Arc<Mutex<HashMap<String, Token>>>);
+pub type SalesforceTokens = Kept<Logins>;
 
-impl std::fmt::Debug for SalesforceTokens {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let n = self.0.lock().map(|m| m.len()).unwrap_or(0);
-        write!(f, "SalesforceTokens({n} logins)")
-    }
-}
+/// What [`SalesforceTokens`] are kept by.
+pub struct Logins;
 
-impl SalesforceTokens {
-    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, Token>> {
-        match self.0.lock() {
-            Ok(m) => m,
-            Err(p) => p.into_inner(),
-        }
-    }
+impl KeptBy for Logins {
+    type Held = Token;
+    const NAME: &'static str = "SalesforceTokens";
+    const WHAT: &'static str = "tokens";
+    const SOURCES: &'static str = "login URLs";
 
-    pub fn set(&self, login: &str, t: Token) -> Result<(), String> {
-        let mut m = self.map();
-        let k = bicraft_salesforce::key(login);
-        if m.len() >= MAX_LOGINS && !m.contains_key(&k) {
-            return Err(format!("tokens are kept for {MAX_LOGINS} login URLs at most"));
-        }
-        m.insert(k, t);
-        Ok(())
-    }
-
-    pub fn clear(&self, login: &str) -> bool {
-        self.map().remove(&bicraft_salesforce::key(login)).is_some()
-    }
-
-    pub fn get(&self, login: &str) -> Option<Token> {
-        self.map().get(&bicraft_salesforce::key(login)).cloned()
+    fn key(source: &str) -> String {
+        bicraft_salesforce::key(source)
     }
 }
 

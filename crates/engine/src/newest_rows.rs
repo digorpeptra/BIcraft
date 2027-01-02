@@ -540,6 +540,10 @@ pub(crate) fn asked_otherwise(held: &SemanticModel, now: &SemanticModel) -> Vec<
 
 /// The annotation of a table of a PBIX whose rows were read by other parameters or shared queries than the file
 /// has: the print of those, and when the rows were read. A later refresh by another program has another time.
+///
+/// Of the model itself, of a refreshed PBIX: which definition the rows of each import table were read by,
+/// `{table: [the print of its query and of what it reads, when they were read]}`. Written by a refresh only, so
+/// that a file saved after a parameter changed still says its rows are older.
 pub(crate) const READ_BY: &str = "BIcraft_RowsReadBy";
 
 /// The print and the time that `t` is marked with.
@@ -656,6 +660,15 @@ pub(crate) fn give_note(model: &mut SemanticModel, note: &str) -> bool {
     true
 }
 
+/// The table `old` of `model` is now `new`: what [`NOTED_BY`] says of its rows is said of it under that name.
+pub(crate) fn note_renamed(model: &mut SemanticModel, old: &str, new: &str) {
+    let mut note = read_by_note(model);
+    if let Some(of) = note.remove(old) {
+        note.insert(new.to_string(), of);
+        give_note(model, &Value::Object(note).to_string());
+    }
+}
+
 /// Notes in `model` that the rows of the import tables `refreshed` were read `at` (ISO time) by the
 /// definitions they have there; the entries of the other tables stay.
 pub(crate) fn note_read(model: &mut SemanticModel, refreshed: &[String], at: &str) {
@@ -684,9 +697,14 @@ fn read_otherwise(s: &Session, model: &SemanticModel) -> Vec<String> {
     let Some(times) = crate::refresh_info::load(s).map(|i| i.times()) else {
         return Vec::new();
     };
+    // (the file has a table renamed since its save under its former name)
+    let saved = crate::history::saved_model(s);
+    let held = saved.as_ref().map(|h| h.get());
     let other = |t: &&Table| {
         let of = |i: usize| note.get(&t.name)?.get(i)?.as_str();
-        of(1).is_some_and(|at| times.get(&t.name.to_lowercase()).is_some_and(|x| x == at))
+        let stored = held.and_then(|h| structural::stored_table(h, model, &t.name));
+        let stored = stored.map_or(&t.name, |h| &h.name).to_lowercase();
+        of(1).is_some_and(|at| times.get(&stored).is_some_and(|x| x == at))
             && of(0).is_some_and(|p| p != kept_rows::query_print(model, t, crate::refresh_ranges::ranged(t)))
     };
     let tables = model.tables.iter().filter(other);

@@ -169,7 +169,7 @@ fn stop_clear_and_export_run_their_commands() {
     let out = crate::tempdir::TempPath::new("ui-perf", "perf.json");
     let mut shell = engine_shell(Caps::DESKTOP, session);
     let o2 = out.to_path_buf();
-    shell.pick_save = Some(Box::new(move |_, _, _, _, slot| {
+    shell.pick_save = Some(Box::new(move |_, _, _, _, _, slot| {
         *slot.borrow_mut() = Some(Some(o2.clone()))
     }));
     let mut app = App::new("en-US", shell).with_sync_render();
@@ -255,4 +255,25 @@ fn the_viewers_own_evaluations_get_their_render_times_without_refresh_visuals() 
         "{:?}",
         sent(&h)
     );
+}
+
+#[test]
+fn the_measures_are_timed_from_the_pane_and_say_what_to_write_instead() {
+    let mut h = app("fr-FR");
+    h.state_mut().run(
+        crate::actions::Call {
+            id: "measure.set",
+            params: json!({"table": "Sales", "name": "Total", "expression": "SUMX(Sales, Sales[Amount])"}),
+        },
+        crate::app::Then::Nothing,
+    );
+    steps(&mut h, 4);
+    open_pane(&mut h, "Analyseur de performances");
+    h.get_by_label("Chronométrer les mesures").click();
+    steps(&mut h, 4);
+    h.get_by_label_contains("peut aller plus vite").click();
+    steps(&mut h, 12);
+    // said in the window's language
+    h.get_by_label_contains("SUMX parcourt Sales ligne par ligne");
+    h.get_by_label_contains("→ SUM(Sales[Amount])");
 }

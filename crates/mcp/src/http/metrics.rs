@@ -1,4 +1,4 @@
-//! Prometheus metrics of `bicraft-cli serve` (docs/dev/kubernetes.md, "Observability").
+//! Prometheus metrics of `bicraft-cli serve` (docs/dev/web-deployment.md, "Logs and metrics").
 //!
 //! Counters and histograms are plain atomics updated on the request path (no lock, no
 //! allocation); everything else (open workspaces, memory, spill files, aggregation builds,
@@ -917,7 +917,7 @@ pub(super) fn render(state: &State) -> String {
         }
     }
 
-    // Memory (docs/dev/beyond-ram.md, lot 5: counted only under BICRAFT_MEMORY_LIMIT)
+    // Memory (docs/dev/memory-and-files.md, "What the limit counts": counted only under BICRAFT_MEMORY_LIMIT)
     let s = bicraft_mem::stats();
     gauge(
         &mut out,
@@ -1012,7 +1012,7 @@ pub(super) fn render(state: &State) -> String {
         "bicraft_aggregation_builds_total{{result=\"stopped\"}} {}",
         e.aggregation_builds_stopped
     );
-    // Secured states (docs/dev/auth.md "Model roles"): every session of the process, editors',
+    // Secured states (docs/dev/auth.md "How roles reach the engine"): every session of the process, editors',
     // read-only copies and document views alike
     gauge(
         &mut out,

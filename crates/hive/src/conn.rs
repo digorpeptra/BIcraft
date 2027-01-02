@@ -72,6 +72,37 @@ pub struct Target<'a> {
     pub max_reply: usize,
     /// Rows asked for by each fetch.
     pub batch: i64,
+    /// Whether the server keeps a session, and what it runs, when its connection is gone.
+    pub lingers: bool,
+}
+
+/// The bytes of the SASL frames of one answer: a server may send it in several (Impala a large one, observed on
+/// 2027-01-01).
+struct Frames<'a, R> {
+    io: &'a mut R,
+    /// What is left of the frame at hand, and of what one answer may have.
+    left: usize,
+    allowed: usize,
+}
+
+impl<R: Read> Read for Frames<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        while self.left == 0 && !buf.is_empty() {
+            let mut len = [0u8; 4];
+            self.io.read_exact(&mut len)?;
+            self.left = u32::from_be_bytes(len) as usize;
+            self.allowed = self.allowed.checked_sub(self.left).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "more bytes than one answer may have",
+                )
+            })?;
+        }
+        let want = buf.len().min(self.left);
+        let n = self.io.read(buf.get_mut(..want).unwrap_or_default())?;
+        self.left -= n;
+        Ok(n)
+    }
 }
 
 /// Longest wait for the server to take a cancellation.
@@ -147,6 +178,8 @@ pub struct Conn {
     command_timeout: Duration,
     /// Whether the session still needs `CloseSession`.
     open: bool,
+    /// Whether the server keeps a session, and what it runs, when its connection is gone.
+    lingers: bool,
 }
 
 /// Receives each row as it arrives, with the answer's columns; an error it returns stops the
@@ -313,7 +346,15 @@ pub fn open(t: &Target<'_>) -> Result<Conn, ConnectError> {
                     })
                     .and_then(|()| w.flush())
                     .map_err(|e| io_err(&e))?;
-                let (status, payload) = sasl_read(&mut io).map_err(|e| io_err(&e))?;
+                // (Impala hangs up on a password it does not take, without a word: observed on 2027-01-01)
+                let (status, payload) = sasl_read(&mut io).map_err(|e| match e.kind() {
+                    std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset => credentials(
+                        p,
+                        "the server refused the sign-in: it closed the connection when it got the user name and \
+                         the password (one that asks for none does so too)",
+                    ),
+                    _ => io_err(&e),
+                })?;
                 match status {
                     sasl::COMPLETE => {}
                     sasl::BAD | sasl::ERROR => {
@@ -354,6 +395,7 @@ pub fn open(t: &Target<'_>) -> Result<Conn, ConnectError> {
         batch: t.batch,
         command_timeout: t.command_timeout,
         open: false,
+        lingers: t.lingers,
     };
     let password = if t.transport == Transport::NoSasl {
         t.password
@@ -385,6 +427,31 @@ pub fn open(t: &Target<'_>) -> Result<Conn, ConnectError> {
     Ok(c)
 }
 
+/// Why an answer could not be read: its time or its reader's is over, else `why`.
+fn unread(p: &str, io: &mut BufReader<Inner>, why: String) -> ConnectError {
+    match io.get_mut().timed().check() {
+        Err(over) => wire::io_error(p, &over),
+        Ok(()) => wire::protocol(p, why),
+    }
+}
+
+/// Most bytes of answers nobody waits for that are let go by.
+const LEAVE_BYTES: u64 = 64 << 20;
+
+/// A request as it is sent: in a SASL frame, or as it is.
+fn framed_request(request: &[u8], framed: bool) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(4 + request.len());
+    if framed {
+        out.extend_from_slice(
+            &u32::try_from(request.len())
+                .map_err(std::io::Error::other)?
+                .to_be_bytes(),
+        );
+    }
+    out.extend_from_slice(request);
+    Ok(out)
+}
+
 impl Conn {
     fn protocol(&self, message: impl Into<String>) -> ConnectError {
         wire::protocol(self.product, message)
@@ -406,40 +473,30 @@ impl Conn {
         match &mut self.wire {
             Wire::Tcp { io, framed } => {
                 let w = io.get_mut();
-                let sent = if *framed {
-                    let n =
-                        u32::try_from(request.len()).map_err(|_| wire::protocol(p, "a request too large"))?;
-                    w.write_all(&n.to_be_bytes()).and_then(|()| w.write_all(request))
-                } else {
-                    w.write_all(request)
-                };
+                // (in one piece: a request whose time is over is sent whole or not at all)
+                let sent = framed_request(request, *framed).and_then(|r| w.write_all(&r));
                 sent.and_then(|()| w.flush()).map_err(|e| wire::io_error(p, &e))?;
                 if *framed {
+                    // the length of the first frame: its errors are those of the connection
                     let mut len = [0u8; 4];
                     io.read_exact(&mut len).map_err(|e| wire::io_error(p, &e))?;
-                    let n = u32::from_be_bytes(len) as usize;
-                    if n > max {
-                        return Err(wire::protocol(
+                    let left = u32::from_be_bytes(len) as usize;
+                    let Some(allowed) = max.checked_sub(left) else {
+                        return Err(wire::stopped(
                             p,
-                            format!("a reply of {n} bytes, more than the {max} allowed"),
+                            format!("a reply of {left} bytes, more than the {max} allowed"),
                         ));
-                    }
-                    let mut frame = Vec::with_capacity(n.min(1 << 20));
-                    let got = (&mut *io)
-                        .take(n as u64)
-                        .read_to_end(&mut frame)
-                        .map_err(|e| wire::io_error(p, &e))?;
-                    if got != n {
-                        return Err(wire::protocol(p, "the server's answer ended early"));
-                    }
-                    let mut slice = frame.as_slice();
-                    let m = thrift::read_message(&mut slice, max).map_err(|e| wire::protocol(p, e))?;
-                    if !slice.is_empty() {
+                    };
+                    let mut frames = Frames { io, left, allowed };
+                    let m = thrift::read_message(&mut frames, max);
+                    let whole = frames.left == 0;
+                    let m = m.map_err(|e| unread(p, io, e))?;
+                    if !whole {
                         return Err(wire::protocol(p, "bytes after the reply in its frame"));
                     }
                     Ok(m)
                 } else {
-                    thrift::read_message(io, max).map_err(|e| wire::protocol(p, e))
+                    thrift::read_message(io, max).map_err(|e| unread(p, io, e))
                 }
             }
             Wire::Http {
@@ -635,6 +692,8 @@ impl Conn {
         let mut columns: Vec<RemoteColumn> = desc.iter().map(types::column).collect();
         crate::sql::rename(&mut columns, names);
         let mut kept = 0usize;
+        let waits = self.command_timeout;
+        let mut late = Instant::now().checked_add(waits);
         loop {
             let r = self.call(method::FETCH_RESULTS, cli::fetch(op, self.batch))?;
             self.check(&r)?;
@@ -643,8 +702,19 @@ impl Conn {
                 None => Vec::new(),
             };
             if rows.is_empty() {
-                break;
+                // (HiveServer2 never says that more come; Impala does where no row is ready in time)
+                let more = r.bool(2) == Some(true)
+                    || cli::status_of(&r).is_ok_and(|s| s.code == cli::status::STILL_EXECUTING);
+                if !more {
+                    break;
+                }
+                if late.is_some_and(|d| Instant::now() >= d) {
+                    return Err(self.too_long());
+                }
+                bicraft_env::deadline::sleep(Duration::from_millis(10));
+                continue;
             }
+            late = Instant::now().checked_add(waits);
             for row in rows {
                 if kept >= max_rows {
                     return Err(ConnectError::new(
@@ -741,8 +811,32 @@ impl Conn {
             .collect())
     }
 
+    /// Ends a session the server would keep, with what it runs, whatever state the connection is in: the request
+    /// goes after the one whose answer was not read, and the answers are let go by until the server hangs up.
+    fn take_leave(&mut self) {
+        if self.session.0.is_empty() || !std::mem::take(&mut self.lingers) {
+            return;
+        }
+        self.open = false;
+        self.begin(CANCEL_TIMEOUT);
+        let body = Fields::new().with(1, thrift::Val::Struct(cli::close_session(&self.session)));
+        let last = thrift::message(method::CLOSE_SESSION, kind::CALL, self.seq.wrapping_add(1), &body);
+        if let (Wire::Tcp { io, framed }, Ok(last)) = (&mut self.wire, last) {
+            let _ = io.get_ref().tcp().set_read_timeout(Some(CANCEL_TIMEOUT));
+            let w = io.get_mut();
+            let sent = framed_request(&last, *framed).and_then(|r| w.write_all(&r));
+            let _ = sent.and_then(|()| w.flush());
+            let _ = w.tcp().shutdown(std::net::Shutdown::Write);
+            let _ = std::io::copy(&mut io.take(LEAVE_BYTES), &mut std::io::sink());
+        }
+    }
+
     /// Closes the session (best effort, with a short wait).
     pub fn close(&mut self) {
+        if self.lingers && matches!(self.wire, Wire::Tcp { .. }) {
+            bicraft_env::deadline::tell(|| self.take_leave());
+            return;
+        }
         if !self.open {
             return;
         }

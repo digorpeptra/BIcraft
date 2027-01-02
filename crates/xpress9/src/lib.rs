@@ -58,7 +58,7 @@ pub use dec_lz77::{BLOCK_HEADER_SIZE, BlockHeader, Decoder};
 pub use dec_par::MAX_DECODE_THREADS;
 pub use dec_ranges::{Awaited, PartReader, PartSource, Pieces, RangedDataModel};
 pub use enc_lz77::{Encoder, EncoderParams, FLAG_USE_SSE2};
-pub use enc_reuse::{NewBackup, recompress_datamodel, recompress_datamodel_to};
+pub use enc_reuse::{NewBackup, StoredBytes, recompress_datamodel, recompress_datamodel_to};
 pub use misc::{XPRESS9_MAGIC, xpress9_crc32};
 pub use stream::{
     BackupSink, LEAN_BUFFER_BYTES, MAX_STREAM_CHUNK, STREAM_PIECE, StreamEnd, decompress_datamodel_into,

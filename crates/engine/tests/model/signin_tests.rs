@@ -158,6 +158,61 @@ fn azure_sql_sign_in_in_the_browser_is_remembered_renewed_and_forgotten() {
 
 /// A Dataverse environment's TDS endpoint: its `account` table, as the Dataverse connector
 /// lists it.
+/// A refresh that nobody attends: the application signs in by its own secret, again when its token expires, and
+/// nothing of it is remembered.
+#[test]
+fn a_service_signs_in_to_azure_sql_without_anybody() {
+    let p = Arc::new(fake_provider::start().unwrap());
+    let srv = azure_sql(&p);
+    let store = Arc::new(MemoryStore::default());
+    let mut s = session(&store);
+    let proof = |text: &str| bicraft_auth::service::Proof::secret(text).unwrap();
+    s.sign_ins = SignIns::with_store(store.clone()).with_service(proof(fake_provider::SECRET));
+    let asked = |more: Value| {
+        let mut v = sign_in_params(&p, json!({"server": srv.server(), "flow": "service"}));
+        v.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        v
+    };
+    p.set_lifetime(0);
+    let r = run(&mut s, "source.sign_in", asked(json!({})));
+    assert_eq!(
+        (&r["state"], &r["flow"]),
+        (&json!("signed_in"), &json!("service")),
+        "{r}"
+    );
+    assert!(!r.to_string().contains(fake_provider::SECRET));
+    let before = p.grants().len();
+    assert!(
+        preview(&mut s, &srv).is_ok(),
+        "a token that is over is asked for again"
+    );
+    let grants = p.grants();
+    assert!(
+        grants.len() > before && grants.iter().all(|g| g == "client_credentials"),
+        "{grants:?}"
+    );
+    // another session knows nothing of it
+    let mut later = session(&store);
+    assert!(preview(&mut later, &srv).is_err());
+    // what cannot be: any organization, a sign-in kept, a wrong secret
+    for (more, says) in [
+        (json!({"tenant": "organizations"}), "one tenant"),
+        (json!({"remember": true}), "not remembered"),
+    ] {
+        let e = s.execute("source.sign_in", &asked(more)).unwrap_err();
+        assert!(e.contains(says), "{e}");
+    }
+    let mut wrong = session(&store);
+    wrong.sign_ins = SignIns::with_store(store).with_service(proof("another-secret"));
+    let e = wrong.execute("source.sign_in", &asked(json!({}))).unwrap_err();
+    assert!(
+        e.contains("invalid_client") && !e.contains("another-secret"),
+        "{e}"
+    );
+}
+
 fn dataverse_answer(q: &str) -> Option<Vec<u8>> {
     let meta = || tok::columns(&[("name", tok::NVARCHAR)]);
     if q == bicraft_sqlserver::sql::objects(None) {
@@ -460,7 +515,7 @@ fn the_networks_proxy_is_kept_with_the_sign_ins() {
 
     for bad in [
         json!({"address": "http://jane:hunter2@proxy.example.test:3128"}),
-        json!({"address": "socks5://proxy.example.test:1080"}),
+        json!({"address": "socks4://proxy.example.test:1080"}),
         json!({"password": "hunter2"}),
         json!({"mode": "none", "address": "http://proxy.example.test:3128"}),
     ] {

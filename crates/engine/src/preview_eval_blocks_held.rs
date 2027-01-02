@@ -1,5 +1,5 @@
 //! Columns of whole numbers or amounts with nearly as many values as rows, read by row expressions as one small number
-//! for each row ([`scan::ByValue`]; `docs/dev/storage-engine.md`, "Row expressions by blocks"): a table of their values is
+//! for each row ([`scan::ByValue`]; `docs/dev/engine.md`, "Expressions computed by blocks"): a table of their values is
 //! past every cache, and each row would wait for its own place in it. The numbers stand in their order, so a comparison
 //! with a constant is a range of them and computes none.
 //!
@@ -16,7 +16,7 @@ use bicraft_scan::pool::Once as _;
 use bicraft_vertipaq::CellValue;
 
 use super::super::super::super::store::{ByRow, ColData, WaitingColumn};
-use super::super::super::{batch, currency, whole};
+use super::super::super::{currency, whole};
 use super::super::{ColId, Engine, Fail, Scope, TabId};
 use super::vectors::Rel;
 use super::{P, Table};
@@ -166,7 +166,7 @@ impl Engine<'_, '_> {
     fn waits_by_row(&mut self, c: ColId) -> Option<Arc<WaitingColumn>> {
         let info = self.cols.get(c)?;
         // (a role may hide a column, or some of its rows: who reads the codes knows)
-        if !batch::on() || info.data.is_some() || info.row_number || self.ctx.st.security.is_some() {
+        if info.data.is_some() || info.row_number || self.ctx.st.security.is_some() {
             return None;
         }
         let (t, name) = (info.table, info.name.to_lowercase());

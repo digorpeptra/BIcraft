@@ -18,8 +18,6 @@ use crate::{Session, Source};
 
 /// Most rows of a column read to be searched.
 const MAX_SEARCHED_ROWS: usize = 2_000_000_000;
-/// Largest backup decompressed to be searched, as a query's.
-const MAX_BACKUP: usize = if usize::BITS > 32 { 8 << 30 } else { usize::MAX };
 
 /// A project's rows as a `DataModel`, before anything is replaced.
 pub(crate) struct Rows {
@@ -139,24 +137,31 @@ pub(crate) fn newest(s: &Session, model: &SemanticModel) -> Result<Option<Rows>,
 
 /// The columns of `model` whose dictionary, in the `DataModel` `part`, holds a text that no row has
 /// any more: (table, column).
-pub(crate) fn unused_texts(part: &[u8], model: &SemanticModel) -> Result<Vec<(String, String)>, String> {
+pub(crate) fn unused_texts(
+    part: &bicraft_opc::Part,
+    model: &SemanticModel,
+) -> Result<Vec<(String, String)>, String> {
     let mut out = Vec::new();
-    texts(part, model, &mut |table, column, _, unused| {
-        if unused {
-            out.push((table.to_string(), column.to_string()));
+    let store = crate::preview::open_part(part)?;
+    texts(&store, model, &mut |table, column, _, unused| {
+        let this = (table.to_string(), column.to_string());
+        if unused && out.last() != Some(&this) {
+            out.push(this);
         }
         Ok(())
     })?;
     Ok(out)
 }
 
-/// Takes a stored column: its table, its name, its texts, whether some are of no row.
+/// The texts of a column given at once, in bytes: a little more than that.
+const PIECE: usize = 4 << 20;
+
+/// Takes a stored column, in one or several pieces: its table, its name, its texts, whether some are of no row.
 type Column<'a> = dyn FnMut(&str, &str, &str, bool) -> Result<(), String> + 'a;
 
 /// Each stored column that holds texts, through `f`: its table, its name, the texts of its
 /// dictionary (one a line) and whether some are of no row.
-pub(crate) fn texts(part: &[u8], model: &SemanticModel, f: &mut Column<'_>) -> Result<(), String> {
-    let store = VertipaqStore::open(part, MAX_BACKUP)?;
+pub(crate) fn texts(store: &VertipaqStore, model: &SemanticModel, f: &mut Column<'_>) -> Result<(), String> {
     for t in model.tables.iter().filter(|t| store.has_table(&t.name)) {
         for c in t.columns.iter().filter(|c| !c.is_row_number()) {
             if !matches!(
@@ -173,13 +178,6 @@ pub(crate) fn texts(part: &[u8], model: &SemanticModel, f: &mut Column<'_>) -> R
                     return Err(format!("'{}'[{}]: {e}", t.name, c.name));
                 }
             };
-            let mut all = String::new();
-            for v in data.values.iter() {
-                if let CellValue::Text(s) = v {
-                    all.push_str(s);
-                    all.push('\n');
-                }
-            }
             let first = data.rows_of_codes();
             let unused = data
                 .values
@@ -187,6 +185,18 @@ pub(crate) fn texts(part: &[u8], model: &SemanticModel, f: &mut Column<'_>) -> R
                 .enumerate()
                 .filter(|(_, v)| matches!(v, CellValue::Text(_)))
                 .any(|(i, _)| first.as_ref().is_some_and(|f| f.get(i) == Some(&u32::MAX)));
+            // (a text is never cut: what is looked for in it is whole)
+            let mut all = String::new();
+            for v in data.values.iter() {
+                if let CellValue::Text(s) = v {
+                    all.push_str(s);
+                    all.push('\n');
+                }
+                if all.len() >= PIECE {
+                    f(&t.name, &c.name, &all, unused)?;
+                    all.clear();
+                }
+            }
             f(&t.name, &c.name, &all, unused)?;
         }
     }

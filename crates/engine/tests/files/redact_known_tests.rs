@@ -37,13 +37,13 @@ fn the_cases_are_those_drawn() {
     assert_eq!(kept("fresh-draw.json", fresh(SEED)).len(), 250);
 }
 
-fn run(s: &mut Session, id: &str, params: Value) -> Value {
+pub(super) fn run(s: &mut Session, id: &str, params: Value) -> Value {
     s.execute(id, &params)
         .unwrap_or_else(|e| panic!("{id} {params}: {e}"))
 }
 
 /// The file the secrets are put in, before one is.
-fn base(town: &str) -> Value {
+pub(super) fn base(town: &str) -> Value {
     let rows = format!(
         "#table(type table [Town = text], {{{{\"Oslo\"}}, {{\"{}\"}}}})",
         town.replace('"', "\"\"")
@@ -80,7 +80,7 @@ fn put_at(doc: &mut Value, pointer: &str, value: Value) {
     *at = value;
 }
 
-fn files_under(dir: &Path) -> Vec<PathBuf> {
+pub(super) fn files_under(dir: &Path) -> Vec<PathBuf> {
     let (mut out, mut stack) = (Vec::new(), vec![dir.to_path_buf()]);
     while let Some(d) = stack.pop() {
         for e in std::fs::read_dir(d).unwrap() {
@@ -331,9 +331,11 @@ fn holds(copy: &Path, forms: &[String]) -> Option<String> {
     None
 }
 
-fn judge(bases: &mut Bases, c: &Case) -> Fate {
+/// `plain`: with the texts and the pictures of the report replaced too.
+fn judge(bases: &mut Bases, c: &Case, plain: bool) -> Fate {
     let (src, out) = bases.plant(c);
-    let r = match Session::new().execute("file.redact", &json!({"path": src, "out": out})) {
+    let asked = json!({"path": src, "out": out, "texts": plain, "pictures": plain});
+    let r = match Session::new().execute("file.redact", &asked) {
         Ok(r) => r,
         Err(e) => return Fate::Refused(e),
     };
@@ -382,7 +384,11 @@ fn no_secret_stays_in_silence() {
     for (name, cases) in [("review", review()), ("fresh", fresh(SEED))] {
         let mut count = std::collections::BTreeMap::new();
         for c in &cases {
-            let fate = judge(&mut bases, c);
+            let mut fate = judge(&mut bases, c, false);
+            let of_report = ["visual", "page", "report", "file", "part"].contains(&c.kind.as_str());
+            if of_report && !matches!(fate, Fate::Silent | Fate::Refused(_)) {
+                fate = judge(&mut bases, c, true);
+            }
             let kind = match &fate {
                 Fate::Refused(_) => "refused".to_string(),
                 f => format!("{f:?}"),
@@ -458,7 +464,7 @@ fn ordinary(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// What each measure of `path` gives, and the data of each visual.
-fn values(path: &Path) -> std::collections::BTreeMap<String, String> {
+pub(super) fn values(path: &Path) -> std::collections::BTreeMap<String, String> {
     let mut s = Session::new();
     let mut out = std::collections::BTreeMap::new();
     if s.execute("file.open", &json!({"path": path})).is_err() {

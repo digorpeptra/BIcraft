@@ -17,7 +17,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
-use bicraft_model::{Column, Measure, SemanticModel, Table};
+use bicraft_model::{Column, Measure, NameCase, SemanticModel, Table};
 
 use crate::ast::{Define, Expr, FunctionParam, Query, ShapeColumn, VisualShape};
 use crate::lexer::{self, Token, TokenKind};
@@ -233,11 +233,11 @@ const AMBIGUOUS_FUNCTIONS: &[&str] = &[
 ];
 
 fn one_of(list: &[&str], word: &str) -> bool {
-    list.iter().any(|w| w.eq_ignore_ascii_case(word))
+    list.iter().any(|w| w.same_name(word))
 }
 
 fn up(s: &str) -> String {
-    s.to_ascii_uppercase()
+    s.name_key()
 }
 
 struct Function<'q> {
@@ -283,7 +283,7 @@ pub(crate) fn table_definitions(
         let Define::Table { name, shape, .. } = d else {
             continue;
         };
-        if out.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
+        if out.iter().any(|(n, _)| n.same_name(name)) {
             continue;
         }
         let key = up(name);
@@ -711,7 +711,7 @@ impl<'q> Checker<'q> {
                     d.name_span(),
                     format!(
                         "{} `{}` is defined more than once in this query",
-                        d.kind().to_ascii_uppercase(),
+                        d.kind().name_key(),
                         d.name()
                     ),
                 ));
@@ -732,7 +732,7 @@ impl<'q> Checker<'q> {
                             *table_span,
                             format!(
                                 "unknown table `{table}`: a query {} must belong to a model table or a table defined with TABLE",
-                                d.kind().to_ascii_uppercase()
+                                d.kind().name_key()
                             ),
                         ));
                     }
@@ -1035,7 +1035,7 @@ impl<'q> Checker<'q> {
                         *expr_span,
                         format!(
                             "a query {} must be a scalar expression, not a table",
-                            d.kind().to_ascii_uppercase()
+                            d.kind().name_key()
                         ),
                     ));
                 }
@@ -1116,7 +1116,7 @@ impl<'q> Checker<'q> {
     /// The names of the `COLUMN` definitions of table `table`.
     fn calculations<'s>(&'s self, table: &'s str) -> impl Iterator<Item = String> + 's {
         self.query.defines.iter().filter_map(move |d| match d {
-            Define::Column { table: t, name, .. } if t.eq_ignore_ascii_case(table) => Some(name.clone()),
+            Define::Column { table: t, name, .. } if t.same_name(table) => Some(name.clone()),
             _ => None,
         })
     }
@@ -1128,7 +1128,7 @@ impl<'q> Checker<'q> {
         let mut used = HashSet::new();
         let known = |c: &ShapeColumn, diags: &mut Vec<Raw>| {
             let Some(columns) = columns else { return };
-            let found = columns.iter().filter(|n| n.eq_ignore_ascii_case(&c.name)).count();
+            let found = columns.iter().filter(|n| n.same_name(&c.name)).count();
             if found != 1 {
                 diags.push(Raw::error(
                     "shape-column",
@@ -1173,7 +1173,7 @@ impl<'q> Checker<'q> {
             axis.order_by.iter().for_each(|o| known(&o.column, diags));
         }
         if let (Some(c), Some(columns)) = (&shape.densify, columns)
-            && columns.iter().any(|n| n.eq_ignore_ascii_case(&c.name))
+            && columns.iter().any(|n| n.same_name(&c.name))
         {
             diags.push(Raw::error(
                 "shape-column",
@@ -1220,7 +1220,7 @@ impl<'q> Checker<'q> {
                         name_span,
                         expr_span,
                         ..
-                    } if t.eq_ignore_ascii_case(table) => Some((name.as_str(), *name_span, *expr_span)),
+                    } if t.same_name(table) => Some((name.as_str(), *name_span, *expr_span)),
                     _ => None,
                 })
                 .collect();
@@ -1523,7 +1523,7 @@ impl<'q> Checker<'q> {
                 let parameter = |a: &Expr| -> Option<&UdfParam> {
                     match a {
                         Expr::Name { name, .. } if !scope.contains(&up(name)) => {
-                            own.iter().find(|p| p.name.eq_ignore_ascii_case(name))
+                            own.iter().find(|p| p.name.same_name(name))
                         }
                         _ => None,
                     }
@@ -1629,7 +1629,7 @@ impl<'q> Checker<'q> {
         depth: usize,
     ) -> Option<(String, String)> {
         let of = |cols: &[Inferred]| {
-            let c = cols.iter().find(|c| c.name.eq_ignore_ascii_case(name))?;
+            let c = cols.iter().find(|c| c.name.same_name(name))?;
             c.from.clone()
         };
         let Some(table) = table else { return of(rows) };

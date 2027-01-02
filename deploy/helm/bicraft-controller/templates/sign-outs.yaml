@@ -1,0 +1,11 @@
+{{- if include "bicraft-controller.keepsSignOuts" . }}
+# The sessions ended at their identity provider, written by the controller (docs/dev/auth.md, "A sign-out at
+# the provider"): made empty, and without `data` here, so that an upgrade of the release leaves what it says.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ include "bicraft-controller.signOutsName" . }}
+  labels:
+    {{- include "bicraft-controller.labels" . | nindent 4 }}
+type: Opaque
+{{- end }}

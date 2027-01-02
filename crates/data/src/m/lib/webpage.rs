@@ -1,6 +1,6 @@
 //! Web pages of G69 (2026-12-01): `Web.Page` and `Html.Table`, over BIcraft's HTML reader
 //! ([`crate::html`]). The shapes are BIcraft's reading of the public Power Query M reference,
-//! written in our words in `docs/formats/data-sources.md` ("Web pages"); none was compared with
+//! written in our words in `docs/formats/data-sources.md`, row "Web pages"; none was compared with
 //! Desktop.
 
 use std::rc::Rc;

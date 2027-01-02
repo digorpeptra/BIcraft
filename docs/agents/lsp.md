@@ -78,7 +78,8 @@ After a `git checkout`, the files are read again by themselves if your editor re
 - **Completion** of tables, columns, measures, functions and the steps of a query.
 - **Hover and signatures**: what a function expects, a measure's formula, a column's type.
 - **Go to definition and references** of a table, a column, a measure or a function.
-- **Rename**, everywhere it is used: formulas, relationships, hierarchies, sort orders. A rename that would break something is refused,
+- **Rename**, everywhere it is used: formulas, relationships, hierarchies, sort orders. A parameter of a function is renamed within it,
+  with its line in the comment above. A rename that would break something is refused,
   not half done. A file that is not open in the editor changes too: look at the edit before you save.
 - **Quick fixes** for a sort-by loop and for two active relationships between the same tables.
 - **Formatting** of DAX, queries and TMDL files. It changes the layout only, and leaves a file it cannot read as it is.
@@ -92,6 +93,5 @@ It writes no file: the editor applies the changes. It reads the project's model 
 - In a `model.bim`: errors only, no completion, rename nor formatting.
 - Measures written in the report itself are not followed.
 - The rules of the report are not checked: use [the tests](ci-tests.md).
-- A function's own parameters cannot be renamed here.
 
 How each answer is found: [the note for developers](../dev/lsp.md).

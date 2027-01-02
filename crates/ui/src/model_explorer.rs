@@ -52,6 +52,7 @@ pub const COMMANDS: &[&str] = &[
     "calculation_item.set",
     "calculation_item.remove",
     "culture.add",
+    "culture.rename",
     "culture.remove",
     "relationship.add",
     "relationship.set",
@@ -61,6 +62,7 @@ pub const COMMANDS: &[&str] = &[
     "role.set_filter",
     "role.remove",
     "role.rename",
+    "role.duplicate",
     "role.set",
     "role.set_permission",
     "perspective.add",
@@ -182,6 +184,8 @@ pub struct Out {
     pub toggle: Option<Sel>,
     /// Shift+click: the rows from the last one picked to this one.
     pub range: Option<Sel>,
+    /// Select columns or Select measures: all of them.
+    pub many: Option<Vec<Sel>>,
 }
 
 /// What the pane reads.
@@ -304,7 +308,7 @@ impl Explorer {
                 .desired_width(ui.available_width()),
         )
         .widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, name));
-        self.needle = self.query.trim().to_lowercase();
+        self.needle = bicraft_env::letters::searched(self.query.trim());
         ui.add_space(4.0);
         egui::ScrollArea::vertical()
             .id_salt("bicraft-model-explorer-tree")
@@ -379,7 +383,7 @@ impl Explorer {
 
     /// Whether a row named `text` matches the search (every row without one).
     fn hit(&self, text: &str) -> bool {
-        self.needle.is_empty() || text.to_lowercase().contains(&self.needle)
+        self.needle.is_empty() || bicraft_env::letters::searched(text).contains(&self.needle)
     }
 
     /// Whether branch `key` shows its children: opened, or a search is on.
@@ -549,7 +553,10 @@ impl Explorer {
                                 c,
                                 Item::Culture(c.to_string()),
                                 false,
-                                &[("culture.remove", json!({"name": c}), Via::Invoke)],
+                                &[
+                                    ("culture.rename", json!({"name": c}), Via::Form),
+                                    ("culture.remove", json!({"name": c}), Via::Invoke),
+                                ],
                             );
                         }
                     },
@@ -802,6 +809,7 @@ impl Explorer {
                                     ("role.set_permission", json!({"role": r}), Via::Invoke),
                                     ("role.set", json!({"name": r}), Via::Form),
                                     ("role.rename", json!({"name": r}), Via::Form),
+                                    ("role.duplicate", json!({"name": r}), Via::Send),
                                     ("role.remove", json!({"name": r}), Via::Invoke),
                                 ],
                             );
@@ -1029,47 +1037,13 @@ impl Explorer {
         ];
         // a layout other than the one of all tables: Add to layout, or Add related tables and
         // Remove from layout for a table it shows
-        let mut add = None;
-        let mut related = None;
+        let place = cx
+            .layout
+            .map(|x| layout_items(cx.model, &name, x))
+            .unwrap_or_default();
         let mut menu = menu.to_vec();
-        if let Some((layout, (x, y), has)) = cx.layout {
-            if !has.contains(&name) {
-                add = Some((
-                    "diagram.move",
-                    json!({"table": name, "x": x, "y": y, "diagram": layout}),
-                ));
-            } else {
-                let mut others: Vec<&str> = Vec::new();
-                for (_, r) in objects(cx.model, "relationships") {
-                    let (a, b) = (s(r, "from_table"), s(r, "to_table"));
-                    let other = if a == name {
-                        b
-                    } else if b == name {
-                        a
-                    } else {
-                        continue;
-                    };
-                    if !other.is_empty() && !has.contains(other) && !others.contains(&other) {
-                        others.push(other);
-                    }
-                }
-                if !others.is_empty() {
-                    let places: Vec<Value> = others
-                        .iter()
-                        .enumerate()
-                        .map(|(k, o)| json!({"table": o, "x": x + k as f64 * RELATED_GAP, "y": y}))
-                        .collect();
-                    related = Some(("diagram.move", json!({"tables": places, "diagram": layout})));
-                }
-                menu.insert(
-                    0,
-                    (
-                        "diagram.remove_tables",
-                        json!({"tables": [name], "diagram": layout}),
-                        Via::Invoke,
-                    ),
-                );
-            }
+        if let Some((id, p)) = place.remove {
+            menu.insert(0, (id, p, Via::Invoke));
         }
         let sel = Sel::Table(name.clone());
         let selected = cx.on(&sel);
@@ -1092,23 +1066,14 @@ impl Explorer {
         let l = cx.l;
         crate::keyboard::context_menu(&r, |ui| {
             ui.set_min_width(200.0);
-            for (text, cmd) in [
-                (l.t("Add to layout", "Ajouter à la disposition"), &add),
-                (
-                    l.t("Add related tables", "Ajouter les tables associées"),
-                    &related,
-                ),
-            ] {
-                if let Some((id, p)) = cmd {
-                    let st = state(cx, id);
-                    if crate::menus::item(ui, text, &st, l) {
-                        out.run = Some((id, p.clone()));
-                        ui.close();
-                    }
-                }
+            if let Some(run) = place_items(ui, &place.add, &place.related, |id| state(cx, id), l) {
+                out.run = Some(run);
             }
             items(ui, cx, out, &menu);
             ui.separator();
+            if let Some(all) = crate::object_menus::select_items(ui, cx.model, &name, l) {
+                out.many = Some(all);
+            }
             let more = crate::object_menus::table_model_items(&name, yes(t, "hidden"), l);
             if let Some(p) = crate::object_menus::show(ui, &more, |id| state(cx, id), l) {
                 out.picked = Some(p);
@@ -1291,6 +1256,85 @@ impl Explorer {
 
 /// How far apart Add related tables puts the cards (diagram pixels).
 const RELATED_GAP: f64 = 280.0;
+
+/// A command and its parameters.
+type Run = (&'static str, Value);
+
+/// What a table's menu does in the layout tab shown, when that is not the one of all tables.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct LayoutItems {
+    /// The table is not in the layout: Add to layout.
+    pub add: Option<Run>,
+    /// It is, and tables it is related to are not: Add related tables.
+    pub related: Option<Run>,
+    /// It is: Remove from layout.
+    pub remove: Option<Run>,
+}
+
+/// The layout items of table `name`: `layout` is the tab's name, where a table added goes and the tables it has.
+pub(crate) fn layout_items(
+    model: &Value,
+    name: &str,
+    (layout, (x, y), has): (&str, (f64, f64), &HashSet<String>),
+) -> LayoutItems {
+    if !has.contains(name) {
+        let p = json!({"table": name, "x": x, "y": y, "diagram": layout});
+        return LayoutItems {
+            add: Some(("diagram.move", p)),
+            ..LayoutItems::default()
+        };
+    }
+    let mut others: Vec<&str> = Vec::new();
+    for (_, r) in objects(model, "relationships") {
+        let (a, b) = (s(r, "from_table"), s(r, "to_table"));
+        let other = if a == name {
+            b
+        } else if b == name {
+            a
+        } else {
+            continue;
+        };
+        if !other.is_empty() && !has.contains(other) && !others.contains(&other) {
+            others.push(other);
+        }
+    }
+    let places: Vec<Value> = others
+        .iter()
+        .enumerate()
+        .map(|(k, o)| json!({"table": o, "x": x + k as f64 * RELATED_GAP, "y": y}))
+        .collect();
+    LayoutItems {
+        add: None,
+        related: (!places.is_empty()).then(|| ("diagram.move", json!({"tables": places, "diagram": layout}))),
+        remove: Some((
+            "diagram.remove_tables",
+            json!({"tables": [name], "diagram": layout}),
+        )),
+    }
+}
+
+/// Add to layout and Add related tables, those there are; the one clicked.
+pub(crate) fn place_items(
+    ui: &mut Ui,
+    add: &Option<Run>,
+    related: &Option<Run>,
+    state: impl Fn(&str) -> Result<(), String>,
+    l: Lang,
+) -> Option<Run> {
+    let mut picked = None;
+    for (text, cmd) in [
+        (l.t("Add to layout", "Ajouter à la disposition"), add),
+        (l.t("Add related tables", "Ajouter les tables associées"), related),
+    ] {
+        if let Some((id, p)) = cmd
+            && crate::menus::item(ui, text, &state(id), l)
+        {
+            picked = Some((*id, p.clone()));
+            ui.close();
+        }
+    }
+    picked
+}
 
 /// A section's text with its count: `Roles (2)`.
 fn count_text(text: &str, n: usize) -> String {

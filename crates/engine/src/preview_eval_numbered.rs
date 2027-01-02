@@ -1,5 +1,4 @@
-//! Groupings of far more combinations than rows (`docs/dev/storage-engine.md`, "Groupings by the
-//! combinations the rows hold").
+//! Groupings of far more combinations than rows (`docs/dev/engine.md`, "Combinations that rows hold").
 //! Role: group column row (fast-path)
 //!
 //! A grouped scan has a group for every combination its columns could make, numbered from their

@@ -412,6 +412,17 @@ fn body(app: &mut App, ui: &mut Ui, st: &mut ExportData, l: Lang) {
                     .color(t.ok),
                 );
                 crate::past_currency::show(ui, crate::past_currency::said(v, l).as_deref(), t.text);
+                let count = |key: &str| v.get(key).and_then(Value::as_u64);
+                if let (Some(all), Some(left)) = (count("rows_behind"), count("total_rows")) {
+                    let text = crate::tr!(
+                        l,
+                        "⚠ Rows equal in every column are written once: of the {all} rows behind the visual, {left} are left.",
+                        "⚠ Les lignes égales dans toutes les colonnes ne sont écrites qu'une fois : des {all} lignes derrière le visuel, il en reste {left}.",
+                        all,
+                        left
+                    );
+                    ui.label(RichText::new(text).color(t.warn));
+                }
                 if v.get("truncated").and_then(Value::as_bool) == Some(true) {
                     ui.label(
                         RichText::new(l.t(

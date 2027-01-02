@@ -141,13 +141,13 @@ fn paths(n: &Nav) -> Vec<Vec<String>> {
 
 /// Whether a table shown as `label` matches the search `needle` (lower case; empty: all).
 fn hit(label: &str, needle: &str) -> bool {
-    needle.is_empty() || label.to_lowercase().contains(needle)
+    needle.is_empty() || bicraft_env::letters::searched(label).contains(needle)
 }
 
 /// Opens the folders holding a table the search matches (the search finds tables in closed
 /// folders too).
 pub fn open_matches(n: &mut Nav) {
-    let needle = n.search.trim().to_lowercase();
+    let needle = bicraft_env::letters::searched(n.search.trim());
     if needle.is_empty() {
         return;
     }
@@ -180,7 +180,7 @@ pub fn rows(n: &Nav) -> Vec<Row> {
             }
         }
     }
-    let needle = n.search.trim().to_lowercase();
+    let needle = bicraft_env::letters::searched(n.search.trim());
     let shown: Vec<(usize, &[String])> = paths
         .iter()
         .enumerate()

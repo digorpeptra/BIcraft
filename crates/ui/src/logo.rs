@@ -134,7 +134,7 @@ impl Logo {
     /// A page's icon as a `data:` URL, and its side in pixels.
     pub fn data_url(self, px: u32) -> Option<(String, u32)> {
         let pm = self.pixmap(px)?;
-        let png = crate::rich::base64(&pm.encode_png().ok()?);
+        let png = bicraft_env::encode::base64(&pm.encode_png().ok()?);
         Some((format!("data:image/png;base64,{png}"), pm.width()))
     }
 
@@ -364,7 +364,7 @@ mod tests {
         let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let decode = |line: &str| {
             let b64 = line.split_once("base64,")?.1.split_once('"')?.0;
-            Pixmap::decode_png(&crate::control::unbase64(b64)?).ok()
+            Pixmap::decode_png(&bicraft_env::encode::unbase64(b64)?).ok()
         };
         for page in ["page.html", "webui/app.html"] {
             let path = here.join("../view/src").join(page);

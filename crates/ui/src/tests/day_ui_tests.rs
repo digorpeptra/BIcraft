@@ -121,9 +121,9 @@ fn a_status_message_goes_once_the_document_has_changed() {
     let mut h = window(app);
     opened(&mut h, "one.pbip");
     h.state_mut().status = "Saved automatically".into();
-    // nothing changes: it stays, however long
+    // nothing changes: it stays a good while (and then goes by itself: `a_message_does_not_stay_for_ever`)
     h.run_steps(3);
-    let later = h.ctx.input(|i| i.time) + 3600.0;
+    let later = h.ctx.input(|i| i.time) + 20.0;
     h.input_mut().time = Some(later);
     h.run_steps(3);
     assert_eq!(h.state().status, "Saved automatically");

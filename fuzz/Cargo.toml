@@ -3,7 +3,7 @@ name = "bicraft-fuzz"
 version = "0.0.0"
 publish = false
 edition = "2024"
-description = "cargo-fuzz targets for every bicraft reader (M7.3); see docs/dev/fuzzing.md"
+description = "cargo-fuzz targets for every bicraft reader (M7.3); see docs/dev/checks.md"
 
 [package.metadata]
 cargo-fuzz = true
@@ -16,6 +16,7 @@ members = ["."]
 [dependencies]
 libfuzzer-sys = "0.4"
 serde_json = "1"
+bicraft-env = { path = "../crates/env" }
 bicraft-opc = { path = "../crates/opc" }
 bicraft-xpress9 = { path = "../crates/xpress9" }
 bicraft-xpress8 = { path = "../crates/xpress8" }

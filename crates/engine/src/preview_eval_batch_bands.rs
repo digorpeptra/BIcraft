@@ -1,5 +1,5 @@
 //! An expression that only compares a column of numbers with values that are the same in every row, or asks whether it
-//! is blank (`docs/dev/batch-evaluation.md`, "Keys made in the question"): it is one value between two of the numbers the
+//! is blank (`docs/dev/engine.md`, "Keys made in the question"): it is one value between two of the numbers the
 //! column is compared with, whatever is made of the comparisons. It is computed once for each such band, and which band
 //! a number is in is a few comparisons of plain numbers.
 //!

@@ -17,7 +17,7 @@ use crate::dec_fast::{
     plan_from, replay,
 };
 
-/// Most threads a decode uses (0 = automatic picks `min(available parallelism, this)`).
+/// Most threads a decode uses (0 = automatic picks `min(bicraft_env::threads::processors, this)`).
 pub const MAX_DECODE_THREADS: usize = 32;
 
 /// Smallest job worth a thread of its own.
@@ -27,9 +27,7 @@ const MAX_JOB: usize = 4 << 20;
 
 pub(crate) fn thread_count(requested: usize) -> usize {
     if requested == 0 {
-        std::thread::available_parallelism()
-            .map_or(1, std::num::NonZero::get)
-            .min(MAX_DECODE_THREADS)
+        bicraft_env::threads::processors().min(MAX_DECODE_THREADS)
     } else {
         requested.min(MAX_DECODE_THREADS)
     }
@@ -759,7 +757,11 @@ pub(crate) mod tests {
     #[test]
     fn the_fast_path_takes_valid_parts_for_any_thread_count() {
         let input = sample(2 << 20, 7);
-        for mode in [CompressionMode::Exact, CompressionMode::Fast] {
+        for mode in [
+            CompressionMode::Exact,
+            CompressionMode::Balanced,
+            CompressionMode::Fast,
+        ] {
             for chunk_size in [64 << 10, 512 << 10] {
                 let part = compress_with_plan(&input, &plan_with(chunk_size, mode)).unwrap();
                 let name = format!("{mode:?}, chunks of {chunk_size}");
@@ -784,7 +786,7 @@ pub(crate) mod tests {
     #[test]
     fn verify_reports_a_difference() {
         let input = sample(3 << 20, 9);
-        let part = compress_with_plan(&input, &plan_with(256 << 10, CompressionMode::Fast)).unwrap();
+        let part = compress_with_plan(&input, &plan_with(256 << 10, CompressionMode::Balanced)).unwrap();
         for at in [0, 1 << 20, input.len() - 1] {
             let mut other = input.clone();
             other[at] ^= 1;

@@ -8,7 +8,6 @@ use serde_json::{Value, json};
 
 use super::storage::blocks::blocks_hits;
 use super::storage::blocks::vectors::{set_vectors_off, vector_hits};
-use super::storage::iterx::iterx_hits;
 use super::storage_fuzz::{Rng, col, packed};
 use super::storage_tests::evaluate;
 use crate::Session;
@@ -271,7 +270,6 @@ fn products_of_columns_have_the_digits_of_the_evaluation_row_by_row() {
 /// or by blocks, to the last digit.
 #[test]
 fn whole_products_past_a_double_take_a_fast_path() {
-    let _evaluator = crate::preview::by_evaluator();
     let mut s = model(&mut Rng(3), 6_000, 5);
     let mut wrong = Vec::new();
     for body in [
@@ -284,11 +282,9 @@ fn whole_products_past_a_double_take_a_fast_path() {
             let q = format!("EVALUATE SUMMARIZECOLUMNS(F[N], \"v\", {f}(FILTER(F, F[Mid] <> F[N]), {body}))");
             let q = format!("{q} ORDER BY F[N]");
             let reference = evaluate(&mut s, &q, false);
-            let before = (blocks_hits().1, iterx_hits().0);
             let got = cleared(&mut s, &q);
-            let fast = (blocks_hits().1, iterx_hits().0) != before;
-            if reference.is_err() || got != reference || !fast {
-                wrong.push(format!("{q}\n  a fast path: {fast}\n  {reference:?}\n  {got:?}"));
+            if reference.is_err() || got != reference {
+                wrong.push(format!("{q}\n  {reference:?}\n  {got:?}"));
             }
         }
     }

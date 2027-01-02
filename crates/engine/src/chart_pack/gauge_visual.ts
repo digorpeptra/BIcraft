@@ -1,4 +1,4 @@
-// BIcraft Gauge / KPI+ (docs/formats/chart-pack.md "Gauge / KPI+"): the `IVisual` class. The
+// BIcraft Gauge / KPI+ (docs/formats/waterfall-gauge.md "Gauge / KPI+"): the `IVisual` class. The
 // roles trend, value, target, min, max, three thresholds, previous and multiples; ./gauge lays out
 // the arc, the bullet or the KPI card and the trend's sparkline, one per multiple. The value and
 // the target select the latest trend point (of their multiple), a sparkline point its own.
@@ -11,7 +11,8 @@ import { Point, PackVisual, RoleColumn, formatsOf, idOf, ownFormatsOf, roleColum
 import { Hit, Out, turnedInput } from "./kit";
 import { Look, targetWidth } from "./runtime/style";
 import { TextShown } from "./runtime/textsettings";
-import { BAND_BASES, GaugeOut, fmtNum, layoutGauge, turnGauge, pctText, pointsText, signed, zoneText } from "./gauge";
+import { BAND_BASES, fmtNum, layoutGauge, pctText, pointsText, signed, zoneText } from "./gauge";
+import { GridOut, turnGrid } from "./multiples";
 import { objectValue, rowFormat } from "./runtime/data";
 import { formatValue } from "./runtime/format";
 import { Slice, card, color, colorMeasure, colorRule, group, number, toggle } from "./runtime/formatting";
@@ -125,6 +126,7 @@ export class Visual extends PackVisual implements IVisual {
                 thresholdTicks: objectValue(dv, "gauge", "ticks", false),
                 needle: objectValue(dv, "gauge", "needle", false),
                 trendAxis: objectValue(dv, "gauge", "trendAxis", false),
+                sameScale: objectValue(dv, "gauge", "sameScale", false),
                 min: objectValue(dv, "range", "min", NaN),
                 max: objectValue(dv, "range", "max", NaN),
                 target: objectValue(dv, "range", "target", NaN),
@@ -164,7 +166,7 @@ export class Visual extends PackVisual implements IVisual {
     }
 
     protected turn(input: any, out: Out): Out {
-        return turnGauge(input, out, this.w);
+        return turnGrid(input, out, this.w);
     }
 
     protected wired(svg: Element, out: Out, drawn: (Element | null)[]): void {
@@ -179,7 +181,7 @@ export class Visual extends PackVisual implements IVisual {
                 points.push({ key: `${key} ${times[key]}`, el });
             }
         }
-        this.scroll.show(svg, (out as GaugeOut).scroll, points, turnedInput({ options: styleOptions(this.dataView), locale: this.locale }));
+        this.scroll.show(svg, (out as GridOut).scroll, points, turnedInput({ options: styleOptions(this.dataView), locale: this.locale }));
     }
 
     protected point(hit: Hit): Point | null {
@@ -250,6 +252,7 @@ export class Visual extends PackVisual implements IVisual {
                 toggle("gauge", "ticks", L("Threshold ticks"), objectValue(dv, "gauge", "ticks", false)),
                 toggle("gauge", "needle", L("Needle"), objectValue(dv, "gauge", "needle", false)),
                 toggle("gauge", "trendAxis", L("Trend axis"), objectValue(dv, "gauge", "trendAxis", false)),
+                toggle("gauge", "sameScale", L("Same scale in all small multiples"), objectValue(dv, "gauge", "sameScale", false)),
             ]),
         ]);
         const range = card("range", L("Range"), [

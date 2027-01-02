@@ -1,5 +1,5 @@
 //! Manual check of the live viewer: publishes a synthetic, evolving session snapshot
-//! (docs/dev/view-snapshot.md) every second, including the M8.2 additions (theme, page background,
+//! (docs/dev/interface.md, "The viewer server") every second, including the M8.2 additions (theme, page background,
 //! visual format, evaluated data) so the rendering can be checked without the engine.
 //!
 //! ```text

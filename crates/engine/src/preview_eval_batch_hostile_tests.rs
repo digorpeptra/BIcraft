@@ -1,4 +1,5 @@
-//! The plan by blocks under hostile questions, on models as hostile (docs/dev/fuzzing.md, "Hostile questions"): each is an
+//! The plan by blocks under hostile questions, on models as hostile (docs/dev/checks.md, "Hostile questions"): each
+//! is an
 //! answer or an error in words, within its limit. A panic is a fault whichever thread it is on and whoever caught it: a hook
 //! writes them all down, since a loop whose task panicked may only say that it gave nothing.
 //!
@@ -21,11 +22,11 @@ use super::super::same_tests::{
 };
 use super::super::stack::parts_of;
 use super::super::storage_fuzz::Rng;
+use super::LAST;
 use super::loose_tests::LOOSE;
 use super::refused_tests::REFUSED;
 use super::seams_tests::OTHERS;
 use super::tests::{EVERY, Family};
-use super::{LAST, ON};
 use crate::Session;
 
 /// How long a question may take, and how much later than that it may end on a busy machine, not optimised.
@@ -63,7 +64,6 @@ pub(super) fn met() -> Vec<String> {
 
 /// `q` asked of the plan, with a limit of time.
 pub(super) fn ask(s: &mut Session, q: &str) -> Result<Value, String> {
-    ON.with(|o| o.set(true));
     super::super::limits::LOW.with(|l| l.set(true));
     LAST.with(|l| *l.borrow_mut() = None);
     if let Some(to) = std::env::var_os("BICRAFT_HOSTILE_TRACE") {
@@ -72,7 +72,6 @@ pub(super) fn ask(s: &mut Session, q: &str) -> Result<Value, String> {
     let p = json!({"query": q, "max_rows": 2_000, "timeout_ms": LIMIT_MS});
     let a = s.execute("dax.evaluate", &p);
     super::super::limits::LOW.with(|l| l.set(false));
-    ON.with(|o| o.set(false));
     a
 }
 
