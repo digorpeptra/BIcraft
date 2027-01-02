@@ -10,6 +10,10 @@ files.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A text such as `Thu, 16 Oct 2025 06:29:20 GMT` becomes a date and time**, in local time as in Power BI; the column was blank.
+
 ## [0.16.3] - 2027-01-02
 
 ### Fixed

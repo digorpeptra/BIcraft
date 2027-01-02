@@ -1098,9 +1098,42 @@ pub(crate) fn datetime_from_text(s: &str, c: &CultureInfo) -> Option<(i64, Optio
     }
 }
 
+/// [`datetime_from_text`] as a datetime: an HTTP date (`Thu, 16 Oct 2025 06:29:20 GMT`) is the local time then, whatever
+/// the culture (Power BI Desktop for Report Server, January 2026: later by the offset of each date's season); `None` for
+/// one when the caller gave no time zone.
+pub(crate) fn local_from_text(s: &str, c: &CultureInfo) -> Option<i64> {
+    let (ticks, offset) = datetime_from_text(s, c)?;
+    match offset {
+        Some(o) if http_date(s.trim()).is_some() => c.local_ticks(ticks, o),
+        _ => Some(ticks),
+    }
+}
+
+/// The date of an HTTP header (RFC 1123): English names, and the time in GMT.
+fn http_date(t: &str) -> Option<i64> {
+    let (day, rest) = t.strip_suffix(" GMT")?.split_once(", ")?;
+    let [d, m, y, time] = rest.split(' ').collect::<Vec<_>>().try_into().ok()?;
+    let digits = |x: &str, n: usize| x.len() == n && x.bytes().all(|b| b.is_ascii_digit());
+    if !digits(d, 2) || !digits(y, 4) || time.len() != 8 {
+        return None;
+    }
+    let month = EN_MONTHS.iter().position(|x| x.get(..3) == Some(m))?;
+    let month = i64::try_from(month).ok()?.checked_add(1)?;
+    let date = cv::ole_date(y.parse().ok()?, month, d.parse().ok()?).ok()?;
+    let named = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    if named.get(usize::try_from(weekday(date)).ok()?) != Some(&day) {
+        return None;
+    }
+    date.checked_mul(TICKS_PER_DAY)?
+        .checked_add(time_from_text_24(time)?)
+}
+
 /// [`datetime_from_text`] of a text of any form.
 pub(super) fn any_datetime(s: &str, c: &CultureInfo) -> Option<(i64, Option<i32>)> {
     let t = s.trim();
+    if let Some(ticks) = http_date(t) {
+        return Some((ticks, Some(0)));
+    }
     if let Some(read) = iso_datetime(t).or_else(|| culture_datetime(t, c)) {
         return Some(read);
     }
@@ -1558,7 +1591,7 @@ pub(super) fn text_to(s: &str, t: &MType, c: &CultureInfo) -> Option<Res<Option<
         // A time part makes the text a datetime, not a date.
         Kind::Date if s.contains(':') => None,
         Kind::Date => date(|ticks| Value::Date(split_ticks(ticks).0)),
-        Kind::DateTime => date(Value::DateTime),
+        Kind::DateTime => local_from_text(s, c).map(Value::DateTime),
         Kind::Time => match time_from_text(s, c) {
             Some(ticks) => Some(Value::Time(ticks)),
             None => date(|ticks| Value::Time(split_ticks(ticks).1)),

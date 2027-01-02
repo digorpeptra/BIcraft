@@ -2,6 +2,7 @@
 
 Moved from `ROADMAP.md` on 2026-11-25 (relative links adjusted to this folder). New entries go at the top, newest first. The live
 roadmap is [ROADMAP.md](../../ROADMAP.md).
+- 2027-01-02: **An HTTP date in text is read as a local date and time**, as Power BI Desktop does: a column typed from such texts was blank.
 - 2027-01-02: **A thread no longer waits for itself to write a file** (`bicraft_env::files`, G504). Two paths may share one of the 1,024 lock files, and *Save as* a project holds its folder while it writes `cache.abf` in it: where both had the same one, the save was refused after 30 seconds, each time in that folder. Found by `generated_files_survive_chains_of_conversions`, seed 85, whose two paths share number 835.
 - 2027-01-02: **0.16.3 is made ready**, from the code of 0.16.2 and the lots joined on `day-0163`: five showcase reports, motifs, figures compared with their queries and with Power BI Desktop, live databases asked for groups, the former engine taken out, the outside contributions of #64 and #66. Notes: [0.16.3](../releases/0.16.3.md).
 - 2027-01-01: **an identity wins over the base theme in Power BI** ([G1490](../gaps-open.md#g1490-the-reports-base-theme-changes-bicrafts-own-visuals-in-power-bi-desktop-over-the-identity-2027-01-01)): the legend, the labels of the axes and the gridlines are those it says, seen in Power BI Desktop on the examples of motifs and patterns, light and dark. `render` does not show yet what the base theme does to a visual without an identity.

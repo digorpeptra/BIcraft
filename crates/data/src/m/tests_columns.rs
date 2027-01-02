@@ -1915,3 +1915,40 @@ fn a_few_values_are_distinct_as_many_are() {
         assert_eq!(counts.first(), counts.last(), "{p}");
     }
 }
+
+/// An HTTP date is the local time of that instant as a datetime, in a culture of other month names too, keeps its offset
+/// as a datetimezone, and does not parse when its day is not the day of its date.
+#[test]
+fn an_http_date_becomes_the_local_time() {
+    let opts = SourceOptions {
+        clock_local_offset_minutes: Some(120),
+        ..culture("hu-HU")
+    };
+    let is = |query: &str, expected: &str| {
+        let (got, wanted) = (run(query, &opts, false), run(expected, &opts, false));
+        assert_eq!(got.value, wanted.value, "{query}");
+    };
+    let t = "\"Thu, 16 Oct 2025 23:29:20 GMT\"";
+    is(
+        &format!("DateTime.From({t})"),
+        "#datetime(2025, 10, 17, 1, 29, 20)",
+    );
+    is(
+        &format!("DateTime.FromText({t})"),
+        "#datetime(2025, 10, 17, 1, 29, 20)",
+    );
+    is(
+        &format!(
+            "Table.TransformColumnTypes(#table({{\"a\"}}, {{{{{t}}}}}), {{{{\"a\", type datetime}}}}){{0}}[a]"
+        ),
+        "#datetime(2025, 10, 17, 1, 29, 20)",
+    );
+    is(
+        &format!("DateTimeZone.ToUtc(DateTimeZone.From({t}))"),
+        "#datetimezone(2025, 10, 16, 23, 29, 20, 0, 0)",
+    );
+    is(
+        "(try DateTime.From(\"Mon, 16 Oct 2025 23:29:20 GMT\"))[HasError]",
+        "true",
+    );
+}
