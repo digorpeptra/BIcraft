@@ -24,7 +24,7 @@ const RUNTIME: &str = "visual_runtime";
 const WRITTEN: [(&str, &[&str]); 3] = [
     ("src/runtime/identity_keys.ts", &["KEYS", "SECTIONS"]),
     ("src/runtime/catalog.ts", &["CULTURES", "REGIONS", "WORDS"]),
-    ("src/map_data.ts", &["MAP_DATA"]),
+    ("src/map_data.ts", &["MAP_DATA", "MAP_POSTALS", "MAP_TOWNS"]),
 ];
 /// The module that registers a visual.
 const PLUGIN: &str = "__bicraft_plugin.js";

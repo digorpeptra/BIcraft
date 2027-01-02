@@ -1,0 +1,9 @@
+probes.json: 66 expressions of calculated tables, ours, over a synthetic model that the test makes (`calc_base`,
+crates/engine/src/pbix_struct_tests.rs).
+
+expected.json: the columns and rows Microsoft's Analysis Services engine stored for each. The file says with which
+version (`engine`: that of Power BI Desktop 2.158.1304.0, locale 1033) and when (`recorded`: 2026-10-14).
+`events_loaded` is false: the one table read by Power Query stayed empty there, and the test leaves it out.
+Black box only: our file in, the engine's answers out; no engine message is kept, a refused question has `error` alone.
+How the answers are compared: docs/dev/dax-oracle.md.
+Read by `calculated_tables_match_the_engine`, crates/engine/src/pbix_struct_tests.rs.

@@ -1,0 +1,223 @@
+{
+ "name": "catalog",
+ "compatibilityLevel": 1605,
+ "model": {
+  "culture": "en-US",
+  "discourageImplicitMeasures": true,
+  "tables": [
+   {
+    "name": "Catalog",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "CK",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[CK]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Year",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Year]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Colour",
+      "dataType": "string",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Colour]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Product",
+      "dataType": "string",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Product]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Catalog",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"CK\", INTEGER, \"Year\", INTEGER, \"Colour\", STRING, \"Product\", STRING, {{1, 2023, \"Red\", \"A\"}, {2, 2024, \"Red\", \"A\"}, {3, 2024, \"Red\", \"B\"}, {4, 2023, \"Blue\", \"A\"}, {5, 2022, \"Blue\", \"B\"}, {6, 2024, \"Green\", \"A\"}, {7, 2023, \"Green\", \"B\"}})"
+      }
+     }
+    ]
+   },
+   {
+    "name": "Sold",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "CK",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[CK]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Units",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Units]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Sold",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"CK\", INTEGER, \"Units\", INTEGER, {{1, 1}, {2, 10}, {3, 100}, {4, 1000}, {5, 10000}, {6, 100000}, {7, 1000000}})"
+      }
+     }
+    ],
+    "measures": [
+     {
+      "name": "m",
+      "expression": "SUM(Sold[Units])"
+     },
+     {
+      "name": "every year",
+      "expression": "CALCULATE([m], ALL('Catalog'[Year]))"
+     },
+     {
+      "name": "no year",
+      "expression": "CALCULATE([m], REMOVEFILTERS('Catalog'[Year]))"
+     },
+     {
+      "name": "colour only",
+      "expression": "CALCULATE([m], ALLEXCEPT('Catalog', 'Catalog'[Colour]))"
+     }
+    ]
+   },
+   {
+    "name": "Years",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "Year",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Year]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Years",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"Year\", INTEGER, {{2022}, {2023}, {2024}})"
+      }
+     }
+    ]
+   },
+   {
+    "name": "Colours",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "Colour",
+      "dataType": "string",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Colour]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Colours",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"Colour\", STRING, {{\"Red\"}, {\"Blue\"}, {\"Green\"}})"
+      }
+     }
+    ]
+   },
+   {
+    "name": "Star",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "Year",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Year]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Colour",
+      "dataType": "string",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Colour]"
+     },
+     {
+      "type": "calculatedTableColumn",
+      "name": "Units",
+      "dataType": "int64",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[Units]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Star",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"Year\", INTEGER, \"Colour\", STRING, \"Units\", INTEGER, {{2023, \"Red\", 1}, {2024, \"Red\", 10}, {2024, \"Red\", 100}, {2023, \"Blue\", 1000}, {2022, \"Blue\", 10000}, {2024, \"Green\", 100000}, {2023, \"Green\", 1000000}})"
+      }
+     }
+    ],
+    "measures": [
+     {
+      "name": "s",
+      "expression": "SUM(Star[Units])"
+     },
+     {
+      "name": "s every year",
+      "expression": "CALCULATE([s], ALL(Years[Year]))"
+     },
+     {
+      "name": "s no year",
+      "expression": "CALCULATE([s], REMOVEFILTERS(Years[Year]))"
+     }
+    ]
+   }
+  ],
+  "relationships": [
+   {
+    "name": "r1",
+    "fromTable": "Sold",
+    "fromColumn": "CK",
+    "toTable": "Catalog",
+    "toColumn": "CK"
+   },
+   {
+    "name": "r2",
+    "fromTable": "Star",
+    "fromColumn": "Year",
+    "toTable": "Years",
+    "toColumn": "Year"
+   },
+   {
+    "name": "r3",
+    "fromTable": "Star",
+    "fromColumn": "Colour",
+    "toTable": "Colours",
+    "toColumn": "Colour"
+   }
+  ]
+ }
+}

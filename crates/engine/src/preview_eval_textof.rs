@@ -347,6 +347,12 @@ fn count(v: &V) -> Option<i64> {
     (x.is_finite() && x.abs() <= 1.0e9).then_some(x.trunc() as i64)
 }
 
+/// [`count`] of `LEFT`, `RIGHT` and `MID` ([`pieces::nearest`]).
+fn nearest(v: &V) -> Option<i64> {
+    let x = num(v).ok()?.unwrap_or(0.0);
+    (x.is_finite() && x.abs() <= 1.0e9).then_some(pieces::nearest(x) as i64)
+}
+
 impl TextOf {
     /// The position in the arguments of `up` of the text it reads, when the others may be constants.
     pub(super) fn text_at(up: &str, args: usize) -> Option<usize> {
@@ -364,7 +370,7 @@ impl TextOf {
     /// `None`: left to the evaluator.
     pub(super) fn new(up: &str, with: &[Option<V>]) -> Option<TextOf> {
         let at = |i: usize| with.get(i).and_then(Option::as_ref);
-        let size = |v: Option<&V>| v.map_or(Some(1), count).and_then(|n| usize::try_from(n).ok());
+        let size = |v: Option<&V>| v.map_or(Some(1), nearest).and_then(|n| usize::try_from(n).ok());
         Some(match up {
             "CONTAINSSTRING" => TextOf::Contains(Finder::new(&text_of(at(1)?), true)?),
             "CONTAINSSTRINGEXACT" => TextOf::Contains(Finder::new(&text_of(at(1)?), false)?),
@@ -377,8 +383,11 @@ impl TextOf {
             "LEFT" => TextOf::Left(size(at(1))?),
             "RIGHT" => TextOf::Right(size(at(1))?),
             "MID" => {
-                let from = count(at(1)?)?.checked_sub(1)?;
-                TextOf::Mid(usize::try_from(from).ok()?, usize::try_from(count(at(2)?)?).ok()?)
+                let from = nearest(at(1)?)?.checked_sub(1)?;
+                TextOf::Mid(
+                    usize::try_from(from).ok()?,
+                    usize::try_from(nearest(at(2)?)?).ok()?,
+                )
             }
             "LEN" => TextOf::Len,
             "UPPER" => TextOf::Upper,

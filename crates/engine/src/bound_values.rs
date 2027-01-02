@@ -1,4 +1,4 @@
-//! Measure-bound visual properties (`docs/dev/interface.md`, "Values bound to a measure"): the dynamic values
+//! Measure-bound visual properties (`docs/dev/viewer.md`, "Values bound to a measure"): the dynamic values
 //! of text box runs, a button's text and fill, a visual's title and subtitle, the conditional
 //! (fx) destination and tooltip of a button's, image's or shape's action. Desktop evaluates
 //! each measure in the visual's filter context (report, page and visual filters, slicers) without
@@ -140,7 +140,7 @@ fn entry<'a>(group: Option<&'a Value>, object: &str, state: Option<&str>) -> Opt
 /// The field of `{"expr": {"Measure" | "Aggregation": …}}`; other expressions are not bound.
 fn expr_field(prop: Option<&Value>) -> Option<FieldRef> {
     let e = prop?.get("expr")?;
-    let f = bicraft_report::query::field_ref(Some(e));
+    let f = crate::preview::own::named(Some(e));
     matches!(f, FieldRef::Measure { .. } | FieldRef::Aggregation { .. }).then_some(f)
 }
 
@@ -434,7 +434,13 @@ pub(crate) fn apply(
         let fs = own
             .and_then(|(d, i)| crate::preview::own_format(d, 0, i))
             .map(str::to_string)
-            .or_else(|| format_string(model, f));
+            .or_else(|| format_string(model, f))
+            // (the model has none of a measure of the report: the data does)
+            .or_else(|| {
+                let (d, i) = own?;
+                let of = d.get("columns")?.get(i)?.get("format_string")?;
+                Some(of.as_str()?.to_string())
+            });
         let text = display(&raw, fs.as_deref(), loc);
         match slot {
             Slot::Run(id) => {

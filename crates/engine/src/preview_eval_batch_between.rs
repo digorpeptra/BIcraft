@@ -692,6 +692,7 @@ impl Run<'_, '_, '_> {
             from,
             parts: None,
             rows: None,
+            of_cell: false,
         }))
     }
 }

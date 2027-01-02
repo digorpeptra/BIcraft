@@ -5,8 +5,9 @@
 "use strict";
 
 import { bare } from "./icon_list";
+import { missingImages } from "./marks";
 import { cultureOf, word } from "./strings";
-import { Look, Prim, clipTo, estW, pushCard, r2, textW, wordParts } from "./style";
+import { Look, Prim, clipTo, estW, pushCard, r2, textW, widthUnits, wordParts } from "./style";
 import { Notice, noticeBand } from "./zones";
 
 /** Most rows a visual reads: the most Power BI gives it in one data view. */
@@ -26,6 +27,8 @@ const LINE = 1.3;
 
 const FIRST_ROWS = "First rows only: {0}";
 const SUMS = "Sums that may not be the true total: {0}";
+/** The same where its words have no room: a number alone would say nothing. */
+const SUMS_SHORT = "Approximate total";
 const NO_VALUE = "No values to draw.";
 const NONE_ABOVE = "No value above zero to draw.";
 const NO_ROOM = "Not enough room to draw.";
@@ -42,6 +45,9 @@ export interface Cut {
 
 /** Most of the things left out named on the line. */
 const NAMED = 3;
+
+/** The least of a name that is shown cut, with its bracket and its ellipsis (in letters). */
+const LEAST_NAME = 7;
 
 /** A whole number with the culture's marks. */
 function whole(n: number, lang: string): string {
@@ -89,6 +95,36 @@ export function namedCut(cuts: Cut[], key: string, names: string[]): void {
 export function sums(cuts: Cut[], input: any, added: boolean): void {
     if (added && input && Array.isArray(input.notAdding)) {
         namedCut(cuts, SUMS, input.notAdding.slice(0, 64).filter((n: any) => typeof n === "string"));
+    }
+}
+
+/** `cuts` with what is said of the images that look `k` asks for and its report does not hold. */
+export function withImages(cuts: Cut[], k: Look): Cut[] {
+    const out = cuts.slice();
+    namedCut(out, "Images not in this report: {0}", missingImages(k.id || null));
+    return out;
+}
+
+/** What `cuts` say with the marks of `prims` past the `most` a packaged visual draws (absent: no limit), its texts and its lines apart. */
+export function withMarks(cuts: Cut[], prims: Prim[], most: any): Cut[] {
+    const out = cuts.slice();
+    cut(out, "Marks not drawn: {0}", typeof most === "number" ? marksOf(prims) - most : 0);
+    return out;
+}
+
+/** How many of `prims` are marks: neither texts nor lines. */
+function marksOf(prims: Prim[]): number {
+    return prims.reduce((a, p) => (p.t === "text" || p.t === "line" ? a : a + 1), 0);
+}
+
+/** Leaves out (`left`) the marks of `prims` past the first `most`, which `withMarks` counts: the axes and the words drawn after them stay. */
+export function leaveMarks(prims: Prim[], most: any): void {
+    let n = typeof most === "number" ? marksOf(prims) - most : 0;
+    for (let i = prims.length - 1; i >= 0 && n > 0; i--) {
+        if (prims[i].t !== "text" && prims[i].t !== "line") {
+            prims[i].left = true;
+            n--;
+        }
     }
 }
 
@@ -185,11 +221,12 @@ export function sayCuts(cuts: Cut[], prims: Prim[], k: Look, lang: string, w: nu
     // (names are cut before a number is)
     if (estW(s, k.tick) > room && !(cuts.some((c) => !!c.names) && estW(bare, k.tick) <= room)) {
         // too narrow for the words, which would lose the numbers (what an option lacks has none)
-        s = cuts.map((c) => (c.counts.length === 0 ? word(lang, c.key, counts(c)) : (c.key === FIRST_ROWS ? "" : "+") + counts(c))).join(" · ");
+        s = cuts.map((c) => (c.key === SUMS ? word(lang, SUMS_SHORT) : c.counts.length === 0 ? word(lang, c.key, counts(c)) : (c.key === FIRST_ROWS ? "" : "+") + counts(c))).join(" · ");
     }
     if (estW(s, k.tick) > room) {
         const n = Math.max(Math.floor(room / (k.tick * 0.55)), 0);
-        s = n < 2 ? "" : clipTo(s, n);
+        // (a name of which a letter or two is left says less than none)
+        s = n < 2 ? "" : s !== bare && estW(bare, k.tick) <= room && n < widthUnits(bare) + LEAST_NAME ? bare : clipTo(s, n);
     }
     if (s === "") {
         return;

@@ -49,6 +49,8 @@ fn imported_workbook_screenshots() {
         ("en-US", "dark", true),
     ] {
         let mut app = crate::app(lang, None).with_sync_render();
+        // (the test answers for the system's dialogs, also on a machine that has none)
+        app.shell.no_dialogs = None;
         let picked = path.clone();
         app.shell.pick_file = Some(Box::new(move |_, slot| {
             *slot.borrow_mut() = Some(Some(picked.clone()))

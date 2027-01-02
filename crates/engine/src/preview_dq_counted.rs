@@ -68,7 +68,7 @@ pub(super) fn large(s: &Session, model: &SemanticModel, t: &Table) -> bool {
 }
 
 /// The one number query `text` over `t`'s gives, kept for the session.
-fn number(s: &Session, model: &SemanticModel, t: &Table, text: &str) -> Option<usize> {
+pub(super) fn number(s: &Session, model: &SemanticModel, t: &Table, text: &str) -> Option<usize> {
     let key = key_of(s, t, text);
     let known = cache(s).counts.get(&key).copied();
     if let Some(n) = known {

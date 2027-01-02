@@ -1,9 +1,11 @@
 # Delta Sharing connector (`crates/deltasharing`)
 
-Status: implemented 2026-12-16 (G21). **It has not been tried against a real sharing server or
-compared with Power BI.** No sharing server was available. The protocol is implemented from the
-sources below, and the connector is tested only against the scripted HTTP server of
-`crates/deltasharing/src/fake.rs`.
+Status: implemented 2026-12-16 (G21). **It has not been compared with Power BI.** The protocol is
+implemented from the sources below, and the connector is tested against the scripted HTTP server of
+`crates/deltasharing/src/fake.rs` and against the project's own server, `deltaio/delta-sharing-server` 0.6.7 (2027-01-01,
+`crates/deltasharing/tests/real_sharing.rs`, `oracles/real-servers/delta-sharing.sh`): the listings, a table of three Parquet
+files with a partition column, a null partition and a column added later, each file read at the address the server signed, and a
+row limit. Azurite holds the files there; a provider's Databricks was not tried.
 
 It runs `DeltaSharing.Contents(host, [options])`, the function of Power Query's *Delta Sharing*
 connector, in BIcraft's Power Query evaluator. It speaks the open Delta Sharing REST protocol,
@@ -57,7 +59,9 @@ Navigator's M are BIcraft's own, not compared with Power BI.
 1. `GET …/metadata` gives the schema (columns and partition columns) without reading files.
 2. `POST …/query` with `{"limitHint": n}`, where `n` is the smaller of the row limit and the
    query's own limit when no filter is applied. The answer is read line by line: the protocol line
-   first (reader version 1 only), then the metadata (Parquet only), then the files.
+   first (reader version 1 only), then the metadata (Parquet only), then the files. A last line with an `errorMessage`, under
+   `endStreamAction` or not, fails the query, as the protocol asks; one with a `nextPageToken` too: its files are not all there.
+   A table read up to the call's row limit says at a load and a preview that it may hold more.
 3. Each file's pre-signed URL is fetched **without** the bearer token (the signature is in its
    query) and read by `crates/parquet`, file after file, until enough rows have been read.
    A file declaring more bytes than the cap is refused before it is fetched; an error names the

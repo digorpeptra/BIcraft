@@ -226,7 +226,7 @@ without a code page is an error that asks for the cast, unless it is ASCII.
 | `real` / `float` | `Single.Type` / `Double.Type` |
 | `decimal`, `numeric`, `money`, `smallmoney` | `Decimal.Type` (a decimal number in the model) |
 | `date` | `date` |
-| `datetime`, `smalldatetime`, `datetime2` | `datetime` (`datetime` and `smalldatetime` to the millisecond, `datetime2` to 100 ns) |
+| `datetime`, `smalldatetime`, `datetime2` | `datetime` (`datetime` and `smalldatetime` to the millisecond, `datetime2` to 100 ns). Over DirectQuery a constant of .003 or .007 is compared with a `datetime` as one: 300ths of a second, which are no `datetime2(3)` since compatibility level 130 (*datetime2 (Transact-SQL)*; seen on SQL Server 2022) |
 | `datetimeoffset` | `datetimezone` |
 | `time` | `time` |
 | `char`, `varchar`, `nchar`, `nvarchar`, `text`, `ntext`, `xml`, `uniqueidentifier` | `text` (a GUID in lower case) |

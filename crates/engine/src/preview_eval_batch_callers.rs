@@ -9,8 +9,11 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use bicraft_dax::ast::Expr;
+use bicraft_model::DataType;
 use bicraft_vertipaq::system::TextStorage;
-use bicraft_vertipaq::{CellValue, CodedColumn};
+use bicraft_vertipaq::{CellRef, CellValue, CodedColumn};
+
+use crate::computed_rows::ComputedRows;
 
 use super::super::super::columns::{Cells, coded, column};
 use super::super::super::store::ColData;
@@ -37,6 +40,10 @@ pub(in super::super) struct RowValues {
     column: Column,
     n: usize,
 }
+
+/// Values of a dictionary that are numbered by their codes, however few the rows: past them, and where there is not one for
+/// four rows, the rows are numbered as a load numbers its own, which holds no cell for each.
+const FEW: bicraft_env::seams::Seam = crate::preview::seam("batch::callers::FEW", 1 << 16, 4);
 
 /// Rows between two looks at what a growing column holds.
 const HOLD_EVERY: usize = crate::preview::limit(1 << 16, 256);
@@ -111,17 +118,20 @@ impl RowValues {
     }
 
     /// The values as a stored column holds them, equal texts spelled one way (`keys`); the first row that
-    /// has none, and why. What the column takes as it grows is reserved in `pool`: one nearly all different holds
-    /// some fifty bytes a row.
+    /// has none, and why. What the column takes as it grows is reserved in `pool`. `ty`: that of the column they go to: where
+    /// it is of decimal numbers, whole ones and amounts among them are numbered as such, which a column of several kinds of
+    /// values, held as cells, would take ten times as long to be.
     pub(in super::super) fn into_coded(
         self,
         keys: &TextStorage,
         pool: &'static bicraft_mem::Pool,
+        ty: Option<DataType>,
     ) -> Result<CodedColumn, String> {
         let said = |row: usize, f: Fail| format!("row {}: {}", row.saturating_add(1), f.told());
         if let Some((row, e)) = self.first_error() {
             return Err(said(row, Fail::clone(&e)));
         }
+        bicraft_env::timings::mark("computed column: values made");
         let mut held = pool.empty(bicraft_mem::Class::Io);
         let rows = self.n;
         let mut hold = |bytes: usize| -> Result<(), String> {
@@ -134,15 +144,12 @@ impl RowValues {
             bicraft_mem::fits_in_fact(bytes / 2)
                 .map_err(|e| format!("its {rows} values do not fit in memory: {e}"))
         };
-        // (whether equal values may be spelled apart, or whole numbers held as decimal ones)
-        let mut mixed = false;
         let mut made = match self.column.data {
-            Data::Coded(dict, codes) => {
+            Data::Coded(dict, codes) if dict.len() <= FEW.get().max(self.n / 4) => {
                 hold(
                     dict.len()
                         .saturating_mul(size_of::<CellValue>().saturating_mul(2)),
                 )?;
-                mixed = true;
                 // the values in the order the rows meet them
                 let mut places: Vec<u32> = vec![u32::MAX; dict.len()];
                 let mut met: Vec<CellValue> = Vec::new();
@@ -168,35 +175,54 @@ impl RowValues {
             }
             data => {
                 let column = Column::of(data);
-                let mut out = CodedColumn::with_capacity(self.n);
+                // (numbers are decoded together, texts read where they are)
+                let (texts, other) = match &column.data {
+                    Data::Coded(dict, codes) if dict.of_texts() => (Some((dict, codes)), None),
+                    Data::Coded(dict, codes) => (None, Some((dict.all(), codes))),
+                    _ => (None, None),
+                };
+                let mut out = ComputedRows::new(pool);
                 for row in 0..self.n {
-                    // (its lists double: twice what they are, before they do)
                     if row % HOLD_EVERY == 0 && pool.limit().is_some() {
-                        hold(out.heap_bytes().saturating_mul(2))?;
+                        hold(out.heap_bytes())?;
                     }
-                    let v = column.get(row).stored().map_err(|f| said(row, f))?;
-                    mixed |= matches!(v, CellValue::Text(_) | CellValue::Int(_));
-                    out.push(v).map_err(|e| e.to_string())?;
+                    let code = |codes: &[u32]| codes.get(row).copied().unwrap_or(0);
+                    if let Some((dict, codes)) = texts {
+                        match dict.text(code(codes)) {
+                            Some(t) => out.push(CellRef::Text(&t))?,
+                            None => out.push(dict.get(code(codes)).held().map_err(|f| said(row, f))?)?,
+                        }
+                        continue;
+                    }
+                    let v = match other {
+                        Some((values, codes)) => values.get(code(codes) as usize),
+                        None => column.get(row),
+                    };
+                    let v = v.held().map_err(|f| said(row, f))?;
+                    out.push(match ty {
+                        Some(t @ DataType::Double) => crate::pbix_struct::normalize(v, t),
+                        _ => v,
+                    })?;
                 }
-                out
+                out.finish()?
             }
         };
-        if !mixed {
-            made.shrink_to_fit();
-            return Ok(made);
+        // (many numbers of one kind: none is spelled, nor held as another)
+        if made.numbers().is_none() && made.pool().is_none() {
+            hold(made.heap_bytes().saturating_mul(3))?;
+            made = made
+                .map_distinct(|d| {
+                    let mut d = d.to_vec();
+                    whole::one_kind(&mut d);
+                    d
+                })
+                .map_err(|e| e.to_string())?;
         }
-        hold(made.heap_bytes().saturating_mul(3))?;
-        made.map_distinct(|d| {
-            let mut d = d.to_vec();
-            let texts = d.iter_mut().filter_map(|v| match v {
-                CellValue::Text(t) => Some(t),
-                _ => None,
-            });
-            super::super::spell_once(texts, keys);
-            whole::one_kind(&mut d);
-            d
-        })
-        .map_err(|e| e.to_string())
+        // equal texts spelled one way
+        let mut made = made.canonicalize(keys).map_err(|e| e.to_string())?;
+        made.shrink_to_fit();
+        bicraft_env::timings::mark("computed column: coded");
+        Ok(made)
     }
 }
 
@@ -291,6 +317,39 @@ impl Engine<'_, '_> {
                 None => refuse("a table without rows"),
             },
             Err((_, f)) => Ok(Err(f)),
+        })?
+    }
+
+    /// The columns of the table expression `e` under no filter, each as the plan made it, to be stored.
+    pub(in super::super) fn stored_by_plan(&mut self, e: &Expr) -> Result<(Vec<TCol>, Vec<RowValues>), Fail> {
+        #[cfg(test)]
+        if self.is_judge() {
+            let tab = self.judged_table(e)?;
+            let cols = self.tab_cols(&tab);
+            let values = |(i, _): (usize, &TCol)| {
+                let values: Values = self.tab_column(&tab, i)?.into_iter().map(Ok).collect();
+                Ok(RowValues::of(&values))
+            };
+            let values = cols.iter().enumerate().map(values).collect::<Result<_, Fail>>()?;
+            return Ok((cols, values));
+        }
+        self.planned_alone(|eng| {
+            let asked = Asked {
+                stored: true,
+                ..Asked::table(e)
+            };
+            match eng.answered(&[], &[asked])? {
+                Ok(mut made) => match made.pop() {
+                    Some(Ok(made)) => {
+                        let (columns, n) = made.stored;
+                        let values = columns.into_iter().map(|column| RowValues { column, n });
+                        Ok(Ok((eng.tab_cols(&made.tab), values.collect())))
+                    }
+                    Some(Err(f)) => Ok(Err(f)),
+                    None => refuse("a table without rows"),
+                },
+                Err((_, f)) => Ok(Err(f)),
+            }
         })?
     }
 
@@ -396,7 +455,7 @@ impl Engine<'_, '_> {
                 |p| items.iter().map(|i| Ok((0, p.item(i)?))).collect(),
                 |run, top, xs| {
                     let xs: Vec<&X> = xs.iter().map(|(_, x)| x).collect();
-                    run.in_cells(&xs, base.child(), groups, combos, top)
+                    run.in_cells(&xs, (base.child(), true), groups, combos, top)
                 },
             )?;
             Ok(InCells {
@@ -605,7 +664,7 @@ impl Engine<'_, '_> {
                 |p| Ok(vec![(0, p.alone_value(e)?)]),
                 |run, at, xs| {
                     let xs: Vec<&X> = xs.iter().map(|(_, x)| x).collect();
-                    run.in_cells(&xs, s.fc.child(), groups, combos, at)
+                    run.in_cells(&xs, (s.fc.child(), false), groups, combos, at)
                 },
             )?;
             Ok(made.first().map_or_else(Vec::new, |c| values(c, combos.len())))

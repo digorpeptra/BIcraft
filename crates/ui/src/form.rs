@@ -674,6 +674,10 @@ pub fn options(app: &App, form: &Form, field: &Param) -> Vec<(String, String)> {
                     out.push((f.clone(), format!("{f} · {tn}")));
                 }
             }
+            for (tn, n, _) in crate::panes::report_measures(snap) {
+                let f = crate::panes::measure_text(&n);
+                out.push((f.clone(), format!("{f} · {tn}")));
+            }
         }
         _ => {}
     }

@@ -53,6 +53,9 @@ pub(crate) const CARRIED_BLOCK: usize = if cfg!(test) { BLOCK } else { 1 << 10 }
 /// Fewest rows a function is carried for.
 pub(crate) const CARRIED_MIN: usize = if cfg!(test) { 1 } else { 1 << 10 };
 
+/// The steps of a call of `Record.Field` beside those of the name: the call, its function, calling it, and the row.
+const PICKED: u64 = 4;
+
 /// The library functions run by the workers: a scalar of scalars, that reads nothing but its
 /// arguments, the culture and the limits.
 const PURE: &[&str] = &[
@@ -291,6 +294,9 @@ enum Node {
     Apply(Vec<(usize, Option<Type>)>, Box<Node>),
     /// `List.Contains` of the list, or `List.PositionOf` (`true`).
     Among(Box<Among>, Box<Node>, bool),
+    /// The field of the row that this names, among its columns; with a default, which a row without that field has
+    /// (`Record.Field`, `Record.FieldOrDefault`).
+    Pick(HashMap<Box<str>, usize>, Box<Node>, Option<Box<Node>>),
     /// `x{i}` of a list of the query; `true`: optional.
     Nth(Vec<Cell<'static>>, Box<Node>, bool),
     /// `is` (`false`) or `as` (`true`) of a type.
@@ -361,7 +367,7 @@ fn scalar_key(c: &Cell<'_>) -> Option<(u8, u64)> {
     let bits = match c {
         Cell::Null | Cell::Text(_) => 0,
         Cell::Logical(b) => u64::from(*b),
-        Cell::Date(x) | Cell::DateTime(x) | Cell::Time(x) | Cell::Duration(x) => *x as u64,
+        Cell::Date(x) | Cell::DateTime(x) | Cell::Time(x) | Cell::Duration(x) | Cell::Utc(x) => *x as u64,
         Cell::Double(_) | Cell::Decimal(..) => match c.double()? {
             x if x.is_nan() => return None,
             0.0 => 0,
@@ -536,8 +542,89 @@ impl<'a> Compiler<'a> {
                 }
                 Some((None, at, 1))
             }),
+            Expr::Call(f, args) => match (&**f, args.as_slice()) {
+                (Expr::Ident(f), [of, changes]) if self.library(f)?.name == "Record.TransformFields" => {
+                    self.deeper(|me| me.changed(of, changes))
+                }
+                _ => None,
+            },
             _ => None,
         }
+    }
+
+    /// `Record.TransformFields(of, changes)` of the row or of a record written there, and of a list written there of
+    /// names and functions: each field is a binding, a changed one what its function gives of it.
+    fn changed(&mut self, of: &'a Expr, changes: &'a Expr) -> Option<Parts> {
+        let (names, mut at): (Vec<Rc<str>>, Vec<usize>) = match (of, self.input) {
+            (Expr::Ident(row), Input::Row(t)) if self.is_param(row) => {
+                let names = t.columns.iter().map(|c| Rc::clone(&c.name)).collect();
+                let of = |i| self.local_of(Node::Read(i, 0));
+                (names, (0..t.columns.len()).map(of).collect())
+            }
+            (Expr::Record(_), _) => match self.record(of)?.1 {
+                Shape::Record(fields) => fields.into_iter().unzip(),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        // the call, its function, calling it, the record and the list
+        let mut steps = 5u64;
+        let Expr::List(items) = changes else { return None };
+        let one = |i: &'a ListItem| match i {
+            ListItem::One(x) => Some(x),
+            ListItem::Range(..) => None,
+        };
+        let items = items.iter().map(one).collect::<Option<Vec<_>>>()?;
+        let pairs = match items.as_slice() {
+            [Expr::Const(_), _] => vec![items],
+            lists => {
+                steps = steps.saturating_add(lists.len() as u64);
+                let pair = |x: &&'a Expr| match x {
+                    Expr::List(pair) => pair.iter().map(one).collect::<Option<Vec<_>>>(),
+                    _ => None,
+                };
+                lists.iter().map(pair).collect::<Option<Vec<_>>>()?
+            }
+        };
+        self.reaches(self.depth.saturating_add(DEEPER))?;
+        for pair in pairs {
+            let [Expr::Const(Value::Text(name)), f] = pair.as_slice() else {
+                return None;
+            };
+            let place = at.get_mut(names.iter().position(|n| n == name)?)?;
+            let node = match f {
+                Expr::Func(params, body) => {
+                    let [p] = params.as_slice() else { return None };
+                    if p.ty.is_some() {
+                        return None;
+                    }
+                    let end = self.scope.len();
+                    self.scope.push(Binding {
+                        name: &p.name,
+                        expr: body,
+                        end,
+                        state: Bound::Done(*place, 0),
+                        level: self.level,
+                    });
+                    let body = self.node(body);
+                    self.scope.truncate(end);
+                    // (the node counts the name, the function and calling it)
+                    Node::Apply(vec![(*place, None)], Box::new(body?))
+                }
+                Expr::Ident(f) => {
+                    let b = self.library(f)?;
+                    if !(is_pure(b.name) && b.min <= 1 && b.max >= 1) {
+                        return None;
+                    }
+                    // the name, the function and calling it
+                    steps = steps.saturating_add(3);
+                    Node::Call(b, vec![Node::Turn(*place)], false)
+                }
+                _ => return None,
+            };
+            *place = self.local_of(node);
+        }
+        Some((Some(Rc::new(names)), at.into_iter().map(Some).collect(), steps))
     }
 
     /// `e` compiled; `None` when some part of it has no compiled form.
@@ -778,6 +865,39 @@ impl<'a> Compiler<'a> {
         Some(Node::Blank(Box::new(Among::of(values.iter(), steps)?), width))
     }
 
+    /// The field of the row that `args` name ([`Node::Pick`]); `None`: of another record.
+    fn picked(&mut self, b: &lib::Builtin, args: &'a [Expr]) -> Option<Node> {
+        let Input::Row(t) = self.input else { return None };
+        let (of, name, default) = match (b.name, args) {
+            ("Record.Field", [of, name]) => (of, name, None),
+            ("Record.FieldOrDefault", [of, name, default]) => (of, name, Some(default)),
+            _ => return None,
+        };
+        if !matches!(of, Expr::Ident(row) if self.is_param(row)) {
+            return None;
+        }
+        let name = self.node(name)?;
+        let default = match default {
+            Some(d) => Some(self.node(d)?),
+            None => None,
+        };
+        let steps = match &name {
+            Node::Const(_) => 1,
+            Node::Made(_, steps) => *steps,
+            _ => 0,
+        };
+        // the same name for every row: a column
+        if let (Node::Const(Cell::Text(n)) | Node::Made(Cell::Text(n), _), None) = (&name, &default) {
+            return Some(match t.index(n) {
+                Some(i) => Node::Read(i, steps.saturating_add(PICKED)),
+                None => Node::Slow,
+            });
+        }
+        let columns = t.columns.iter().enumerate();
+        let columns = columns.map(|(i, c)| (Box::from(&*c.name), i)).collect();
+        Some(Node::Pick(columns, Box::new(name), default.map(Box::new)))
+    }
+
     /// The function `name` of the query called with `args`: its body in the place of the call.
     fn apply(&mut self, name: &str, args: &'a [Expr]) -> Option<Node> {
         if self.is_ours(name) {
@@ -996,6 +1116,9 @@ impl<'a> Compiler<'a> {
                     && (place || b.name == "List.Contains")
                     && let Some(n) = self.among(list, x, place)
                 {
+                    return Some(n);
+                }
+                if let Some(n) = self.picked(b, args) {
                     return Some(n);
                 }
                 // a list is only an argument ([`Self::arg`])
@@ -1274,6 +1397,11 @@ pub(crate) fn library(interp: &Interp, env: &Env, name: &str) -> Option<&'static
     unbound(interp, env, name).then(|| interp.builtin(name)).flatten()
 }
 
+/// Whether the library function `name` gives a value of values, and reads nothing but them, the culture and the limits.
+pub(crate) fn is_pure(name: &str) -> bool {
+    listed(PURE, name)
+}
+
 /// Whether `names`, in order, have `name`.
 fn listed(names: &[&str], name: &str) -> bool {
     names.binary_search(&name).is_ok()
@@ -1365,6 +1493,12 @@ fn compile_fields(interp: &mut Interp, f: &Value, input: Input<'_>) -> Option<Fi
         steps,
         called: false,
     })
+}
+
+/// Whether the workers write the records `f` gives of the rows of `t` field by field.
+#[cfg(test)]
+pub(in crate::m) fn gives_fields(interp: &mut Interp, f: &Value, t: &Table) -> bool {
+    compile_fields(interp, f, Input::Row(t)).is_some()
 }
 
 /// The row a compiled function is run on.
@@ -1639,6 +1773,7 @@ impl<'a> Worker<'a> {
             Node::Among(list, ..) => list.steps.saturating_add(2),
             // the item, and the name of its list
             Node::Nth(..) => 2,
+            Node::Pick(..) => PICKED,
             Node::Made(_, steps) => *steps,
             Node::Blank(list, _) => list.steps,
             // counted by what evaluates them
@@ -1726,6 +1861,24 @@ impl<'a> Worker<'a> {
                     true => Cell::Double(at.map_or(-1.0, f64::from)),
                     false => Cell::Logical(at.is_some()),
                 })
+            }
+            Node::Pick(columns, name, default) => {
+                let name = self.eval(name, row)?;
+                let default = match default {
+                    Some(d) => Some(self.eval(d, row)?),
+                    None => None,
+                };
+                let Cell::Text(name) = name else {
+                    return Err(Raised);
+                };
+                match (columns.get(&*name), default) {
+                    (Some(c), _) => {
+                        let c = row.cols.get(*c).copied().flatten();
+                        c.and_then(|c| c.cell(row.at)).ok_or(Slow)
+                    }
+                    (None, Some(default)) => Ok(default),
+                    (None, None) => Err(Raised),
+                }
             }
             Node::Nth(list, i, opt) => {
                 let i = self.eval(i, row)?.double().ok_or(Raised)?;
@@ -2646,6 +2799,12 @@ fn reads(n: &Node, used: &mut [bool]) {
         }
         // a binding is marked with the others
         Node::Blank(..) => used.fill(true),
+        // any of them
+        Node::Pick(_, name, default) => {
+            used.fill(true);
+            reads(name, used);
+            default.iter().for_each(|d| reads(d, used));
+        }
         Node::Const(_) | Node::Made(..) | Node::Slow | Node::Missing | Node::Local(_) | Node::Record(_) => {}
         Node::Held(..) | Node::Several(_) | Node::Turn(_) => {}
         Node::If(p) => p.iter().for_each(|n| reads(n, used)),

@@ -24,7 +24,7 @@ use bicraft_dax::rename::{Renamer, Site};
 use bicraft_report::{FieldRef, Report};
 use serde_json::{Map, Value, json};
 
-use crate::refs::field_parts;
+use crate::refs::{field_parts, of_the_report};
 
 /// Deepest JSON nesting walked (serde_json already stops at 128).
 const MAX_DEPTH: usize = 256;
@@ -137,7 +137,7 @@ fn usage(report: &str, scope: Scope<'_>, class: &Class, bookmark: Option<&str>) 
 /// `{Expression: {Hierarchy: {Expression: {SourceRef}, Hierarchy}}, Level}` → (table, hierarchy,
 /// level). Hierarchies of auto date/time variations (`PropertyVariationSource`) are column
 /// references, found as such.
-fn hierarchy_level(h: &Map<String, Value>, scope: &[(String, String)]) -> Option<ReportRef> {
+fn hierarchy_level(h: &Map<String, Value>, scope: &[(String, String, bool)]) -> Option<ReportRef> {
     let level = h.get("Level").and_then(Value::as_str)?;
     let hier = h.get("Expression")?.get("Hierarchy")?;
     let name = hier.get("Hierarchy").and_then(Value::as_str)?;
@@ -146,7 +146,7 @@ fn hierarchy_level(h: &Map<String, Value>, scope: &[(String, String)]) -> Option
         Some(e) => e.to_string(),
         None => {
             let alias = source.get("Source").and_then(Value::as_str)?;
-            scope.iter().rev().find(|(n, _)| n == alias)?.1.clone()
+            scope.iter().rev().find(|(n, ..)| n == alias)?.1.clone()
         }
     };
     Some(ReportRef::Level {
@@ -158,7 +158,7 @@ fn hierarchy_level(h: &Map<String, Value>, scope: &[(String, String)]) -> Option
 
 fn walk(
     v: &Value,
-    scope: &mut Vec<(String, String)>,
+    scope: &mut crate::refs::Scope,
     class: &Class,
     depth: usize,
     f: &mut dyn FnMut(ReportRef, &Class),
@@ -180,7 +180,7 @@ fn walk(
                         item.get("Name").and_then(Value::as_str),
                         item.get("Entity").and_then(Value::as_str),
                     ) {
-                        scope.push((name.to_string(), entity.to_string()));
+                        scope.push((name.to_string(), entity.to_string(), of_the_report(item)));
                     }
                 }
             }

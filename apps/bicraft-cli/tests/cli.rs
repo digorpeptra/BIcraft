@@ -794,7 +794,7 @@ fn usage_and_unused_subcommands() {
     assert_eq!(exit_code(&["usage", bim, "[Nope]"]).0, 2);
 }
 
-/// `bicraft-cli build-info`: what release checks read (docs/dev/interface.md, "Building and embedding"): the version
+/// `bicraft-cli build-info`: what release checks read (docs/dev/browser-app.md, "Building and embedding"): the version
 /// and whether the
 /// browser app is embedded, matching the build's `BICRAFT_WEBUI_DIR`.
 #[test]

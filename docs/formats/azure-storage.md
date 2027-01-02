@@ -3,8 +3,10 @@
 Status: implemented 2026-12-14 (G21); Get data's entries and shared access signatures
 2026-12-14; Azure Table Storage, `HdInsight.*`, Data Lake's `Date created` and Data source
 settings' credential kinds 2026-12-15. **It has not been tried against a real storage account.**
-No account was available, so the Storage REST API is implemented from the sources below and
-tested only against the scripted HTTP server of `crates/azstorage/src/fake.rs`.
+The Storage REST API is implemented from the sources below and tested against the scripted HTTP server of
+`crates/azstorage/src/fake.rs` and, for blobs and tables, against Azurite, Microsoft's own storage emulator
+(2027-01-01, `crates/azstorage/tests/real_storage.rs`, `oracles/real-servers/azurite.sh`): Shared Key of both services, blobs
+whose names a path and a signature have to encode, and 1,050 typed entities over two pages.
 
 It runs these functions in BIcraft's Power Query evaluator:
 
@@ -272,8 +274,7 @@ entry (2026-12-16) takes the path and an optional access token, stored as the ac
 
 ## Not done
 
-- A real storage account: the Shared Key signature, the bearer token and the listings as the
-  service writes them are untried.
+- A real storage account: the bearer token, Data Lake folders (Azurite serves none) and OneLake are untried.
 - Service principals (Learn lists them); Table Storage's Shared Key Lite, `$filter`/`$select`
   folding and Atom answers (JSON only).
 - A shared access signature in an environment variable, and a SAS URL pasted whole (the token is

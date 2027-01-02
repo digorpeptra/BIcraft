@@ -53,7 +53,7 @@ on Apple silicon, `x86_64-apple-darwin` on Intel). The maintainers have no Mac, 
 licence rules out building macOS binaries on other hardware, so the macOS archives are built only
 by the release workflow on GitHub's macOS runners ([below](#github-release-workflow)).
 
-Every release `bicraft-cli` embeds the browser app ([interface.md](interface.md#building-and-embedding)): `cargo xtask dist`
+Every release `bicraft-cli` embeds the browser app ([interface.md](browser-app.md#building-and-embedding)): `cargo xtask dist`
 first runs `cargo xtask webui` (needs the `wasm32-unknown-unknown` target and the wasm-bindgen
 CLI of Cargo.lock's version, `BICRAFT_WEBUI_TOOLS`), or takes a bundle with `--webui DIR`,
 builds with `BICRAFT_WEBUI_DIR` and `BICRAFT_REQUIRE_WEBUI=1`, and refuses a binary whose

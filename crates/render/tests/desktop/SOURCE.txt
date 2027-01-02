@@ -1,0 +1,8 @@
+What Power BI Desktop drew of reports that we generated from data of our own: places, sizes and colours read from the page it
+shows, as a black box. No file, picture or script of Desktop is kept. `source`, in each file, says the version, the date and
+the way; here in short. The oracles are the maintainers' (oracles/, not in the public repository).
+
+decomp_tree.json: Desktop 2.161.732.0 (Store, French user interface), 2026-12-17; the trees of `cargo xtask oracle-gen decomp`.
+fluent2_parts.json: Desktop 2.160.1233.0 (Store), 2026-12-15; the report of `cargo xtask oracle-gen fluentparts`.
+rendertest.json: Desktop 2.161.732.0 (Store, French user interface), 2026-12-16; the report of `cargo xtask oracle-gen
+rendertest` (testsupport/rendertest), as written and under BIcraft's dusk theme (docs/dev/render.md, "Recorded readings").

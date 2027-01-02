@@ -1,4 +1,4 @@
-//! The storage engine's micro-bench and exactness tests (`docs/dev/engine.md`, "Micro-benches"): the star
+//! The storage engine's micro-bench and exactness tests (`docs/dev/column-store.md`, "Micro-benches"): the star
 //! schema of the engine bench (`xtask/src/engine_bench.rs`, same generator) built in memory,
 //! columns put straight into the preview cache (no file, no CSV, no Desktop), and the bench's
 //! queries plus edge cases run with the storage engine and with the reference evaluator (the

@@ -16,7 +16,7 @@
 //! arguments and errors included:
 //! - a blank number argument gives the result for 0, or blank when that result is 0
 //!   (`SIN(BLANK())` and `CEILING(BLANK(), 1)` are blank, `COS(BLANK())` is 1), without the
-//!   domain check (`LN(BLANK())` is -Infinity, `LN(0)` an error); a result that is not a finite
+//!   domain check (`LN(BLANK())` is -Infinity, `LN(0)` an error; `ACOSH(BLANK())` is one too); a result that is not a finite
 //!   number is an error (`EXP(1000)`);
 //! - whole-number arguments are rounded half away from zero (`GCD(24.9, 36.2)` is 1,
 //!   `ISEVEN(3.9)` is TRUE, `TIME(1.9, 30.9, 0)` is 02:31), except the one of `FACT`, which is
@@ -126,8 +126,8 @@ const MAX_FACT: f64 = 170.0;
 /// `COT` takes angles below it.
 const MAX_ANGLE: f64 = 134_217_728.0;
 
-/// `GCD` takes numbers below it, and `LCM` gives numbers below it (2^53).
-const MAX_DIVISOR: i128 = 1 << 53;
+/// `LCM` gives numbers below it (2^53).
+const MAX_MULTIPLE: i128 = 1 << 53;
 
 /// `n!` for `0 <= n <= 170`.
 fn factorial(n: f64) -> f64 {
@@ -246,14 +246,18 @@ pub(super) fn round_half_away(x: f64) -> f64 {
     x.round()
 }
 
-/// The month (1–12) a word names in `loc` or in English, full or abbreviated.
-fn month_word(w: &str, loc: &Locale) -> Option<i64> {
+/// The month (1–12) a word names in `loc`, or in English too where `english` says so, full or abbreviated.
+fn month_word(w: &str, loc: &Locale, english: bool) -> Option<i64> {
     let w = w.trim_end_matches('.');
     if w.len() < 3 {
         return None;
     }
     let en = Locale::en_us();
-    for names in [&loc.months, &loc.months_abbr, &en.months, &en.months_abbr] {
+    let own = [&loc.months, &loc.months_abbr];
+    for names in own
+        .into_iter()
+        .chain([&en.months, &en.months_abbr].into_iter().filter(|_| english))
+    {
         if let Some(i) = names
             .iter()
             .position(|m| m.trim_end_matches('.').eq_ignore_ascii_case(w))
@@ -265,9 +269,11 @@ fn month_word(w: &str, loc: &Locale) -> Option<i64> {
 }
 
 /// The (month, day) of a `year_end_date` text, whose year is optional and ignored: month and day
-/// in the order of the culture (`6/30`, `30/06`), a year first (`2023-06-30`) or a month's name
-/// (`Jun 30`, `30 June 2023`), "any string that resolves to a month/day" as the reference of
-/// `STARTOFYEAR` and `ENDOFYEAR` says. February 29 is February's last day.
+/// in the order of the culture (`6/30`, `30/06`), a year first (`2023-06-30`) or a month's name in its
+/// language (`Jun 30`, `30 June 2023`), "any string that resolves to a month/day" as the reference of
+/// `STARTOFYEAR` and `ENDOFYEAR` says. February 29 is February's last day where a year or the month's name is written;
+/// `2/29` alone is no day of most years, and is read as a month and a year: the first of February 2029 (Power BI Desktop
+/// 2.161.851.0, docs/formats/dax-functions.md, "Odd calendars").
 pub(super) fn year_end_text(t: &str, loc: &Locale, day_first: bool) -> Option<(i64, i64)> {
     let parts: Vec<&str> = t
         .split(['/', '-', '.', ',', ' '])
@@ -281,7 +287,7 @@ pub(super) fn year_end_text(t: &str, loc: &Locale, day_first: bool) -> Option<(i
     for p in &parts {
         match p.parse() {
             Ok(n) => nums.push(n),
-            Err(_) if month.is_none() => month = Some(month_word(p, loc)?),
+            Err(_) if month.is_none() => month = Some(month_word(p, loc, false)?),
             Err(_) => return None,
         }
     }
@@ -295,6 +301,7 @@ pub(super) fn year_end_text(t: &str, loc: &Locale, day_first: bool) -> Option<(i
     }
     match (month, nums.as_slice()) {
         (Some(m), [d] | [d, _]) => month_day(m, *d),
+        (None, [2, 29] | [29, 2]) => Some((2, 1)),
         (None, [a, b] | [a, b, _]) if *a > 12 || *b <= 12 && day_first => month_day(*b, *a),
         (None, [a, b] | [a, b, _]) => month_day(*a, *b),
         _ => None,
@@ -346,7 +353,7 @@ pub(super) fn text_date(t: &str, loc: &Locale) -> Option<f64> {
                 for w in words {
                     match w.parse::<i64>() {
                         Ok(n) => nums.push(n),
-                        Err(_) => match month_word(w, loc) {
+                        Err(_) => match month_word(w, loc, true) {
                             Some(m) if month.is_none() => month = Some(m),
                             _ => return None,
                         },
@@ -523,7 +530,8 @@ fn multiple(up: &str, x: f64, m: f64) -> Result<f64, Fail> {
         "MROUND" if opposite => {
             return dax_error("MROUND(): the number and the multiple have different signs");
         }
-        "MROUND" => round_half_away(x / m) * m,
+        // (by the digits written: 0.15 is one and a half times 0.1)
+        "MROUND" => super::half_away(x / m) * m,
         _ if x > 0.0 && m < 0.0 => {
             return dax_error(format!(
                 "{up}(): the number and the significance have different signs"
@@ -692,15 +700,11 @@ pub(super) fn function<'c, 'a: 'c, R: Reads<'c, 'a>>(
         "COSH" => unary(r, up, args, s, f64::cosh),
         "TANH" => unary(r, up, args, s, f64::tanh),
         "ASINH" => unary(r, up, args, s, f64::asinh),
-        "ACOSH" => unary(r, up, args, s, f64::acosh),
+        // (a blank is 0, which has none)
+        "ACOSH" => finite(up, one(r)?.acosh()),
         "ATANH" => unary(r, up, args, s, f64::atanh),
-        "ACOT" => match num(&r.scalar(need(args, 0, up)?, s)?)? {
-            Some(x) if x < 0.0 => unsupported(
-                "ACOT() of a negative number: the reference does not say whether the angle is negative \
-                 or past a right angle",
-            ),
-            x => Ok(V::Num(1f64.atan2(x.unwrap_or(0.0)))),
-        },
+        // (past a right angle for a negative number)
+        "ACOT" => Ok(V::Num(1f64.atan2(one(r)?))),
         "ACOTH" => unary(r, up, args, s, |x| {
             (if x > 0.0 { 1.0 } else { -1.0 }) * 0.5 * (2.0 / (x.abs() - 1.0)).ln_1p()
         }),
@@ -749,9 +753,6 @@ pub(super) fn function<'c, 'a: 'c, R: Reads<'c, 'a>>(
                 return dax_error(format!("{up}(): the numbers are out of range"));
             }
             if up == "PERMUT" {
-                if n == 0.0 {
-                    return dax_error("PERMUT(): the number must be above 0");
-                }
                 return finite(up, permutations(n, k));
             }
             finite(up, combinations(n, k))
@@ -763,15 +764,13 @@ pub(super) fn function<'c, 'a: 'c, R: Reads<'c, 'a>>(
                 return dax_error(format!("{up}(): the numbers must be positive"));
             };
             let g = gcd(x, y);
-            let (r, most) = if up == "GCD" {
-                (i128::from(g), x.max(y).into())
-            } else {
-                // (two numbers below 2^63: within 128 bits)
-                let q = x.checked_div(g).unwrap_or(0);
-                let r = i128::from(q).saturating_mul(i128::from(y));
-                (r, r)
-            };
-            if most >= MAX_DIVISOR {
+            if up == "GCD" {
+                return Ok(V::whole_result(i128::from(g)));
+            }
+            // (two numbers below 2^63: within 128 bits)
+            let q = x.checked_div(g).unwrap_or(0);
+            let r = i128::from(q).saturating_mul(i128::from(y));
+            if r >= MAX_MULTIPLE {
                 return dax_error(format!("{up}(): a number is too large"));
             }
             Ok(V::whole_result(r))

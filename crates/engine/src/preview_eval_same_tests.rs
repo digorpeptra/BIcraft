@@ -4984,6 +4984,24 @@ fn an_aggregation_table_related_by_another_date_does_not_answer() {
 fn user_defined_aggregations_answer_as_the_detail_table() {
     let cases = var("BICRAFT_FUZZ_CASES", 480);
     let start = var("BICRAFT_FUZZ_SEED", 0x5A3E_B001);
+    let (answered, hits, seen, partly) = aggregations_agree(start, cases);
+    assert!(
+        hits * 16 >= answered && seen > 0 && partly > 0,
+        "{answered} queries, {hits} hits, {seen} visuals, {partly} in part"
+    );
+}
+
+/// Models that the nightly run drew (G1486): a total refused on both sides, whose rows add up to it, was said to be missing where an
+/// aggregation table gave them.
+#[test]
+fn a_total_that_rows_of_an_aggregation_table_add_up_to_is_not_missing() {
+    for seed in [1_514_057_761, 1_514_057_818] {
+        aggregations_agree(seed, 1);
+    }
+}
+
+/// How many queries were answered, and from aggregations, and how many visuals from these, and in part.
+fn aggregations_agree(start: u64, cases: u64) -> (u64, u64, u64, u64) {
     let mut failures: Vec<String> = Vec::new();
     let (mut hits, mut answered, mut seen, mut partly) = (0u64, 0u64, 0u64, 0u64);
     for m in 0..cases.div_ceil(2 * PER_MODEL) {
@@ -5153,10 +5171,7 @@ fn user_defined_aggregations_answer_as_the_detail_table() {
         failures.len(),
         failures.join("\n\n")
     );
-    assert!(
-        hits * 16 >= answered && seen > 0 && partly > 0,
-        "{answered} queries, {hits} hits, {seen} visuals, {partly} in part"
-    );
+    (answered, hits, seen, partly)
 }
 
 /// [`cell`] of any JSON.

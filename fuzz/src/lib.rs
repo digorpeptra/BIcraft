@@ -945,7 +945,7 @@ pub fn db2_replies(data: &[u8]) {
                         let mut fd = Fd::new(body, *rep);
                         for _ in 0..10_000 {
                             match types::row(&mut fd, &slots, 1 << 20) {
-                                Ok(Row::Values(_) | Row::Skip) if fd.rest() > 0 => {}
+                                Ok(Row::Values(_) | Row::Waiting(..) | Row::Skip) if fd.rest() > 0 => {}
                                 _ => break,
                             }
                         }

@@ -32,6 +32,8 @@ const LEAST_TEXT: f64 = 7.0;
 const LINE: f64 = 1.3;
 
 const SUMS: &str = "Sums that may not be the true total: {0}";
+/// The same where its words have no room: a number alone would say nothing.
+const SUMS_SHORT: &str = "Approximate total";
 /// Most measures of the input's `notAdding` read.
 const MAX_SUMS: usize = 64;
 const FIRST_ROWS: &str = "First rows only: {0}";
@@ -39,6 +41,9 @@ const UNIT: &str = "One icon for {0}";
 const NO_VALUE: &str = "No values to draw.";
 const NONE_ABOVE: &str = "No value above zero to draw.";
 const NO_ROOM: &str = "Not enough room to draw.";
+
+/// The least of a name that is shown cut, with its bracket and its ellipsis (in letters).
+const LEAST_NAME: usize = 7;
 
 /// One thing left out.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -141,6 +146,8 @@ impl Cut {
         let c = self.counts(lang).join(" / ");
         if self.need() || self.said.is_some() {
             self.text(lang, 0)
+        } else if self.key == SUMS {
+            word(lang, SUMS_SHORT).to_string()
         } else if self.key == FIRST_ROWS {
             c
         } else {
@@ -382,7 +389,15 @@ impl Cuts {
         }
         if wide(&s) > room {
             let n = (room / (k.tick * 0.55)).floor().max(0.0) as usize;
-            s = if n < 2 { String::new() } else { clip_to(&s, n) };
+            let bare = join(&|c| c.text(lang, 0));
+            // (a name of which a letter or two is left says less than none)
+            s = if n < 2 {
+                String::new()
+            } else if s != bare && wide(&bare) <= room && n < width_units(&bare) + LEAST_NAME {
+                bare
+            } else {
+                clip_to(&s, n)
+            };
         }
         if s.is_empty() {
             return;

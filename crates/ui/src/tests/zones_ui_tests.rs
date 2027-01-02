@@ -76,6 +76,31 @@ fn a_gesture_gives_the_settings_of_its_side() {
     assert_eq!(get(&e, "beside"), Some(json!(22.0)));
 }
 
+/// A legend's zone on a visual that draws no legend is said to have no effect, beside what had no room.
+#[test]
+fn a_zone_without_a_legend_is_said() {
+    use crate::i18n::Lang;
+    use bicraft_render::zones::{NO_LEGEND, Zones};
+    let of = |lost: Vec<&'static str>| {
+        let z = Zones {
+            lost,
+            ..Zones::default()
+        };
+        crate::zones_ui::lost_text(&z, Lang::En).unwrap_or_default()
+    };
+    assert_eq!(of(vec![]), "");
+    let one = of(vec![NO_LEGEND]);
+    assert!(
+        one.contains("no legend is drawn") && !one.contains("Not enough room"),
+        "{one}"
+    );
+    let two = of(vec!["title", NO_LEGEND]);
+    assert!(
+        two.contains("no legend is drawn") && two.contains("the title"),
+        "{two}"
+    );
+}
+
 fn session() -> Session {
     session_of(
         "bicraftMarimekko",
@@ -182,8 +207,9 @@ fn a_legend_is_moved_by_the_mouse_and_sized_from_the_keyboard() {
     h.hover_at(from);
     steps(&mut h, 2);
     pointer(&mut h, from, true);
-    let to = from + vec2(0.0, 150.0);
-    h.hover_at(from + vec2(0.0, 60.0));
+    // (up: the base theme puts a legend at the bottom)
+    let to = from - vec2(0.0, 150.0);
+    h.hover_at(from - vec2(0.0, 60.0));
     steps(&mut h, 2);
     h.hover_at(to);
     steps(&mut h, 2);
@@ -195,7 +221,7 @@ fn a_legend_is_moved_by_the_mouse_and_sized_from_the_keyboard() {
     steps(&mut h, 8);
     let z = set(&h, "legendZone");
     assert_eq!(z["side"], "free", "{z}");
-    assert!(z["y"].as_f64().unwrap() > 15.0, "{z}");
+    assert!(z["y"].as_f64().unwrap() < 75.0, "{z}");
     let formats = |h: &Harness<'_, App>| h.state().sent.iter().filter(|c| c.id == "visual.format").count();
     assert_eq!(formats(&h), 1, "one gesture, one command");
     // the keyboard: larger by a percent, then back to its own place

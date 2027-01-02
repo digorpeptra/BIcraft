@@ -672,6 +672,15 @@ impl Session {
         Some(hidden_for(whole.as_ref().unwrap_or(m), &self.security_now()?))
     }
 
+    /// Whether a server's model roles hide `of`, a measure of the report, from the current call's caller.
+    pub(crate) fn served_hides(&self, of: &crate::report_measures::ReportMeasure) -> bool {
+        match self.served_hidden() {
+            None => false,
+            Some(Ok(h)) => h.measure(&of.entity, &of.name),
+            Some(Err(_)) => true,
+        }
+    }
+
     /// Whether the current call's caller, under a server's model roles, sees `v` only as an
     /// error ([`concealed`]).
     pub(crate) fn conceals(&self, v: &Visual) -> bool {

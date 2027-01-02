@@ -671,14 +671,31 @@ fn of_one_dictionary(first: &Column, second: &Column) -> bool {
 /// Rows that a text is to have, on average, for the halves of a column to be joined by the numbers of their texts.
 const ROWS_OF_A_TEXT: usize = 4;
 
+/// New texts between two looks at the memory while halves are joined.
+const HALVES_LOOKED_AT: usize = if cfg!(test) { 2 } else { 1 << 16 };
+
+/// Bytes that a text takes in the list and in the map of [`texts_of_halves`] when both grow: its place there, twice.
+const TEXT_KEPT_TWICE: usize = 128;
+
 /// The different texts of `first`, for the first half of `n` rows, and of `second`, for the others, to the last letter, and the
-/// number of each row's; `None`: some row has no text nor a blank, or too few rows share one.
-fn texts_of_halves(first: &Column, second: &Column, n: usize) -> Option<(Vec<V>, Vec<u32>)> {
-    if first.err.is_some() || second.err.is_some() {
-        return None;
+/// number of each row's; `None`: some row has no text nor a blank, or too few rows share one. `fits` is asked for what they
+/// take as they grow.
+fn texts_of_halves(
+    first: &Column,
+    second: &Column,
+    n: usize,
+    fits: &dyn Fn(usize) -> Out<()>,
+) -> Out<Option<(Vec<V>, Vec<u32>)>> {
+    let most = n / ROWS_OF_A_TEXT;
+    // (the texts an expression made are each some row's)
+    let too_many = |of: &Column| match &of.data {
+        Data::Coded(Dict::Own(v, ..), _) => matches!(&v.data, Data::Texts(texts) if texts.len() > most),
+        _ => false,
+    };
+    if first.err.is_some() || second.err.is_some() || too_many(first) || too_many(second) {
+        return Ok(None);
     }
     let half = n / 2;
-    let most = n / ROWS_OF_A_TEXT;
     let mut texts: Vec<V> = Vec::new();
     let mut codes: Vec<u32> = Vec::with_capacity(n);
     let mut known: HashMap<Option<String>, u32> = HashMap::new();
@@ -698,13 +715,18 @@ fn texts_of_halves(first: &Column, second: &Column, n: usize) -> Option<(Vec<V>,
             let text = match &*of.get(i) {
                 V::Blank => None,
                 V::Text(t) => Some(t.clone()),
-                _ => return None,
+                _ => return Ok(None),
             };
             let k = match known.get(&text) {
                 Some(k) => *k,
-                None if texts.len() >= most => return None,
+                None if texts.len() >= most => return Ok(None),
                 None => {
-                    let k = u32::try_from(texts.len()).ok()?;
+                    if texts.len() % HALVES_LOOKED_AT == HALVES_LOOKED_AT - 1 {
+                        fits(texts.len().saturating_mul(TEXT_KEPT_TWICE))?;
+                    }
+                    let Ok(k) = u32::try_from(texts.len()) else {
+                        return Ok(None);
+                    };
                     texts.push(text.clone().map_or(V::Blank, V::Text));
                     known.insert(text, k);
                     k
@@ -716,7 +738,7 @@ fn texts_of_halves(first: &Column, second: &Column, n: usize) -> Option<(Vec<V>,
             codes.push(k);
         }
     }
-    Some((texts, codes))
+    Ok(Some((texts, codes)))
 }
 
 /// The values `first` of the first half of `n` rows, then `second` of the others.
@@ -1094,6 +1116,14 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
         Ok(())
     }
 
+    /// Refuses `bytes` more than there really is memory for ([`bicraft_mem::fits_in_fact`]): for what grows beside what is not counted.
+    pub(super) fn fits_in_fact(&self, bytes: usize) -> Out<()> {
+        bicraft_mem::fits_in_fact(bytes).map_err(|e| {
+            let why = format!("{}: {e}", super::super::MORE_MEMORY);
+            Stop::Failed(Fail::Miss(super::super::super::store::Miss::Error(why)))
+        })
+    }
+
     /// Reserves `bytes` for `what` while it is made ([`counted`]).
     pub(super) fn meanwhile(
         &mut self,
@@ -1202,7 +1232,8 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
             return Ok(one_then_other(&first, &second, n));
         }
         if first.may_hold_texts() || second.may_hold_texts() {
-            if let Some((texts, codes)) = texts_of_halves(&first, &second, n) {
+            let fits = |bytes: usize| self.fits_in_fact(bytes);
+            if let Some((texts, codes)) = texts_of_halves(&first, &second, n, &fits)? {
                 let bytes = texts.len().saturating_mul(TEXT_ROW);
                 self.step(n, worth_counting(bytes.saturating_add(n.saturating_mul(4))))?;
                 let len = texts.len();
@@ -1719,7 +1750,7 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
 
     /// The row contexts of `c` that filter something in the end: the columns of the others are all replaced by a filter argument, or
     /// by a row further in (`RANKX(ALL(T[Key]), [M])` in the rows of `T[Key]`).
-    fn left_as_filters<'x>(&self, c: &'x Calc) -> Vec<&'x super::plan::Turned> {
+    pub(super) fn left_as_filters<'x>(&self, c: &'x Calc) -> Vec<&'x super::plan::Turned> {
         // (`ALLSELECTED` of columns that no row is on gives back none of the filters that a row takes the place of)
         let goes_back = |cols: &Option<HashSet<ColId>>| {
             let on = |r: &super::plan::Turned| {
@@ -4807,6 +4838,8 @@ fn is_filtered(ctx: &Ctx, cols: &HashSet<ColId>) -> bool {
 
 #[path = "preview_eval_batch_cells.rs"]
 mod cells;
+#[path = "preview_eval_batch_cut.rs"]
+mod cut;
 
 #[cfg(test)]
 pub(super) use cells::{counted, in_cells};
@@ -5163,7 +5196,7 @@ mod halves_tests {
             (eight("x"), eight("y"), None),
             (written(&few), numbers, None),
         ] {
-            let made = texts_of_halves(&first, &second, 16);
+            let made = texts_of_halves(&first, &second, 16, &|_| Ok(())).ok().flatten();
             assert_eq!(made.as_ref().map(|(t, _)| t.len()), texts);
             for (i, code) in made.iter().flat_map(|(_, codes)| codes.iter().enumerate()) {
                 let was = if i < 8 { first.get(i) } else { second.get(i - 8) };
@@ -5171,5 +5204,8 @@ mod halves_tests {
                 assert_eq!(held, Some(&*was), "row {i}");
             }
         }
+        // (refused as they grow, where there is no memory for more)
+        let made = texts_of_halves(&written(&few), &written(&few), 16, &|_| refuse("no memory"));
+        assert!(matches!(made, Err(Stop::Refused("no memory"))));
     }
 }

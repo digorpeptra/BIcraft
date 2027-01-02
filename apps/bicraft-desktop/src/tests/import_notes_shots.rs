@@ -55,7 +55,7 @@ fn import_notes_screenshots() {
             Brightness::Dark,
             "Dans le fichier, mais pas dans le modèle",
             "Afficher ce qui serait remplacé",
-            "seraient remplacées ·",
+            "serait remplacée ·",
         ),
     ] {
         let mut h = opened(lang, b, &lake);

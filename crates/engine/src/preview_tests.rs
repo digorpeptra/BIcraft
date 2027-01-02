@@ -1130,9 +1130,9 @@ fn the_culture_of_the_reader_follows_the_language_chosen() {
 }
 
 /// What a table is when a call leaves it out, or takes away its filters: a calculated column's own, and
-/// not told where the blank row of a sale without a product would be one of its rows (G442).
+/// with the blank row of a sale without a product where the filters kept leave it (Power BI Desktop 2.161.851.0).
 #[test]
-fn a_table_left_out_is_the_columns_own_and_a_doubtful_row_is_refused() {
+fn a_table_left_out_is_the_columns_own_and_one_without_its_filters_has_the_blank_row() {
     let mut s = shop();
     run(
         &mut s,
@@ -1149,9 +1149,9 @@ fn a_table_left_out_is_the_columns_own_and_a_doubtful_row_is_refused() {
     let n = ask("COUNTROWS(Product)").unwrap();
     assert_eq!(ask("MAX(Product[Of])").unwrap(), n);
     assert!(ask("COUNTROWS()").unwrap_err().contains("without a table"));
-    // the blank row is left by no filter, and not by one on the column kept
+    // the blank row is left where there is no filter, and not by one on the column kept
     let kept = "COUNTROWS(ALLEXCEPT(Product, Product[Category]))";
-    assert!(ask(kept).unwrap_err().contains("blank row"));
+    assert_eq!(ask(kept).unwrap(), ask("COUNTROWS(ALL(Product))").unwrap());
     assert_eq!(
         ask(&format!("CALCULATE({kept}, Product[Category] = \"Toys\")")).unwrap(),
         ask("CALCULATE(COUNTROWS(Product), Product[Category] = \"Toys\")").unwrap()

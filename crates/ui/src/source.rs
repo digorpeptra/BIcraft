@@ -14,7 +14,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 
 use serde_json::Value;
 
-/// Snapshot images by id (`docs/dev/interface.md`, "Images").
+/// Snapshot images by id (`docs/dev/viewer.md`, "Images").
 pub type Assets = HashMap<String, Arc<[u8]>>;
 
 /// One snapshot of the open report, as the viewer receives it.
@@ -137,7 +137,7 @@ pub const NO_VIEW_EXPORT: &str =
 /// From the window to the worker.
 #[derive(Debug)]
 pub enum Request {
-    /// A `view.interact` action (`docs/dev/interface.md`, "What a reader does on a page").
+    /// A `view.interact` action (`docs/dev/viewer.md`, "What a reader does on a page").
     Interact(Value),
     /// Run an engine command (`crates/engine/src/commands.rs`) on the source's session; the
     /// answer is [`Update::Ran`] with the same `tag`, then the next snapshot.

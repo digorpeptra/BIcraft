@@ -504,6 +504,14 @@ pub fn field_choices(snap: &Value) -> Vec<FieldChoice> {
             break;
         }
     }
+    for (table, name, _) in crate::panes::report_measures(snap) {
+        out.push(FieldChoice {
+            text: crate::panes::measure_text(&name),
+            label: format!("{table} › {name}"),
+            measure: true,
+            numeric: true,
+        });
+    }
     out.truncate(MAX_FIELDS);
     out
 }

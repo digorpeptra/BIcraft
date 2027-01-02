@@ -37,7 +37,7 @@ fn net(message: impl Into<String>) -> ConnectError {
 pub(crate) struct Answer {
     pub columns: Vec<RemoteColumn>,
     /// The decimals among them of whole numbers, `NUMBER(38, 0)`.
-    pub wholes: Vec<String>,
+    pub scales: Vec<(String, i64)>,
     pub rows: Vec<Vec<Value>>,
 }
 
@@ -56,7 +56,7 @@ pub struct Executed {
 #[derive(Debug)]
 pub(crate) struct Page {
     pub columns: Vec<RemoteColumn>,
-    pub wholes: Vec<String>,
+    pub scales: Vec<(String, i64)>,
     pub rows: Vec<Vec<Value>>,
     pub num_rows: Option<u64>,
     pub partitions: usize,
@@ -114,7 +114,7 @@ pub(crate) fn parse_result(v: &Value) -> Result<Page, String> {
         Some(_) => return Err("rowType is not an array".into()),
     };
     let mut columns = Vec::with_capacity(row_type.len());
-    let mut wholes = Vec::new();
+    let mut scales = Vec::new();
     for c in row_type {
         let name = c
             .get("name")
@@ -129,8 +129,8 @@ pub(crate) fn parse_result(v: &Value) -> Result<Page, String> {
             scale,
             c.get("collation").and_then(Value::as_str),
         );
-        if column.ty == RemoteType::Decimal && scale.unwrap_or(0) == 0 {
-            wholes.push(column.name.clone());
+        if column.ty == RemoteType::Decimal {
+            scales.push((column.name.clone(), scale.unwrap_or(0)));
         }
         columns.push(column);
     }
@@ -143,7 +143,7 @@ pub(crate) fn parse_result(v: &Value) -> Result<Page, String> {
     }
     Ok(Page {
         columns,
-        wholes,
+        scales,
         rows: rows_of(v)?,
         num_rows: meta.get("numRows").and_then(Value::as_u64),
         partitions,
@@ -215,7 +215,7 @@ fn collect_rows(
     }
     Ok(Answer {
         columns: page.columns,
-        wholes: page.wholes,
+        scales: page.scales,
         rows,
     })
 }
@@ -280,6 +280,30 @@ struct Reply {
     body: Value,
 }
 
+/// The id of a request, a UUID, by which Snowflake knows it when it is sent again (Snowflake SQL API, *Resubmitting a
+/// request*).
+fn request_id() -> Result<String, ConnectError> {
+    use aws_lc_rs::rand::SecureRandom;
+    let mut b = [0u8; 16];
+    aws_lc_rs::rand::SystemRandom::new()
+        .fill(&mut b)
+        .map_err(|_| net("Snowflake: no random bytes for the id of a request"))?;
+    // (version 4, RFC 9562)
+    let bits = (u128::from_be_bytes(b) & !(0xF000_u128 << 64) & !(0xC000_u128 << 48))
+        | (0x4000_u128 << 64)
+        | (0x8000_u128 << 48);
+    let t = format!("{bits:032x}");
+    let part = |r: std::ops::Range<usize>| t.get(r).unwrap_or_default();
+    Ok(format!(
+        "{}-{}-{}-{}-{}",
+        part(0..8),
+        part(8..12),
+        part(12..16),
+        part(16..20),
+        part(20..32)
+    ))
+}
+
 impl Client {
     pub(crate) fn new(
         host: String,
@@ -327,7 +351,7 @@ impl Client {
         body: Option<&Value>,
         wanted: &dyn Fn() -> bool,
     ) -> Result<Reply, ConnectError> {
-        let url = format!("{}{path}", self.base);
+        let first = format!("{}{path}", self.base);
         let token = self.token()?;
         let (said, kind) = token
             .says(&self.host)
@@ -341,6 +365,9 @@ impl Client {
                 return Err(self.ended(&deadline::CANCELLED));
             }
             let last = attempt > self.settings.retries;
+            // (a statement sent again under its own id is not run twice)
+            let again = attempt > 1 && path.contains("requestId=");
+            let url = format!("{first}{}", if again { "&retry=true" } else { "" });
             let sent = match (&method, body) {
                 (Method::Post, b) => self
                     .agent
@@ -483,9 +510,10 @@ impl Client {
     /// statement is cancelled as soon as its handle comes.
     fn submit(self: &Arc<Self>, body: Value) -> Result<Reply, ConnectError> {
         let (client, late) = (Arc::clone(self), Arc::clone(self));
+        let path = format!("/api/v2/statements?requestId={}", request_id()?);
         deadline::asked(
             "bicraft-submit",
-            move |wanted| client.call_while(Method::Post, "/api/v2/statements", Some(&body), wanted),
+            move |wanted| client.call_while(Method::Post, &path, Some(&body), wanted),
             move |first| {
                 if let Ok(reply) = first
                     && reply.status == 202
@@ -598,7 +626,7 @@ impl Client {
         }
         Ok(Answer {
             columns: answer.columns,
-            wholes: answer.wholes,
+            scales: answer.scales,
             rows,
         })
     }

@@ -1040,6 +1040,20 @@ pub fn gantt_body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_>
             cv.line_a(x, lay.header_h, x, rows_end, grid, a, width, dash, false);
         }
     }
+    // a line where a year begins, across the rows (Desktop 2.160), when the time line goes by smaller units
+    if let Some((lo, hi)) = lay.domain
+        && lay.units.last().is_some_and(|u| *u != Unit::Year)
+    {
+        let mut t = Unit::Year.next(lo);
+        for _ in 0..MAX_TICKS {
+            if t >= hi {
+                break;
+            }
+            let x = lay.x_of(t);
+            cv.line(x, lay.header_h, x, rows_end, grid.mix(ctx.fg, 0.35), 1.0, None);
+            t = Unit::Year.next(t);
+        }
+    }
     // row dividers
     if flag(opt(v, "row", "divider_show"), true) {
         let c = color_of(opt(v, "row", "divider_color")).unwrap_or(ctx.grid);
@@ -1099,7 +1113,8 @@ pub fn gantt_body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_>
                 .zip(lay.detail_w.iter().copied()),
         );
         for (c, cw) in heads {
-            let name = ds.cols.get(c).map(|c| c.name.as_str()).unwrap_or("");
+            // (a summed column by its own name, as Desktop 2.160 heads it)
+            let name = ds.cols.get(c).map_or("", |c| c.bare.as_ref().unwrap_or(&c.name));
             let s = ctx.fonts.fit(&f, name, (cw - 2.0 * pad).max(0.0));
             cv.text(
                 ctx.fonts,
@@ -1259,13 +1274,11 @@ pub fn gantt_body(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, ctx: &Ctx<'_>
                     Some(col) => hits::cell_as(x, &col.cf_as(fmts.get(row, *c)), ctx),
                     None => String::new(),
                 };
-                let num = ds.cols.get(*c).is_some_and(Col::is_num_type);
                 let s = ctx.fonts.fit(&value_font, &s, (cw - 2.0 * pad).max(0.0));
                 let (tx, anchor) = match sk(get(gantt(v), "column_value"), "alignment") {
                     "center" => (dx + cw / 2.0, Anchor::Middle),
                     "right" => (dx + cw - pad, Anchor::End),
-                    "left" => (dx + pad, Anchor::Start),
-                    _ if num => (dx + cw - pad, Anchor::End),
+                    // (numbers at the left too, as Desktop 2.160 draws them)
                     _ => (dx + pad, Anchor::Start),
                 };
                 on.text(

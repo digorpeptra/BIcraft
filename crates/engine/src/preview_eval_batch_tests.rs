@@ -2067,7 +2067,12 @@ pub(super) fn as_the_reference(reference: &Answer, got: &Answer, ordered: bool) 
 pub(super) fn only_by_type(s: &mut Session, q: &str, reference: &Answer, ordered: bool) -> bool {
     let names = ["IF", "SWITCH", "COALESCE", "IFERROR", "DIVIDE", "SELECTEDVALUE"];
     let _own = own_types();
-    names.iter().any(|f| q.contains(f)) && as_the_reference(reference, &by_blocks(s, q).0, ordered)
+    if !names.iter().any(|f| q.contains(f)) {
+        return false;
+    }
+    let got = by_blocks(s, q).0;
+    // (the evaluator gives a column of the question one type, and leaves that too)
+    as_the_reference(reference, &got, ordered) || as_the_reference(&self::reference(s, q), &got, ordered)
 }
 
 /// A table given whole as a filter keeps its own rows, those that match no row across a one-to-one relationship too, by every

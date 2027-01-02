@@ -11,7 +11,7 @@
 //! the saved filter; Save runs `role.set_filter`. A filter not saved is kept as typed when another role or
 //! table is chosen or the dialog closed, and marked "not saved" in the lists. The table's object-level security stays here
 //! (`role.set_permission`: Hide table, and Hide per column). The dialog reads the snapshot's
-//! `model.security` (docs/dev/interface.md, "Names and lists for the forms and the panes"), so it shows what the
+//! `model.security` (docs/dev/viewer.md, "Names and lists for the forms and the panes"), so it shows what the
 //! engine holds.
 
 use std::sync::Arc;

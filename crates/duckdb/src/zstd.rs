@@ -55,7 +55,7 @@ pub(crate) fn zstd(seg: &Segment, spend: Spend) -> Result<Vec<Vec<u8>>> {
             .filter(|&n| n <= img.len())
             .ok_or_else(|| corrupt("a ZSTD vector larger than its file"))?;
         let (mut data, start) = if page == HOME {
-            (home, base.checked_add(page_offset))
+            (home.clone(), base.checked_add(page_offset))
         } else {
             (img.block(page)?, Some(page_offset))
         };
@@ -65,7 +65,7 @@ pub(crate) fn zstd(seg: &Segment, spend: Spend) -> Result<Vec<Vec<u8>>> {
         let mut lengths = Vec::with_capacity(rows);
         let mut total = 0usize;
         for i in 0..rows {
-            let len = le_u32(data, start.saturating_add(4 * i))
+            let len = le_u32(&data, start.saturating_add(4 * i))
                 .ok_or_else(|| corrupt("ZSTD string lengths past their block"))?
                 as usize;
             total = total
@@ -90,7 +90,7 @@ pub(crate) fn zstd(seg: &Segment, spend: Spend) -> Result<Vec<Vec<u8>>> {
         );
         at += first;
         while frame.len() < compressed {
-            let next = le_u64(data, at).ok_or_else(|| corrupt("a ZSTD frame's next block"))? as i64;
+            let next = le_u64(&data, at).ok_or_else(|| corrupt("a ZSTD frame's next block"))? as i64;
             data = img.block(next)?;
             let take = page_size.min(compressed - frame.len());
             frame.extend_from_slice(
@@ -152,7 +152,7 @@ mod tests {
     }
 
     fn read(stream: &[u8], count: usize) -> Result<Vec<Vec<u8>>> {
-        let (img, _) = Image::open(image_with_meta(stream))?;
+        let (img, _) = Image::open(image_with_meta(stream).into())?;
         // the stream starts after the sub-block's 8-byte chain pointer
         let seg = Segment {
             img: &img,

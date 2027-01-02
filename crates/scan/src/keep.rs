@@ -1,5 +1,5 @@
 //! A column's compressed segments with only some of its rows: what a role keeps of a table
-//! (`docs/dev/engine.md`, "Rows the roles keep"). The rows stay in their order and keep their
+//! (`docs/dev/column-store.md`, "Rows the roles keep"). The rows stay in their order and keep their
 //! data ids, so what the column knows of its ids (values, an affine encoding) still holds; no
 //! trace of the rows left out remains in the segments.
 //! Role: filter column row (fast-path)
@@ -147,6 +147,19 @@ impl RowSet {
         RowSet::of_words(mask.len(), words)
     }
 
+    /// Each of `rows` rows.
+    pub fn all(rows: usize) -> RowSet {
+        let word = |i: usize| match rows.saturating_sub(i.saturating_mul(64)) {
+            left @ 0..64 => (1u64 << left) - 1,
+            _ => u64::MAX,
+        };
+        RowSet {
+            rows,
+            kept: rows,
+            words: (0..rows.div_ceil(64)).map(word).collect(),
+        }
+    }
+
     /// The rows whose bits are set in `words`.
     fn of_words(rows: usize, words: Vec<u64>) -> RowSet {
         let ones = |words: &[u64]| words.iter().map(|w| w.count_ones() as usize).sum::<usize>();
@@ -232,7 +245,7 @@ impl RowSet {
     }
 
     /// Marks in `ok` which of the rows from `start` on are kept; `true`: all of them.
-    pub(crate) fn fill(&self, start: usize, ok: &mut [bool]) -> bool {
+    pub fn fill(&self, start: usize, ok: &mut [bool]) -> bool {
         let end = start.saturating_add(ok.len());
         let mut all = true;
         for (at, ok) in (start..).step_by(64).zip(ok.chunks_mut(64)) {

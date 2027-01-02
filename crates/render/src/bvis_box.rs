@@ -26,6 +26,9 @@ pub const SHAPES: [&str; 3] = ["boxes", "ranges", "values"];
 /// What the dot of a range and the stroke of a shape mark.
 pub const CENTERS: [&str; 2] = ["median", "mean"];
 
+/// The order of the categories: the data's, or that of the value marked in their middle.
+pub const ORDERS: [&str; 3] = ["data", "highest", "lowest"];
+
 /// Points along each side of a violin.
 const VIOLIN_POINTS: usize = 32;
 
@@ -149,7 +152,7 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     let notch = o.flag("box", "notch", false);
     let violin = o.flag("box", "violin", false);
     let told = d.whole.get("groups").is_some();
-    let boxes: Vec<super::spread::Group> = groups(d)
+    let mut boxes: Vec<super::spread::Group> = groups(d)
         .into_iter()
         .filter_map(|(k, v, r)| {
             // (of more rows than are drawn, what the engine says of them all)
@@ -166,7 +169,16 @@ pub(crate) fn layout(d: &Data, o: Opts<'_>, w: f64, h: f64, out: &mut Vec<Prim>,
     }
     u.things = Some(boxes.len());
     // (an earlier version of the visual knows its boxes alone)
-    match k.since(o.choice("box", "shape", &SHAPES), "boxes") {
+    let shape = k.since(o.choice("box", "shape", &SHAPES), "boxes");
+    // the value a reader sees in the middle: a box's stroke is its median, whatever the other shapes mark
+    let mean = shape != "boxes" && o.choice("box", "center", &CENTERS) == "mean";
+    let middle = |s: &Stats| if mean { s.mean } else { s.median };
+    match o.choice("box", "order", &ORDERS) {
+        "highest" => boxes.sort_by(|a, b| middle(&b.1).total_cmp(&middle(&a.1))),
+        "lowest" => boxes.sort_by(|a, b| middle(&a.1).total_cmp(&middle(&b.1))),
+        _ => {}
+    }
+    match shape {
         "ranges" => return super::spread::ranges(d, o, &k, &boxes, &fill, w, h, out, u),
         "values" => return super::spread::values(d, o, &k, &boxes, &fill, &median_c, w, h, out, u),
         _ => {}

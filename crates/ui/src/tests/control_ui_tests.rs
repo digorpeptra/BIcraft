@@ -10,7 +10,9 @@ use bicraft_engine::Session;
 use egui_kittest::Harness;
 use serde_json::{Value, json};
 
-use super::harness;
+use super::backstage_tests::steps;
+use super::dialog_footer_ui_tests::{dialogs, reset, shop};
+use super::{harness, shop_snapshot};
 use crate::App;
 use crate::app::Tab;
 use crate::control::{self, Job, Request as CRequest, Ticket};
@@ -262,6 +264,39 @@ fn an_agent_opens_a_file_and_drives_the_window() {
     assert_eq!(s["backstage"], "home");
     let s = d.ok("ui.close", json!({}));
     assert_eq!(s["backstage"], Value::Null);
+}
+
+/// `ui.close` closes any dialog, as its reader's Escape does: an agent is not left in front of a window that has no
+/// word of its own.
+#[test]
+fn an_agent_closes_every_dialog() {
+    let loaded = shop_snapshot();
+    let mut h = shop("en-US", &loaded, (1440.0, 860.0));
+    let (tx, rx) = std::sync::mpsc::sync_channel(control::MAX_QUEUED);
+    h.state_mut().control.attach(rx);
+    let mut d = Driven { h, tx };
+    let mut wrong = Vec::new();
+    for (i, dialog) in dialogs().into_iter().enumerate() {
+        (dialog.open)(d.h.state_mut());
+        steps(&mut d.h, 8);
+        if d.ok("ui.inspect", json!({}))["dialog"] != true {
+            wrong.push(format!("{}: open, and not said so", dialog.name));
+        }
+        // named, or the topmost when it has no word of its own
+        let what = if i.is_multiple_of(2) && control::topmost(d.h.state()).is_none() {
+            json!({})
+        } else {
+            json!({"what": "dialog"})
+        };
+        if d.ok("ui.close", what)["dialog"] != false {
+            wrong.push(format!("{}: still open", dialog.name));
+        }
+        reset(&mut d.h, &loaded);
+    }
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+    // nothing open: nothing to close, and no Escape left for the next dialog
+    d.ok("ui.close", json!({"what": "dialog"}));
+    assert!(!d.h.state().keyboard.close_top);
 }
 
 /// A snapshot replaced is let go of (and off the window's thread, `crate::discard`): what the

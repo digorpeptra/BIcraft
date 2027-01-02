@@ -186,7 +186,14 @@ pub fn predicate<D: Dialect + ?Sized>(d: &mut D, p: &Pred) -> Result<String, Str
         Pred::Columns { left, op, right } => {
             let (a, b) = (d.ident(left), d.ident(right));
             let held = format!("{} AND {}", d.is_null(left, false), d.is_null(right, false));
-            format!("({held} AND {a} {} {b})", op.sql())
+            let mut both = format!("{a} {} {b}", op.sql());
+            if *op != CmpOp::Ne {
+                // (what is no number is over none and equal to none, on either side)
+                for c in [left, right] {
+                    both = d.ordered(c, CmpOp::Gt, both);
+                }
+            }
+            format!("({held} AND {both})")
         }
         Pred::Among {
             column,

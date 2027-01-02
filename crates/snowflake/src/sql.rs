@@ -251,12 +251,24 @@ pub(crate) fn columns(table: &[String]) -> Statement {
     Statement::plain(format!("SELECT * FROM {} LIMIT 0", path(table)))
 }
 
-pub(crate) fn databases() -> Statement {
-    Statement::plain("SHOW DATABASES")
+/// Most rows a `SHOW` command gives (Snowflake's SQL reference, *SHOW OBJECTS*): past them it gives the first ones or
+/// fails, and `LIMIT … FROM` asks for the next.
+pub(crate) const SHOW_ROWS: usize = 10_000;
+
+/// A page of the `SHOW` command `of`, its names after `last`.
+fn show(of: &str, last: Option<&str>) -> Statement {
+    let from = last.map_or(String::new(), |n| {
+        format!(" FROM '{}'", n.replace('\\', "\\\\").replace('\'', "''"))
+    });
+    Statement::plain(format!("SHOW {of} LIMIT {SHOW_ROWS}{from}"))
 }
 
-pub(crate) fn schemas(database: &str) -> Statement {
-    Statement::plain(format!("SHOW SCHEMAS IN DATABASE {}", ident(database)))
+pub(crate) fn databases(last: Option<&str>) -> Statement {
+    show("DATABASES", last)
+}
+
+pub(crate) fn schemas(database: &str, last: Option<&str>) -> Statement {
+    show(&format!("SCHEMAS IN DATABASE {}", ident(database)), last)
 }
 
 /// Tables and views of a schema, with their kind.
@@ -355,6 +367,24 @@ mod tests {
             sql.ends_with("WHERE (\"X\" >= ? AND \"X\" <> 'NaN'::FLOAT) AND \"X\" < ? AND \"N\" > ?"),
             "{sql}"
         );
+        // a column of a joined table, in the join's own condition and under the name the rows give it
+        let mut joined = q(None, vec![over("W", CmpOp::Gt)], None);
+        joined.joins = vec![Join {
+            table: vec!["SALES".into(), "PUBLIC".into(), "CUSTOMERS".into()],
+            filter: vec![over("WEIGHT", CmpOp::Gt)],
+            keys: vec![],
+            columns: vec![("WEIGHT".into(), "W".into())],
+        }];
+        let other = vec![col("WEIGHT", RemoteType::Double)];
+        let columns = TypedColumns {
+            table: columns.table.clone(),
+            rows: [columns.rows.clone(), vec![col("W", RemoteType::Double)]].concat(),
+            joined: vec![other],
+        };
+        let sql = select(&joined, &columns).unwrap().sql;
+        for name in ["W", "WEIGHT"] {
+            assert!(sql.contains(&format!("\"{name}\" <> 'NaN'::FLOAT")), "{sql}");
+        }
     }
 
     #[test]
@@ -453,7 +483,10 @@ mod tests {
 
     #[test]
     fn navigation_statements() {
-        assert_eq!(schemas("my\"db").sql, "SHOW SCHEMAS IN DATABASE \"my\"\"db\"");
+        assert_eq!(
+            schemas("my\"db", None).sql,
+            "SHOW SCHEMAS IN DATABASE \"my\"\"db\" LIMIT 10000"
+        );
         let t = tables("DB", "PUBLIC");
         assert!(
             t.sql

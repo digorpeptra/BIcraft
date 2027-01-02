@@ -1021,7 +1021,12 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
         (_, Some(d)) => d
             .ticks
             .iter()
-            .map(|t| (sx(*t), compact(*t, Some(tick_decimals(d.step)), lang)))
+            .map(|t| {
+                let s = super::tick_as(*t, super::format_in(input, 0), lang);
+                let s = s.unwrap_or_else(|| compact(*t, Some(tick_decimals(d.step)), lang));
+                (sx(*t), s)
+            })
+            .filter(|t| !t.1.is_empty())
             .collect(),
         _ => cats
             .iter()

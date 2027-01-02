@@ -416,6 +416,75 @@ fn a_page_deleted_on_one_side_and_changed_on_the_other_is_one_conflict() {
     }
 }
 
+/// A page's folder and a visual's renamed by hand on one side are followed: the other side's changes go into the
+/// new folders, two that exchanged their names too (G486).
+#[test]
+fn folders_renamed_by_hand_are_followed() {
+    let dir = TempDir::new("engine-merge-folders");
+    let [b, o, t] = versions(
+        &dir,
+        "tmdl",
+        |p| p.report.pages[1].visuals[0].position.y = 33.0,
+        |p| {
+            p.report.pages[1].visuals[0].position.x = 77.0;
+            p.report.pages[1].visuals.remove(2);
+            p.report.pages[2].display_name = "Seen".into();
+        },
+    );
+    let pages = Path::new("Shop.Report/definition/pages");
+    let root = |project: &Path| match project.is_dir() {
+        true => project.to_path_buf(),
+        false => project.parent().unwrap().to_path_buf(),
+    };
+    let at = root(&o).join(pages);
+    let visual = pairs::read(&b).report.pages[1].visuals[0].name.clone();
+    let rename = |from: &str, to: &str| std::fs::rename(at.join(from), at.join(to)).unwrap();
+    rename(&format!("page1/visuals/{visual}"), "page1/visuals/Sales by month");
+    rename("page1", "aside");
+    rename("page2", "page1");
+    rename("aside", "page2");
+    let changed = |p: &Project| {
+        let page = |n: &str| p.report.pages.iter().find(|x| x.name == n).unwrap();
+        let (one, two) = (page("page1"), page("page2"));
+        let v = one.visuals.iter().find(|v| v.name == visual).unwrap();
+        (
+            v.position.x,
+            v.position.y,
+            one.visuals.len(),
+            two.display_name.clone(),
+        )
+    };
+    let visuals = pairs::read(&b).report.pages[1].visuals.len();
+    for (i, sides) in [[&b, &o, &t], [&b, &t, &o]].into_iter().enumerate() {
+        let out = dir.join(format!("out{i}"));
+        let r = merge(sides.map(PathBuf::as_path), json!({"out": out})).unwrap();
+        assert_eq!(r["clean"], true, "{r:#}");
+        assert_eq!(
+            changed(&pairs::read(&out)),
+            (77.0, 33.0, visuals - 1, "Seen".to_string()),
+            "{i}"
+        );
+        let all = listed(&out);
+        let page2 = format!("{}/page2/", pages.display());
+        assert!(
+            all.contains(&format!("{page2}visuals/Sales by month/visual.json")),
+            "{all:#?}"
+        );
+        assert!(
+            !all.iter().any(|f| f.contains(&format!("/{visual}/"))),
+            "{all:#?}"
+        );
+    }
+    // over ours, whose folders have the former names
+    let r = merge([&b, &t, &o], json!({"out": t})).unwrap();
+    assert_eq!(r["clean"], true, "{r:#}");
+    assert!(
+        !listed(&root(&t))
+            .iter()
+            .any(|f| f.contains(&format!("/{visual}/")))
+    );
+}
+
 #[test]
 fn what_only_the_merge_breaks_is_said_and_nothing_else() {
     let dir = TempDir::new("engine-merge-check");

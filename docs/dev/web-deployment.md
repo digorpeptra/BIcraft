@@ -147,6 +147,9 @@ A server holds several engine sessions for one workspace. All are made by `HttpC
 | A document view's (`DocView::Edit`) | one editor, on one file ([mcp.md](mcp.md#document-views)) | until its tab closes, or `--view-idle` |
 | A copy of a saved file (`readview.rs`, `Copy`) | all the readers of that file | 10 minutes after the last read; `--viewer-copies` at most |
 
+**A view leaves in two times**: out of the list (`viewer::take_out`, the one way), then its session is dropped, outside the list's lock, which frees the journal of its unsaved edits. Who opens a file in between waits
+(`leaving.rs`), so that the edits are offered. A call that waited for a session looks again, once it has it, whether a file is left to open in it (`Workspace::to_reopen`).
+
 **The state of a page is not a session.** Each page loaded is a `Viewer`: an identity, a token and an `Interactions` (its page, slicers, selections and filters), a few kilobytes. It is given to a
 shared session for the time of a question (`Session::snapshot_view`, `interact_view`). So a hundred readers of a model cost one model, or two while an editor has
 unsaved edits, and one reader's click changes nobody else's page.
@@ -285,7 +288,7 @@ The readers' copies of the file are closed first. Tests: `crates/mcp/tests/http_
 
 ## The pages on a server
 
-`viewer.rs` serves the pages for people under `/w/<id>/view/`. They are those of `bicraft-cli view` ([the viewer server](interface.md#the-viewer-server)), with an identity, and a view for
+`viewer.rs` serves the pages for people under `/w/<id>/view/`. They are those of `bicraft-cli view` ([the viewer server](viewer.md#the-viewer-server)), with an identity, and a view for
 each page.
 
 | Route, under `/w/<id>/view/` | Answer |
@@ -293,7 +296,7 @@ each page.
 | `GET` the folder itself | leads to `app/`; the older HTML page with `--ui html`, or in a build without the app |
 | `GET app/` and its files | the browser app; each load makes a view, its id and token written in the page |
 | `GET embed/` and its files | the app for another site's frame, without a credential ([embedding.md](embedding.md)) |
-| `GET api/state?v=` | the view's [snapshot](interface.md#the-snapshot) |
+| `GET api/state?v=` | the view's [snapshot](viewer.md#the-snapshot) |
 | `GET api/first?v=` | the first page of a phone, drawn by the server, with the snapshot |
 | `GET api/events?v=` | server-sent events: `snapshot` each time the view should ask again |
 | `GET api/asset/…`, `api/font/…`, `api/contrast/…`, `api/drawn/…` | an image, glyphs, a page drawn by the server |
