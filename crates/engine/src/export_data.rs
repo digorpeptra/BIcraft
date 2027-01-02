@@ -1077,11 +1077,8 @@ fn format_of(m: &bicraft_model::SemanticModel, f: &bicraft_report::FieldRef) -> 
             function,
         } if !function.to_ascii_lowercase().contains("count") => column(table, c),
         FieldRef::Other { raw } => {
-            let (table, hierarchy, level) = bicraft_report::query::hierarchy_level(raw)?;
-            column(
-                &table,
-                &crate::hierarchy::level_column(m, &table, &hierarchy, &level)?,
-            )
+            let (table, c, _) = crate::hierarchy::field_column(m, raw)?;
+            column(&table, &c)
         }
         _ => None,
     }

@@ -661,6 +661,32 @@ pub fn hierarchy_level(raw: &Value) -> Option<(String, String, String)> {
     Some((entity.to_string(), hierarchy.to_string(), level.to_string()))
 }
 
+/// A level of the hierarchy a column's variation leads to: the automatic date hierarchy of a date column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VariationLevel {
+    pub table: String,
+    pub column: String,
+    pub variation: String,
+    pub hierarchy: String,
+    pub level: String,
+}
+
+/// The level a `HierarchyLevel` field over a `PropertyVariationSource` names (docs/formats/pbir.md, "Hierarchies and date
+/// variations").
+pub fn variation_level(raw: &Value) -> Option<VariationLevel> {
+    let text = |v: &Value, key: &str| v.get(key)?.as_str().map(str::to_string);
+    let hl = raw.get("HierarchyLevel")?;
+    let h = hl.get("Expression")?.get("Hierarchy")?;
+    let source = h.get("Expression")?.get("PropertyVariationSource")?;
+    Some(VariationLevel {
+        table: text(source.get("Expression")?.get("SourceRef")?, "Entity")?,
+        column: text(source, "Property")?,
+        variation: text(source, "Name")?,
+        hierarchy: text(h, "Hierarchy")?,
+        level: text(hl, "Level")?,
+    })
+}
+
 /// `(Entity, Property)` of a `GroupRef` field over an entity: a group column shown as the group
 /// of the columns it groups, as Power BI Desktop writes the field its Group data adds
 /// (docs/formats/groups.md "Group data").

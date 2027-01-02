@@ -579,6 +579,50 @@ fn till(measures: &[(&str, &str)]) -> Session {
     s
 }
 
+/// A visual over levels of the automatic date hierarchy of a date column groups by the columns of the table of dates.
+#[test]
+fn a_level_of_a_date_columns_own_hierarchy_groups_the_rows() {
+    let mut s = till(&[]);
+    run(
+        &mut s,
+        "hierarchy.add",
+        json!({"table": "LocalDateTable_1", "name": "Date Hierarchy", "levels": ["Year", {"name": "Month", "column": "MonthNo"}]}),
+    );
+    let v = add_visual(
+        &mut s,
+        "tableEx",
+        &["Sales[Channel]", "Sales[Price]", "Sum(Sales[Qty])"],
+    );
+    let level = |name: &str| bicraft_report::FieldRef::Other {
+        raw: json!({"HierarchyLevel": {
+            "Expression": {"Hierarchy": {
+                "Expression": {"PropertyVariationSource": {
+                    "Expression": {"SourceRef": {"Entity": "Sales"}},
+                    "Name": "Variation",
+                    "Property": "OrderDate",
+                }},
+                "Hierarchy": "Date Hierarchy",
+            }},
+            "Level": name,
+        }}),
+    };
+    let visuals = s
+        .report
+        .as_mut()
+        .unwrap()
+        .pages
+        .iter_mut()
+        .flat_map(|p| &mut p.visuals);
+    for visual in visuals {
+        visual.fields[0].field = level("Year");
+        visual.fields[1].field = level("Month");
+    }
+    let r = rows(&data(&s, &v));
+    assert_eq!(r.len(), 4, "{r:?}");
+    assert!(r.contains(&json!([2024, 3, 3])), "{r:?}");
+    assert!(r.contains(&json!([2025, 1, 4])), "{r:?}");
+}
+
 /// Currency results are rounded half away from zero to 4 decimals, as the engine does
 /// (checked on Power BI Desktop 2.158 with the same expressions). Prices sum to 37.5005 over 4
 /// rows.

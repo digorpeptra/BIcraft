@@ -77,6 +77,27 @@ pub(crate) fn level_column(
         .map(|(_, c)| c)
 }
 
+/// The column a visual's `HierarchyLevel` field reads, and the level's name: `(table, column, level)`. The level is one of a
+/// hierarchy of the table it names, or of the table a date column's variation leads to.
+pub(crate) fn field_column(model: &SemanticModel, raw: &Value) -> Option<(String, String, String)> {
+    use bicraft_report::query::{hierarchy_level, variation_level};
+    let (table, hierarchy, level) = match hierarchy_level(raw) {
+        Some((table, hierarchy, level)) => {
+            let table = model.table(&table).map_or(table, |t| t.name.clone());
+            (table, hierarchy, level)
+        }
+        None => {
+            let of = variation_level(raw)?;
+            let variations = model.table(&of.table)?.column(&of.column)?.variations();
+            let v = variations.iter().find(|v| v.name.same_name(&of.variation))?;
+            let dates = model.variation_table(&of.table, &of.column, v)?;
+            (dates.name.clone(), of.hierarchy, of.level)
+        }
+    };
+    let column = level_column(model, &table, &hierarchy, &level)?;
+    Some((table, column, level))
+}
+
 /// `hierarchy.add`: a user hierarchy of `table` whose levels are columns of that table.
 pub(crate) fn hierarchy_add(s: &mut Session, p: &Value) -> Result<Value, String> {
     allow(
