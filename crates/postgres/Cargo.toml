@@ -29,7 +29,7 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 aws-lc-rs.workspace = true
 # SCRAM's base64 and the md5 password exchange; both already in the build (ureq, winauth).
 # MIT OR Apache-2.0; THIRD_PARTY_NOTICES.md.
-base64 = "0.22"
+base64 = "0.23"
 md5 = "0.6"
 serde_json.workspace = true
 

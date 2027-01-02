@@ -24,7 +24,7 @@ bicraft-env.workspace = true
 bicraft-locale.workspace = true
 serde_json.workspace = true
 # BYTES values arrive in base64 (already in the build: crates/exasol, crates/hive).
-base64 = "0.22"
+base64 = "0.23"
 # The same blocking HTTP(S) client as crates/databricks and crates/clickhouse (rustls with aws-lc-rs,
 # webpki-roots): no async runtime, no OpenSSL. Licences in THIRD_PARTY_NOTICES.md.
 ureq = { version = "3.6", default-features = false, features = ["rustls"] }

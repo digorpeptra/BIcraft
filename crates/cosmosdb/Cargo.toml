@@ -26,7 +26,7 @@ serde_json.workspace = true
 jiff.workspace = true
 # The account key arrives in base64 and the signature leaves in base64 (already in the build:
 # crates/azstorage, crates/bigquery).
-base64 = "0.22"
+base64 = "0.23"
 # The master-key token's HMAC-SHA256, from the aws-lc-rs rustls already uses (crates/azstorage).
 aws-lc-rs.workspace = true
 # The same blocking HTTP(S) client as crates/azstorage and crates/kusto (rustls with aws-lc-rs,

@@ -24,7 +24,7 @@ bicraft-env.workspace = true
 bicraft-sigv4.workspace = true
 serde_json.workspace = true
 # basic authentication; already in the build (ureq, crates/trino)
-base64 = "0.22"
+base64 = "0.23"
 # x-amz-date (ISO 8601 basic), as crates/amazons3 writes it
 jiff.workspace = true
 # The same blocking HTTP(S) client as crates/trino and crates/amazons3 (rustls with aws-lc-rs,

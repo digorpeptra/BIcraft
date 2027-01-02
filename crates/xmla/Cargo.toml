@@ -22,7 +22,7 @@ bicraft-data = { workspace = true, features = ["http"] }
 bicraft-env.workspace = true
 # Basic sign-in's header and xsd:base64Binary cells (already in the build: crates/azstorage,
 # crates/bigquery).
-base64 = "0.22"
+base64 = "0.23"
 # The SOAP answers, read-only, no DTD (as crates/azstorage and crates/webdata read XML).
 roxmltree = "0.21"
 # the size check before an XML text is parsed
