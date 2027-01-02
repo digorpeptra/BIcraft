@@ -30,7 +30,7 @@
 //! and undo and redo put it back into the open package. A part left in the file (2 MB or more) is kept
 //! with the file the save replaces ([`outliving`]), one in memory goes to a temporary file when the steps
 //! take more than they may; on the disk, the oldest go past [`MAX_ON_DISK`]. Where the rows could not be
-//! kept, undo says which tables it gives back without them. Where a step's change is merged into what
+//! kept, or are in the package a project was saved from, undo says which tables it gives back without them. Where a step's change is merged into what
 //! others did since, the session is over the kept rows that hold the most of its tables.
 //!
 //! **The partitions of a refresh policy** go with those rows: a refresh by ranges (`refresh_ranges.rs`)
@@ -347,6 +347,10 @@ struct Rows {
     model: Option<Arc<KeptModel>>,
     /// Those of earlier saves, by id.
     kept: BTreeMap<u64, Arc<Kept>>,
+    /// The open package's file.
+    package: Option<std::path::PathBuf>,
+    /// The package the session left for the project or the model.bim it was saved as: its rows are there.
+    left: Option<std::path::PathBuf>,
 }
 
 impl Rows {
@@ -630,6 +634,23 @@ fn sync(s: &mut Session) -> State {
         (Some(a), Some(b)) if &*a == b => Some(a),
         (_, live) => live.map(Arc::from),
     };
+    match &s.source {
+        Some(Source::Package { path, .. }) => {
+            if h.rows.package.as_ref() != Some(path) {
+                h.rows.package = Some(path.clone());
+            }
+        }
+        _ => {
+            h.rows.kept.clear();
+            if let Some(path) = h.rows.package.take() {
+                // (the steps made before are over its rows, not over those of the file saved)
+                h.rows.left = Some(path);
+                h.rows.now = h.next_id;
+                h.next_id = h.next_id.saturating_add(1);
+            }
+            h.rows.file = h.rows.now;
+        }
+    }
     let state = State {
         model,
         report,
@@ -640,10 +661,6 @@ fn sync(s: &mut Session) -> State {
         ignore_confirmed: s.privacy.ignore_confirmed,
         rows: h.rows.now,
     };
-    if !matches!(s.source, Some(Source::Package { .. })) {
-        h.rows.kept.clear();
-        h.rows.file = h.rows.now;
-    }
     if !s.dirty {
         h.saved.model = Some(state.model.id);
         h.rows.model = state.model.value.clone();
@@ -1315,14 +1332,24 @@ fn move_steps(s: &mut Session, p: &Value, undo: bool) -> Result<Value, String> {
 /// What to say of the tables that came back over other rows than `rows`, those they had, which are kept no more.
 fn without_rows(s: &Session, rows: u64) -> Option<String> {
     let held = &s.history.rows;
-    let Some(Source::Package { path, .. }) = &s.source else {
-        return None;
-    };
     if rows == held.now {
         return None;
     }
     let model = s.model.as_ref()?;
-    let tables = crate::preview::loaded_not_held(held.model.as_deref()?.get(), model);
+    let mut tables = crate::preview::loaded_not_held(held.model.as_deref()?.get(), model);
+    let Some(Source::Package { path, .. }) = &s.source else {
+        // (a refresh of the project may have loaded them since)
+        if let Some(newest) = crate::newest_rows::of(s) {
+            let has = |t: &str| newest.kept.contains_key(t) || newest.gives(s, t);
+            tables.retain(|t| !has(&t.to_lowercase()));
+        }
+        let left = held.left.as_ref().filter(|_| !tables.is_empty())?;
+        let (tables, left) = (tables.join(", "), left.file_name()?.to_string_lossy());
+        return Some(format!(
+            "Back without their rows, which are in the file this one was saved from: {tables}. A refresh loads them \
+             from their source; {left} is that file"
+        ));
+    };
     if tables.is_empty() {
         return None;
     }

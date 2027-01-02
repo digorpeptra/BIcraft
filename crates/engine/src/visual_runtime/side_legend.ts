@@ -20,6 +20,11 @@ const GAP = 3;
 const WIDEST = 154;
 const SHARE = 0.4;
 
+/** The width of a column whose widest item is cut, in a visual wide enough for any. */
+export function sideMost(): number {
+    return WIDEST + PAD + GAP;
+}
+
 /** Whether `place` is one of the visual's sides. */
 export function aside(place: string): boolean {
     return place === "Left" || place === "Right";

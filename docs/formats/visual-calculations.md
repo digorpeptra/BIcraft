@@ -141,7 +141,7 @@ given at its total, as it does the other axes' fields.
 ### Whole numbers past 2^53 (2026-12-23, G324)
 
 A whole number of 9·10^15 or more is held by its 64 bits (`V::Whole`), as the evaluator holds it
-([engine.md](../dev/engine.md#whole-numbers-past-a-double): the choice and the rules of
+([engine.md](../dev/column-store.md#whole-numbers-past-a-double): the choice and the rules of
 the operators). Identifiers of 17 to 19 digits that share their nearest double are two members of an axis, two keys
 of an order and two values of a lookup, and sums of whole numbers are exact.
 

@@ -1,5 +1,5 @@
 //! The rows of a table of values ([`super::Tab::Tuples`]), held by column while nothing reads
-//! them as rows (`docs/dev/engine.md`, "Relationships and big dimensions"). `VALUES(Client[ClientKey])`, a
+//! them as rows (`docs/dev/column-store.md`, "Relationships and big dimensions"). `VALUES(Client[ClientKey])`, a
 //! `FILTER`, `EXCEPT` or `INTERSECT` of it and the columns `ADDCOLUMNS` gives it are the codes of
 //! the model column and one list per added column: counting them, filtering them and turning them
 //! into a filter builds no value, hashes none and looks none up. The rows are built once when

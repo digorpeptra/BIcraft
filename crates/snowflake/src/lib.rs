@@ -31,7 +31,7 @@ mod keypair;
 pub mod sql;
 mod types;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -187,8 +187,8 @@ impl Default for Settings {
 /// Column lists by (host, table path), shared by the tables of one refresh.
 type ColumnCache = Arc<Mutex<HashMap<(String, Vec<String>), Described>>>;
 
-/// The columns of a table, and those of them that are decimals of whole numbers alone.
-type Described = (Vec<RemoteColumn>, Vec<String>);
+/// The columns of a table, and the number of decimals of those that are decimal numbers.
+type Described = (Vec<RemoteColumn>, Vec<(String, i64)>);
 
 /// Clients by (host, warehouse, role).
 type Clients = Mutex<HashMap<(String, String, Option<String>), Arc<api::Client>>>;
@@ -370,7 +370,7 @@ impl SfSource {
         }
         let told = self.shared(&format!("columns of {path:?}"), |s| {
             let a = s.client.run(&sql::columns(path), 0)?;
-            Ok((a.columns, a.wholes))
+            Ok((a.columns, a.scales))
         })?;
         if let Ok(mut m) = self.columns.lock() {
             m.insert(key, told.clone());
@@ -426,23 +426,43 @@ impl SfSource {
         sql::select(q, &columns).map_err(|e| ConnectError::new(ConnectErrorKind::DataSource, e))
     }
 
+    /// The names that a `SHOW` command gives, asked for a page at a time: `page` is its statement after a name.
+    fn shown(&self, page: impl Fn(Option<&str>) -> sql::Statement) -> Result<Vec<String>, ConnectError> {
+        let mut names: Vec<String> = Vec::new();
+        let mut known: HashSet<String> = HashSet::new();
+        loop {
+            let a = self
+                .client
+                .run(&page(names.last().map(String::as_str)), MAX_LISTING)?;
+            let before = names.len();
+            names.extend(texts(&a, "name").into_iter().filter(|n| known.insert(n.clone())));
+            if a.rows.len() < sql::SHOW_ROWS {
+                return Ok(names);
+            }
+            if names.len() == before || names.len() >= MAX_LISTING {
+                return Err(ConnectError::new(
+                    ConnectErrorKind::Limit,
+                    format!(
+                        "Snowflake lists more than {before} names here, and BIcraft cannot read the next ones"
+                    ),
+                ));
+            }
+        }
+    }
+
     /// What is at `path`, asked of the server.
     fn ask_list(&mut self, path: &[String]) -> Result<Vec<NavEntry>, ConnectError> {
         Ok(match path {
-            [] => {
-                let a = self.client.run(&sql::databases(), MAX_LISTING)?;
-                texts(&a, "name")
-                    .into_iter()
-                    .map(|n| entry(n, "Database", false))
-                    .collect()
-            }
-            [d] => {
-                let a = self.client.run(&sql::schemas(d), MAX_LISTING)?;
-                texts(&a, "name")
-                    .into_iter()
-                    .map(|n| entry(n, "Schema", false))
-                    .collect()
-            }
+            [] => self
+                .shown(sql::databases)?
+                .into_iter()
+                .map(|n| entry(n, "Database", false))
+                .collect(),
+            [d] => self
+                .shown(|last| sql::schemas(d, last))?
+                .into_iter()
+                .map(|n| entry(n, "Schema", false))
+                .collect(),
             [d, s] => {
                 let a = self.client.run(&sql::tables(d, s), MAX_LISTING)?;
                 a.rows
@@ -500,7 +520,18 @@ impl Source for SfSource {
     }
 
     fn whole_decimals(&mut self, path: &[String]) -> Result<Vec<String>, ConnectError> {
-        self.described(path).map(|(_, wholes)| wholes)
+        let (_, scales) = self.described(path)?;
+        Ok(scales
+            .into_iter()
+            .filter(|(_, n)| *n == 0)
+            .map(|(c, _)| c)
+            .collect())
+    }
+
+    fn cents(&mut self, path: &[String]) -> Result<Vec<String>, ConnectError> {
+        let (_, scales) = self.described(path)?;
+        let cents = scales.into_iter().filter(|(_, n)| (0..=4).contains(n));
+        Ok(cents.map(|(c, _)| c).collect())
     }
 
     fn fetch(&mut self, q: &RemoteQuery, max_rows: usize) -> Result<RemoteRows, ConnectError> {

@@ -1032,6 +1032,19 @@ impl Source for MySqlSource {
         self.table_columns(&name)
     }
 
+    fn cents(&mut self, path: &[String]) -> Result<Vec<String>, ConnectError> {
+        let name = self.table(path)?;
+        let list = self.objects()?;
+        let Some(o) = list.iter().find(|o| sql::path(&[&o.schema, &o.item]) == name) else {
+            return Ok(Vec::new());
+        };
+        let text = sql::cents(&o.schema, &o.item);
+        let rows = self.shared(&format!("cents of {name}"), |s| {
+            s.run(&text, false, MAX_COLUMNS, &[]).map(|r| r.rows)
+        })?;
+        Ok(rows.iter().filter_map(|r| text_at(r, 0)).collect())
+    }
+
     fn fetch(&mut self, q: &RemoteQuery, max_rows: usize) -> Result<RemoteRows, ConnectError> {
         if q.table.is_empty() && !(self.fold && !NativeQuery::plain(q)) {
             let Some(native) = self.query.clone() else {

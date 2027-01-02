@@ -16,7 +16,7 @@ use crate::hits::ScrollView;
 use crate::inks::Ink;
 use crate::look::{mix, text_w};
 use crate::named::Named;
-use crate::spec::{Prim, dressed, fmt_auto, local_num, styled, unit_text};
+use crate::spec::{Prim, dressed, fmt_auto, local_num, styled};
 
 pub use crate::cuts::MAX_ROWS;
 /// Most nodes drawn.
@@ -762,6 +762,8 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
     }
     // the values' largest size, for automatic display units
     let lang = super::lang_of(input);
+    let format = super::format_in(input, 3);
+    let unit = super::unit_of(input, format, lang);
     let most = nodes
         .iter()
         .filter_map(|n| n.value)
@@ -868,8 +870,9 @@ pub fn layout(input: &Value, w: f64, h: f64) -> Out {
             let value = match node.value {
                 Some(v) if valued_in(node, bh, foot) => {
                     let s = super::own_text(input, 3, node.row, v)
+                        .or_else(|| crate::bvis::number_text(v, format, lang))
                         .unwrap_or_else(|| local_num(&fmt_auto(v), lang));
-                    unit_text(&tl, v, most, lang, s)
+                    unit.label(&tl, v, most, lang, s)
                 }
                 _ => String::new(),
             };

@@ -5,6 +5,8 @@
 //! Role: decompress duckdb column
 
 use crate::alp::{self, Float};
+use bicraft_env::paged::Page;
+
 use crate::block::{Image, le_u32, le_u64};
 use crate::chimp;
 use crate::fsst::Decoder;
@@ -51,11 +53,12 @@ pub(crate) struct Segment<'a> {
 
 impl Segment<'_> {
     /// The segment's bytes, from its offset to the end of its block.
-    fn bytes(&self) -> Result<&[u8]> {
+    fn bytes(&self) -> Result<Page<'_>> {
         let block = self.img.block(self.block)?;
         let at = usize::try_from(self.offset).map_err(|_| corrupt("a segment offset"))?;
+        let end = block.len();
         block
-            .get(at..)
+            .part(at..end)
             .ok_or_else(|| corrupt(format!("a segment offset {at} past its block")))
     }
 }
@@ -88,24 +91,24 @@ pub(crate) fn fixed(seg: &Segment, phys: Phys, constant: Option<u128>, what: &st
         .ok_or_else(|| corrupt("a fixed segment of a variable type"))?;
     match seg.compression {
         1 => {
-            let b = seg.bytes()?;
+            let b = &*seg.bytes()?;
             (0..seg.count).map(|i| raw_at(b, i * size, size)).collect()
         }
         2 => {
             let v = constant.ok_or_else(|| corrupt("a constant segment without its value"))?;
             Ok(vec![v; seg.count])
         }
-        3 => rle(seg.bytes()?, seg.count, size),
-        6 => bitpacked(seg.bytes()?, seg.count, size),
-        8 => chimp::chimp(seg.bytes()?, seg.offset, seg.count, float(phys, what)?),
-        9 => chimp::patas(seg.bytes()?, seg.count, float(phys, what)?),
+        3 => rle(&seg.bytes()?, seg.count, size),
+        6 => bitpacked(&seg.bytes()?, seg.count, size),
+        8 => chimp::chimp(&seg.bytes()?, seg.offset, seg.count, float(phys, what)?),
+        9 => chimp::patas(&seg.bytes()?, seg.count, float(phys, what)?),
         // Roaring BOOLEAN (storage version 68): the rows set are the true ones.
-        13 if phys == Phys::Bool => Ok(roaring(seg.bytes()?, seg.count)?
+        13 if phys == Phys::Bool => Ok(roaring(&seg.bytes()?, seg.count)?
             .into_iter()
             .map(u128::from)
             .collect()),
-        10 => alp::alp(seg.bytes()?, seg.count, float(phys, what)?),
-        11 => alp::alprd(seg.bytes()?, seg.count, float(phys, what)?),
+        10 => alp::alp(&seg.bytes()?, seg.count, float(phys, what)?),
+        11 => alp::alprd(&seg.bytes()?, seg.count, float(phys, what)?),
         c => Err(refuse(c, what)),
     }
 }
@@ -284,7 +287,7 @@ fn bitpacked(b: &[u8], count: usize, size: usize) -> Result<Vec<u128>> {
 pub(crate) fn validity(seg: &Segment, has_null: bool, what: &str) -> Result<Vec<bool>> {
     match seg.compression {
         1 => {
-            let b = seg.bytes()?;
+            let b = &*seg.bytes()?;
             (0..seg.count)
                 .map(|i| {
                     let word =
@@ -294,7 +297,7 @@ pub(crate) fn validity(seg: &Segment, has_null: bool, what: &str) -> Result<Vec<
                 .collect()
         }
         2 => Ok(vec![!has_null; seg.count]),
-        13 => roaring(seg.bytes()?, seg.count),
+        13 => roaring(&seg.bytes()?, seg.count),
         // Empty: the column's data records its NULLs (DictFSST's entry 0).
         14 => Ok(vec![true; seg.count]),
         c => Err(refuse(c, &format!("the NULL mask of {what}"))),
@@ -305,7 +308,7 @@ pub(crate) fn validity(seg: &Segment, has_null: bool, what: &str) -> Result<Vec<
 fn overflow_string(img: &Image, mut block: i64, offset: i32, max: usize) -> Result<Vec<u8>> {
     let space = img.block_size().saturating_sub(8);
     let mut at = usize::try_from(offset).map_err(|_| corrupt("an overflow string offset"))?;
-    let data = img.block(block)?;
+    let data = &*img.block(block)?;
     let len = le_u32(data, at).ok_or_else(|| corrupt("an overflow string header"))? as usize;
     if len > max {
         return Err(corrupt(format!(
@@ -317,7 +320,7 @@ fn overflow_string(img: &Image, mut block: i64, offset: i32, max: usize) -> Resu
     let mut visited = std::collections::HashSet::new();
     visited.insert(block);
     while out.len() < len {
-        let data = img.block(block)?;
+        let data = &*img.block(block)?;
         if at > space {
             return Err(corrupt("an overflow string offset past its block"));
         }
@@ -352,10 +355,10 @@ pub(crate) fn strings(seg: &Segment, what: &str, budget: &mut usize) -> Result<V
     let all = |v: Vec<Vec<u8>>| v.into_iter().map(Some).collect();
     match seg.compression {
         1 => uncompressed_strings(seg, &mut spend).map(all),
-        4 => dictionary(seg.bytes()?, seg.count, &mut spend).map(all),
-        7 => fsst(seg.bytes()?, seg.count, &mut spend).map(all),
+        4 => dictionary(&seg.bytes()?, seg.count, &mut spend).map(all),
+        7 => fsst(&seg.bytes()?, seg.count, &mut spend).map(all),
         12 => zstd(seg, &mut spend).map(all),
-        15 => dict_fsst(seg.bytes()?, seg.count, &mut spend),
+        15 => dict_fsst(&seg.bytes()?, seg.count, &mut spend),
         c => Err(refuse(c, what)),
     }
 }
@@ -369,10 +372,10 @@ pub(crate) type Entries = Vec<Option<Vec<u8>>>;
 pub(crate) fn coded_strings(seg: &Segment, what: &str, budget: &mut usize) -> Result<(Entries, Vec<u32>)> {
     let (entries, codes) = match seg.compression {
         4 => {
-            let (entries, codes) = dictionary_parts(seg.bytes()?, seg.count)?;
+            let (entries, codes) = dictionary_parts(&seg.bytes()?, seg.count)?;
             (entries.into_iter().map(Some).collect(), codes)
         }
-        15 => dict_fsst_parts(seg.bytes()?, seg.count)?,
+        15 => dict_fsst_parts(&seg.bytes()?, seg.count)?,
         _ => {
             let strings = strings(seg, what, budget)?;
             let codes = (0..strings.len())
@@ -400,7 +403,7 @@ pub(crate) type Spend<'s> = &'s mut dyn FnMut(usize) -> Result<()>;
 
 fn uncompressed_strings(seg: &Segment, spend: Spend) -> Result<Vec<Vec<u8>>> {
     let max = seg.img.len();
-    let b = seg.bytes()?;
+    let b = &*seg.bytes()?;
     let dict_end = le_u32(b, 4).ok_or_else(|| corrupt("a string segment header"))? as usize;
     let mut out = Vec::with_capacity(seg.count);
     let mut prev = 0i64;

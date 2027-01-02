@@ -25,9 +25,13 @@ For people who change BIcraft, and for the agents that help them. The rules that
 | [Architecture](architecture.md) | Which crate does what, and which may call which? |
 | [Checks](checks.md) | What do I run, where does a new test go, how is the program fuzzed and its speed watched? |
 | [Engine](engine.md) | How does a DAX question become rows? How do I add a function? |
+| [Column store](column-store.md) | How are columns scanned, grouped and added up? |
+| [Kept results](kept-results.md) | What is kept between two questions, under which key, and within which limits? |
 | [What a visual asks](visual-queries.md) | Which question are the rows, the totals and the lit parts of a visual the answer to? |
 | [Memory and files](memory-and-files.md) | What is held in memory, what happens when there is little, how is a file opened and saved? |
-| [Interface](interface.md) | How do the window, the browser app and the viewer server work? Where does a new button go? |
+| [Interface](interface.md) | How does the window work? Where does a new button go? |
+| [Browser app](browser-app.md) | How is the app built for a browser, served and kept small, and what differs on a phone? |
+| [Snapshot and viewer server](viewer.md) | What does the engine tell of a report, and how do a page and its gestures reach a browser? |
 | [Drawing](render.md) | How does a page become a picture, and what is left out when there is no room? |
 | [Charts of many points](many-points.md) | How does a scatter chart show a million rows, and answer in time? |
 | [Security](security.md) | Whom does BIcraft guard against, and with which test? |

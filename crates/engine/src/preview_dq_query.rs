@@ -568,7 +568,7 @@ fn filter(e: &Expr, out: &mut Asked) -> Option<()> {
 }
 
 /// A constant a list may hold.
-fn constant(e: &Expr) -> Option<Val> {
+pub(in super::super) fn constant(e: &Expr) -> Option<Val> {
     match e {
         Expr::Str { value, .. } => Some(Val::Text(value.clone())),
         Expr::Bool { value, .. } => Some(Val::Bool(*value)),

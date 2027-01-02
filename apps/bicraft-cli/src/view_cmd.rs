@@ -1,4 +1,4 @@
-//! The live viewer commands (M8, `docs/dev/interface.md`, "The viewer server"):
+//! The live viewer commands (M8, `docs/dev/viewer.md`, "The viewer server"):
 //!
 //! - `bicraft-cli mcp --view [--view-port N] [--open]`: the MCP server on stdio, publishing a session
 //!   snapshot to the viewer after every tool call, and between calls until every bound visual
@@ -7,10 +7,10 @@
 //!   re-reads it whenever it changes on disk (whatever tool wrote it), publishing each new state.
 //!   `--data-root` lets the tables' Power Query sources read files under DIR (none by default).
 //!
-//! `view` makes the page a report reader (M8.3, `docs/dev/interface.md`, "What a reader does on a page"):
+//! `view` makes the page a report reader (M8.3, `docs/dev/viewer.md`, "What a reader does on a page"):
 //! slicer clicks, cross-filtering on data points, page navigation and the slicer buttons go to
 //! `POST /api/interact`, are run as `view.interact` on the session and republished; nothing is
-//! written to the files. `--read-only` turns it off. (`mcp --view` stays read-only.)
+//! written to the files. `--read-only` turns it off. `mcp --view` takes them too, between two tool calls.
 //! A cross-report drillthrough from the page opens the other report in `view`'s session and
 //! applies it there (the watcher follows), its Back returns ([`Follow`]); `mcp --view` leaves the
 //! agent's session as it is and the page says which report to open.
@@ -20,12 +20,12 @@
 //! and selections apply; `Session::export_view`), which return the file instead of writing it,
 //! and the viewer offers it to the page at `/api/download/<id>` ([`export`]).
 //!
-//! The page is the browser app (`/app/`, docs/dev/interface.md); `--ui html` gives the HTML page it
+//! The page is the browser app (`/app/`, docs/dev/browser-app.md); `--ui html` gives the HTML page it
 //! replaced ([`Ui`]).
 //!
 //! The page has an "Open in Power BI Desktop" button (`--no-open-button` removes it): it asks the
 //! viewer to open the session's saved file with the OS default application
-//! (`bicraft_engine::open_with_default_app`, `docs/dev/interface.md`, "Open in Power BI Desktop"). It runs on an
+//! (`bicraft_engine::open_with_default_app`, `docs/dev/viewer.md`, "Open in Power BI Desktop"). It runs on an
 //! explicit
 //! click only; bicraft itself never needs Desktop.
 //!
@@ -92,7 +92,7 @@ pub(crate) fn faces(mut dirs: Vec<PathBuf>) -> Arc<bicraft_render::face_server::
     )
 }
 
-/// The page a viewer opens (`--ui`, docs/dev/interface.md, "Serving").
+/// The page a viewer opens (`--ui`, docs/dev/browser-app.md, "Serving").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Ui {
     /// Not asked: the browser app, or the HTML page in a build without it.
@@ -121,18 +121,18 @@ impl Ui {
             (Ui::Html, _) => Ok((
                 true,
                 Some(
-                    "--ui html: this page will be removed in 0.17.0; the browser app replaces it (docs/dev/interface.md)",
+                    "--ui html: this page will be removed in 0.17.0; the browser app replaces it (docs/dev/browser-app.md)",
                 ),
             )),
             (Ui::Default | Ui::App, true) => Ok((false, None)),
             (Ui::App, false) => Err((
                 USAGE_ERROR,
-                "--ui egui: this bicraft was built without the browser app (docs/dev/interface.md)".into(),
+                "--ui egui: this bicraft was built without the browser app (docs/dev/browser-app.md)".into(),
             )),
             (Ui::Default, false) => Ok((
                 true,
                 Some(
-                    "this bicraft was built without the browser app: the HTML page is served (docs/dev/interface.md)",
+                    "this bicraft was built without the browser app: the HTML page is served (docs/dev/browser-app.md)",
                 ),
             )),
         }
@@ -291,6 +291,11 @@ fn publish_part(handle: &ViewHandle, session: &Session, part: Part) -> Option<Le
     }
 }
 
+/// Publishes the page shown; whether the rest is left.
+fn publish_shown(handle: &ViewHandle, session: &Session) -> bool {
+    publish_part(handle, session, Part::Shown).is_some()
+}
+
 /// Publishes the session's snapshot together with the images it references (served by the viewer
 /// at `/api/asset/<id>`). Returns whether visuals still wait for their data: a snapshot computes
 /// data within a time budget and leaves the rest `null` for the next snapshot.
@@ -320,9 +325,15 @@ fn publish_unless(
         return None;
     }
     let pending = visuals_waiting(&snap);
-    // BIcraft's own visuals: the renderer's drawing and hit map (the page has no drawing of them)
-    let by_id = images.iter().map(|a| (a.id.clone(), a.bytes.clone())).collect();
-    let drawings = bicraft_engine::view_drawings::add_drawings(&mut snap, &by_id);
+    // BIcraft's own visuals: the renderer's drawing and hit map, for the HTML page, which draws none of them (the app
+    // does: nothing is made for it). Without interactions `mcp --view` looks at nothing between two calls, so it would not
+    // see that page opened: its pictures are always there.
+    let drawings = if handle.shows_html() || !handle.interactions_enabled() {
+        let by_id = images.iter().map(|a| (a.id.clone(), a.bytes.clone())).collect();
+        bicraft_engine::view_drawings::add_drawings(&mut snap, &by_id)
+    } else {
+        Vec::new()
+    };
     let assets = images.into_iter().chain(drawings).map(|a| bicraft_view::Asset {
         id: a.id,
         mime: a.mime.to_string(),
@@ -413,7 +424,7 @@ fn republishing_server(handle: Arc<ViewHandle>) -> bicraft_mcp::Server {
             if reader && let Some(more) = serve_interactions(&handle, s, Duration::ZERO, None) {
                 left.store(more, Ordering::SeqCst);
             }
-            if left.load(Ordering::SeqCst) {
+            if left.load(Ordering::SeqCst) || handle.html_just_opened() {
                 left.store(publish(&handle, s), Ordering::SeqCst);
             }
             reader || left.load(Ordering::SeqCst)
@@ -517,7 +528,7 @@ pub(crate) fn view(args: &[String]) -> Result<u8, Failure> {
             if !bicraft_view::webui::available() {
                 return Err((
                     USAGE_ERROR,
-                    "--control: this bicraft was built without the browser app that takes the requests (docs/dev/interface.md)".into(),
+                    "--control: this bicraft was built without the browser app that takes the requests (docs/dev/browser-app.md)".into(),
                 ));
             }
             Some(
@@ -574,7 +585,12 @@ pub(crate) fn view(args: &[String]) -> Result<u8, Failure> {
         let until = Instant::now() + wait;
         let served = loop {
             let left = until.saturating_duration_since(Instant::now());
-            let served = serve_interactions(&handle, &mut session, left.min(LOOK), Some(&mut follow));
+            let served = serve_interactions(&handle, &mut session, left.min(LOOK), Some(&mut follow))
+                .or_else(|| {
+                    handle
+                        .html_just_opened()
+                        .then(|| publish_shown(&handle, &session))
+                });
             if served.is_some() || left <= LOOK || stop.load(Ordering::SeqCst) {
                 break served;
             }
@@ -631,7 +647,7 @@ pub(crate) fn view(args: &[String]) -> Result<u8, Failure> {
     std::process::exit(crate::stop::STOPPED.into())
 }
 
-/// How `view` follows a reader's cross-report drillthrough (docs/dev/interface.md, "Drillthrough to another
+/// How `view` follows a reader's cross-report drillthrough (docs/dev/viewer.md, "Drillthrough to another
 /// report"): the engine answers a handoff (`cross_report`) and leaves the session as it is;
 /// `view` then opens the other report in its session and applies the handoff there, and the
 /// watcher moves to that file. The target's Back answers `cross_back`, which `view` follows only
@@ -772,7 +788,7 @@ fn serve_interactions(
         if result.is_ok() || left.is_none() {
             left = Some(match follow.is_some() {
                 // (the page asked for; the caller publishes the rest)
-                true => publish_part(handle, session, Part::Shown).is_some(),
+                true => publish_shown(handle, session),
                 false => publish(handle, session),
             });
         }
@@ -1243,6 +1259,54 @@ mod tests {
         let (status, answer) = client.join().unwrap();
         assert_eq!(status, 400);
         assert!(answer.contains("does not allow exporting"), "{answer}");
+    }
+
+    /// The pictures of BIcraft's own visuals are for the HTML page alone: none is made for the app, and they come once
+    /// somebody opens the page.
+    #[test]
+    fn the_pictures_of_the_html_page_wait_for_who_opens_it() {
+        let (mut s, page, _, _) = slicer_and_card();
+        s.execute(
+            "visual.add",
+            &json!({"page": page, "visual_type": "bicraftGaugeKpi", "x": 0, "y": 0, "width": 300, "height": 200,
+                    "fields": [{"role": "value", "field": "[Total]"}]}),
+        )
+        .unwrap();
+        for (html, clicks) in [(Ui::Default, true), (Ui::Default, false), (Ui::Html, true)] {
+            let handle =
+                Arc::new(start_viewer(0, false, false, clicks, (html, None), None, Vec::new()).unwrap());
+            let addr = handle.addr();
+            let drawn = || {
+                let (status, snap) = http(
+                    addr,
+                    format!(
+                        "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+                        addr.port()
+                    ),
+                );
+                assert_eq!(status, 200);
+                snap.contains("\"drawing\"")
+            };
+            let app = html == Ui::Default && clicks && bicraft_view::webui::available();
+            let mut server = republishing_server(Arc::clone(&handle));
+            *server.session() = std::mem::take(&mut s);
+            publish(&handle, server.session());
+            assert_eq!(drawn(), !app, "{html:?}");
+            let (status, _) = http(
+                addr,
+                format!(
+                    "GET /?ui=html HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+                    addr.port()
+                ),
+            );
+            assert_eq!(status, 200);
+            if app {
+                assert!(server.idle_pending());
+            }
+            server.run_idle();
+            assert!(drawn(), "{html:?}");
+            s = std::mem::take(server.session());
+        }
     }
 
     #[test]

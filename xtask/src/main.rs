@@ -163,7 +163,7 @@ commands:
                   work: those whose file or name holds FILTER, or those of the engine's files that
                   git says changed; says how many it left out (docs/dev/checks.md)
   webui [--out DIR] [--wasm-opt]
-                  the browser app bundle (apps/bicraft-web for wasm32 + wasm-bindgen; docs/dev/interface.md)
+                  the browser app bundle (apps/bicraft-web for wasm32 + wasm-bindgen; docs/dev/browser-app.md)
   webui check     cargo check of the browser app for wasm32 (skipped without the target)
   bench [--quick] [--real] [--real-file PATH] [--filter TEXT] [--json PATH]
                   [--no-build] [--cli-only] [--keep]

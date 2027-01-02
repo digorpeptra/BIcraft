@@ -203,7 +203,7 @@ Shows how the values of a numeric column are spread: how many fall in each range
 | Values | column | the numeric column to spread |
 | Frequency | measure | how many times each value counts, usually a count of rows (without it, each distinct value counts once) |
 
-**Main options:** number or size of the ranges, cumulative bars, density curve, labels, axis start and end.
+**Main options:** number or size of the ranges, cumulative bars, density curve, labels, axis start and end; **Values are durations in** days, hours, minutes or seconds writes 3.5 hours as 3:30.
 
 [Download BIcraft-Histogram.pbiviz](https://github.com/digorpeptra/BIcraft/releases/latest/download/BIcraft-Histogram.pbiviz)
 
@@ -251,7 +251,7 @@ Compares how values are spread between groups: the middle half as a box, the usu
 - **Each value**: the shape of the values, and under it a point for each, with a stroke at the median. Past 3,000 points it draws a
   sample and says so.
 
-**Value marked in the middle** chooses the median or the mean, and **Explain the marks** shows or hides the key.
+**Value marked in the middle** chooses the median or the mean, **Order** puts the groups from the highest to the lowest of it, or the other way, and **Explain the marks** shows or hides the key.
 [`examples/visuals-shapes.json`](../examples/visuals-shapes.json) makes a report with both, and the calendar's stripes.
 
 [Download BIcraft-BoxPlot.pbiviz](https://github.com/digorpeptra/BIcraft/releases/latest/download/BIcraft-BoxPlot.pbiviz)
@@ -350,7 +350,7 @@ Colours each day of the year by its value, so busy days, quiet weeks and seasons
 | Date | column | the day |
 | Value | measure | the number of the day |
 
-**Main options:** only the months or weeks with data, weeks that start on Sunday, first month of the year, colours, legend.
+**Main options:** only the months or weeks with data, weeks that start on Sunday, first month of the year, colours, legend, and on its scale up to two limits of yours, such as those of a standard.
 
 **The year as stripes:** turn on **One stripe per day**, under **Dates**: a thin stripe per day over the whole height, one band per year, so the
 seasons stand out. A day without data is a dash, unlike a low value. Point at a stripe for its day and value.
@@ -542,7 +542,7 @@ With a category, each of its items has a card with all its figures; when the car
 
 **Cards as a ranking:** switch on the **Ranking** card. Each item has a row with its rank, the places won or lost since the previous
 value, its figure and its gap to the first; the highest is first, or the lowest. Equal figures share a rank (`4=`), an item without a
-figure comes last without one. For the places, give **Previous value** a measure such as
+figure comes last without one. **Gap to the first** can be left out. For the places, give **Previous value** a measure such as
 `CALCULATE([Revenue], SAMEPERIODLASTYEAR('Date'[Date]))`; without it, the visual says what is missing. In BIcraft, **Compare with a previous period…**, in the
 Format pane, makes that measure for you.
 
@@ -587,8 +587,10 @@ The columns share the whole width (**Fill the width**, **Column widths** card).
 
 - **Values on rows** (**Values** card): the values stand one under the other in each row instead of side by side, which suits a statement with few columns and many figures. Bars in the cells need the values in columns.
 - **Width of the columns of a value** (**Column widths** card): `Sales = 120; Margin = 80` sets the columns of these values, in pixels; the others share what is left.
+- **Sort by a header**: click the name of a value, or that of the rows, to sort by it; click again for the other way. An arrow shows which.
 - **Bars in the cells**: a bar beside the figures of one value, chosen by its name (the first value when none is given). Values under zero go the other way,
   in another colour.
+- **Colors and icons by rule**: the cells of one value take a background, a text colour or an icon by their value, between the lowest and the highest or by one or two limits of yours.
 - **Line for each row**: put a date last in **Columns** and turn it on; the dates become one small line for each row, beside its total. Each line has its own
   scale: compare their shapes, not their heights. The tooltip gives the first and the last figure.
 

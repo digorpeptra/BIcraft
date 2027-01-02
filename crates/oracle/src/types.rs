@@ -2,7 +2,8 @@
 //! value (docs/formats/oracle.md, *Types*), mapped to M types: `NUMBER` and `FLOAT` as exact
 //! decimals, `BINARY_FLOAT`/`BINARY_DOUBLE`, the character types (the national ones in the
 //! database's national character set), `RAW`, `DATE` and `TIMESTAMP` as date-times,
-//! `TIMESTAMP WITH TIME ZONE` with its offset, `BOOLEAN` (23ai). LOBs, intervals, row ids, JSON,
+//! `TIMESTAMP WITH TIME ZONE` with its offset, `BOOLEAN` (23ai), and `CLOB`, `NCLOB` and `BLOB`
+//! as long values ([`define`]). Intervals, row ids, JSON,
 //! vectors, objects and cursors are refused with the column's name.
 //!
 //! Role: parse value type
@@ -10,7 +11,7 @@
 use bicraft_data::connect::{RemoteColumn, RemoteType, RemoteValue};
 use bicraft_locale::calendar;
 
-use crate::proto::{CHARSET_AL16UTF16, CHARSET_AL32UTF8, CHARSET_UTF8, Fault, Ttc, bad, ccap};
+use crate::proto::{self, CHARSET_AL16UTF16, CHARSET_AL32UTF8, CHARSET_UTF8, Fault, Ttc, Wr, bad, ccap};
 
 /// Oracle type numbers.
 pub mod ora {
@@ -119,14 +120,57 @@ pub fn describe_column<T: Ttc + ?Sized>(r: &mut T, fv: u8) -> Result<Column, Fau
     })
 }
 
+impl Column {
+    /// A large object is read as a long value, whole in its row, once the server is told so ([`define`]); as it is, its
+    /// row would hold a locator to read it by, a round trip each.
+    pub fn is_large(&self) -> bool {
+        matches!(self.ora, ora::CLOB | ora::BLOB)
+    }
+
+    /// The column as its values come once it is defined.
+    #[must_use]
+    pub fn defined(mut self) -> Self {
+        self.ora = match self.ora {
+            ora::CLOB => ora::LONG,
+            ora::BLOB => ora::LONG_RAW,
+            o => o,
+        };
+        self
+    }
+}
+
+/// Writes what a column defined as `c` is read as, in the TTC field version `fv`.
+pub fn define(w: &mut Wr, c: &Column, fv: u8) {
+    let size = match c.ora {
+        ora::LONG | ora::LONG_RAW => proto::MAX_LONG,
+        // (the server's bytes may be fewer than those of the same text in UTF-8)
+        _ if c.csfrm != 0 => c.buffer_size.saturating_mul(4),
+        _ => c.buffer_size,
+    };
+    w.u8(c.ora)
+        .u8(proto::USE_INDICATORS)
+        // the precision and the scale, always zero here
+        .u8(0)
+        .u8(0)
+        .ub4(size)
+        .ub4(0) // elements of an array
+        .ub8(0) // continuation flags
+        .ub4(0) // the type's object id
+        .ub2(0) // its version
+        .ub2(if c.csfrm == 0 { 0 } else { CHARSET_AL32UTF8 })
+        .u8(c.csfrm)
+        .ub4(0); // characters sent with a locator
+    if fv >= ccap::FIELD_VERSION_12_2 {
+        w.ub4(0); // collation
+    }
+}
+
 /// Why BIcraft does not read a column of type `ora`, or `None` when it does.
 pub fn refused(ora: u8) -> Option<String> {
     use ora::*;
     let what = match ora {
         VARCHAR | NUMBER | BINARY_INTEGER | LONG | DATE | RAW | LONG_RAW | CHAR | BINARY_FLOAT
-        | BINARY_DOUBLE | TIMESTAMP | TIMESTAMP_TZ | TIMESTAMP_LTZ | BOOLEAN => return None,
-        CLOB => "a large object (CLOB or NCLOB)",
-        BLOB => "a large object (BLOB)",
+        | BINARY_DOUBLE | TIMESTAMP | TIMESTAMP_TZ | TIMESTAMP_LTZ | BOOLEAN | CLOB | BLOB => return None,
         BFILE => "a file locator (BFILE)",
         JSON => "JSON",
         VECTOR => "a VECTOR",
@@ -151,7 +195,7 @@ pub fn remote(ora: u8) -> (RemoteType, bool) {
         NUMBER | BINARY_INTEGER => (RemoteType::Decimal, true),
         BINARY_FLOAT => (RemoteType::Single, false),
         BINARY_DOUBLE => (RemoteType::Double, true),
-        VARCHAR | CHAR | LONG => (RemoteType::Text, false),
+        VARCHAR | CHAR | LONG | CLOB => (RemoteType::Text, false),
         RAW | LONG_RAW | BLOB | BFILE => (RemoteType::Binary, false),
         DATE | TIMESTAMP | TIMESTAMP_LTZ => (RemoteType::DateTime, false),
         TIMESTAMP_TZ => (RemoteType::DateTimeZone, false),
@@ -505,7 +549,7 @@ mod tests {
             assert_eq!(binary_double(&f(x)).unwrap(), x);
         }
         assert!(binary_double(&[1, 2]).is_err());
-        assert!(refused(ora::CLOB).is_some_and(|w| w.contains("CLOB")));
+        assert!(refused(ora::BFILE).is_some_and(|w| w.contains("BFILE")));
         assert!(refused(ora::NUMBER).is_none());
         assert_eq!(national(&[0, 0x41, 0, 0xE9], CHARSET_AL16UTF16).unwrap(), "Aé");
         assert!(national(b"x", 31).is_err());

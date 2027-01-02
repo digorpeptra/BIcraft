@@ -1380,9 +1380,10 @@ fn plan_fields(
 // Execution
 // ---------------------------------------------------------------------------------------------
 
-/// Applies a plan without errors. Nothing here can fail.
-fn execute(report: &mut Report, plan: Plan) {
+/// Applies a plan without errors; what it says of the pages it could not finish.
+fn execute(report: &mut Report, plan: Plan) -> Vec<String> {
     let mut new_pages = Vec::new();
+    let mut resized = Vec::new();
     for pp in plan.pages {
         match pp {
             PagePlan::New(page) => new_pages.push(page),
@@ -1397,6 +1398,9 @@ fn execute(report: &mut Report, plan: Plan) {
                     continue;
                 };
                 if let Some(a) = attrs {
+                    if (page.width, page.height) != (a.width, a.height) {
+                        resized.push(index);
+                    }
                     page.display_name = a.display_name;
                     page.width = a.width;
                     page.height = a.height;
@@ -1421,6 +1425,11 @@ fn execute(report: &mut Report, plan: Plan) {
             }
         }
     }
+    // (before the pages change places)
+    let said = resized
+        .into_iter()
+        .filter_map(|pi| crate::rich::lay_again(report, pi))
+        .collect();
     let mut slots: Vec<Option<Page>> = std::mem::take(&mut report.pages)
         .into_iter()
         .chain(new_pages)
@@ -1437,6 +1446,7 @@ fn execute(report: &mut Report, plan: Plan) {
     if let Some(on) = plan.turned {
         crate::turn::set_on(report, on);
     }
+    said
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1532,9 +1542,9 @@ fn run_apply(s: &mut Session, p: &Value, dry_run: bool) -> Result<Value, String>
             }
         }
         let (_, r) = parts(s)?;
-        execute(r, plan);
+        let mut told = execute(r, plan);
         s.report_dirty = true;
-        let told = crate::row_selectors::complete_all(s);
+        told.extend(crate::row_selectors::complete_all(s));
         if let Some(l) = out.get_mut("warnings").and_then(Value::as_array_mut) {
             l.extend(told.into_iter().map(Value::String));
         }

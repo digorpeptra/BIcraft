@@ -154,12 +154,13 @@ Once, in the report's theme: `visualStyles.*.*.idImages[0]` has `image1` to `ima
 `*` style reaches every visual without a copy in each. So an identity, a new visual, undo, a saved report and an exported theme have it by themselves;
 `visual.copy` (`patterns`) and an identity's file (`images`) carry the ones they name. A theme put over the report leaves the images its visuals name.
 
-Limits, ours: 8 images; each brought down to 512 px on its longer side, then until its PNG has 90 KB. No limit of a
-property is documented; developers of visuals report about a million characters kept, and eight images are under it. A ninth takes the place of one nothing names.
+Limits, ours: 8 images; each brought down to 512 px on its longer side, then until its PNG has 90 KB. One given as the image of a ground, which may be drawn
+once over a whole visual, keeps up to 1,600 px and 290 KB, while all of them together have at most 720 KB. No limit of a
+property is documented; developers of visuals report about a million characters kept, and the images stay under it. A ninth takes the place of one nothing names.
 
 **Loading.** PNG, JPEG, WebP, GIF (its first image), and SVG drawn once into pixels: no script, no address or file followed, no text drawn. The size in the
 header is refused past 16 million pixels before anything is decoded, and what an SVG may cost is counted before it is drawn. The file is written anew as a PNG, so what a camera notes in it (a
-place, a name) does not go into the report; the note that turns a photograph is not followed either.
+place, a name) does not go into the report; the picture is turned as the note of its orientation says.
 
 `visual.format` and `identity.apply` take `images` (paths, under the read root in server mode) or `image_data` (`[{name, data}]`), and answer the size and weight of each; `identity.list` lists those
 the report keeps and whether something names them.
@@ -167,9 +168,12 @@ the report keeps and whether something names them.
 ### A page, and Power BI's own visuals
 
 A page's background in Power BI takes one image, `normal`, `fit` or `fill`: no mosaic. `page.format` with `background_mosaic` (`size`, `unit`, `repeat`, `gap`, `turn`, `ink`, `opacity`) lays the image and stores
-that one picture of the page, at most twice its size; a page made larger afterwards stretches it. Of Power BI's own visuals, the container
-(`background`: `show`, `color`, `transparency`) has no image in the published theme schema; the plot area of fifteen of them (`plotArea.image`) takes one, which BIcraft neither writes nor draws yet (G1356).
-Over a mosaic of the page, their background can be made transparent.
+that one picture of the page, at most twice its size. The settings and the image it was made from (4 MB at most) are kept in that PNG, in a chunk of BIcraft's (`bcGR`) that
+other programs leave aside: so the page's format window shows them, `background_mosaic` changes them without the image, null puts the image back, and another size of the page, or another colour under a
+small motif, lays the picture again. A program that writes the picture anew drops them: it is then an image like another.
+
+Of Power BI's own visuals, the container (`background`: `show`, `color`, `transparency`) has no image in the published theme schema; the plot area of fifteen of them takes one
+([plotArea.image](visual-options.md#the-plot-areas-image)). Over a mosaic of the page, their background can be made transparent.
 
 ## A small motif on a colour
 
@@ -234,8 +238,8 @@ A row of icons has straight bars whatever the identity says of their ends, and a
 keeps its icon; one renamed in the data is a new value.
 
 - **Choosing.** Format, *Icons of the values*, or `visual.icons {values}`. *Propose icons* (`visual.propose_icons`) looks at the words of the values in English, French, German, Spanish, Japanese, Portuguese and Chinese
-  (`crates/lucide/src/values.txt`, BIcraft's own list) and puts nothing before Apply. `column` reads the icon's name of each value from a column; it is read when the command runs, and again when it runs again.
-- **An image of one's own** is an icon too (`{"image": name}`, with `images` or `image_data` as in `identity.apply`): one of [the report's images](#an-image-of-ones-own), whole and in its own colours. It makes no pictogram, and high contrast puts it away. By the command only for now.
+  (`crates/lucide/src/values.txt`, BIcraft's own list) and puts nothing before Apply. `column` reads the icon's name of each value from a column; each refresh of the data reads it again, and a value takes its new icon; an icon chosen by hand keeps its value, and null lets the column go. The window under the ribbon sets the values, the rules and the images too.
+- **An image of one's own** is an icon too (`{"image": name}`, with `images` or `image_data` as in `identity.apply`): one of [the report's images](#an-image-of-ones-own), whole and in its own colours. It makes no pictogram, and high contrast puts it away. In the window, an image of the report's or a file.
 - **Rules.** The first that is true of the value's figure gives an icon at the other side of the name: `under` or `over` `n`, `between` `n` and `to`, `under_target` or `over_target` (BIcraft Bullet, and the change of a Dumbbell against its start).
   The figure is the row's one number. A value drawn by several rows, or a row of several numbers, has none by a rule: BIcraft does not add them up to decide.
 - **Where** (`place`): before or after the name, in its place, over the figure (after it, beside a level bar), or inside the mark. A name is on the axis, in the legend, beside the mark, on a card, in a list, in a table's row: its icon follows it there.
@@ -253,7 +257,7 @@ An identity that is applied leaves the icons, which are of the visual's data; sa
 
 ## In a report
 
-Switching the drawing's title on in the pane hides the container's and takes its text; switching it off brings it back.
+Switching the drawing's title on in the pane hides the container's and takes its text; switching it off brings it back, as Plain and an identity without a title do.
 
 `identity.apply` writes an identity in the report's theme, under `visualStyles.<visual type>.*` for each of ours, so
 a visual added later has it by itself. It clears the settings of an identity the visuals hold themselves,

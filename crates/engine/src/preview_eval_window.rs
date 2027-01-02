@@ -349,11 +349,39 @@ impl Engine<'_, '_> {
     /// to): their values, or existing combinations, that the visual's or the query's outer filters leave.
     pub(super) fn allselected_cols(&mut self, cols: &[ColId], fc: &super::FCtx) -> Result<Tab, Fail> {
         let outer = self.back_for_rows(fc, &cols.iter().copied().collect())?;
+        self.combinations_under(cols, &outer)
+    }
+
+    /// `ALLSELECTED(columns)` as written. Of several columns, the filters on the other columns of their table are not kept: under
+    /// two keys of the towns, `ALLSELECTED(Town[Land], Town[Town])` lists every town (Power BI Desktop 2.161.851.0, 2027-01-01;
+    /// docs/formats/dax-functions.md, "What `ALLSELECTED` goes back to").
+    pub(super) fn allselected_of(&mut self, cols: &[ColId], fc: &super::FCtx) -> Result<Tab, Fail> {
+        let mut outer = self.back_for_rows(fc, &cols.iter().copied().collect())?;
+        let others = self.others_of(cols)?;
+        outer
+            .filters
+            .retain(|f| !f.cols.iter().all(|c| others.contains(c)));
+        self.combinations_under(cols, &outer)
+    }
+
+    /// The columns of the table of `cols` that are not among them; none of one column alone, of which nobody asked.
+    pub(super) fn others_of(&mut self, cols: &[ColId]) -> Result<std::collections::HashSet<ColId>, Fail> {
+        let [first, _, ..] = cols else {
+            return Ok(Default::default());
+        };
+        let t = self.col_table(*first)?;
+        Ok((self.table_cols(t).into_iter())
+            .filter(|c| !cols.contains(c))
+            .collect())
+    }
+
+    /// The values of `cols`, or the combinations there are, under the filters `outer`.
+    fn combinations_under(&mut self, cols: &[ColId], outer: &super::FCtx) -> Result<Tab, Fail> {
         if outer.filters.is_empty() {
             return self.all_tuples(cols);
         }
         if let [c] = cols {
-            let codes = self.values_codes(&outer, *c, true)?;
+            let codes = self.values_codes(outer, *c, true)?;
             return Ok(Tab::of_codes(*c, self.col(*c)?, codes));
         }
         let Some(t) = cols.first().map(|c| self.col_table(*c)).transpose()? else {
@@ -364,7 +392,7 @@ impl Engine<'_, '_> {
                 return dax_error("ALLSELECTED() takes columns of one table");
             }
         }
-        let combos = self.combos(&outer, cols, Narrowed::All, None)?;
+        let combos = self.combos(outer, cols, Narrowed::All, None)?;
         let code = |i: usize| move |k: &[u32]| k.get(i).copied().unwrap_or(0);
         let codes = (0..cols.len())
             .map(|i| Arc::new(combos.iter().map(code(i)).collect()))

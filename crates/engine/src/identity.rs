@@ -985,19 +985,63 @@ fn move_title(v: &mut Visual) -> Result<Option<Option<bool>>, String> {
     }
 }
 
+/// What the report keeps of the titles that drawings took from their containers: `[page, visual, show]` of each, `show`
+/// being what the container said before.
+fn titles_of(k: &Map<String, Value>) -> Vec<Value> {
+    k.get("titles")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Whether the drawing of visual `v` has a title by the visual's own settings, whatever the theme says.
+fn titled_itself(v: &Visual) -> bool {
+    let given = |x: &Value| {
+        let p = x.get("properties");
+        let has = |k: &str| p.and_then(|p| p.get(k)).is_some();
+        let off = p.and_then(|p| p.get("show")) == Some(&crate::rich::bool_lit(false));
+        (has("show") || has("text")) && !off
+    };
+    v.visual_extra
+        .get("objects")
+        .and_then(|o| o.get(object_of("title")))
+        .and_then(Value::as_array)
+        .is_some_and(|l| l.iter().any(given))
+}
+
+/// The container's title of `v`, visual of `page`, as it was before its drawing took it, from `titles`
+/// ([`titles_of`]), which forgets it. One switched since by hand stays as it is. `itself`: the drawing had a title by the
+/// visual's own settings; then a hidden title that nothing is kept of (a copy of the visual, a report made before 0.16.3)
+/// follows the report again.
+fn title_back(v: &mut Visual, page: &str, titles: &mut Vec<Value>, itself: bool) -> Result<(), String> {
+    let now = own_title(v);
+    let written = match now.text {
+        Some(Err(())) => Some(true),
+        _ => Some(false),
+    };
+    let at = titles
+        .iter()
+        .position(|t| t[0] == json!(page) && t[1] == json!(v.name));
+    let before = at.map(|at| titles.remove(at));
+    if now.show != written {
+        return Ok(());
+    }
+    match before {
+        Some(t) => set_title(v, t[2].as_bool()),
+        None if itself && written == Some(false) => set_title(v, None),
+        None => Ok(()),
+    }
+}
+
 /// The drawing's own title was switched to `on` in visual `v` alone: the container's goes, with its text into
-/// the drawing, or comes back.
-fn switch_title(v: &mut Visual, on: bool) -> Result<(), String> {
+/// the drawing ([`title_back`] gives it back). Whether it went.
+fn switch_title(v: &mut Visual, on: bool) -> Result<bool, String> {
     if !on {
-        return if own_title(v).show == Some(false) {
-            set_title(v, None)
-        } else {
-            Ok(())
-        };
+        return Ok(false);
     }
     match own_title(v).text {
         // a text a measure writes stays the container's
-        Some(Err(())) => return Ok(()),
+        Some(Err(())) => return Ok(false),
         Some(Ok(text)) if !text.trim().is_empty() => {
             let text: String = text.chars().filter(|c| !c.is_control()).take(200).collect();
             let list = crate::rich::object_list(v, "objects", &object_of("title"))?;
@@ -1008,7 +1052,8 @@ fn switch_title(v: &mut Visual, on: bool) -> Result<(), String> {
         }
         _ => {}
     }
-    set_title(v, Some(false))
+    set_title(v, Some(false))?;
+    Ok(true)
 }
 
 /// The settings of the drawing among the `objects` of a `visual.format`: (property of the title's switch, its value).
@@ -1047,6 +1092,7 @@ pub(crate) fn format(
         .visuals
         .get(visual_index(pg, visual)?)
         .ok_or("internal: visual index out of range")?;
+    let itself = titled_itself(v);
     if let Some(b) = v
         .visual_type
         .as_deref()
@@ -1060,13 +1106,28 @@ pub(crate) fn format(
     let out = run(s, p)?;
     if let Some(on) = title {
         let (_, r) = parts(s)?;
+        let mut k = kept(r);
+        let was = titles_of(&k);
+        let mut titles = was.clone();
         let pg = page_at_mut(r, pi)?;
         let at = visual_index(pg, visual)?;
+        let page = pg.name.clone();
         let v = pg
             .visuals
             .get_mut(at)
             .ok_or("internal: visual index out of range")?;
-        switch_title(v, on)?;
+        title_back(v, &page, &mut titles, itself)?;
+        let show = own_title(v).show;
+        if switch_title(v, on)? {
+            titles.push(json!([page, v.name, show]));
+        }
+        if titles != was {
+            k.shift_remove("titles");
+            if !titles.is_empty() {
+                k.insert("titles".into(), json!(titles));
+            }
+            keep(r, &k);
+        }
     }
     Ok(out)
 }
@@ -1233,7 +1294,8 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value, String> {
     }
     let titled = i.settings.get("title").and_then(|t| t.get("show")) == Some(&json!(true));
     let (_, r) = parts(s)?;
-    let was = k.shift_remove("titles");
+    let mut was = titles_of(&k);
+    k.shift_remove("titles");
     let said = k.shift_remove("said");
     let said = said.as_ref().and_then(Value::as_array);
     let said = said.map_or(&[][..], Vec::as_slice);
@@ -1249,6 +1311,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value, String> {
                 continue;
             }
             visuals = visuals.saturating_add(1);
+            let itself = titled_itself(v);
             clear_visual(v);
             unsaid(v, &page.name, said);
             let b = v.visual_type.as_deref().and_then(crate::builtin_visuals::find);
@@ -1262,13 +1325,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value, String> {
                 }
             }
             tile_back(v, &page.name, framed);
-            let hidden = was.as_ref().and_then(Value::as_array).and_then(|l| {
-                l.iter()
-                    .find(|t| t[0] == json!(page.name) && t[1] == json!(v.name))
-            });
-            if let Some(t) = hidden {
-                set_title(v, t[2].as_bool())?;
-            }
+            title_back(v, &page.name, &mut was, itself)?;
             if titled && let Some(show) = move_title(v)? {
                 titles.push(json!([page.name, v.name, show]));
             }
@@ -1334,8 +1391,12 @@ fn apply_to_one(
         .and_then(crate::builtin_visuals::find)
         .ok_or("internal: the visual is not registered")?;
     let updated = crate::builtin_visuals::ensure(s, b)?;
+    // (the report's own identity may give the drawing a title, where this one says nothing of it)
+    let theme = crate::theme::resolve(report_ref(s)?);
     let (_, r) = parts(s)?;
     let mut k = kept(r);
+    let was = titles_of(&k);
+    let mut titles = was.clone();
     let pg = page_at_mut(r, pi)?;
     let at = visual_index(pg, visual)?;
     let page = pg.name.clone();
@@ -1343,6 +1404,7 @@ fn apply_to_one(
         .visuals
         .get_mut(at)
         .ok_or("internal: visual index out of range")?;
+    let itself = titled_itself(v);
     clear_visual(v);
     let noted = k.shift_remove("said");
     let mut said = noted
@@ -1356,6 +1418,7 @@ fn apply_to_one(
     if !wrote.is_empty() {
         said.push(json!([page, v.name, wrote]));
     }
+    title_back(v, &page, &mut titles, itself)?;
     let list = k.shift_remove("framed");
     let mut framed = list
         .as_ref()
@@ -1371,8 +1434,21 @@ fn apply_to_one(
         without_tile(v, i)?;
         framed.push(json!([page, v.name, before, tile_of(v)]));
     }
-    if i.settings.get("title").and_then(|t| t.get("show")) == Some(&json!(true)) {
-        switch_title(v, true)?;
+    let show = own_title(v).show;
+    let asked = i.settings.get("title").and_then(|t| t.get("show"));
+    let taken = if asked == Some(&json!(true)) {
+        switch_title(v, true)?
+    } else {
+        asked.is_none()
+            && of_visual(v, theme.as_ref()).is_some_and(|d| d["title"]["show"] == json!(true))
+            && move_title(v)?.is_some()
+    };
+    if taken {
+        titles.push(json!([page, v.name, show]));
+    }
+    k.shift_remove("titles");
+    if !titles.is_empty() {
+        k.insert("titles".into(), json!(titles));
     }
     if !framed.is_empty() {
         k.insert("framed".into(), json!(framed));
@@ -1380,7 +1456,7 @@ fn apply_to_one(
     if !said.is_empty() {
         k.insert("said".into(), json!(said));
     }
-    if list.is_some() || noted.is_some() || !framed.is_empty() || !said.is_empty() {
+    if list.is_some() || noted.is_some() || !framed.is_empty() || !said.is_empty() || titles != was {
         keep(r, &k);
     }
     s.report_dirty = true;

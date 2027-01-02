@@ -87,6 +87,57 @@ fn drawing(s: &mut Session, v: &str, to: &str) {
     );
 }
 
+/// The number of points a theme sets for Power BI's chart is read as the chart's own is, which wins; BIcraft's Scatter+
+/// shows them all whatever it says.
+#[test]
+fn a_theme_says_how_many_points_are_shown() {
+    let shown = |s: &Session, v: &str| {
+        let v = visual(s, v);
+        (
+            v["data"]["rows"].as_array().unwrap().len(),
+            v["data"]["scatter"]["mode"].clone(),
+            v["format"]["scatter"]["data_volume"].clone(),
+        )
+    };
+    let theme = |s: &mut Session, n: Value| {
+        let p =
+            json!({"visual_type": "scatterChart", "object": "general", "property": "dataVolume", "value": n});
+        run(s, "theme.set_visual_style", p);
+    };
+    let (mut s, v) = session(5_000, "scatterChart");
+    let usual = shown(&s, &v);
+    assert!(
+        usual.0 < 4_000 && usual.1 == "sample" && usual.2.is_null(),
+        "{usual:?}"
+    );
+    theme(&mut s, json!(8_000));
+    assert_eq!(shown(&s, &v), (5_000, Value::Null, json!(8_000)));
+    theme(&mut s, json!(1_000));
+    let few = shown(&s, &v);
+    assert!(few.0 < usual.0 && few.1 == "sample", "{few:?}");
+    let one = json!({"object": "general", "property": "dataVolume", "value": 6_000});
+    let p = json!({"page": "Main", "visual": v, "objects": [one]});
+    run(&mut s, "visual.format", p);
+    assert_eq!(
+        shown(&s, &v),
+        (5_000, Value::Null, json!(6_000)),
+        "the chart's own"
+    );
+    let one = json!({"object": "general", "property": "dataVolume", "value": null});
+    run(
+        &mut s,
+        "visual.format",
+        json!({"page": "Main", "visual": v, "objects": [one]}),
+    );
+    assert_eq!(shown(&s, &v), few);
+    theme(&mut s, Value::Null);
+    assert_eq!(shown(&s, &v), usual);
+
+    let (mut s, v) = session(5_000, PACK);
+    theme(&mut s, json!(1_000));
+    assert_eq!(shown(&s, &v).0, 5_000);
+}
+
 /// Both scatter charts: ten thousand points one by one, one more a heat map of every row, forced either way by the
 /// setting, which Power BI's chart keeps apart from its own number of points.
 #[test]
@@ -337,4 +388,163 @@ fn a_legend_names_its_values_whatever_is_drawn() {
             );
         }
     }
+}
+
+/// Maps by the names of places: every place is looked up, the sample of bubbles is spread over them all, and
+/// those not found are counted from every row. A filled map fills each country once.
+#[test]
+fn a_map_by_names_draws_a_sample_of_every_place() {
+    // (the postal codes of France in order, a few thousand of which exist)
+    let m = "#table(type table [Code = text, Country = text, N = Int64.Type], List.Transform(List.Numbers(100, 9500), \
+             each {Text.PadStart(Text.From(_ * 10), 5, \"0\"), if Number.Mod(_, 2) = 0 then \"France\" else \"Spain\", 1}))";
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "Places"}));
+    run(&mut s, "table.import", json!({"name": "T", "m": m}));
+    run(
+        &mut s,
+        "column.set",
+        json!({"table": "T", "name": "Code", "data_category": "PostalCode"}),
+    );
+    run(
+        &mut s,
+        "column.set",
+        json!({"table": "T", "name": "Country", "data_category": "Country"}),
+    );
+    run(&mut s, "report.new", json!({}));
+    run(&mut s, "page.add", json!({"display_name": "Main"}));
+    let mut add = |ty: &str, fields: Value| {
+        let p = json!({"page": "Main", "visual_type": ty, "x": 0, "y": 0, "width": 640, "height": 360, "fields": fields});
+        run(&mut s, "visual.add", p);
+    };
+    add(
+        "map",
+        json!([{"role": "Category", "field": "T[Code]"}, {"role": "Size", "field": "Sum(T[N])"}]),
+    );
+    add(
+        "filledMap",
+        json!([{"role": "Category", "field": "T[Country]"}, {"role": "Series", "field": "T[Code]"}]),
+    );
+    let snap = s.snapshot();
+    let pages = snap["report"]["pages"].as_array().unwrap();
+    let all: Vec<&Value> = pages
+        .iter()
+        .flat_map(|p| p["visuals"].as_array().unwrap())
+        .collect();
+    let of = |ty: &str| &all.iter().find(|v| v["type"] == ty).unwrap()["data"];
+    let d = of("map");
+    assert_eq!(d["status"], "ok", "{d}");
+    let codes: Vec<&str> = d["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r[0].as_str())
+        .collect();
+    let (points, missed) = (&d["scatter"]["points"], &d["missed_places"]);
+    let (points, missed) = (points.as_u64().unwrap(), missed.as_u64().unwrap());
+    assert_eq!(d["scatter"]["mode"], "sample");
+    assert!(points > 3_500 && points + missed == 9_500, "{points} {missed}");
+    assert!(codes.len() as u64 > d["scatter"]["drawn"].as_u64().unwrap() && codes.len() <= 5_000);
+    for part in ["06", "29", "33", "59", "67", "75", "95"] {
+        assert!(codes.iter().any(|c| c.starts_with(part)), "none of {part}");
+    }
+    assert_eq!(d["truncated"], false);
+    let filled = of("filledMap")["rows"].as_array().unwrap();
+    assert_eq!(filled.len(), 2, "a country is filled once");
+}
+
+/// A play axis, "Show value as" and a visual calculation leave none of the points out: the heat map and its axes
+/// are those of every row, at the values shown.
+#[test]
+fn points_worked_out_later_are_a_heat_map_of_every_row_too() {
+    let (mut s, v) = session(10_001, "scatterChart");
+    let page = json!("Main");
+    let plain = told(&s, &v);
+    assert_eq!(plain["mode"], "heat");
+    // each a percentage of all the X
+    run(
+        &mut s,
+        "visual.show_value_as",
+        json!({"page": page, "visual": v, "role": "X", "index": 0, "as": "percent_of_grand_total"}),
+    );
+    let t = told(&s, &v);
+    assert_eq!(
+        (t["mode"].as_str(), held(&t) + far(&t)),
+        (Some("heat"), 10_001),
+        "{t}"
+    );
+    let all: f64 = (0..10_001).map(|i| at(i, 10_001).0).sum();
+    let end = |t: &Value| t["x"][1].as_f64().unwrap();
+    assert!((end(&t) - end(&plain) / all).abs() < 1e-9, "{} {all}", t["x"]);
+    assert_eq!(t["y"], plain["y"]);
+    assert_eq!(visual(&s, &v)["data"]["truncated"], false);
+    // a click on one of its cells finds its rows
+    let cell = &t["cells"][0];
+    let p = json!({"action": "select", "page": page, "visual": v, "point": [],
+        "points": {"cell": [cell[0], cell[1]], "seal": t["seal"]}});
+    run(&mut s, "view.interact", p.clone());
+    // (and the same again clears it)
+    run(&mut s, "view.interact", p);
+    run(
+        &mut s,
+        "visual.show_value_as",
+        json!({"page": page, "visual": v, "role": "X", "index": 0, "as": "none"}),
+    );
+    run(
+        &mut s,
+        "visual.calculation.add",
+        json!({"page": page, "visual": v, "role": "Size", "name": "Double", "expression": "2 * [Sy]"}),
+    );
+    let t = told(&s, &v);
+    assert_eq!(
+        (t["mode"].as_str(), held(&t) + far(&t)),
+        (Some("heat"), 10_001),
+        "{t}"
+    );
+    assert_eq!(t["size"][1].as_f64(), t["y"][1].as_f64().map(|y| 2.0 * y));
+    // frames of a play axis
+    let fields = json!([{"role": "Category", "field": "T[K]"}, {"role": "X", "field": "[Sx]"},
+        {"role": "Y", "field": "[Sy]"}, {"role": "Play", "field": "T[G]"}]);
+    let p = json!({"page": page, "visual_type": "scatterChart", "x": 0, "y": 0, "width": 640, "height": 360, "fields": fields});
+    let v = run(&mut s, "visual.add", p)["visual"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let t = told(&s, &v);
+    assert_eq!(
+        (t["mode"].as_str(), held(&t) + far(&t)),
+        (Some("heat"), 10_001),
+        "{t}"
+    );
+}
+
+fn far(told: &Value) -> u64 {
+    told["far"].as_u64().unwrap()
+}
+
+/// The panels of small multiples share the points a chart can draw: each keeps some of its own, and its ends.
+#[test]
+fn each_small_multiple_keeps_its_own_points() {
+    let (mut s, v) = session(10_001, "scatterChart");
+    run(
+        &mut s,
+        "visual.bind",
+        json!({"page": "Main", "visual": v, "role": "Rows", "field": "T[G]", "force": true}),
+    );
+    let d = visual(&s, &v)["data"].clone();
+    assert_eq!(
+        (&d["scatter"]["mode"], &d["scatter"]["points"]),
+        (&json!("sample"), &json!(10_001))
+    );
+    let at_g = d["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|c| c["name"] == "G")
+        .unwrap();
+    let rows = d["rows"].as_array().unwrap();
+    for g in 0..4 {
+        let of = rows.iter().filter(|r| r[at_g] == json!(format!("G{g}"))).count();
+        assert!(of > 2_000, "{g}: {of}");
+    }
+    assert!(rows.len() <= 10_000 && d["truncated"] == false);
 }

@@ -66,7 +66,7 @@ pub(crate) const DEF: Def = Def {
     guid: "bicraftScatterPlus4E8A2C6F0B3D5A7C9E1F",
     name: "bicraftScatterPlus",
     display_name: "BIcraft Scatter+",
-    version: "2.6.1.0",
+    version: "2.7.0.0",
     description: "A scatter chart that draws its points one by one up to 10,000 and a heat map of more, with marginal distributions, a trend line, quadrants, zones coloured by thresholds and point labels (BIcraft, docs/formats/chart-pack.md)",
     roles: &[
         Role {

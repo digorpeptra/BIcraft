@@ -230,7 +230,7 @@ scanned one range at a time (`grouping_top_ranges`; `scan_groups_range` in `crat
 
 A change must respect:
 - The kernel is chosen for the whole grouping, never for a range. Another kernel could give other bits.
-- Sums of doubles are exact and rounded once, so neither the range nor the threads change a bit of them ([engine.md](engine.md#sums-of-doubles)).
+- Sums of doubles are exact and rounded once, so neither the range nor the threads change a bit of them ([engine.md](column-store.md#sums-of-doubles)).
 - Every combination is offered once, and ties follow the positions in the whole grouping.
 - What needs every group at once (a `SUMMARIZECOLUMNS` returned whole) is not cut: it is refused when it does not fit.
 
@@ -279,6 +279,8 @@ the columns and reads those it needs.
 back to the bytes they copy, and only those are decoded.
 
 - Decoded blocks are kept until the question ends, within a bound, then dropped (`forget_blocks`).
+- Where blocks lead back to others, as in the files Power BI Desktop writes, one column leads to the blocks of those before it, and the next column to the same ones. Those are kept from one question to the
+  next: 128 MB at most, and a thirty-second of the memory there is. They count with what the session keeps, and go first when memory is short.
 - A long range goes piece by piece: a large dictionary is not held twice.
 - Whatever this decoder cannot vouch for goes to the reference decoder, which reads the part whole and gives the error.
 - A damaged or hostile part gives an error or its true bytes, never a panic (`package_ranges` in `fuzz/`).

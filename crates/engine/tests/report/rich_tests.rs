@@ -961,7 +961,7 @@ fn a_button_takes_a_picture_and_an_icon_of_ones_own() {
     );
     for (more, said) in [
         (json!({"data": png}), "its `part`"),
-        (json!({"part": "text", "data": png}), "fill or icon"),
+        (json!({"part": "text", "data": png}), "fill, icon"),
         (
             json!({"part": "icon", "state": "asleep", "data": png}),
             "default, hover",

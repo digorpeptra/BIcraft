@@ -314,6 +314,34 @@ pub(crate) enum Key {
     Interval([i64; 3]),
 }
 
+/// The kind of a value as comparisons tell them apart, as a bit.
+pub(crate) fn compare_class(v: &Val) -> u16 {
+    match v {
+        Val::Null => 0,
+        Val::Int(..) => 1,
+        Val::Dec(..) => 1 << 1,
+        Val::Real(_) | Val::Float(_) => 1 << 2,
+        Val::Text(_) => 1 << 3,
+        Val::Blob(_) => 1 << 4,
+        Val::Bool(_) => 1 << 5,
+        Val::Date(_) => 1 << 6,
+        Val::Time(_) => 1 << 7,
+        Val::Ts(_) => 1 << 8,
+        Val::TsTz(_) => 1 << 9,
+        Val::Interval(_) => 1 << 10,
+        Val::Other(..) => 1 << 11,
+    }
+}
+
+/// Whether values of these kinds ([`compare_class`]) compare equal exactly when their keys are ([`key`]), without an
+/// error: DuckDB compares values of one kind, and numbers; a decimal and a real are compared as reals.
+pub(crate) fn equal_by_key(classes: u16, d: Dialect) -> bool {
+    const NUMBERS: u16 = 0b111;
+    let has = |bit: u16| classes & bit != 0;
+    let one_kind = classes.count_ones() <= 1 || classes & !NUMBERS == 0;
+    !has(1 << 11) && !(has(1 << 1) && has(1 << 2)) && (d == Dialect::Sqlite || one_kind)
+}
+
 pub(crate) fn key(v: &Val, d: Dialect) -> VRes<Key> {
     let real = |f: f64| {
         if f.is_nan() {
@@ -1168,28 +1196,56 @@ pub(crate) fn duck_literal_as(text: &str, other: &Val) -> VRes<Val> {
 // Functions shared by both dialects
 
 /// `LIKE`: `%` any run of characters, `_` one character; SQLite folds ASCII letters only,
-/// DuckDB's `LIKE` is exact and `ILIKE` folds case.
-pub(crate) fn like(text: &str, pattern: &str, fold: Fold) -> VRes<bool> {
-    let fold_s = |s: &str| -> VRes<Vec<char>> {
+/// DuckDB's `LIKE` is exact and `ILIKE` folds case. The character after `escape` stands for itself; an
+/// escape at the end matches nothing, and DuckDB raises when a text reaches it.
+pub(crate) fn like(text: &str, pattern: &str, fold: Fold, escape: Option<char>, d: Dialect) -> VRes<bool> {
+    #[derive(PartialEq)]
+    enum P {
+        Any,
+        One,
+        Char(char),
+        Cut,
+    }
+    let folded = |c: char| -> VRes<char> {
         match fold {
-            Fold::None => Ok(s.chars().collect()),
-            Fold::Ascii => Ok(s.chars().map(|c| c.to_ascii_lowercase()).collect()),
-            Fold::Unicode => s.chars().map(|c| one_case(c, false)).collect(),
+            Fold::None => Ok(c),
+            Fold::Ascii => Ok(c.to_ascii_lowercase()),
+            Fold::Unicode => one_case(c, false),
         }
     };
-    let (t, p) = (fold_s(text)?, fold_s(pattern)?);
+    let t = text.chars().map(folded).collect::<VRes<Vec<char>>>()?;
+    let mut p = Vec::with_capacity(pattern.len());
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        p.push(match c {
+            c if Some(c) == escape => match chars.next() {
+                Some(c) => P::Char(folded(c)?),
+                None => P::Cut,
+            },
+            '%' => P::Any,
+            '_' => P::One,
+            c => P::Char(folded(c)?),
+        });
+    }
     // two-pointer matching with backtracking to the last `%`: O(len(t) * len(p)) at worst
     let (mut ti, mut pi) = (0usize, 0usize);
     let mut star: Option<(usize, usize)> = None;
     while ti < t.len() {
         match p.get(pi) {
-            Some('%') => {
+            Some(P::Any) => {
                 star = Some((pi, ti));
                 pi += 1;
             }
-            Some(c) if *c == '_' || Some(c) == t.get(ti) => {
+            Some(P::One) => {
                 pi += 1;
                 ti += 1;
+            }
+            Some(P::Char(c)) if Some(c) == t.get(ti) => {
+                pi += 1;
+                ti += 1;
+            }
+            Some(P::Cut) if d == Dialect::Duckdb => {
+                return Err("A LIKE pattern must not end with its escape character.".into());
             }
             _ => match star {
                 Some((sp, st)) => {
@@ -1201,7 +1257,7 @@ pub(crate) fn like(text: &str, pattern: &str, fold: Fold) -> VRes<bool> {
             },
         }
     }
-    while p.get(pi) == Some(&'%') {
+    while p.get(pi) == Some(&P::Any) {
         pi += 1;
     }
     Ok(pi == p.len())

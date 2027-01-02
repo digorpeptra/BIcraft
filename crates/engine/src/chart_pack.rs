@@ -1,6 +1,6 @@
-//! BIcraft's chart pack (ROADMAP M12.3, docs/formats/chart-pack.md): seven custom visuals of
-//! BIcraft's, the organization chart, the Venn diagram, the Marimekko, the calendar heatmap, the
-//! Sankey diagram, Scatter+ and Line / Area+.
+//! BIcraft's chart pack (ROADMAP M12.3, docs/formats/chart-pack.md): the custom visuals of BIcraft's that
+//! [`VISUALS`] lists, charts for the most part, from the organization chart and the Sankey diagram to Scatter+, the map
+//! and the ring; the card, the slicer and the matrix are written in [`crate::table_pack`].
 //! Each is TypeScript BIcraft writes (`chart_pack/*_visual.ts`, its layout `chart_pack/<kind>.ts`
 //! and the shared `kit.ts` and `base.ts`), bundled with BIcraft's visual runtime
 //! (`crate::visual_runtime`) by `bicraft_tsbuild` into a `.pbiviz` built once per process.
@@ -542,7 +542,7 @@ pub fn layout_script() -> Result<String, String> {
 }
 
 /// The data roles of the pack visual with guid `guid`, for BIcraft's visual registry
-/// (`crate::builtin_visuals`): each takes at most one field.
+/// (`crate::builtin_visuals`): each takes as many fields as [`role_max`] says.
 pub(crate) fn registry_roles(guid: &str) -> Vec<(&'static str, bicraft_visuals::RoleKind, usize)> {
     let Some(d) = VISUALS.iter().find(|d| d.guid == guid) else {
         return Vec::new();

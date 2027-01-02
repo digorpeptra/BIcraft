@@ -18,6 +18,7 @@ use bicraft_locale::collation::TextOrder;
 use bicraft_model::{SemanticModel, Table};
 use bicraft_scan::pool::{Looking as _, Once as _};
 use bicraft_sqlite::Value as Sql;
+use bicraft_vertipaq::system::TextStorage;
 use bicraft_vertipaq::{
     CellValue, ColumnEncoding, EncodingKind, LogicalType, NULL_DATA_ID, Parts, decode_data_ids,
     distinct_ids_to_values, parse_dictionary, parse_idfmeta,
@@ -581,6 +582,17 @@ impl Derived {
         }
     }
 
+    /// The current tables for a question whose texts are told apart as `keys` says: tables of its own, which nobody
+    /// keeps, when those of the column are of another language. (The model's changed while the question runs.)
+    pub fn get_for(&self, keys: &TextStorage) -> Arc<DerivedSet> {
+        let held = self.get();
+        if held.told_by.once(|| *keys) == keys {
+            held
+        } else {
+            Arc::default()
+        }
+    }
+
     /// What is known of the whole column.
     pub fn facts(&self) -> Arc<super::facts::Facts> {
         Arc::clone(&self.get().facts)
@@ -680,9 +692,10 @@ impl Derived {
         });
     }
 
-    /// Drops what tells its texts apart by the model's language, which is another one now.
-    pub fn leave_language(&self) {
+    /// Drops what tells its texts apart by the model's language, which may be another one now: `keys` tells them.
+    pub fn leave_language(&self, keys: TextStorage) {
         self.replace(|old| DerivedSet {
+            told_by: OnceLock::from(keys),
             index: OnceLock::new(),
             sought: Arc::default(),
             keys: OnceLock::new(),
@@ -758,6 +771,8 @@ impl Asked {
 /// See [`Derived`].
 #[derive(Default, Clone)]
 pub(crate) struct DerivedSet {
+    /// How the three tables after it tell texts apart ([`Derived::get_for`]).
+    told_by: OnceLock<TextStorage>,
     /// Value key → code.
     pub index: OnceLock<Arc<CodeIndex>>,
     /// The texts looked for without it.
@@ -1783,7 +1798,7 @@ impl VertipaqStore {
         home: Option<&Home>,
     ) -> Result<(Self, Vec<u8>), String> {
         let file = part::FilePart::open(part, home);
-        let ranged = match &file {
+        let mut ranged = match &file {
             Some(file) => bicraft_xpress9::RangedDataModel::new(file.clone()),
             None => {
                 let bytes = part.bytes().map_err(|e| e.to_string())?.into_owned();
@@ -1791,6 +1806,9 @@ impl VertipaqStore {
             }
         }
         .map_err(|e| e.to_string())?;
+        // (a small part of the memory there is)
+        let room = bicraft_mem::holdable_bytes().map_or(0, |b| b / BLOCKS_PART);
+        ranged.keep_at_most(usize::try_from(room).unwrap_or(usize::MAX));
         bicraft_env::timings::mark("store: blocks listed");
         let len = ranged.len();
         if len > max_bytes {
@@ -2052,6 +2070,19 @@ impl VertipaqStore {
             && let Backing::Compressed(r, _) = &*b
         {
             r.forget();
+        }
+    }
+
+    /// Bytes of the blocks kept though no column is read: those that others lead back to, in a file whose blocks read one another
+    /// ([`bicraft_xpress9::RangedDataModel::forget`]).
+    pub fn blocks_bytes(&self) -> usize {
+        self.compressed().map_or(0, |r| r.held_bytes())
+    }
+
+    /// Lets go of them: they are decompressed again for the next column.
+    pub fn let_blocks_go(&self) {
+        if let Some(r) = self.compressed() {
+            r.let_go();
         }
     }
 
@@ -2718,6 +2749,9 @@ const BACKUP_END: usize = 512 << 10;
 /// Bytes of the files of columns whose blocks are decompressed together, before any of them is read: they are held
 /// beside the columns made of them.
 const LOT: usize = 48 << 20;
+
+/// The part of the memory there is that the blocks which others lead back to may take while they are kept.
+const BLOCKS_PART: u64 = 32;
 
 /// The dictionary file from which its texts are counted when it is about to be read.
 const LARGE_DICTIONARY: usize = 16 << 20;

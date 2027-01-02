@@ -64,7 +64,7 @@ in the app, the Reading direction card of the Format pane's General tab (one vis
 page's Format tab, where "Not set" says what is then drawn. `report.extract` writes the directions set and
 `report.apply` takes them (`direction`, on a page or a visual; left out, nothing changes), with `turn_for_desktop` for the whole report. The snapshot
 carries `direction` (what is set) and `rtl: true` (what it comes to), and everything that draws or answers
-keys reads `rtl` only ([interface.md](interface.md#what-a-snapshot-holds)).
+keys reads `rtl` only ([interface.md](viewer.md#what-a-snapshot-holds)).
 
 ## A report with a direction in Desktop (2026-12-23)
 
@@ -133,7 +133,7 @@ reflected (an arrow up to the right stays so).
 
 **The plain HTML page** (`bicraft-cli view`, `page.html`; 2026-12-24) draws with its own code, from left to right, so it
 takes a turned visual from the renderer: the page drawn by the server (`api/drawn/<page>`), of which each visual's
-box shows its part with its own regions ([interface.md](interface.md#the-older-html-page)).
+box shows its part with its own regions ([interface.md](viewer.md#the-older-html-page)).
 The box keeps its buttons (drill, More options), focus and scroll bars, and a slicer opens its list, range, period or
 search. Where the server draws no page, the visuals stay from left to right and the page says so.
 

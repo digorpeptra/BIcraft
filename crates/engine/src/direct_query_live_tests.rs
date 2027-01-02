@@ -1134,6 +1134,150 @@ fn live_formats_are_those_of_the_data_imported() {
     }
 }
 
+/// The first rows of a list asked of the server are those of the table read whole: the same number of rows, the same values of
+/// the column they are in the order of, and each row one of the table's. With the time of each (G1114).
+#[test]
+fn live_first_rows_are_those_of_the_table() {
+    let filters = [
+        "",
+        "Sales[Qty] > 5",
+        "Product[Category] = \"bikes\"",
+        "Calendar[Year] = 2023, Sales[Qty] >= 10",
+        "Customer[Country] IN {\"FR\", \"DE\"}, TREATAS({\"East\", \"west\", \"é\"}, Sales[Region])",
+        "FILTER(ALL(Sales[OrderDate]), Sales[OrderDate] >= DATE(2022, 3, 1) && Sales[OrderDate] < DATE(2022, 4, 1))",
+    ];
+    for v in servers() {
+        let dirs = (TempDir::new("dq-live"), TempDir::new("dq-live"));
+        let (mut s, mut whole) = (star(&v, &dirs.0, false), star(&v, &dirs.1, false));
+        s.direct_query.counted = true;
+        whole.direct_query.rows_only = true;
+        let mut first = 0;
+        for f in filters {
+            let of = match f {
+                "" => "Sales".to_string(),
+                f => format!("CALCULATETABLE(Sales, {f})"),
+            };
+            for (key, way) in [
+                ("", ""),
+                ("Id", "DESC"),
+                ("Amount", "ASC"),
+                ("Amount", "DESC"),
+                ("Price", "DESC"),
+                ("Qty", "ASC"),
+                ("OrderDate", "DESC"),
+            ] {
+                let order = match key {
+                    "" => String::new(),
+                    key => format!(" ORDER BY Sales[{key}] {way}"),
+                };
+                let p = |n: usize| json!({"query": format!("EVALUATE {of}{order}"), "max_rows": n});
+                let t0 = std::time::Instant::now();
+                let got = run(&mut s, "dax.evaluate", p(1000));
+                let took = t0.elapsed().as_millis();
+                let t0 = std::time::Instant::now();
+                let want = run(&mut whole, "dax.evaluate", p(100_000));
+                let read = t0.elapsed().as_millis();
+                let (got, tables) = (&got["results"][0], &got["direct_query"]["tables"]);
+                let want = &want["results"][0];
+                assert_eq!(got["row_count"], want["row_count"], "{} {f} {order}", v.connector);
+                let rows = |d: &Value| d["rows"].as_array().unwrap().clone();
+                let (a, b) = (rows(got), rows(want));
+                let named = format!("Sales[{key}]");
+                if !key.is_empty() {
+                    let keys = |rows: &[Value]| {
+                        rows.iter()
+                            .take(1000)
+                            .map(|r| r[&named].clone())
+                            .collect::<Vec<_>>()
+                    };
+                    assert_eq!(keys(&a), keys(&b), "{} {f} {order}", v.connector);
+                }
+                // (a text under several spellings is the first of those read)
+                let spelt = |r: &Value| r.to_string().to_lowercase();
+                let all: std::collections::HashSet<String> = b.iter().map(spelt).collect();
+                let all_read = b.len() < 100_000;
+                assert!(
+                    !all_read || a.iter().all(|r| all.contains(&spelt(r))),
+                    "{f} {order}"
+                );
+                let sales = tables
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|t| t["table"] == "Sales")
+                    .unwrap();
+                let few = sales["rows"].as_u64().unwrap() <= 1000;
+                first += usize::from(few);
+                println!(
+                    "{} {took} ms, {read} for the whole, {} rows of {}: {f}{order}",
+                    v.connector, sales["rows"], got["row_count"]
+                );
+            }
+        }
+        assert!(first >= 35, "{}: {first} asked of the source", v.connector);
+    }
+}
+
+/// The first rows of a visual exported from the first groups that the server sends are those of every group: with the time of each
+/// (G1114). `BICRAFT_DQ_TEST_EXPORTED`: how many rows (2,000).
+#[test]
+fn live_exports_ask_for_the_first_groups() {
+    let rows = std::env::var("BICRAFT_DQ_TEST_EXPORTED").ok();
+    let rows = rows.and_then(|n| n.parse().ok()).unwrap_or(2_000);
+    let filter = json!({"field": "Calendar[Year]", "op": "=", "value": 2023});
+    for v in servers() {
+        let dirs = (TempDir::new("dq-live"), TempDir::new("dq-live"));
+        let (mut s, mut whole) = (star(&v, &dirs.0, false), star(&v, &dirs.1, false));
+        whole.direct_query.rows_only = true;
+        let mut first = 0;
+        for (sort, direction) in [
+            ("Calendar[Day]", "asc"),
+            ("Calendar[Day]", "desc"),
+            ("Customer[Id]", "asc"),
+            ("Product[Id]", "desc"),
+        ] {
+            for under in [&[][..], std::slice::from_ref(&filter)] {
+                let mut told = Vec::new();
+                for s in [&mut s, &mut whole] {
+                    let fields = [
+                        "Calendar[Day]",
+                        "Product[Id]",
+                        "Customer[Id]",
+                        "[Units]",
+                        "[Unit Price]",
+                        "[Mean]",
+                    ];
+                    let name = show(s, &fields.map(str::to_string), under);
+                    let p = json!({"page": "Main", "visual": name, "field": sort, "direction": direction});
+                    run(s, "visual.set_sort", p);
+                    let report = s.report.as_ref().unwrap();
+                    let holds = |p: &&bicraft_report::Page| p.visuals.iter().any(|x| x.name == name);
+                    let page = report.pages.iter().find(holds).unwrap();
+                    let visual = page.visuals.iter().find(|x| x.name == name).unwrap();
+                    let t0 = std::time::Instant::now();
+                    let d = crate::preview::export_rows(s, report, page, visual, false, rows);
+                    let ms = t0.elapsed().as_millis();
+                    assert_eq!(d["status"], "ok", "{d}");
+                    run(s, "visual.remove", json!({"page": "Main", "visual": name}));
+                    told.push((d, ms));
+                }
+                let ((a, ms), (b, read)) = (&told[0], &told[1]);
+                let (x, y) = (a["rows"].as_array().unwrap(), b["rows"].as_array().unwrap());
+                let what = format!("{} by {sort} {direction}, {} filters", v.connector, under.len());
+                assert_eq!(x.len(), y.len(), "{what}");
+                for (x, y) in x.iter().zip(y) {
+                    assert!(same(x, y), "{what}: {x} {y}");
+                }
+                let tables = a["direct_query"]["tables"].as_array().unwrap();
+                let sent = tables.iter().find(|t| t["table"] == "Sales").unwrap()["rows"].clone();
+                first += usize::from(a["total_rows"].is_null() && sent.as_u64().unwrap() < 2 * rows as u64);
+                println!("{what}: {ms} ms, {read} for the whole, {sent} groups sent");
+            }
+        }
+        assert!(first > 0, "{}: no first groups", v.connector);
+    }
+}
+
 /// A random visual: its fields, the measures added for it (name, expression) and its filters.
 struct Case {
     fields: Vec<String>,
@@ -1506,10 +1650,8 @@ fn live_filters_on_values_and_two_facts_are_those_of_the_data_imported() {
     });
     if count >= 40 {
         for (connector, grouped, kept, cut) in found {
-            // (the groups of these three are filtered here: `having::CONNECTORS`)
-            let keeps = !["spark", "hivellap", "impala"].contains(&connector);
             assert!(
-                grouped > count / 2 && (kept > 0) == keeps && cut > 0,
+                grouped > count / 2 && kept > 0 && cut > 0,
                 "{connector}: {grouped} {kept} {cut}"
             );
         }

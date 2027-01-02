@@ -22,6 +22,7 @@ use bicraft_env::deadline;
 
 use super::reuse::Cancel;
 use super::{Env, Interp, lib};
+use crate::codepage;
 use crate::csvscan::{self, Dialect, Quoting, Stop};
 use crate::m::ast::Expr;
 use crate::m::value::{Func, Record, Res, Value};
@@ -70,20 +71,24 @@ impl Base {
             return Ok(None);
         }
         let delim = match &delimiter {
-            Value::Null => ",".to_string(),
-            Value::Text(t) => t.to_string(),
+            Value::Null => Some(",".to_string()),
+            Value::Text(t) => Some(t.to_string()),
+            // a field from each of these positions, as many in every record
+            Value::List(l) if l.iter().all(|v| matches!(v, Value::Number(_))) => None,
             _ => return Ok(None),
         };
-        if !Dialect::valid_delim(delim.as_bytes()) {
+        if delim
+            .as_ref()
+            .is_some_and(|d| !Dialect::valid_delim(d.as_bytes()))
+        {
             return Ok(None);
         }
         let width_from_first = match &columns {
-            Value::Null => true,
+            Value::Null => delim.is_some(),
             Value::Number(_) | Value::List(_) | Value::Type(_) => false,
             _ => return Ok(None),
         };
-        let modes = [None, Some(65001), Some(1252), Some(28591), Some(20127)];
-        if !modes.contains(&encoding.map(|c| c as i64)) {
+        if Mode::of(encoding).is_none() {
             return Ok(None);
         }
         let Ok(meta) = std::fs::metadata(&full) else {
@@ -125,7 +130,8 @@ struct Cutter {
     mode: Mode,
     encoding: Option<f64>,
     quoting: Quoting,
-    delim: String,
+    /// What ends a field; `None` for one of fixed positions.
+    delim: Option<String>,
     max_cell: usize,
     /// Bytes read at a time, and the most held.
     limit: usize,
@@ -167,12 +173,6 @@ impl Cutter {
                 return Cut::Other;
             };
             self.eof = eof;
-            let d = Dialect {
-                quoting: self.quoting,
-                delim: self.delim.as_bytes(),
-                max_cell: self.max_cell,
-                max_fields: usize::MAX,
-            };
             // the text of the bytes, and those of a character that is not whole yet
             let bytes = std::mem::take(&mut self.buf);
             let (mut text, tail, single) = match self.mode {
@@ -202,7 +202,20 @@ impl Cutter {
                     Err(_) => return Cut::Other,
                 },
             };
-            let Some((at, end)) = records_end(&text, eof, &d) else {
+            let ends = match &self.delim {
+                Some(delim) => records_end(
+                    &text,
+                    eof,
+                    &Dialect {
+                        quoting: self.quoting,
+                        delim: delim.as_bytes(),
+                        max_cell: self.max_cell,
+                        max_fields: usize::MAX,
+                    },
+                ),
+                None => Some(lines_end(&text, eof, self.quoting == Quoting::MCsv)),
+            };
+            let Some((at, end)) = ends else {
                 return Cut::Other;
             };
             let left = text.get(at..).unwrap_or_default();
@@ -279,10 +292,8 @@ impl Drop for Ahead {
 impl Regions {
     /// The file of `base` read `size` bytes at a time; `None` when only the evaluator reads it.
     pub(super) fn of(interp: &mut Interp, base: &Base, size: usize) -> Res<Option<Self>> {
-        let mode = match base.encoding.map(|c| c as i64) {
-            None | Some(65001) => Mode::Utf8,
-            Some(1252 | 28591 | 20127) => Mode::Single,
-            _ => return Ok(None),
+        let Some(mode) = Mode::of(base.encoding) else {
+            return Ok(None);
         };
         let Ok(mut file) = std::fs::File::open(&base.full) else {
             return Ok(None);
@@ -405,7 +416,8 @@ pub(super) struct Base {
     /// each region's text).
     pub(super) csv: Value,
     pub(super) args: Vec<Value>,
-    delim: String,
+    /// What ends a field; `None` when it is a position.
+    delim: Option<String>,
     quoting: Quoting,
     /// `Columns` was not given: the file's first record names the columns, so the first region's
     /// width is given to the others.
@@ -443,6 +455,16 @@ enum Mode {
     Utf8,
     /// A single-byte code page (`lib::misc::decode`), where every byte is one character.
     Single,
+}
+
+impl Mode {
+    /// That of the `Encoding` of a call; `None` for one whose text is read whole.
+    fn of(encoding: Option<f64>) -> Option<Mode> {
+        match encoding.map(|c| c as i64) {
+            None | Some(65001) => Some(Mode::Utf8),
+            Some(page) => codepage::one_byte(page).then_some(Mode::Single),
+        }
+    }
 }
 
 /// `Csv.Document`'s `Columns` given as the first region's width: the file's other regions name
@@ -516,6 +538,27 @@ fn records_end(text: &str, eof: bool, d: &Dialect<'_>) -> Option<(usize, bool)> 
     }
 }
 
+/// [`records_end`] of a text of fixed positions: its records are lines, a break after an odd number of quotes being part
+/// of one when quotes `span` them.
+fn lines_end(text: &str, eof: bool, span: bool) -> (usize, bool) {
+    if eof {
+        return (text.len(), true);
+    }
+    let bytes = text.as_bytes();
+    let mut last = bytes.iter().rposition(|b| *b == b'\n');
+    if span && bytes.contains(&b'"') {
+        let mut quoted = false;
+        last = None;
+        for (i, b) in bytes.iter().enumerate() {
+            quoted ^= *b == b'"';
+            if !quoted && *b == b'\n' {
+                last = Some(i);
+            }
+        }
+    }
+    (last.map_or(0, |at| at.saturating_add(1)), false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -532,7 +575,7 @@ mod tests {
             mode: Mode::Utf8,
             encoding: None,
             quoting: Quoting::MCsv,
-            delim: ",".into(),
+            delim: Some(",".into()),
             max_cell: 1 << 20,
             limit: 100,
             cap: 1 << 20,

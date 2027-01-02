@@ -1,4 +1,4 @@
-//! Kernel tests against naive loops, and the kernels' micro-bench (`docs/dev/engine.md`, "Micro-benches"):
+//! Kernel tests against naive loops, and the kernels' micro-bench (`docs/dev/column-store.md`, "Micro-benches"):
 //! `cargo test --release -p bicraft-scan micro -- --ignored --nocapture`.
 
 #![allow(clippy::indexing_slicing, clippy::needless_range_loop)]

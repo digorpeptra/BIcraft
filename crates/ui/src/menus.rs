@@ -815,7 +815,7 @@ pub fn model_states(app: &App) -> HashMap<&'static str, Result<(), String>> {
 
 /// The objects an item of the model menu acts on, for its submenu: the selected table's
 /// hierarchies or calculation items, the model's queries, roles and cultures (the snapshot's
-/// names, docs/dev/interface.md, "Names and lists for the forms and the panes"). `None`: the item takes the
+/// names, docs/dev/viewer.md, "Names and lists for the forms and the panes"). `None`: the item takes the
 /// selection itself.
 pub fn menu_objects(id: &str, sel: Option<&Sel>, model: &Value) -> Option<Vec<String>> {
     let strings = |v: Option<&Value>| -> Vec<String> {

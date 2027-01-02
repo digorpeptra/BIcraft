@@ -1,4 +1,4 @@
-//! The Report view's Filters pane, as in Power BI Desktop (docs/dev/interface.md, "Filter cards"): three sections,
+//! The Report view's Filters pane, as in Power BI Desktop (docs/dev/viewer.md, "Filter cards"): three sections,
 //! **Filters on this visual** (the selected visual's cards, plus one card per bound field that
 //! has none yet), **Filters on this page** and **Filters on all pages**. Each card shows its
 //! field and its condition ("is Wheels", "is greater than 10", "Top 3 by Total"); expanded, it

@@ -96,7 +96,7 @@ fn searches_stop_at_their_caps() {
 }
 
 #[test]
-fn a_cookie_sent_twice_is_an_error() {
+fn a_cookie_sent_twice_without_an_entry_is_an_error() {
     let mut script = Script::forest(USER, PASSWORD);
     script.page_max = 1;
     script.repeat_cookie = true;
@@ -105,6 +105,17 @@ fn a_cookie_sent_twice_is_an_error() {
     c.simple_bind(USER, &Password::new(PASSWORD)).unwrap();
     let e = c.search(&people(), 500, 100, 1000, &mut |_| Ok(())).unwrap_err();
     assert!(e.message.contains("cookie twice"), "{}", e.message);
+}
+
+#[test]
+fn one_cookie_for_every_page_reads_them_all() {
+    let mut script = Script::forest(USER, PASSWORD);
+    script.page_max = 1;
+    script.one_cookie = true;
+    let l = fake::start(script).unwrap();
+    let mut c = connect(l.port, Security::Ldaps).unwrap();
+    c.simple_bind(USER, &Password::new(PASSWORD)).unwrap();
+    assert_eq!(c.search(&people(), 500, 100, 1000, &mut |_| Ok(())).unwrap(), 3);
 }
 
 #[test]

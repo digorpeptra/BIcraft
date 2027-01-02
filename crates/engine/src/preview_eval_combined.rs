@@ -2,7 +2,7 @@
 //! those of the tables it is related to, that its rows hold (the tasks of a job, the products of a
 //! customer): a bitmap of the combinations per group where they are few beside the rows, else the rows'
 //! combinations told apart by their hashes. One grouped scan serves every cell of a visual
-//! (`docs/dev/engine.md`, "Distinct counts").
+//! (`docs/dev/column-store.md`, "Distinct counts").
 //! Role: count table row (fast-path)
 
 use bicraft_model::NameCase;

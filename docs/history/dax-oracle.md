@@ -757,7 +757,7 @@ was followed (branch `fix/g65-two-roles`), **510 / 510 agree**, no known differe
 probes of role combinations on `rls_sr.bim` with three roles of ours added (the same filter
 twice, a `none` role) are checked by `rls_several_roles_keep_a_blank_row_only_for_a_blank_key`
 with the engine's values. What the recording changed is in
-[interface.md](../dev/interface.md#view-as) ("View as").
+[interface.md](../dev/viewer.md#view-as) ("View as").
 
 ## Relationships a CALCULATE changes: `tests/dax_related_active` (G204, 2026-12-20)
 

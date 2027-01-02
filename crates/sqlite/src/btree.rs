@@ -4,6 +4,9 @@
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use bicraft_env::paged::{AT_ONCE, Page};
+
+use crate::changes::Image;
 use crate::header::{HEADER_LEN, TextEncoding, be_u16, be_u32};
 use crate::record::{Row, Value, decode_record, read_varint};
 use crate::{Result, corrupt};
@@ -21,7 +24,7 @@ const MAX_DEPTH: usize = 64;
 /// Read access to the pages of a database image.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PageSource<'a> {
-    pub bytes: &'a [u8],
+    pub image: &'a Image,
     pub page_size: u32,
     pub usable_size: u32,
     pub page_count: u32,
@@ -30,18 +33,12 @@ pub(crate) struct PageSource<'a> {
 
 impl<'a> PageSource<'a> {
     /// The usable part of page `no` (1-based).
-    pub(crate) fn page(&self, no: u32) -> Result<&'a [u8]> {
+    pub(crate) fn page(&self, no: u32) -> Result<Page<'a>> {
         if no == 0 || no > self.page_count {
             return Err(corrupt(format!("page {no} out of range 1..={}", self.page_count)));
         }
-        let start = u64::from(no - 1) * u64::from(self.page_size);
-        let end = start + u64::from(self.usable_size);
-        let (start, end) = match (usize::try_from(start), usize::try_from(end)) {
-            (Ok(s), Ok(e)) => (s, e),
-            _ => return Err(corrupt(format!("page {no} beyond the address space"))),
-        };
-        self.bytes
-            .get(start..end)
+        self.image
+            .page(no, self.page_size, self.usable_size)?
             .ok_or_else(|| corrupt(format!("page {no} is past the end of the file")))
     }
 }
@@ -186,7 +183,8 @@ fn read_payload<'p>(
     if local == total {
         return Ok(Cow::Borrowed(local_bytes));
     }
-    let mut out = Vec::with_capacity(total_usize);
+    // (a length the file does not have ends its chain before)
+    let mut out = Vec::with_capacity(total_usize.min(AT_ONCE));
     out.extend_from_slice(local_bytes);
     let mut next = be_u32(page, local_end)?;
     let chunk = src.usable_size as usize - 4;
@@ -195,7 +193,7 @@ fn read_payload<'p>(
             return Err(corrupt(format!("page {page_no}: overflow chain ends early")));
         }
         visited.insert(next)?;
-        let ov = src.page(next)?;
+        let ov = &*src.page(next)?;
         let take = chunk.min(total_usize - out.len());
         let data = ov
             .get(4..4 + take)
@@ -216,7 +214,7 @@ pub(crate) fn table_leaves(src: &PageSource<'_>, root: u32, visited: &Visited) -
             return Err(corrupt(format!("b-tree deeper than {MAX_DEPTH} levels")));
         }
         visited.insert(page_no)?;
-        let page = src.page(page_no)?;
+        let page = &*src.page(page_no)?;
         let hdr = page_header(page, page_no)?;
         match hdr.kind {
             TABLE_LEAF => leaves.push(page_no),
@@ -267,7 +265,7 @@ pub(crate) fn index_parts(src: &PageSource<'_>, root: u32, visited: &Visited) ->
             return Err(corrupt(format!("b-tree deeper than {MAX_DEPTH} levels")));
         }
         visited.insert(page_no)?;
-        let page = src.page(page_no)?;
+        let page = &*src.page(page_no)?;
         let hdr = page_header(page, page_no)?;
         match hdr.kind {
             INDEX_LEAF => parts.push(Part::Leaf(page_no)),
@@ -300,7 +298,7 @@ pub(crate) fn part_payloads(
         Part::Leaf(page_no) => (page_no, None),
         Part::Cell(page_no, i) => (page_no, Some(i)),
     };
-    let page = src.page(page_no)?;
+    let page = &*src.page(page_no)?;
     let hdr = page_header(page, page_no)?;
     let cells = only.map_or(0..hdr.n_cells, |i| i..i.saturating_add(1));
     for i in cells {
@@ -334,7 +332,7 @@ pub(crate) fn leaf_payloads<'a>(
     visited: &Visited,
     mut each: impl FnMut(i64, &[u8]) -> Result<()>,
 ) -> Result<()> {
-    let page = src.page(page_no)?;
+    let page = &*src.page(page_no)?;
     let hdr = page_header(page, page_no)?;
     if hdr.kind != TABLE_LEAF {
         return Err(corrupt(format!("page {page_no} is not a table leaf")));
@@ -508,7 +506,7 @@ impl<'a> Rows<'a> {
             return Err(corrupt(format!("b-tree deeper than {MAX_DEPTH} levels")));
         }
         self.visited.insert(page_no)?;
-        let page = self.src.page(page_no)?;
+        let page = &*self.src.page(page_no)?;
         let hdr = page_header(page, page_no)?;
         let table_page = hdr.kind == TABLE_INTERIOR || hdr.kind == TABLE_LEAF;
         if table_page == self.index {
@@ -527,7 +525,7 @@ impl<'a> Rows<'a> {
     }
 
     fn leaf_row(&mut self, page_no: u32, hdr: &PageHeader, i: usize) -> Result<Row> {
-        let page = self.src.page(page_no)?;
+        let page = &*self.src.page(page_no)?;
         let (rowid, payload) = leaf_cell(&self.src, &self.visited, page, page_no, hdr, i)?;
         let record = decode_record(&payload, self.src.encoding)?;
         Ok(Row {
@@ -538,7 +536,7 @@ impl<'a> Rows<'a> {
 
     /// The row held by cell `i` of an index page.
     fn index_row(&mut self, page_no: u32, hdr: &PageHeader, i: usize) -> Result<Row> {
-        let page = self.src.page(page_no)?;
+        let page = &*self.src.page(page_no)?;
         let payload = index_cell(&self.src, &self.visited, page, page_no, hdr, i)?;
         let record = decode_record(&payload, self.src.encoding)?;
         Ok(Row {
@@ -576,7 +574,7 @@ impl<'a> Rows<'a> {
             } else if next % 2 == 1 {
                 return self.index_row(page_no, &hdr, next / 2).map(Some);
             } else {
-                let page = self.src.page(page_no)?;
+                let page = &*self.src.page(page_no)?;
                 let off = cell_offset(page, &hdr, next / 2, page_no)?;
                 let child = be_u32(page, off)?;
                 self.push(child)?;
@@ -602,7 +600,7 @@ impl<'a> Rows<'a> {
                 continue;
             }
             let child = if next < hdr.n_cells {
-                let page = self.src.page(page_no)?;
+                let page = &*self.src.page(page_no)?;
                 let off = cell_offset(page, &hdr, next, page_no)?;
                 be_u32(page, off)?
             } else if next == hdr.n_cells {

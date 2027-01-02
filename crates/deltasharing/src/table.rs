@@ -247,6 +247,8 @@ pub(crate) struct Navigator {
     row_limit: u64,
     /// The metadata of each table read, by `[share, schema, table]`.
     tables: HashMap<Vec<String>, Metadata>,
+    /// What the last table read lacks.
+    cut: Option<String>,
 }
 
 impl Navigator {
@@ -255,6 +257,7 @@ impl Navigator {
             store: Arc::new(store),
             row_limit,
             tables: HashMap::new(),
+            cut: None,
         }
     }
 
@@ -280,10 +283,12 @@ impl Navigator {
 
     /// The rows of a table: at most `cap` (the row limit, or a smaller row count asked), more
     /// than `max_rows` being an error.
-    fn rows(&self, path: &[String], cap: u64, max_rows: usize) -> Result<RemoteRows, ConnectError> {
+    fn rows(&mut self, path: &[String], cap: u64, max_rows: usize) -> Result<RemoteRows, ConnectError> {
+        self.cut = None;
         let (share, schema, table) = Self::table(path)?;
         let shown = format!("the table `{share}.{schema}.{table}`");
         let a = self.store.query(share, schema, table, cap)?;
+        let limit = usize::try_from(self.row_limit).unwrap_or(usize::MAX);
         let columns = columns_of(&a.metadata, &shown)?;
         let cap = usize::try_from(cap).unwrap_or(usize::MAX);
         // one row past the evaluator's cap tells it the table is larger
@@ -308,6 +313,14 @@ impl Navigator {
             return Err(client::limit(format!(
                 "{PRODUCT}: {shown} has more than {max_rows} rows"
             )));
+        }
+        // (the server was told the limit, and may have left out the files past it)
+        if rows.len() >= limit {
+            self.cut = Some(format!(
+                "Delta Sharing: the table `{share}.{schema}.{table}` is read up to the call's row limit, {limit} rows, and \
+                 may hold more: raise rowLimitHint in the options of {} to have them all",
+                crate::FUNCTION
+            ));
         }
         Ok(RemoteRows { columns, rows })
     }
@@ -460,6 +473,10 @@ impl Source for Navigator {
         columns_of(&m, &format!("the table `{share}.{schema}.{table}`"))
     }
 
+    fn cut(&mut self) -> Option<String> {
+        self.cut.clone()
+    }
+
     fn fetch(&mut self, q: &RemoteQuery, max_rows: usize) -> Result<RemoteRows, ConnectError> {
         if q.group.is_some() || !q.joins.is_empty() || !q.sort.is_empty() {
             return Err(unsupported(format!(
@@ -496,6 +513,9 @@ impl Source for Navigator {
             rows = kept;
         }
         if let Some(l) = q.limit {
+            if u64::try_from(rows.len()).is_ok_and(|n| n >= l) {
+                self.cut = None;
+            }
             rows.truncate(usize::try_from(l).unwrap_or(usize::MAX));
         }
         let Some(names) = &q.columns else {

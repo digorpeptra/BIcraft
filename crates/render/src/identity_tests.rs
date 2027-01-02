@@ -253,6 +253,29 @@ fn a_monospaced_title_ends_inside_the_visual() {
     assert!(end <= 400.0 - 14.0, "{end}");
 }
 
+/// A title written smaller than asked has its letters as much closer: one a third of its size had gaps wider than its letters.
+#[test]
+fn the_letters_of_a_smaller_title_are_as_much_closer() {
+    let of = |zone: Value, w: f64, h: f64| {
+        let id = json!({"title": {"show": true, "size": 40, "spacing": 8}, "titleZone": zone});
+        let k = Look::of(None, Some(&json!({"identity": id})));
+        let f = frame_of(&k, "Growth of the workshops", w, h, false).unwrap();
+        let title = f.prims.iter().find_map(|p| match p {
+            Prim::Text { size, font, .. } => Some((*size, font.spacing)),
+            _ => None,
+        });
+        title.unwrap()
+    };
+    for zone in [Value::Null, json!({"side": "top", "size": 20})] {
+        assert_eq!(of(zone.clone(), 2_000.0, 900.0), (40.0, 8.0));
+        let (size, spacing) = of(zone, 420.0, 260.0);
+        assert!(
+            size < 40.0 && (spacing / size - 0.2).abs() < 0.01,
+            "{size} {spacing}"
+        );
+    }
+}
+
 /// So does one in a zone of its own, with the line under it in the same font: each line of it is in the zone.
 #[test]
 fn a_monospaced_title_is_whole_in_its_zone() {

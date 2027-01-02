@@ -278,7 +278,8 @@ fn is_date_start(rest: &str) -> bool {
 /// The day number (from 1899-12-30, the time as the fraction) of what a `dt"…"` literal holds: `YYYY-MM-DD`,
 /// alone or before `T` or a space and `hh:mm:ss`, the month and the day of one digit or two
 /// (<https://learn.microsoft.com/dax/dax-syntax-reference>, "Date and time literal", whose example has
-/// `2015-1-9T02:30:00`). `None` for another text, a date the calendar does not have, or one past
+/// `2015-1-9T02:30:00`), the hour too, and the second with up to three decimals (Power BI Desktop 2.161.851.0,
+/// 2027-01-01). `None` for another text, a date the calendar does not have, or one past
 /// 9999-12-31 00:00:00, the last the same page gives.
 pub(crate) fn date_serial(text: &str) -> Option<f64> {
     fn part(t: &str, digits: std::ops::RangeInclusive<usize>) -> Option<i64> {
@@ -295,18 +296,30 @@ pub(crate) fn date_serial(text: &str) -> Option<f64> {
         return None;
     }
     let day = calendar::serial_of_valid(part(y, 4..=4)?, part(m, 1..=2)?, part(d, 1..=2)?)?;
-    let mut seconds = 0;
+    let (mut seconds, mut millis) = (0, 0);
     if let Some(time) = time {
+        let (time, fraction) = match time.split_once('.') {
+            Some((t, f)) => (t, Some(f)),
+            None => (time, None),
+        };
         let mut parts = time.split(':');
-        for most in [23, 59, 59] {
-            let n = part(parts.next()?, 2..=2).filter(|n| *n <= most)?;
+        for (least, most) in [(1, 23), (2, 59), (2, 59)] {
+            let n = part(parts.next()?, least..=2).filter(|n| *n <= most)?;
             seconds = seconds * 60 + n;
         }
         if parts.next().is_some() {
             return None;
         }
+        if let Some(f) = fraction {
+            millis = part(&format!("{f:0<3}"), 3..=3).filter(|_| !f.is_empty())?;
+        }
     }
-    let serial = day as f64 + seconds as f64 / 86_400.0;
+    // (a whole second is divided by those of a day, as `TIME` does)
+    let serial = day as f64
+        + match millis {
+            0 => seconds as f64 / 86_400.0,
+            n => (seconds * 1000 + n) as f64 / 86_400_000.0,
+        };
     (calendar::SERIAL_MIN as f64..=calendar::SERIAL_MAX as f64)
         .contains(&serial)
         .then_some(serial)

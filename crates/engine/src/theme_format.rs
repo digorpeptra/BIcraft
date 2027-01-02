@@ -1,4 +1,4 @@
-//! Renderer formatting keys (M9.6, `docs/dev/interface.md`, "Formatting keys for the renderer"): data label
+//! Renderer formatting keys (M9.6, `docs/dev/viewer.md`, "Formatting keys for the renderer"): data label
 //! units, precision, position, density and background; line markers, style and steps; the new
 //! card's accent bar, callout, label, reference labels, layout and image; gauge axis bounds and
 //! callout; pie/donut slices. Resolved like the other `format` keys: the theme's visual styles
@@ -378,6 +378,43 @@ const MAP_NAMES: &Spec = &[
 const MAP_STYLES: &Spec = &[
     ("theme", "mapTheme", K::Plain),
     ("labels", "showLabels", K::Plain),
+];
+
+/// The ground of a chart's plot (`plotArea`), its image apart (`crate::images`).
+const PLOT_AREA: &Spec = &[
+    ("color", "color", K::Plain),
+    ("color_transparency", "colorTransparency", K::Num),
+    ("transparency", "transparency", K::Num),
+];
+
+/// A map's heat map (`heatMap`), an Azure map's (`heatMapLayer`), and the clusters of its bubbles (`bubbleLayer`).
+const MAP_HEAT: &Spec = &[
+    ("show", "show", K::Plain),
+    ("color0", "color0", K::Plain),
+    ("color50", "color50", K::Plain),
+    ("color100", "color100", K::Plain),
+    ("radius", "filterRadius", K::Num),
+    ("unit", "unit", K::Lower),
+    ("transparency", "transparency", K::Num),
+];
+const AZURE_HEAT: &Spec = &[
+    ("show", "show", K::Plain),
+    ("color0", "heatMapColorLow", K::Plain),
+    ("color50", "heatMapColorCenter", K::Plain),
+    ("color100", "heatMapColorHigh", K::Plain),
+    ("radius", "heatMapRadius", K::Num),
+    ("unit", "heatMapRadiusUnit", K::Lower),
+    ("by_size", "heatMapUseSize", K::Plain),
+    ("transparency", "mapTransparency", K::Num),
+];
+const AZURE_CLUSTERS: &Spec = &[
+    ("show", "clusteringEnabled", K::Plain),
+    ("bubbles", "show", K::Plain),
+    ("color", "clusteredBubbleFillColor", K::Plain),
+    ("text_color", "clusteredBubbleFontColor", K::Plain),
+    ("font_size", "clusteredBubbleFontSize", K::Num),
+    ("radius", "clusteredBubbleRadius", K::Num),
+    ("transparency", "clusteredBubbleTransparency", K::Num),
 ];
 
 /// Whether a visual object entry applies to the whole visual: no selector, or the `default`
@@ -809,6 +846,11 @@ pub(super) fn add(o: &mut Map<String, Value>, v: &Visual, theme: Option<&Theme>)
             o.insert("kpi".into(), Value::Object(k));
         }
     }
+    if v.visual_type.as_deref().is_some_and(crate::rich::has_plot_image)
+        && let Some(x) = collect(v, theme, "plotArea", PLOT_AREA)
+    {
+        o.insert("plot_area".into(), Value::Object(x));
+    }
     if is_type(v, &["funnel"])
         && let Some(x) = collect(v, theme, "percentBarLabel", &[("percent_bar", "show", K::Plain)])
     {
@@ -836,6 +878,17 @@ pub(super) fn add(o: &mut Map<String, Value>, v: &Visual, theme: Option<&Theme>)
             }
         }
     }
+    for (kind, key, object, spec) in [
+        ("map", "map_heat", "heatMap", MAP_HEAT),
+        ("azureMap", "map_heat", "heatMapLayer", AZURE_HEAT),
+        ("azureMap", "map_clusters", "bubbleLayer", AZURE_CLUSTERS),
+    ] {
+        if is_type(v, &[kind])
+            && let Some(x) = collect(v, theme, object, spec)
+        {
+            o.insert(key.into(), Value::Object(x));
+        }
+    }
     if let Some(x) = collect(v, theme, "seriesLabels", END_LABELS) {
         o.insert("end_labels".into(), Value::Object(x));
     }
@@ -852,7 +905,8 @@ pub(super) fn add(o: &mut Map<String, Value>, v: &Visual, theme: Option<&Theme>)
         if drawing != bicraft_render::crowd::Drawing::Auto {
             sc.insert("drawing".into(), json!(drawing.as_str()));
         }
-        let shown = crate::preview::scatter::volume(v);
+        let of_theme = crate::preview::scatter::theme_volume(v, theme).and_then(|n| usize::try_from(n).ok());
+        let shown = of_theme.unwrap_or_else(|| crate::preview::scatter::volume(v));
         if shown != bicraft_render::crowd::USUAL {
             sc.insert("data_volume".into(), json!(shown));
         }

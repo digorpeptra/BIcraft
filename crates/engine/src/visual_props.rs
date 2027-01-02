@@ -1040,6 +1040,7 @@ const TITLE: Group = Group {
         ("bold", "bold", Kind::Bool),
         ("italic", "italic", Kind::Bool),
         ("underline", "underline", Kind::Bool),
+        ("wrap", "titleWrap", Kind::Bool),
         ("font_family", "fontFamily", Kind::Text),
     ],
     shorthand: Shorthand::TextShow,
@@ -1119,6 +1120,7 @@ const GROUPS: &[Group] = &[
             ("bold", "bold", Kind::Bool),
             ("italic", "italic", Kind::Bool),
             ("underline", "underline", Kind::Bool),
+            ("wrap", "titleWrap", Kind::Bool),
             ("font_family", "fontFamily", Kind::Text),
         ],
         shorthand: Shorthand::TextShow,
@@ -3196,7 +3198,7 @@ pub(crate) fn extract_filters(cfg: Option<&Value>) -> Option<Value> {
     }
 }
 
-/// One filter card of a `filterConfig` as the snapshot lists it (docs/dev/interface.md, "Filter cards"): `{name,
+/// One filter card of a `filterConfig` as the snapshot lists it (docs/dev/viewer.md, "Filter cards"): `{name,
 /// field, kind, table, column | measure, function, type, condition, how_created,
 /// hidden, locked, single_select}`. `type` is `basic`, `advanced`, `topn` or `relative` for a condition BIcraft reads,
 /// `include` or `exclude` for an Include or Exclude card (`kind: points`, the condition
@@ -3557,6 +3559,7 @@ const TITLE_FLAT: &[&str] = &[
     "bold",
     "italic",
     "underline",
+    "wrap",
     "font_family",
 ];
 
@@ -3574,7 +3577,7 @@ pub(crate) fn visual_set_title(s: &mut Session, p: &Value) -> Result<Value, Stri
         (None, true) => {
             return Err(
                 "missing parameter `title` (a string, an object, or null to remove it) or one of \
-                 show, font_size, color, alignment, bold, italic, underline, font_family"
+                 show, font_size, color, alignment, bold, italic, underline, wrap, font_family"
                     .into(),
             );
         }

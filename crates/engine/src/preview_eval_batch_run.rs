@@ -1719,7 +1719,7 @@ impl<'r, 'c, 'a> Run<'r, 'c, 'a> {
 
     /// The row contexts of `c` that filter something in the end: the columns of the others are all replaced by a filter argument, or
     /// by a row further in (`RANKX(ALL(T[Key]), [M])` in the rows of `T[Key]`).
-    fn left_as_filters<'x>(&self, c: &'x Calc) -> Vec<&'x super::plan::Turned> {
+    pub(super) fn left_as_filters<'x>(&self, c: &'x Calc) -> Vec<&'x super::plan::Turned> {
         // (`ALLSELECTED` of columns that no row is on gives back none of the filters that a row takes the place of)
         let goes_back = |cols: &Option<HashSet<ColId>>| {
             let on = |r: &super::plan::Turned| {
@@ -4807,6 +4807,8 @@ fn is_filtered(ctx: &Ctx, cols: &HashSet<ColId>) -> bool {
 
 #[path = "preview_eval_batch_cells.rs"]
 mod cells;
+#[path = "preview_eval_batch_cut.rs"]
+mod cut;
 
 #[cfg(test)]
 pub(super) use cells::{counted, in_cells};

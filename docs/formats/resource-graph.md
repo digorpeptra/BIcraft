@@ -76,7 +76,7 @@ with `Authorization: Bearer <token>` and the JSON body `{query, subscriptions?,
 managementGroups?, options: {$top: 1000, resultFormat: "table", $skipToken?}}`.
 
 - `resultTruncated` true (the default): one request, its rows (at most 1000), as the connector
-  page describes.
+  page describes. Where the service counts more records, a load and a preview say how many are missing.
 - `resultTruncated` false: the `$skipToken` of each answer is sent back until an answer has none.
   An answer marked `resultTruncated` without a skip token while `totalRecords` counts more records
   than were returned (a query Resource Graph cannot page: Learn names `limit`, `take`, `sample` and

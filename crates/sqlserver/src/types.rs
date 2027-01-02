@@ -256,9 +256,23 @@ impl TypeInfo {
         matches!(self.code, DECIMAL | NUMERIC | DECIMALN | NUMERICN) && self.scale == 0
     }
 
+    /// A `decimal` of at most four decimals, or an amount of money.
+    pub fn is_cents(&self) -> bool {
+        match self.code {
+            DECIMAL | NUMERIC | DECIMALN | NUMERICN => self.scale <= 4,
+            MONEY | MONEY4 | MONEYN => true,
+            _ => false,
+        }
+    }
+
     /// A character type read in a code page (`char`, `varchar`, `text`).
     pub fn is_ansi_text(&self) -> bool {
         matches!(self.code, BIGVARCHR | BIGCHAR | TEXT)
+    }
+
+    /// Whether the type is `datetime`, which counts 300ths of a second.
+    pub fn counts_300ths(&self) -> bool {
+        self.code == DATETIME || (self.code == DATETIMN && self.len == 8)
     }
 
     /// The type of a text the query itself writes as `nvarchar`.

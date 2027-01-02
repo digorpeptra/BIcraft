@@ -6,7 +6,7 @@ says so in `data.scatter`. The renderer draws what it is told (`crates/render/sr
 | `mode` | When | What is drawn |
 |---|---|---|
 | none | up to 10,000 points (`crowd::MANY`) | each point |
-| `sample` | Power BI's chart, more points than it shows (`general.dataVolume`), up to 10,000 | that many of them; a map at a latitude and a longitude does the same past 3,500 |
+| `sample` | Power BI's chart, more points than it shows (`general.dataVolume`, the chart's or else its theme's), up to 10,000 | that many of them; a map does the same past 3,500 (`preview_places.rs`: by the names of places it looks each of them up), and so do small multiples, which share 10,000 points, each panel keeping its own |
 | `heat` | more than 10,000 | a heat map |
 | `points` | more than 10,000, and they were asked for one by one | up to 100,000, a sample past that, with a warning |
 
@@ -14,6 +14,7 @@ says so in `data.scatter`. The renderer draws what it is told (`crates/render/sr
 - **Points far from the others stay points**: two at most in a cell, and none in the six around it. They are the first `far` rows of `data.rows`. The cells and they add up to every point.
 - **A sample** keeps a point of each part of the plot and those at the ends of the axes. The same rows give the same points.
 - **What is said of the points comes from them all**, never from those drawn: axes, averages, medians, trend lines, shares of quadrants and zones, histograms.
+- **"Show value as" and visual calculations** are worked out first, over every row; the points are then chosen at the values shown. The frames of a play axis are points of one plot.
 - **A click on a cell** names the cell; the engine finds its rows and selects them. When the data changed since the drawing (`seal`), the click is refused.
 - **A highlight** counts the points it keeps in each cell (`lit`); a cell without one is dimmed.
 - **The choice of the reader** is `view.interact` `scatter_drawing`, kept until the report is closed. The author's is `density.mode` in Scatter+, and `visual.format {drawing}` for Power BI's chart: an annotation that Power BI does not read.

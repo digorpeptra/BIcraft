@@ -74,7 +74,8 @@ billing account) answers with the service's error when it is read.
 
 Every request carries `api-version=2026-06-01`. List answers are `{"value": [...], "nextLink":
 …}`; the connector follows `nextLink` (an absolute URL that must stay on the endpoint's scheme,
-host and port, never the same link twice) up to the page bound. A 204 answer is an empty table.
+host and port, never the same link twice) up to the page bound. A 204 answer is an empty table. An `error` beside the items,
+or in place of one, is an error of the query.
 
 **Columns.** Each table's columns are its item's `properties`, in the order and with the types of
 the REST reference: `string` text, `number` a double, `integer` a 64-bit whole number, `boolean`

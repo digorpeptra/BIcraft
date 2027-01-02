@@ -150,7 +150,7 @@ The licence asks for GeoNames' name: the map says "Made with Natural Earth, GeoN
 and the packaged BIcraft Map carries it in its description and its source.
 
 The browser app asks its server for these files and for the 1:50m layers when a map first needs
-them ([interface.md](../dev/interface.md#parts-loaded-when-asked-for)); until then the map says that it is loading.
+them ([interface.md](../dev/browser-app.md#parts-loaded-when-asked-for)); until then the map says that it is loading.
 
 ### The open basemap's detailed layers (2026-11-24)
 
@@ -228,6 +228,23 @@ section writes to the file.
 Each bubble and matched area is a hit: a click sends `view.interact select` with its location
 (and legend) values, which cross-filters the page as other visuals do; the tooltip lists the
 row's fields. Unmatched areas show their first key.
+
+### Heat map and clusters
+
+`crates/render/src/map_layers.rs`; the settings are those of the public theme schema, the drawing is BIcraft's own.
+
+| Setting | What is drawn |
+|---|---|
+| `heatMap` of a map (`show`, `color0`, `color50`, `color100`, `filterRadius`, `unit`, `transparency`) | a heat map in place of the bubbles: each point counts for one and fades out over the radius (20 px without one; metres are turned into pixels at the map's latitude). The bubbles still answer the pointer |
+| `heatMapLayer` of an Azure map (`heatMapColorLow`, `…Center`, `…High`, `heatMapRadius`, `heatMapRadiusUnit`, `heatMapUseSize`, `mapTransparency`) | the same under the bubbles, which `bubbleLayer.show` turns off; with `heatMapUseSize` a point weighs as much as its size |
+| `bubbleLayer.clusteringEnabled` of an Azure map (`clusteredBubbleFillColor`, `…FontColor`, `…FontSize`, `…Radius`, `…Transparency`) | the bubbles within 50 px of one another are one with their number; one alone keeps its bubble |
+
+The intensity, the range of the zoom levels and the place among the layers are kept in the file and not drawn.
+
+### Many places
+
+A map gives up to 5,000 rows to be drawn. Past 3,500 bubbles, as many as Power BI shows, they are a sample of every place found, spread over the map ([many-points.md](../dev/many-points.md)); a filled map has one row for each
+country or region it fills. The places not found are counted from every row. Past 100,000 rows, as many evenly taken are looked up.
 
 ## Which place a name means
 

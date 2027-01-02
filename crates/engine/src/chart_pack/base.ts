@@ -19,6 +19,7 @@ import { Interactions, Target } from "./runtime/interactions";
 import { landingText, noDataText, showLanding, showMessage } from "./runtime/landing";
 import { Framed, autoTitle } from "./runtime/frame";
 import { Near, Reading } from "./runtime/near";
+import { Later } from "./runtime/selection";
 import { LegendScroll } from "./runtime/legend";
 import { HostTheme, decorate, freshData, hostTheme, iconElement, lookSvg, motionAllowed, runOf, runShape, svgOf } from "./runtime/paint";
 import { Shape, Sheet } from "./runtime/sheet";
@@ -176,6 +177,20 @@ export function idOf(host: any, cols: (RoleColumn | null)[], row: number): any {
     }
 }
 
+/** From this many rows on, a mark's ids are made when it is chosen. */
+const MANY_IDS = 50;
+
+/** The selection ids of a mark of several rows: one alone, or a list (`Later`: when it is long); undefined without one. */
+export function idsOf(host: any, cols: (RoleColumn | null)[], rows: number[]): any {
+    const all = () => rows.map((r) => idOf(host, cols, r)).filter((id) => id !== undefined);
+    // (the first tells whether the rows have any)
+    if (rows.length >= MANY_IDS) {
+        return idOf(host, cols, rows[0]) === undefined ? undefined : new Later(all);
+    }
+    const ids = all();
+    return ids.length === 0 ? undefined : ids.length === 1 ? ids[0] : ids;
+}
+
 /** The most fields the Tooltips well takes (`bicraft_render::chart_pack::MAX_TOOLTIPS`). */
 const MAX_TOOLTIPS = 10;
 
@@ -194,9 +209,9 @@ export function tooltipColumns(dataView: any): RoleColumn[] {
 
 /** The Tooltips well's lines at `row`, after a point's own lines. */
 export function tooltipLines(cols: RoleColumn[], row: number, locale: string): TooltipItem[] {
-    let out: TooltipItem[] = [];
+    const out: TooltipItem[] = [];
     for (const c of cols) {
-        out = out.concat(tipLine(c, row, locale));
+        out.push(...tipLine(c, row, locale));
     }
     return out;
 }
@@ -277,6 +292,8 @@ export function lineStyleItems(locale: string): { value: string; displayName: st
 export interface Point {
     id: any;
     tip: TooltipItem[];
+    /** Its name for a screen reader, when it is known without the lines (`tip` may then be made when it is first read). */
+    label?: string;
 }
 
 export abstract class PackVisual {
@@ -528,6 +545,7 @@ export abstract class PackVisual {
         // a data view cut by Power BI, and what the layout leaves out, are said under the drawing
         input.unread = unreadOf(this.dataView);
         input.notAdding = notAdding(this.dataView);
+        input.$most = MAX_PRIMS;
         const out = this.turn(input, said(input, this.w, this.h, this.maxRows(), (i, w, h) => this.layout(i, w, h)));
         this.frame.told(out.zones);
         const shape = svgOf(this.w, this.h, this.sheet.name);
@@ -548,7 +566,11 @@ export abstract class PackVisual {
             solid[i] = true;
         }
         const prims = out.prims;
-        for (let i = 0, n = 0; i < prims.length && n < MAX_PRIMS; i++, n++) {
+        for (let i = 0, n = 0; i < prims.length && n < 2 * MAX_PRIMS; i++, n++) {
+            if (prims[i].left) {
+                shapes.push(null);
+                continue;
+            }
             const end = contrast ? i : runOf(prims, i, hitPrims);
             if (end > i) {
                 const one = decorate(shape, prims[i], runShape(prims.slice(i, end)));
@@ -574,7 +596,7 @@ export abstract class PackVisual {
         }
         const targets: Target[] = [];
         const ids: any[] = [];
-        const tips: TooltipItem[][] = [];
+        const points: Point[] = [];
         const through: { [row: number]: boolean } = {};
         for (const hit of out.hits) {
             const el = hit.prim < shapes.length ? shapes[hit.prim] : null;
@@ -582,15 +604,14 @@ export abstract class PackVisual {
             if (el && pt) {
                 const row = ids.length;
                 // (a mark of several primitives: they fade and are chosen together)
-                for (const n of [hit.prim].concat(hit.more || [])) {
-                    const part = shapes[n];
-                    if (part) {
-                        targets.push({ row, el: part, fade: hit.fade === true, hit: hit.ring === true && !contrast });
-                    }
+                const target = (part: Shape | null) => part && targets.push({ row, el: part, fade: hit.fade === true, hit: hit.ring === true && !contrast });
+                target(el);
+                for (const n of hit.more || []) {
+                    target(shapes[n]);
                 }
                 through[row] = hit.series !== undefined && !Array.isArray(hit.tip);
                 ids.push(pt.id);
-                tips.push(pt.tip);
+                points.push(pt);
             }
         }
         shape.setAttribute("aria-label", this.interactions.summary(this.title(), ids.length));
@@ -598,8 +619,11 @@ export abstract class PackVisual {
             container: shape,
             targets,
             ids: ids.some((id) => id !== undefined) ? ids : [],
-            tooltip: (t: number) => (t >= 0 && t < tips.length ? tips[t] : []),
-            label: (t: number) => tooltipText(t >= 0 && t < tips.length ? tips[t] : []),
+            tooltip: (t: number) => (t >= 0 && t < points.length ? points[t].tip : []),
+            label: (t: number) => {
+                const pt = points[t];
+                return pt && pt.label !== undefined ? pt.label : tooltipText(pt ? pt.tip : []);
+            },
             contrast,
             rtl,
             near: this.nearOf(out, contrast, lookFlat(input.options, input.theme).text, through),

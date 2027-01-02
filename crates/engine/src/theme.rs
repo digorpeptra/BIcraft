@@ -1,4 +1,4 @@
-//! Theme and formatting for the live-viewer snapshot (M8.2, `docs/dev/interface.md`, "Formatting keys for the
+//! Theme and formatting for the live-viewer snapshot (M8.2, `docs/dev/viewer.md`, "Formatting keys for the
 //! renderer").
 //!
 //! Role: convert theme colour
@@ -1033,6 +1033,7 @@ pub(crate) fn visual_format(v: &Visual, theme: Option<&Theme>) -> Value {
                 ("color", &["fontColor"]),
                 ("background", &["background"]),
                 ("alignment", &["alignment"]),
+                ("wrap", &["titleWrap"]),
                 ("font_family", &["fontFamily"]),
                 ("bold", &["bold"]),
                 ("italic", &["italic"]),
@@ -1091,6 +1092,7 @@ pub(crate) fn visual_format(v: &Visual, theme: Option<&Theme>) -> Value {
                 ("font_size", &["fontSize"]),
                 ("color", &["fontColor"]),
                 ("alignment", &["alignment"]),
+                ("wrap", &["titleWrap"]),
                 ("font_family", &["fontFamily"]),
                 ("bold", &["bold"]),
                 ("italic", &["italic"]),

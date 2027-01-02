@@ -12,7 +12,7 @@ use std::sync::{Mutex, PoisonError};
 use bicraft_vertipaq::system::{Alike, TextStorage};
 use bicraft_vertipaq::{FEW_CHARACTERS, TextWanted};
 
-use super::{ColData, Key};
+use super::{ColData, DerivedSet, Key};
 
 /// Values of a column from which its texts are looked through.
 const FROM: Seam = Seam::new("store::sought::FROM", if cfg!(test) { 1 << 6 } else { 1 << 18 }).or(1 << 18);
@@ -66,15 +66,14 @@ impl ColData {
     /// The first code whose text is `text` as the texts of `keys` are told apart. `None`: not told so (few values, other
     /// than texts of the file, a text whose first letters do not tell it, many looked for already).
     pub fn code_of_text(&self, text: &str, keys: &TextStorage) -> Option<Option<u32>> {
-        self.look_for(&[text], keys)?;
-        let derived = self.derived.get();
+        let derived = self.derived.get_for(keys);
+        self.look_among(&derived, &[text], keys)?;
         let held = derived.sought.0.lock().unwrap_or_else(PoisonError::into_inner);
         held.get(text).copied()
     }
 
     /// [`ColData::look_for`] among texts held in memory: they are compared where they are, on every thread.
-    fn look_in_place(&self, texts: &[&str], keys: &TextStorage) -> Option<()> {
-        let derived = self.derived.get();
+    fn look_in_place(&self, derived: &DerivedSet, texts: &[&str], keys: &TextStorage) -> Option<()> {
         let held = || derived.sought.0.lock().unwrap_or_else(PoisonError::into_inner);
         let mut wanted: Vec<&str> = Vec::new();
         {
@@ -121,14 +120,18 @@ impl ColData {
     /// Looks for the codes of `texts` in one pass over the column, for [`ColData::code_of_text`] to give. `None`: not
     /// looked for so.
     pub fn look_for(&self, texts: &[&str], keys: &TextStorage) -> Option<()> {
+        self.look_among(&self.derived.get_for(keys), texts, keys)
+    }
+
+    /// [`ColData::look_for`], what is found kept in `derived`.
+    fn look_among(&self, derived: &DerivedSet, texts: &[&str], keys: &TextStorage) -> Option<()> {
         let n = self.values.len_at_most();
         if n < FROM.get() {
             return None;
         }
         if self.values.in_place() && self.values.texts() {
-            return self.look_in_place(texts, keys);
+            return self.look_in_place(derived, texts, keys);
         }
-        let derived = self.derived.get();
         let sought = || derived.sought.0.lock().unwrap_or_else(PoisonError::into_inner);
         let mut wanted: Vec<(&str, Start<'_>, Key)> = Vec::new();
         let held = sought();
@@ -210,6 +213,7 @@ impl ColData {
 
 #[cfg(test)]
 mod tests {
+    use bicraft_scan::pool::Once as _;
     use bicraft_vertipaq::{CellValue, GrowingColumn, Rows, TextRows};
 
     use super::super::CodeIndex;
@@ -266,5 +270,45 @@ mod tests {
                 "what was found is kept"
             );
         }
+    }
+
+    /// A question that began before the model's language changed goes on with the one it has: what it looks up is not
+    /// found by the questions after it.
+    #[test]
+    fn a_running_question_keeps_no_text_under_another_language() {
+        let mut rows = TextRows::with_capacity(200);
+        for i in 0..200 {
+            assert!(rows.push(&format!("É{i}")));
+        }
+        let run = &crate::pbix_struct::on_pool;
+        let mut column = GrowingColumn::default();
+        column.append_later(Rows::Texts(rows), run).unwrap();
+        let data = ColData::of_loaded(column.finish(run).unwrap()).unwrap();
+        // (`é7` is `É7` in French, and another text in English)
+        let [before, after] = ["en-US", "fr-FR"].map(|c| TextStorage::for_culture(c, false));
+        let alone = |keys: &TextStorage| {
+            let key = |v: &CellValue| Key::related(v, keys);
+            CodeIndex::new(&data.values, key).code(
+                &data.values,
+                &key(&CellValue::Text("é7".into())).unwrap(),
+                key,
+            )
+        };
+        assert_ne!(alone(&before), alone(&after));
+        assert_eq!(data.code_of_text("é7", &before), Some(alone(&before)));
+        data.derived.leave_language(after);
+        let index = |keys: &TextStorage| {
+            let key = |v: &CellValue| Key::related(v, keys);
+            let held = data.derived.get_for(keys);
+            let made = held
+                .index
+                .once(|| std::sync::Arc::new(CodeIndex::new(&data.values, key)));
+            made.code(&data.values, &key(&CellValue::Text("é7".into())).unwrap(), key)
+        };
+        // the one still running, then a new one
+        data.look_for(&["é7"], &before);
+        assert_eq!(index(&before), alone(&before));
+        assert_eq!(data.code_of_text("é7", &after), Some(alone(&after)));
+        assert_eq!(index(&after), alone(&after));
     }
 }

@@ -5,6 +5,7 @@
 "use strict";
 
 import { bare } from "./icon_list";
+import { missingImages } from "./marks";
 import { cultureOf, word } from "./strings";
 import { Look, Prim, clipTo, estW, pushCard, r2, textW, wordParts } from "./style";
 import { Notice, noticeBand } from "./zones";
@@ -89,6 +90,36 @@ export function namedCut(cuts: Cut[], key: string, names: string[]): void {
 export function sums(cuts: Cut[], input: any, added: boolean): void {
     if (added && input && Array.isArray(input.notAdding)) {
         namedCut(cuts, SUMS, input.notAdding.slice(0, 64).filter((n: any) => typeof n === "string"));
+    }
+}
+
+/** `cuts` with what is said of the images that look `k` asks for and its report does not hold. */
+export function withImages(cuts: Cut[], k: Look): Cut[] {
+    const out = cuts.slice();
+    namedCut(out, "Images not in this report: {0}", missingImages(k.id || null));
+    return out;
+}
+
+/** What `cuts` say with the marks of `prims` past the `most` a packaged visual draws (absent: no limit), its texts and its lines apart. */
+export function withMarks(cuts: Cut[], prims: Prim[], most: any): Cut[] {
+    const out = cuts.slice();
+    cut(out, "Marks not drawn: {0}", typeof most === "number" ? marksOf(prims) - most : 0);
+    return out;
+}
+
+/** How many of `prims` are marks: neither texts nor lines. */
+function marksOf(prims: Prim[]): number {
+    return prims.reduce((a, p) => (p.t === "text" || p.t === "line" ? a : a + 1), 0);
+}
+
+/** Leaves out (`left`) the marks of `prims` past the first `most`, which `withMarks` counts: the axes and the words drawn after them stay. */
+export function leaveMarks(prims: Prim[], most: any): void {
+    let n = typeof most === "number" ? marksOf(prims) - most : 0;
+    for (let i = prims.length - 1; i >= 0 && n > 0; i--) {
+        if (prims[i].t !== "text" && prims[i].t !== "line") {
+            prims[i].left = true;
+            n--;
+        }
     }
 }
 

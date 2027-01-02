@@ -41,6 +41,21 @@ function keyOf(id: any): string | null {
 /** Most pairs of ids compared one by one when no key matches. */
 const MAX_PAIRS = 100000;
 
+/** The ids of a mark of many rows (Other, a cell of a heat map), made when one is chosen: each update would make thousands nobody asks for. */
+export class Later {
+    private made: any[] | null = null;
+
+    constructor(private readonly make: () => any[]) {}
+
+    public get ids(): any[] {
+        return this.made || (this.made = this.make());
+    }
+}
+
+function plain(id: any): any {
+    return id instanceof Later ? id.ids : id;
+}
+
 /** A set of ids asked about many times: found by their keys, so a large selection over many points is not compared pair by pair. */
 class Ids {
     private readonly byKey = new Map<string, any[]>();
@@ -197,12 +212,12 @@ export class Selection {
     }
 
     public id(row: number): any {
-        const id = row >= 0 && row < this.ids.length ? this.ids[row] : undefined;
+        const id = row >= 0 && row < this.ids.length ? plain(this.ids[row]) : undefined;
         return id === null ? undefined : id;
     }
 
     private sync(ids: any[]): void {
-        this.selected = rowsOf(ids, this.ids);
+        this.selected = Array.isArray(ids) && ids.length > 0 ? rowsOf(ids, this.ids.map(plain)) : [];
         this.onChange(this.selected);
     }
 

@@ -22,13 +22,15 @@ const MAX_BYTES: u64 = 64 << 20;
 const PLACE: &str = "READY_PLACE_";
 
 /// The module of a project that gives what goes in a place, and the constant that holds it there.
-const WRITTEN: [(&str, &str); 6] = [
+const WRITTEN: [(&str, &str); 8] = [
     ("src/runtime/identity_keys.ts", "KEYS"),
     ("src/runtime/identity_keys.ts", "SECTIONS"),
     ("src/runtime/catalog.ts", "CULTURES"),
     ("src/runtime/catalog.ts", "REGIONS"),
     ("src/runtime/catalog.ts", "WORDS"),
     ("src/map_data.ts", "MAP_DATA"),
+    ("src/map_data.ts", "MAP_POSTALS"),
+    ("src/map_data.ts", "MAP_TOWNS"),
 ];
 
 /// The scripts as pieces, and the runs of pieces (the first, how many) of each script by the name of its visual.

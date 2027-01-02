@@ -50,6 +50,91 @@ fn bubbles(ty: &str) -> Value {
                    json!([["Paris", 48.85, 2.35, 50], ["Lyon", 45.76, 4.83, 10], ["Lille", 50.63, 3.06, 5]]))})
 }
 
+/// A heat map is the hottest where the most points are, in the colours and within the radius set, and its points still
+/// answer the pointer; an Azure map keeps its bubbles over it.
+#[test]
+fn a_map_draws_its_heat_map() {
+    let rows = json!([
+        ["A", 48.85, 2.35, 1],
+        ["B", 48.86, 2.36, 1],
+        ["C", 48.84, 2.34, 1],
+        ["D", 43.3, 5.4, 1]
+    ]);
+    let of = |ty: &str, heat: Value| {
+        let mut v = bubbles(ty);
+        v["data"]["rows"] = rows.clone();
+        v["format"] = json!({"map_heat": heat});
+        render(&snap(json!([v]), ""))
+    };
+    let heat = |show: bool| json!({"show": show, "color0": "#0000FF", "color50": "#00FF00", "color100": "#FF0000", "radius": 60});
+    for ty in ["map", "azureMap"] {
+        let (img, plain) = (of(ty, heat(true)), of(ty, heat(false)));
+        let place = |name: &str| {
+            let h = img
+                .hits
+                .iter()
+                .find(|h| h.tip.iter().any(|(_, v)| v == name))
+                .unwrap();
+            match h.shape {
+                hits::HitShape::Circle { cx, cy, r } => (cx, cy, r),
+                _ => panic!("{h:?}"),
+            }
+        };
+        let at = |img: &PageImage, x: f32, y: f32| {
+            let pm = tiny_skia::Pixmap::decode_png(&img.png).unwrap();
+            let c = pm
+                .pixel((x * img.scale) as u32, (y * img.scale) as u32)
+                .unwrap()
+                .demultiply();
+            (i32::from(c.red()), i32::from(c.green()), i32::from(c.blue()))
+        };
+        // (beside the bubbles an Azure map has over it)
+        let (x, y, r) = place("A");
+        let hot = at(&img, x + r + 4.0, y);
+        let (x, y, r) = place("D");
+        let cold = at(&img, x + r + 4.0, y);
+        assert!(hot.0 > hot.2 + 60, "{ty}: red among the three: {hot:?}");
+        assert!(
+            cold.2 > cold.0 || cold.1 > cold.0,
+            "{ty}: not red at the one alone: {cold:?}"
+        );
+        assert_eq!(
+            at(&img, x + 70.0, y),
+            at(&plain, x + 70.0, y),
+            "{ty}: nothing past the radius"
+        );
+    }
+}
+
+/// Bubbles close to one another are one with their number, and each alone keeps its own.
+#[test]
+fn an_azure_map_gathers_its_bubbles() {
+    let rows = json!([
+        ["A", 48.85, 2.35, 1],
+        ["B", 48.86, 2.36, 1],
+        ["C", 48.84, 2.34, 1],
+        ["D", 43.3, 5.4, 1]
+    ]);
+    let of = |clusters: Value| {
+        let mut v = bubbles("azureMap");
+        v["data"]["rows"] = rows.clone();
+        v["format"] = json!({"map_clusters": clusters});
+        render(&snap(json!([v]), ""))
+    };
+    let circles = |img: &PageImage| {
+        let all = img
+            .hits
+            .iter()
+            .filter(|h| matches!(h.shape, hits::HitShape::Circle { .. }));
+        all.count()
+    };
+    let img = of(json!({"show": true}));
+    assert_eq!(circles(&img), 2);
+    assert!(texts(&img).iter().any(|t| t == "3"), "{:?}", texts(&img));
+    let img = of(json!({"show": false}));
+    assert_eq!(circles(&img), 4);
+}
+
 #[test]
 fn bubble_maps_draw_offline_and_select_their_locations() {
     for ty in ["map", "azureMap", "filledMap"] {
