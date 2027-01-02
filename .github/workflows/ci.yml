@@ -19,14 +19,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false, path: probe }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { persist-credentials: false, ref: ci/day-0164l, path: tree }
+        with: { persist-credentials: false, ref: ci/day-0164m, path: tree }
       - run: rustup toolchain install 1.99.1 --profile minimal --no-self-update && rustup default 1.99.1
       - name: with the correction, then without
         working-directory: tree
         run: |
           t() { cargo test --locked -p bicraft-engine --lib -- "$@" 2>&1 | grep -v Compiling | tail -n 60 | cut -c1-900 || true; }
-          echo "=== WITH"; t a_measure_of_rows_between_limits_is_under_the_filters_around
-          for s in 1514013526 1514023500; do export BICRAFT_FUZZ_SEED=$s BICRAFT_FUZZ_CASES=2400 BICRAFT_FUZZ_FAILURES=20; t a_body_over_chosen_rows_reads_the_context_of_the_cell; done
+          echo "=== WITH"; t conditions_tests
+          t a_condition_that_asks_what_is_filtered
+          for s in 1514013710 1514023500 1600000001; do export BICRAFT_FUZZ_SEED=$s BICRAFT_FUZZ_CASES=2400 BICRAFT_FUZZ_FAILURES=20; t conditions_tests; t a_body_over_chosen_rows_reads_the_context_of_the_cell; done
           unset BICRAFT_FUZZ_SEED BICRAFT_FUZZ_CASES BICRAFT_FUZZ_FAILURES
-          cp ../probe/old_between.rs crates/engine/src/preview_eval_batch_between.rs
-          echo "=== WITHOUT"; t a_measure_of_rows_between_limits_is_under_the_filters_around
+          cp ../probe/old_kept.rs crates/engine/src/preview_eval_batch_kept.rs
+          cp ../probe/old_filters.rs crates/engine/src/preview_eval_batch_filters.rs
+          echo "=== WITHOUT"; t a_condition_that_asks_what_is_filtered
