@@ -23,7 +23,7 @@
 //! Role: filter rows (direct-query)
 
 use bicraft_model::NameCase;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -900,6 +900,8 @@ struct Field {
     double: bool,
     /// Whole numbers or days that the model holds as its source does.
     same: bool,
+    /// Amounts, not whole at the source: the same where that one holds four decimals at most.
+    amount: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -996,6 +998,7 @@ impl<'w> Writer<'w> {
             source,
             kind,
             double: src.ty == DataType::Double,
+            amount: c.data_type == DataType::Decimal && kind == (Kind::Number { exact: false }),
             real: c.data_type == DataType::Double && kind == (Kind::Number { exact: false }),
             same: kind == Kind::Day
                 || c.data_type != DataType::Double && kind == (Kind::Number { exact: true }),
@@ -1159,7 +1162,11 @@ impl<'w> Writer<'w> {
             (Some(f), None) => (f, rhs, false),
             (None, Some(f)) => (f, lhs, true),
             (Some(f), Some(g)) => {
-                return match self.two_columns(&f, &g, op, want) {
+                let told = match (f.kind, g.kind) {
+                    (Kind::Text, Kind::Text) => self.two_texts(eng, &f, &g, op, want),
+                    _ => self.two_columns(&f, &g, op, want),
+                };
+                return match told {
                     Some(w) => w,
                     None => self.other(eng, e, want),
                 };
@@ -1193,8 +1200,12 @@ impl<'w> Writer<'w> {
             "<>=" => ("<>", true),
             o => (o, false),
         };
-        let exact = f.same && g.same && f.kind == g.kind;
         let numbers = |f: &Field| matches!(f.kind, Kind::Number { .. });
+        // (`Currency.From` goes to a source for a column of four decimals at most alone: where one holds more, what is
+        // written here is taken by none, and the rows are read)
+        let amounts =
+            self.exact && (f.amount || g.amount) && [f, g].iter().all(|c| c.amount || c.same && numbers(c));
+        let exact = amounts || f.same && g.same && f.kind == g.kind;
         let rounded =
             want && numbers(f) && numbers(g) && f.double == g.double && matches!(op, "<" | ">" | "<>");
         if !exact && !rounded {
@@ -1202,12 +1213,21 @@ impl<'w> Writer<'w> {
         }
         self.wider |= !exact;
         let (a, b) = (&f.m, &g.m);
-        let both = Wide::If(format!("({a} <> null and {b} <> null and {a} {op} {b})"));
+        let held = |f: &Field| match amounts && f.amount {
+            true => format!("Currency.From({})", f.m),
+            false => f.m.clone(),
+        };
+        let both = Wide::If(format!(
+            "({a} <> null and {b} <> null and {} {op} {})",
+            held(f),
+            held(g)
+        ));
         // (one of them a blank: by `==` no number's equal)
         let beside = |null: &Field, held: &Field, op: &str| -> Option<Wide> {
             let of = match strict {
                 true if op == "=" => Wide::Never,
                 true => Wide::Every,
+                false if amounts => Wide::If(format!("({} {op} 0)", held.m)),
                 false => number(held, op, 0.0)?,
             };
             let when = Wide::If(format!("({} = null and {} <> null)", null.m, held.m));
@@ -1219,6 +1239,58 @@ impl<'w> Writer<'w> {
         };
         let one = beside(f, g, other_way(op))?.or(beside(g, f, op)?);
         Some(both.or(one).or(blanks))
+    }
+
+    /// The rows for which `f op g` is TRUE (`want`) or is not, of two texts of the table: the pairs that its source holds are
+    /// asked for, each judged here, and those it holds for are named.
+    fn two_texts(
+        &mut self,
+        eng: &Engine<'_, '_>,
+        f: &Field,
+        g: &Field,
+        op: &str,
+        want: bool,
+    ) -> Option<Wide> {
+        const MOST_GROUPS: usize = 64;
+        let (s, model) = (eng.ctx.s, eng.model);
+        let pairs = dq::text_pairs(s, model, self.table, [&f.source, &g.source])?;
+        let storage = crate::datasrc::text_storage(model, true);
+        let lang = TextOrder::for_culture(model.culture.as_deref());
+        let held = |t: &Option<String>| match t {
+            Some(t) => V::Text(storage.stored(t).into_owned()),
+            None => V::Blank,
+        };
+        // the texts beside each, then those that have the same beside them
+        let mut beside: BTreeMap<&Option<String>, BTreeSet<&Option<String>>> = BTreeMap::new();
+        let mut kept = 0usize;
+        for [a, b] in pairs.iter() {
+            if compares(lang, op, &held(a), &held(b))? == want {
+                beside.entry(a).or_default().insert(b);
+                kept += 1;
+            }
+        }
+        let mut alike: BTreeMap<BTreeSet<&Option<String>>, Vec<&Option<String>>> = BTreeMap::new();
+        for (a, with) in beside {
+            alike.entry(with).or_default().push(a);
+        }
+        if kept > most_keys() || alike.len() > MOST_GROUPS {
+            return None;
+        }
+        let named = |f: &Field, texts: &mut dyn Iterator<Item = &Option<String>>| {
+            let (mut list, mut null) = (Vec::new(), Wide::Never);
+            for t in texts {
+                match t {
+                    Some(t) => list.push(dq::m_text(t)),
+                    None => null = Wide::If(format!("({} = null)", f.m)),
+                }
+            }
+            let lists = list.chunks(MAX_LISTED).map(|l| listing(f, l)).collect();
+            together(lists, false).or(null)
+        };
+        let groups = alike
+            .into_iter()
+            .map(|(with, of)| named(f, &mut of.into_iter()).and(named(g, &mut with.into_iter())));
+        Some(together(groups.collect(), false))
     }
 
     /// The rows whose `f` may be `op` `v` (`<>=`: the contrary of `==`); `None`: not written.
@@ -1251,11 +1323,6 @@ impl<'w> Writer<'w> {
                     true => op == "<>",
                     false => compares(TextOrder::default(), op, &V::Blank, v)?,
                 };
-                // (what is no number is equal to any for DAX, and to none for a source: neither below nor above)
-                let odd = match f.real && matches!(op, "=" | ">=" | "<=") {
-                    true => Wide::If(format!("(({0} <= 0 or {0} > 0 or {null}) <> true)", f.m)),
-                    false => Wide::Never,
-                };
                 // (the last digits of a number and a time are the source's own)
                 let told = match f.kind {
                     Kind::Number { exact: false } if self.exact => self.fraction(eng, f, op, x),
@@ -1268,17 +1335,15 @@ impl<'w> Writer<'w> {
                     Some(w) => w,
                     None => number(f, op, x)?,
                 };
-                Some(
-                    match (written, blank) {
-                        (Wide::Never, true) => Wide::If(format!("({null})")),
-                        // (`<>` alone keeps null)
-                        (Wide::Every, false) => Wide::If(format!("({some})")),
-                        (Wide::If(m), true) if op != "<>" => Wide::If(format!("({m} or {null})")),
-                        (Wide::If(m), false) if op == "<>" => Wide::If(format!("({m} and {some})")),
-                        (w, _) => w,
-                    }
-                    .or(odd),
-                )
+                // (what is no number is equal to none, for DAX as for a source: G942)
+                Some(match (written, blank) {
+                    (Wide::Never, true) => Wide::If(format!("({null})")),
+                    // (`<>` alone keeps null)
+                    (Wide::Every, false) => Wide::If(format!("({some})")),
+                    (Wide::If(m), true) if op != "<>" => Wide::If(format!("({m} or {null})")),
+                    (Wide::If(m), false) if op == "<>" => Wide::If(format!("({m} and {some})")),
+                    (w, _) => w,
+                })
             }
             Kind::Text => {
                 let v = match v {

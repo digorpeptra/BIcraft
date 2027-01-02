@@ -196,12 +196,20 @@ fn every_type_is_read_as_the_server_shows_it() {
     }
     let v = srv.load(&srv.m("BICRAFT_TYPES_VIEW", "T")).unwrap();
     assert_eq!(v.row_count(), 2);
-    // (large objects are not read: the refusal names the column)
-    let e = srv
-        .sql("SELECT TO_CLOB('x') AS doc FROM dual")
-        .unwrap_err()
-        .to_string();
-    assert!(e.contains("DOC") && e.contains("large object"), "{e}");
+    // large objects, whole
+    let t = srv
+        .sql("SELECT TO_CLOB(RPAD('x', 4000, 'é')) || RPAD('y', 4000, 'z') AS doc, TO_NCLOB('né') AS note FROM dual")
+        .unwrap();
+    let doc = format!("x{}y{}", "é".repeat(1999), "z".repeat(3999));
+    assert_eq!(t.column("NOTE").unwrap().values, [text("né")]);
+    let CellValue::Text(got) = &t.column("DOC").unwrap().values[0] else {
+        panic!("no text")
+    };
+    assert!(
+        got.starts_with('x') && got.ends_with(&doc[doc.len() - 4000..]),
+        "{}",
+        got.len()
+    );
     srv.run("DROP VIEW bicraft_types_view;\nDROP TABLE bicraft_types");
 }
 

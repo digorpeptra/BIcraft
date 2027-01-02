@@ -172,6 +172,7 @@ pub(crate) fn template_new(s: &mut Session, p: &Value) -> Result<Value, String> 
     let results = s
         .batch_atomic_with(steps, resolve_added)
         .map_err(|(i, e, _)| format!("template `{id}` step {i}: {e}"))?;
+    name_fields(s, lang.culture());
     // a new document, as after model.new: nothing to undo into the template's steps
     crate::history::forget(s);
     let pages: Vec<String> = s
@@ -190,6 +191,42 @@ pub(crate) fn template_new(s: &mut Session, p: &Value) -> Result<Value, String> 
         "shifted_months": months,
         "as_of": iso_text(plan.as_of(anchor)),
     }))
+}
+
+/// Writes in each visual the names its fields have in the language `culture` of the template. Power BI Desktop
+/// shows a field under its name in the model, which is English, where the visual gives it no other (G1493).
+fn name_fields(s: &mut Session, culture: &str) {
+    let Some(captions) = s
+        .model
+        .as_ref()
+        .and_then(|m| crate::translations::Captions::of(m, culture).ok())
+    else {
+        return;
+    };
+    let Ok(lang) = crate::ui_lang::UiLanguage::parse(culture) else {
+        return;
+    };
+    let (model, report) = (s.model.as_ref(), s.report.as_mut());
+    let text = |t: &str, c: &str| {
+        model
+            .and_then(|m| m.table(t)?.column(c))
+            .is_some_and(|c| c.data_type == bicraft_model::DataType::String)
+    };
+    for v in report
+        .into_iter()
+        .flat_map(|r| &mut r.pages)
+        .flat_map(|p| &mut p.visuals)
+    {
+        let Some(translated) = captions.translate_visual(v) else {
+            continue;
+        };
+        let labels = crate::ui_lang::field_labels(&lang, &translated, &text);
+        for ((b, t), label) in v.fields.iter_mut().zip(&translated.fields).zip(labels) {
+            if b.display_name.is_none() && b.field != t.field {
+                b.display_name = label;
+            }
+        }
+    }
 }
 
 /// Months to move a template's data so that its as-of date `anchor` falls in the last complete

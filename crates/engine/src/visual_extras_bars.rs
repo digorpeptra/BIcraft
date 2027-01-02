@@ -9,7 +9,7 @@
 //! choice, not checked against a file Power BI Desktop saved (docs/gaps.md G56).
 
 use bicraft_report::FieldRef;
-use bicraft_report::query::{field_json, field_ref};
+use bicraft_report::query::field_json;
 
 use super::*;
 use crate::refs::is_value_field;
@@ -188,7 +188,7 @@ fn error_range(upper: Option<&FieldRef>, lower: Option<&FieldRef>, relative: boo
 /// The bound of `{expr: <field>}`: a measure or an aggregation.
 fn decode_bound(v: &Value) -> Option<FieldRef> {
     let o = v.as_object().filter(|o| o.len() == 1)?;
-    let f = field_ref(o.get("expr"));
+    let f = crate::preview::own::named(o.get("expr"));
     is_value_field(&f).then_some(f)
 }
 

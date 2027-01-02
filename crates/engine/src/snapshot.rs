@@ -1,5 +1,5 @@
 //! [`Session::snapshot`]: the whole session as one JSON document for the live viewer
-//! (`docs/dev/interface.md`, "The snapshot", version 1).
+//! (`docs/dev/viewer.md`, "The snapshot", version 1).
 //!
 //! A snapshot never fails: anything that cannot be computed becomes an `error` field. Lists are
 //! capped by [`SnapshotLimits`]; a capped list sets `"truncated": true` on its parent object.
@@ -24,7 +24,7 @@ use crate::theme::{self, Theme};
 use crate::ui_lang::{self, UiLanguage};
 use crate::{Session, Source};
 
-/// Version of the snapshot JSON (`docs/dev/interface.md`, "The snapshot").
+/// Version of the snapshot JSON (`docs/dev/viewer.md`, "The snapshot").
 pub const SNAPSHOT_VERSION: u32 = 1;
 
 /// Caps on the lists a snapshot carries, so a huge model or report cannot produce a huge page.
@@ -187,19 +187,19 @@ impl Session {
     }
 
     /// Work to run after a command's answer is sent, off the command's path: it starts the
-    /// background jobs that build report-derived aggregations (`docs/dev/engine.md`,
+    /// background jobs that build report-derived aggregations (`docs/dev/kept-results.md`,
     /// "When they are built and dropped"). Cheap when there is nothing to do; servers call it after each answer.
     pub fn background_work(&self) {
         crate::preview::background_work(self);
     }
 
-    /// Keeps for the next session what the questions of this one found of whole columns (`docs/dev/engine.md`,
+    /// Keeps for the next session what the questions of this one found of whole columns (`docs/dev/kept-results.md`,
     /// "Facts of a column"): for a command that ends after its answer, where [`Session::background_work`] would not end.
     pub fn keep_what_was_found(&self) {
         crate::preview::write_facts(self);
     }
 
-    /// The session as a version-1 viewer snapshot (`docs/dev/interface.md`, "The snapshot"), with the default
+    /// The session as a version-1 viewer snapshot (`docs/dev/viewer.md`, "The snapshot"), with the default
     /// [`SnapshotLimits`]. Never fails: errors become fields.
     pub fn snapshot(&self) -> Value {
         self.snapshot_with(&SnapshotLimits::default())
@@ -1555,10 +1555,13 @@ fn report_json(
         .iter()
         .filter(shown)
         .take(NAMES)
-        .map(|m| json!({"table": m.entity, "name": m.name}))
+        .map(|m| match m.raw.get("hidden").and_then(Value::as_bool) {
+            Some(true) => json!({"table": m.entity, "name": m.name, "hidden": true}),
+            _ => json!({"table": m.entity, "name": m.name}),
+        })
         .collect();
     o.insert("measures".into(), Value::Array(measures));
-    // the report settings the interactions follow (docs/dev/interface.md, "Edit interactions")
+    // the report settings the interactions follow (docs/dev/viewer.md, "Edit interactions")
     // and the other report settings (`report.settings`, report_settings.rs)
     let mut settings = crate::report_settings::settings_json(r);
     // what a visual's Export data may write (`visual.export_data`)
@@ -1577,7 +1580,7 @@ fn report_json(
     );
     // the Build pane's type picker: the built-in types that take fields
     o.insert("visual_types".into(), visual_types());
-    // and the report's own custom visuals, with their icons (docs/dev/interface.md, "Custom visuals and BIcraft's
+    // and the report's own custom visuals, with their icons (docs/dev/viewer.md, "Custom visuals and BIcraft's
     // visuals")
     o.insert(
         "custom_visuals".into(),
@@ -1604,7 +1607,7 @@ fn report_json(
     {
         id["images"] = json!(patterns);
     }
-    // the Filters pane: filters on all pages (docs/dev/interface.md, "Filter cards")
+    // the Filters pane: filters on all pages (docs/dev/viewer.md, "Filter cards")
     o.insert(
         "filters".into(),
         filter_cards(r.filter_config.as_ref(), extras.hidden),
@@ -1695,7 +1698,7 @@ fn page_json(
                 crate::bound_values::apply(o, v, &asked, bound, extras.model);
                 details::add_domain(o, v, extras.session);
                 // the phone layout's place and, when it formats the visual, its format
-                // (docs/dev/interface.md, "Mobile layout data")
+                // (docs/dev/viewer.md, "Mobile layout data")
                 if let Some((mut m, merged)) = crate::visual_extras::mobile_snapshot(r, &p.name, v) {
                     if let (Some(mv), Some(mo)) = (merged, m.as_object_mut()) {
                         let fv = preview::at_drill_level(&mv).unwrap_or(mv);
@@ -1800,7 +1803,7 @@ fn page_json(
         o.insert("filter_pane_format".into(), f);
     }
     o.insert("visuals".into(), Value::Array(visuals));
-    // the Edit interactions mode: the page's explicit rules (docs/dev/interface.md, "Edit interactions")
+    // the Edit interactions mode: the page's explicit rules (docs/dev/viewer.md, "Edit interactions")
     o.insert(
         "interactions".into(),
         crate::interact::page_rules(p, MAX_INTERACTION_RULES),

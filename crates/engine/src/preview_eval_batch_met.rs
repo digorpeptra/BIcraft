@@ -274,7 +274,7 @@ impl Run<'_, '_, '_> {
                 Some(facts),
             )
         });
-        let combos = match listed.and_then(|l| self.eng.combos_together(&ctx.base, &cols, l)) {
+        let combos = match listed.and_then(|l| self.eng.combos_together(&ctx.base, &cols, Some(facts), l)) {
             Ok(l) => l,
             Err(e) if stops(&e) => return Err(Stop::Failed(e)),
             // (more than may be crossed)

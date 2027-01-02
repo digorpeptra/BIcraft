@@ -56,6 +56,7 @@ use super::{
     Agg, Ctx, Fail, Grid, MAX_HOPS, Out, Query, agg_label, agg_of_pbir, as_num, data_type_name, number_order,
     unsupported,
 };
+use leading::near::ByRows;
 
 type ColId = usize;
 type TabId = usize;
@@ -416,6 +417,21 @@ impl V {
             V::Text(s) => CellValue::Text(s.clone()),
             V::Bool(b) => CellValue::Bool(*b),
         }
+    }
+
+    /// The value as a column holds it, its text where it is: an error for an amount past the largest one.
+    fn held(&self) -> Result<bicraft_vertipaq::CellRef<'_>, Fail> {
+        use bicraft_vertipaq::CellRef;
+        Ok(match self {
+            V::Blank => CellRef::Null,
+            V::Num(x) => CellRef::Real(*x),
+            V::Whole(n) => CellRef::Int(*n),
+            V::Cur(n) => CellRef::Decimal(*n),
+            V::Date(x) => CellRef::DateTime(*x),
+            V::Text(t) => CellRef::Text(t),
+            V::Bool(b) => CellRef::Bool(*b),
+            V::Large(_) => return self.stored().and_then(|_| dax_error("an amount no column holds")),
+        })
     }
 
     /// The value as a column holds it: an error for an amount past the largest one.
@@ -1698,6 +1714,9 @@ enum FKind {
     /// The rows where a condition on `cols`, several columns of the table, holds: one of the filters
     /// a [`FKind::Fact`] is made of, never one of a context's own.
     Cond(Arc<factrows::CondRows>),
+    /// Filters given to a query on several columns of the table, which are there too, as the one that they are: it says nothing
+    /// until some of its columns are filtered no more (`preview_eval_as_one.rs`).
+    AsOne(Arc<as_one::AsOne>),
 }
 
 /// [`FKind::Link`]: the rows of `to` the filter's table reached through `hops` when the filter
@@ -1937,6 +1956,8 @@ struct Engine<'c, 'a> {
     blank_untold: Vec<TabId>,
     /// The visual's conditions over columns of several tables, and these columns ([`Engine::combos_shown`]).
     over_tables: Arc<Vec<(Vec<ColId>, Cond)>>,
+    /// The columns of the filters that say the rows of a cell, by which these are told from others ([`Engine::is_of_cell`]).
+    of_cells: Vec<Arc<Vec<ColId>>>,
     measures: HashMap<String, Option<Rc<MeasureDef>>>,
     /// Column references already resolved, by the name written ([`Engine::known_ref`]):
     /// looked up for each reference on each row, hence the quick hash.
@@ -2008,6 +2029,8 @@ struct Engine<'c, 'a> {
     led: Option<storage::fewrows::Led>,
     /// The model's calculation groups.
     groups: Vec<calc::CalcGroup>,
+    /// Those set aside while the rows of a visual that none can apply to are found ([`Engine::set_groups_aside`]).
+    groups_aside: Vec<calc::CalcGroup>,
     /// The measures calculation items (or format strings) are evaluated for, innermost last.
     selected: Vec<Rc<MeasureDef>>,
     /// The filters each of them is read under: the other items left to apply to it.
@@ -2472,6 +2495,7 @@ impl<'c, 'a> Engine<'c, 'a> {
             blank_assumed: Vec::new(),
             blank_untold: Vec::new(),
             over_tables: Arc::default(),
+            of_cells: Vec::new(),
             measures: HashMap::new(),
             refs: HashMap::default(),
             group_cols: Vec::new(),
@@ -2510,6 +2534,7 @@ impl<'c, 'a> Engine<'c, 'a> {
             led: None,
             // calculation items hold parsed expressions, not shared across threads: per query
             // (a pass over the tables without calculation groups)
+            groups_aside: Vec::new(),
             groups: calc::load(model, |t, c| {
                 reg.col_ix.get(&(t.to_lowercase(), c.to_lowercase())).copied()
             }),
@@ -2560,7 +2585,7 @@ type MeasurePlaces = HashMap<String, Vec<(usize, usize)>>;
 
 /// What an evaluation reads of the model's shape (tables, columns, relationships, culture), without data: built once per model and kept by the session for its own model
 /// (by model hash: any edit builds it again), instead of once per query, which costs
-/// O(model columns) (`docs/dev/engine.md`, "Relationship indexes").
+/// O(model columns) (`docs/dev/kept-results.md`, "Relationship indexes").
 pub(super) struct Registry {
     /// The hash of the model it was built from (0: not the session's model).
     model: u64,
@@ -3048,7 +3073,12 @@ impl<'c, 'a> Engine<'c, 'a> {
             return Ok(i);
         }
         let d = self.col_values(c)?;
-        let dv = d.derived.get();
+        // texts keyed as the column stores them (en-US: ASCII case only), so every stored value
+        // has its own key: a value looked up (`TREATAS`, a table of values as a filter) finds the
+        // stored value it is, as Desktop 2.161.732.0 matched `TREATAS({"ΩMEGA"}, …)` to `Ωmega`
+        // only (docs/formats/export-data.md)
+        let keys = self.text_keys();
+        let dv = d.derived.get_for(&keys);
         let mut making = None;
         if dv.index.get().is_none() {
             // part of the column once built (lot 5: reserved first, counted with it after the query)
@@ -3061,11 +3091,6 @@ impl<'c, 'a> Engine<'c, 'a> {
             )?);
             self.tick(n)?;
         }
-        // texts keyed as the column stores them (en-US: ASCII case only), so every stored value
-        // has its own key: a value looked up (`TREATAS`, a table of values as a filter) finds the
-        // stored value it is, as Desktop 2.161.732.0 matched `TREATAS({"ΩMEGA"}, …)` to `Ωmega`
-        // only (docs/formats/export-data.md)
-        let keys = self.text_keys();
         let index = || Arc::new(CodeIndex::new(&d.values, |v| Key::related(v, &keys)));
         let m = Arc::clone(dv.index.once(index));
         drop(making);
@@ -3154,8 +3179,9 @@ impl<'c, 'a> Engine<'c, 'a> {
             .collect();
         if texts.len() > 1 && texts.len() <= super::store::MOST_SOUGHT {
             let d = self.col_values(c)?;
-            if d.derived.get().index.get().is_none() {
-                d.look_for(&texts, &self.text_keys());
+            let keys = self.text_keys();
+            if d.derived.get_for(&keys).index.get().is_none() {
+                d.look_for(&texts, &keys);
             }
         }
         Ok(())
@@ -3169,7 +3195,7 @@ impl<'c, 'a> Engine<'c, 'a> {
         };
         let d = self.col_values(c)?;
         if let V::Text(text) = v
-            && d.derived.get().index.get().is_none()
+            && d.derived.get_for(&keys).index.get().is_none()
             && let Some(code) = d.code_of_text(text, &keys)
         {
             return Ok(code);
@@ -3846,6 +3872,7 @@ impl<'c, 'a> Engine<'c, 'a> {
                 Some(m) => m,
                 None => vec![true; n.saturating_add(1)],
             }),
+            FKind::AsOne(_) => Ok(vec![true; n.saturating_add(1)]),
             FKind::Codes(_) | FKind::Limits(_) => {
                 let Some(c) = f.cols.first().copied() else {
                     return internal();
@@ -4440,8 +4467,15 @@ impl<'c, 'a> Engine<'c, 'a> {
         let m = match &f.kind {
             FKind::Rows(m) => Arc::clone(m),
             FKind::Fact(k, i) => self.fact_mask(k, *i)?,
-            FKind::Together(k) => return self.together_left(f, k, removed),
+            FKind::Together(k) => {
+                let left = self.together_left(f, k, removed)?;
+                return Ok(left.map(|left| match self.is_of_cell(f) {
+                    true => self.of_cell(left),
+                    false => left,
+                }));
+            }
             FKind::Row(r) => return Ok(self.shorter_row(f, *r, |c| removed.contains(c))),
+            FKind::AsOne(k) => return self.left_of_one(f, k, removed),
             _ => return Ok(None),
         };
         let mut keep = Vec::new();
@@ -4466,9 +4500,13 @@ impl<'c, 'a> Engine<'c, 'a> {
             .collect();
         let nm: Arc<Vec<bool>> = Arc::new((0..=n).looking().map(|r| set.contains(&key(r))).collect());
         self.note_shorter(&m, &nm);
+        let cols = match self.is_of_cell(f) {
+            true => self.cols_of_cell(keep),
+            false => Arc::new(keep),
+        };
         Ok(Some(Filter {
             table: f.table,
-            cols: Arc::new(keep),
+            cols,
             kind: FKind::Rows(nm),
         }))
     }
@@ -6818,7 +6856,7 @@ impl Engine<'_, '_> {
     }
 
     /// A condition over columns of several tables (a data-point selection's whole tuples,
-    /// docs/dev/interface.md "Selecting data points"): applied on each table whose active many-to-one
+    /// docs/dev/viewer.md "Selecting data points"): applied on each table whose active many-to-one
     /// relationships reach every one of those tables (its expanded table holds all the columns,
     /// where DAX applies a filter table over columns of several tables), its rows kept when
     /// their related values meet the condition. A table that reaches another such table is left
@@ -7017,34 +7055,46 @@ impl Engine<'_, '_> {
     /// evaluated in them). One that cannot be applied refuses the question: without it the values are others
     /// (G1109).
     fn outer_ctx(&mut self, items: &[Item]) -> Result<FCtx, Fail> {
-        let mut fc = FCtx::default();
+        let mut given: Vec<Vec<Filter>> = Vec::new();
         self.keep_over_tables(items)?;
         for it in items {
             if let Item::Cond(c) = it {
                 match self.cond_filter(c)? {
-                    Ok(f) => fc.filters.extend(f),
+                    Ok(f) => given.push(f),
                     Err(e) => return unsupported(e),
                 }
             }
         }
+        let fc = self.ctx_of_given(&given);
         // (the values the first N are told by are those of a visual: `ALLSELECTED` goes back to its other filters)
         self.shown_under(&fc);
-        let mut tops = Vec::new();
+        let conditions = given.len();
         for it in items {
             if let Item::TopN(t) = it {
                 match self.top_n(t, &fc)? {
-                    Ok(f) => tops.push(f),
+                    Ok(f) => given.push(vec![f]),
                     Err(e) => return unsupported(e),
                 }
             }
         }
-        // scoring the top N memoized visible rows without them: the context changes here
-        if !tops.is_empty() {
-            fc.memo.get_mut().clear();
+        if given.len() == conditions {
+            return Ok(fc);
         }
-        fc.filters.extend(tops);
+        // (scoring the top N memoized visible rows without them: the context is another here)
+        let fc = self.ctx_of_given(&given);
         self.shown_under(&fc);
         Ok(fc)
+    }
+
+    /// The context of the filters given to a query, those on one table being one as the model says.
+    fn ctx_of_given(&self, given: &[Vec<Filter>]) -> FCtx {
+        let each: Vec<&[Filter]> = given.iter().map(Vec::as_slice).collect();
+        let mut filters = given.concat();
+        filters.extend(self.as_one(&each));
+        FCtx {
+            filters,
+            ..FCtx::default()
+        }
     }
 
     /// The groups shown from here on are under the filters `fc`, which `ALLSELECTED` goes back to.
@@ -7181,11 +7231,53 @@ pub(super) fn evaluate(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>, wide: bool)
     })
 }
 
+/// Why the first combinations by a value are not evaluated alone.
+const NOT_NEAR: &str = "the first groups are not told by their rows";
+
 /// [`evaluate`] over `most` combinations, their values computed over all of them at once; `None`: over the few that may
 /// be evaluated one by one.
 fn evaluate_among(ctx: &mut Ctx<'_>, v: &Visual, q: &Query<'_>, most: Option<usize>) -> Result<Grid, Fail> {
+    evaluate_near(ctx, v, q, most, None)
+}
+
+impl Engine<'_, '_> {
+    /// The grouping column, one of `groups`, that orders the rows of `v` which have one value in the field it is sorted by, and whether
+    /// from its last value. `None`: another field does, or the values of another column.
+    fn ties_by(
+        &self,
+        v: &Visual,
+        fields: &[Field],
+        names: &[Option<(String, String)>],
+        groups: &[ColId],
+    ) -> Option<(ColId, bool)> {
+        let is_group: Vec<bool> = fields.iter().map(|f| matches!(f, Field::Group(_))).collect();
+        let (at, desc) = super::order_spec(v, &is_group).get(1).copied()?;
+        let (Some(Field::Group(g)), Some(Some((table, name)))) = (fields.get(at), names.get(at)) else {
+            return None;
+        };
+        let column = super::model_table(self.model, table)?
+            .columns
+            .iter()
+            .find(|c| c.name.same_name(name))?;
+        let own = column
+            .sort_by_column
+            .as_deref()
+            .is_none_or(|by| by.same_name(name));
+        own.then_some((*groups.get(*g)?, desc))
+    }
+}
+
+/// [`evaluate_among`]; `near`: those of the combinations alone that may be the first by the one value, refused ([`NOT_NEAR`]) where
+/// they are not told ([`Engine::groups_near`]).
+fn evaluate_near(
+    ctx: &mut Ctx<'_>,
+    v: &Visual,
+    q: &Query<'_>,
+    most: Option<usize>,
+    mut near: Option<&mut ByRows>,
+) -> Result<Grid, Fail> {
     for assumes in [true, false] {
-        if let Some(grid) = evaluate_assuming(ctx, v, q, most, assumes)? {
+        if let Some(grid) = evaluate_assuming(ctx, v, q, (most, assumes), near.as_deref_mut())? {
             return Ok(grid);
         }
         // (nothing of it is kept)
@@ -7199,8 +7291,8 @@ fn evaluate_assuming(
     ctx: &mut Ctx<'_>,
     v: &Visual,
     q: &Query<'_>,
-    most: Option<usize>,
-    assumes: bool,
+    (most, assumes): (Option<usize>, bool),
+    near: Option<&mut ByRows>,
 ) -> Result<Option<Grid>, Fail> {
     let wide = most.is_some();
     let mut eng = Engine::of_visual(ctx);
@@ -7221,7 +7313,8 @@ fn evaluate_assuming(
     }
     eng.ready_together(&named, &read, &std::collections::BTreeSet::new());
     let shown = v.fields.len();
-    let base = eng.outer_ctx(q.filters)?;
+    let mut base = eng.outer_ctx(q.filters)?;
+    eng.visual_without_idle(&mut base, fields.iter().filter_map(Field::item));
 
     // candidate rows: existing combinations per table among the rows the outer filters leave,
     // crossed between tables
@@ -7235,6 +7328,7 @@ fn evaluate_assuming(
     let valued = fields.iter().take(shown).any(|f| !matches!(f, Field::Group(_)));
     // (a measure condition is a value of the query though the visual does not show it)
     let narrowed = Narrowed::of(valued || q.conditions);
+    eng.set_groups_aside(&fields, &base)?;
     let shown_values = fields.iter().take(shown).filter_map(Field::item);
     let behind = match valued {
         true => eng.rows_behind(shown_values, &Env::new(), &base, &groups),
@@ -7251,16 +7345,42 @@ fn evaluate_assuming(
             }
         }
     }
+    let mut base = base;
+    // (one group more than those wanted is asked for, to know that they are the first)
+    let near_alone = near.is_some();
+    let found = match near {
+        Some(near) => {
+            let mut values = fields.iter().take(shown).filter_map(Field::item);
+            let found = match (values.next(), values.next(), behind.as_deref()) {
+                (Some(value), None, Some([t])) => {
+                    near.then = eng.ties_by(v, &fields, &group_names, &groups);
+                    eng.groups_near(near, value, *t, &groups, &base)?
+                }
+                _ => None,
+            };
+            let Some(found) = found else {
+                return unsupported(NOT_NEAR);
+            };
+            base.filters.extend(found.columns);
+            base.filters.extend(found.rows);
+            Some(found.combos)
+        }
+        None => None,
+    };
     eng.blank_assumed.clone_from(&untold);
-    let candidates = eng.listing(valued, |eng| {
-        eng.combos_shown(&base, &groups, narrowed, behind.as_deref())
-    });
+    let candidates = match found {
+        Some(found) => Ok(found),
+        None => eng.listing(valued, |eng| {
+            eng.combos_shown(&base, &groups, narrowed, behind.as_deref())
+        }),
+    };
     eng.blank_assumed.clear();
     let assumed = !untold.is_empty();
     eng.blank_untold = untold;
     if assumed && candidates.is_err() {
         return Ok(None);
     }
+    eng.bring_groups_back();
     let mut candidates = candidates?;
     // (a list of columns alone, listed here where the evaluator that reads its rows had no room for it)
     if !q.conditions && fields.iter().all(|f| matches!(f, Field::Group(_))) {
@@ -7277,7 +7397,7 @@ fn evaluate_assuming(
     let order = (v, is_group.as_slice(), group_names.as_slice());
     let mut total = super::Total::All;
     // (an export writes the first rows alone, of many times as many)
-    let first = match valued && q.extra.is_empty() && !q.conditions {
+    let first = match valued && !near_alone && q.extra.is_empty() && !q.conditions {
         true => {
             let cells = (&base, groups.as_slice(), &candidates);
             chosen::first_of(&mut eng, &fields, cells, (order, &named))
@@ -7773,7 +7893,7 @@ pub(super) fn field_types(ctx: &mut Ctx<'_>, fields: &[FieldRef], filters: &[Ite
 /// format (a title, a background) reads.
 pub(super) fn values_in(ctx: &mut Ctx<'_>, fields: &[FieldRef], filters: &[Item]) -> Result<Vec<Out>, Fail> {
     let eng = &mut Engine::of_visual(ctx);
-    let base = &eng.outer_ctx(filters)?;
+    let mut base = eng.outer_ctx(filters)?;
     let mut items = Vec::new();
     for field in fields {
         items.push(match field {
@@ -7798,6 +7918,14 @@ pub(super) fn values_in(ctx: &mut Ctx<'_>, fields: &[FieldRef], filters: &[Item]
             FieldRef::Other { .. } => return unsupported("a hierarchy or expression field"),
         });
     }
+    // (as the visual's own rows are asked: a total made with them is found)
+    let values = items.iter().filter_map(|i| match i {
+        batch::callers::Item::Measure(def) => Some(CellItem::Measure(def)),
+        batch::callers::Item::Agg(agg, c) => Some(CellItem::Agg(*agg, *c)),
+        batch::callers::Item::Format(_) => None,
+    });
+    eng.visual_without_idle(&mut base, values);
+    let base = &base;
     let mut one = Combos::new(0);
     one.push(&[]);
     let made = match eng.level_made(&items, base, &[], &one) {
@@ -7889,6 +8017,8 @@ mod context;
 
 #[path = "preview_eval_apart.rs"]
 mod apart;
+#[path = "preview_eval_as_one.rs"]
+mod as_one;
 #[path = "preview_eval_beside.rs"]
 mod beside;
 #[cfg(test)]
@@ -8047,6 +8177,9 @@ mod storage_tests;
 #[path = "preview_eval_factrows_tests.rs"]
 mod factrows_tests;
 
+#[cfg(test)]
+#[path = "preview_eval_as_one_tests.rs"]
+mod as_one_tests;
 #[cfg(test)]
 #[path = "preview_eval_little_memory_tests.rs"]
 mod little_memory_tests;

@@ -78,8 +78,8 @@ pub const METHODS: &[(&str, &str, &str)] = &[
     ),
     (
         "ui.set",
-        "{doc?, theme?, view?, backstage?, page?, visual?, model?, ribbonTab?}",
-        "switches what a click would switch; returns ui.inspect",
+        "{doc?, theme?, logo?, view?, backstage?, page?, visual?, model?, ribbonTab?, buildTab?, play?}",
+        "switches what a click would switch: buildTab is the sub-tab of the visual's pane, play the pages turning by themselves; returns ui.inspect",
     ),
     (
         "ui.palette",
@@ -109,7 +109,7 @@ pub const METHODS: &[(&str, &str, &str)] = &[
     (
         "ui.close",
         "{what?}",
-        "closes form, palette, answer, confirm, popup, backstage or all (default: the topmost), or document: the tab shown, as its ✕ does (one with unsaved edits asks first)",
+        "closes form, palette, answer, confirm, popup, backstage or all of these (default: the topmost), dialog: any other window over the app, as Escape does (`dialog` of ui.inspect says one is open), or document: the tab shown, as its ✕ does (one with unsaved edits asks first)",
     ),
     (
         "ui.wait",
@@ -303,6 +303,8 @@ enum Wait {
     Call { tag: u64, id: &'static str },
     /// The window idle, from the frame after `frame` on.
     Idle { frame: u64 },
+    /// The window drawn after `frame`, whatever it still waits for.
+    Drawn { frame: u64 },
     /// The page `name` shown.
     Page {
         name: String,
@@ -452,6 +454,7 @@ pub fn pump(app: &mut App, ctx: &egui::Context) {
             Wait::Shot(_) => None,
             Wait::Call { tag, id } => (!app.waiting_for(*tag)).then(|| call_result(app, *tag, id)),
             Wait::Idle { frame: f } => (frame > *f && idle(app)).then(|| Ok(inspect(app, ctx))),
+            Wait::Drawn { frame: f } => (frame > *f).then(|| Ok(inspect(app, ctx))),
             Wait::Page { name, frame: f, then } => {
                 if frame > *f && page_shown(app, name) && idle(app) {
                     let then = then.clone();
@@ -637,7 +640,15 @@ fn handle(app: &mut App, c: &mut Control, ctx: &egui::Context, r: &Request, fram
                     .unwrap_or_else(|| "the form's command was not sent".into())))
             }
         }
-        "ui.close" => done(close(app, p.get("what").and_then(Value::as_str)).map(|()| inspect(app, ctx))),
+        "ui.close" => match p.get("what").and_then(Value::as_str) {
+            what @ (None | Some("dialog")) if what.is_some() || topmost(app).is_none() => {
+                app.keyboard.close_top = app.keyboard.in_dialog();
+                // (the dialog is drawn once more with the key, and is gone from the frame after)
+                let frame = frame.saturating_add(1);
+                Outcome::Later(Wait::Drawn { frame }, WAIT_SECS)
+            }
+            what => done(close(app, what).map(|()| inspect(app, ctx))),
+        },
         "ui.wait" => {
             let secs = p
                 .get("timeout")
@@ -1194,16 +1205,24 @@ fn form_state(app: &App) -> Value {
 
 // --- ui.close -------------------------------------------------------------------------------
 
+/// The word of `ui.close` for what is open over the window, the one on top first; `None` when it is none of
+/// those that have a word of their own.
+pub(crate) fn topmost(app: &App) -> Option<&'static str> {
+    [
+        ("form", app.form.is_some()),
+        ("palette", app.palette.is_some()),
+        ("answer", app.cmd.result.is_some()),
+        ("confirm", app.confirm.is_some()),
+        ("popup", app.popup.is_some()),
+        ("backstage", app.backstage.is_some()),
+    ]
+    .into_iter()
+    .find_map(|(what, open)| open.then_some(what))
+}
+
 fn close(app: &mut App, what: Option<&str>) -> Result<(), String> {
-    let what = match what {
-        Some(w) => w,
-        None if app.form.is_some() => "form",
-        None if app.palette.is_some() => "palette",
-        None if app.cmd.result.is_some() => "answer",
-        None if app.confirm.is_some() => "confirm",
-        None if app.popup.is_some() => "popup",
-        None if app.backstage.is_some() => "backstage",
-        None => return Ok(()),
+    let Some(what) = what.or_else(|| topmost(app)) else {
+        return Ok(());
     };
     match what {
         "form" => app.form = None,
@@ -1228,7 +1247,9 @@ fn close(app: &mut App, what: Option<&str>) -> Result<(), String> {
             app.backstage = None;
         }
         _ => {
-            return Err("`what` is form, palette, answer, confirm, popup, backstage, document or all".into());
+            return Err(
+                "`what` is form, palette, answer, confirm, popup, backstage, dialog, document or all".into(),
+            );
         }
     }
     Ok(())
@@ -1324,6 +1345,7 @@ pub fn inspect(app: &App, ctx: &egui::Context) -> Value {
         })),
         "confirm": app.confirm.is_some(),
         "popup": app.popup.is_some(),
+        "dialog": app.keyboard.in_dialog(),
         "play": crate::play::inspect(app),
         "access": app.access,
         "error": app.error,

@@ -1,0 +1,2 @@
+*.db: databases of invented data that SQLite itself wrote, through the `rusqlite` dev-dependency; *.json: what SQLite read back
+from each. Both are written again by `cargo test -p bicraft-sqlite --test gen_fixtures -- --ignored` (tests/gen_fixtures.rs).

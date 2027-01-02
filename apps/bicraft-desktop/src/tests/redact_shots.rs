@@ -70,11 +70,13 @@ fn redact_screenshots() {
             "fr-FR",
             "light",
             Brightness::Light,
-            "Remplacer aussi les valeurs texte stockées (PBIX)",
+            "Remplacer aussi les valeurs texte stockées (les nombres et les dates sont conservés)",
             "Choisir où…",
         ),
     ] {
         let mut app = crate::app(lang, None).with_sync_render();
+        // (the test answers for the system's dialogs, also on a machine that has none)
+        app.shell.no_dialogs = None;
         app.set_theme(b);
         let out = dir
             .path()

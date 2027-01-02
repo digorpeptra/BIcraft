@@ -24,6 +24,7 @@ use crate::Session;
 use crate::params::{allow, opt_bool, opt_str, str_param};
 use crate::refs::{ParsedField, field_text, parse_field, resolve_field, same_field};
 use crate::report::{bindings_json, check_role, parts};
+use crate::report_measures_bind::Own;
 use crate::visual_calcs::{sync, visual_mut};
 use crate::visual_props::{num_text, quote};
 use crate::visual_series::{Check, EntryOp, apply_ops, color_value, literal, number_value};
@@ -395,6 +396,14 @@ fn y_axis(
     }
 }
 
+/// `f` as the report binds it: with its source when it is a measure of its own.
+fn written(own: Option<&Own>, f: FieldRef) -> FieldRef {
+    match own {
+        Some(own) => own.field(f),
+        None => f,
+    }
+}
+
 fn x_axis(
     model: Option<&bicraft_model::SemanticModel>,
     x: &str,
@@ -607,10 +616,12 @@ pub(crate) fn visual_add_sparkline(s: &mut Session, p: &Value) -> Result<Value, 
     // Desktop 2.159.1231.0's Add dialog starts on "Individual values" and writes `Point`; null
     // leaves it out (the schema's default, the whole sparkline)
     let calc_to = apply_to(p)?.unwrap_or_else(|| Some("Point".into()));
+    let own = Own::of_session(s);
     let (model, r) = parts(s)?;
     let keys = crate::datasrc::member_keys(model);
+    let model = own.as_ref().map(Own::model).or(model);
     let mut warnings = Vec::new();
-    let measure = y_axis(model, y, summ, &mut warnings)?;
+    let measure = written(own.as_ref(), y_axis(model, y, summ, &mut warnings)?);
     let x = x_axis(model, x, &mut warnings)?;
     let (page, v) = visual_mut(r, page, visual)?;
     check_type(v)?;
@@ -695,8 +706,10 @@ pub(crate) fn visual_edit_sparkline(s: &mut Session, p: &Value) -> Result<Value,
     {
         return Err("nothing to change: give y, summarization, x or a look parameter".into());
     }
+    let own = Own::of_session(s);
     let (model, r) = parts(s)?;
     let keys = crate::datasrc::member_keys(model);
+    let model = own.as_ref().map(Own::model).or(model);
     let mut warnings = Vec::new();
     let (page, v) = visual_mut(r, page, visual)?;
     let positions = sparkline_positions(v);
@@ -727,7 +740,7 @@ pub(crate) fn visual_edit_sparkline(s: &mut Session, p: &Value) -> Result<Value,
             (None, FieldRef::Aggregation { table, column, .. }) => crate::edit::dax_column(table, column),
             (None, other) => field_text(other),
         };
-        spark.measure = y_axis(model, &base, summ, &mut warnings)?;
+        spark.measure = written(own.as_ref(), y_axis(model, &base, summ, &mut warnings)?);
     }
     if let Some(t) = x {
         spark.groupings = vec![x_axis(model, t, &mut warnings)?];

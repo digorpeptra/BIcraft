@@ -19,25 +19,6 @@ const UNEVEN: &[&str] = &["RAND", "RANDBETWEEN", "NOW", "UTCNOW", "SAMPLE"];
 /// Functions that name the reader: there is none in the test.
 const READER: &[&str] = &["USERNAME", "USERPRINCIPALNAME"];
 
-/// Why some are left still (G868, "What stays with the evaluator"): what is refused for another reason fails the test.
-const LEFT: &[&str] = &[
-    "SUMMARIZECOLUMNS in a row",
-    "SUMMARIZECOLUMNS in a cell",
-    "SUMMARIZE with ROLLUP read by another function",
-    "rows as a filter under another relationship",
-    // the questions about a type
-    "ISCURRENCY",
-    "ISDECIMAL",
-    "ISDOUBLE",
-    "ISINT64",
-    "ISINTEGER",
-    "ISNUMERIC",
-    // the rows around the current one
-    "INDEX",
-    "OFFSET",
-    "WINDOW",
-];
-
 /// The questions that ask the scalar `x` in each place.
 fn places(x: &str) -> Vec<(&'static str, String)> {
     let probe = format!("DEFINE MEASURE Stock[probe] = {x} EVALUATE");
@@ -157,7 +138,6 @@ fn every_function_is_answered_by_the_plan_in_each_place() {
     );
     let mut told: Vec<_> = left.into_iter().collect();
     told.sort_by_key(|(_, of)| std::cmp::Reverse(of.len()));
-    let known = |t: &str| LEFT.iter().any(|why| t.contains(&format!(" {why}: ")));
     let told: Vec<String> = told
         .iter()
         .map(|(why, of)| format!("{} {why}: {}", of.len(), of.join(" ")))
@@ -169,10 +149,9 @@ fn every_function_is_answered_by_the_plan_in_each_place() {
         wrong.join("\n"),
         told.join("\n")
     );
-    println!("left:\n{}", told.join("\n"));
-    let new: Vec<&String> = told.iter().filter(|t| !known(t)).collect();
     assert!(
-        new.is_empty(),
-        "{refused} of {asked} refused, and for reasons not listed:\n{new:#?}"
+        told.is_empty(),
+        "{refused} of {asked} refused:\n{}",
+        told.join("\n")
     );
 }

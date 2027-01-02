@@ -230,6 +230,59 @@ fn salesforce_reports_navigate_and_preview() {
     );
 }
 
+/// Salesforce gives 2,000 rows of a report at most: the preview and the load say that the others are missing.
+#[test]
+fn a_report_that_salesforce_cuts_is_told() {
+    let deals = |whole: bool| {
+        let rows = vec![vec![json!("Big deal")], vec![json!("Small deal")]];
+        let mut report = Report::new(
+            "00OA0000001abcD",
+            "Open deals",
+            &[("NAME", "Opportunity Name", "string")],
+            rows,
+        );
+        report.all_data = whole;
+        fake::start(Script::new(TOKEN, vec![], vec![report])).unwrap()
+    };
+    for whole in [true, false] {
+        let srv = deals(whole);
+        let login = srv.login_url();
+        let mut s = session(&Arc::new(MemoryStore::default()));
+        run(
+            &mut s,
+            "source.credentials",
+            json!({"kind": "salesforce", "url": login, "token": TOKEN}),
+        );
+        let m = format!("Salesforce.Reports(\"{login}\"){{[Name=\"Open deals\"]}}[Data]");
+        let preview = run(
+            &mut s,
+            "query.preview",
+            json!({"expression": m, "allow_connectors": ["salesforce"]}),
+        );
+        let told = |v: &Value| {
+            v.to_string()
+                .contains("only the first 2 rows of the report `Open deals`")
+        };
+        assert_eq!(told(&preview["cut"]), !whole, "{preview}");
+        run(
+            &mut s,
+            "table.import",
+            json!({"name": "Deals", "m": "#table(type table [Opportunity Name = text], {})"}),
+        );
+        run(
+            &mut s,
+            "partition.set",
+            json!({"table": "Deals", "partition": "Deals", "expression": m}),
+        );
+        let refreshed = run(
+            &mut s,
+            "model.refresh",
+            json!({"tables": ["Deals"], "allow_connectors": ["salesforce"]}),
+        );
+        assert_eq!(told(&refreshed["warnings"]), !whole, "{refreshed}");
+    }
+}
+
 #[test]
 fn salesforce_sign_in_is_remembered_renewed_and_forgotten() {
     let srv = server();

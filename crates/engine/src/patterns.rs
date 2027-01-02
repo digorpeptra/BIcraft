@@ -21,6 +21,13 @@ const SLOTS: usize = 8;
 /// Most bytes of an image, as a PNG: its text is a third longer, and eight of them stay under the
 /// million characters the visuals' developers report a visual to keep.
 const MAX_BYTES: usize = 90_000;
+/// Most bytes of the image of a ground, which is drawn once over a whole visual and would be soft as small as a tile.
+// (its text is under what the packaged visuals read: `MAX_TEXT` of `visual_runtime/pictures.ts`)
+const GROUND_BYTES: usize = 290_000;
+/// Most bytes of them all, their texts under the same million characters: an image that would pass it is kept smaller.
+const ALL_BYTES: usize = 720_000;
+/// The bytes left to each place still free, so that a large image never takes the room of the ones after it.
+const ROOM: usize = 45_000;
 /// Longest name of an image.
 const MAX_NAME: usize = 60;
 const HEAD: &str = "data:image/png;name=";
@@ -61,16 +68,16 @@ impl Held {
 
     /// The image of a text the theme, a file or a clipboard holds; `None` for any other text.
     fn of(text: &str) -> Option<Held> {
-        if text.len() > MAX_BYTES.saturating_mul(2) {
+        if text.len() > GROUND_BYTES.saturating_mul(2) {
             return None;
         }
         let (name, data) = text.strip_prefix(HEAD)?.split_once(MIDDLE)?;
         let name = named(&bicraft_env::encode::unpercent_strict(name)?);
         let png = bicraft_env::encode::unbase64(data)?;
         let good = !name.is_empty()
-            && png.len() <= MAX_BYTES
+            && png.len() <= GROUND_BYTES
             && crate::images::sniff(&png).is_some_and(|(mime, size)| {
-                mime == "image/png" && size.is_some_and(|(w, h)| w.max(h) <= pictures::MAX_TILE_SIDE)
+                mime == "image/png" && size.is_some_and(|(w, h)| w.max(h) <= pictures::MAX_GROUND_SIDE)
             });
         good.then_some(Held { name, png })
     }
@@ -280,12 +287,21 @@ fn add(s: &mut Session, new: Vec<Held>) -> Result<Vec<String>, String> {
                     .is_some_and(|x| !needed.contains(&x.name) && !names.contains(&x.name))
             })
         });
+        let others = all.iter().enumerate().filter(|(i, _)| Some(*i) != at);
+        let held: usize = others
+            .map(|(_, x)| x.as_ref().map_or(ROOM, |x| x.png.len()))
+            .sum();
+        let room = ALL_BYTES.saturating_sub(held).max(ROOM);
+        let png = match h.png.len() > room {
+            true => pictures::brought_down(&h.png, room, pictures::MAX_GROUND_SIDE)?.png,
+            false => h.png,
+        };
         let place = at.and_then(|i| all.get_mut(i)).ok_or_else(|| {
             format!("the report keeps {SLOTS} images as fills and grounds, all in use: take one out of its visuals first")
         })?;
         *place = Some(Held {
             name: name.clone(),
-            png: h.png,
+            png,
         });
         names.push(name);
     }
@@ -307,7 +323,7 @@ fn parse(v: Option<&Value>, wanted: &BTreeSet<String>) -> Vec<Held> {
         .filter_map(|(name, x)| {
             let h = Held::of(x.as_str()?)?;
             // read whole, as a file is
-            let t = pictures::tile(&h.png, MAX_BYTES).ok()?;
+            let t = pictures::brought_down(&h.png, GROUND_BYTES, pictures::MAX_GROUND_SIDE).ok()?;
             Some(Held {
                 name: named(name),
                 png: t.png,
@@ -428,15 +444,38 @@ pub(crate) fn carry(r: &Report, doc: &mut Map<String, Value>) {
 // Files given with a command
 // ---------------------------------------------------------------------------------------------
 
-/// An image file as the report keeps it.
-fn read(bytes: &[u8], from: &str) -> Result<(Held, Tile), String> {
+/// An image file as the report keeps it; `grounds`: the names of those that are to be a ground.
+fn read(bytes: &[u8], from: &str, grounds: &[String]) -> Result<(Held, Tile), String> {
     let stem = from.rsplit_once('.').map_or(from, |(s, _)| s);
     let name = Some(named(stem))
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| "image".into());
-    let t = pictures::tile(bytes, MAX_BYTES).map_err(|e| format!("`{name}`: {e}"))?;
+    let (most, side) = match grounds.iter().any(|g| same(g, &name)) {
+        true => (GROUND_BYTES, pictures::MAX_GROUND_SIDE),
+        false => (MAX_BYTES, pictures::MAX_TILE_SIDE),
+    };
+    let t = pictures::brought_down(bytes, most, side).map_err(|e| format!("`{name}`: {e}"))?;
     let png = t.png.clone();
     Ok((Held { name, png }, t))
+}
+
+/// Whether `a`, a name as a command writes it (perhaps the file's), is the image `b`.
+fn same(a: &str, b: &str) -> bool {
+    let stem = a.rsplit_once('.').map_or(a, |(s, _)| s);
+    a.to_lowercase() == b.to_lowercase() || stem.to_lowercase() == b.to_lowercase()
+}
+
+/// The images the command `p` gives to a ground.
+fn grounds_of(p: &Value) -> Vec<String> {
+    let of = p.pointer("/settings/ground/image").and_then(Value::as_str);
+    let objects = p.get("objects").and_then(Value::as_array);
+    let object = drawn::object_of("ground");
+    let named = objects.into_iter().flatten().filter(|x| {
+        x.get("object").and_then(Value::as_str) == Some(object.as_str())
+            && x.get("property").and_then(Value::as_str) == Some("image")
+    });
+    let named = named.filter_map(|x| x.get("value")?.as_str());
+    of.into_iter().chain(named).map(str::to_string).collect()
 }
 
 /// The images a command brings: `images` (paths) and `image_data` (`[{name, data}]`, base64).
@@ -448,16 +487,17 @@ fn given(p: &Value) -> Result<Vec<(Held, Tile)>, String> {
         Some(_) => Err(format!("`{key}` must be a list of {SLOTS} images at most")),
     };
     let mut out = Vec::new();
+    let grounds = grounds_of(p);
     for x in list("images")? {
         let path = x.as_str().ok_or("`images` must be a list of paths")?;
         let (bytes, file) = crate::rich::image_file(path)?;
-        out.push(read(&bytes, &file)?);
+        out.push(read(&bytes, &file, &grounds)?);
     }
     for x in list("image_data")? {
         let of = |k: &str| x.get(k).and_then(Value::as_str);
         let data = of("data").ok_or("`image_data` must be a list of {name, data}, `data` in base64")?;
         let bytes = crate::rich::image_data("image_data", data)?;
-        out.push(read(&bytes, of("name").unwrap_or(""))?);
+        out.push(read(&bytes, of("name").unwrap_or(""), &grounds)?);
     }
     Ok(out)
 }
@@ -513,11 +553,6 @@ pub(crate) fn with_images(
         crate::motifs::close(&mut p);
         return run(s, &p);
     }
-    // (a name may be written as the file's)
-    let same = |a: &str, b: &str| {
-        let stem = a.rsplit_once('.').map_or(a, |(s, _)| s);
-        a.to_lowercase() == b.to_lowercase() || stem.to_lowercase() == b.to_lowercase()
-    };
     let there = held(report_ref(s)?);
     for x in &named {
         let asked = x.as_str().unwrap_or("");

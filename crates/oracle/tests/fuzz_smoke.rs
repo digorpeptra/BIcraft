@@ -9,6 +9,9 @@ use bicraft_oracle::proto::{self, Rd, Wr, ccap, msg};
 use bicraft_oracle::read_answer;
 use bicraft_oracle::types::{self, ora};
 
+#[path = "../../../testsupport/smoke.rs"]
+mod smoke;
+
 const VERSIONS: [u8; 3] = [
     ccap::FIELD_VERSION_12_2,
     ccap::FIELD_VERSION_19_1_EXT_1,
@@ -121,23 +124,7 @@ fn seeds() -> Vec<Vec<u8>> {
     out
 }
 
-/// A small deterministic generator (xorshift).
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-
-    fn below(&mut self, n: usize) -> usize {
-        (self.next() % (n.max(1) as u64)) as usize
-    }
-}
-
-fn mutate(seed: &[u8], rng: &mut Rng) -> Vec<u8> {
+fn mutate(seed: &[u8], rng: &mut smoke::Rng) -> Vec<u8> {
     let mut d = seed.to_vec();
     for _ in 0..1 + rng.below(4) {
         let i = rng.below(d.len());
@@ -183,16 +170,9 @@ fn seeds_read_whole() {
 
 #[test]
 fn mutated_answers_never_panic() {
-    let mut rng = Rng(0x0BAC_1E5E_ED00_0001);
-    for s in seeds() {
-        exercise(&s);
-        for _ in 0..3000 {
-            exercise(&mutate(&s, &mut rng));
-        }
-    }
-    for _ in 0..3000 {
-        let n = rng.below(64);
-        let d: Vec<u8> = (0..n).map(|_| rng.next() as u8).collect();
-        exercise(&d);
-    }
+    let seeds = seeds();
+    let change = |rng: &mut smoke::Rng| mutate(&seeds[rng.below(seeds.len())], rng);
+    smoke::run_made("oracle_answers", &seeds, 9_000, change, exercise);
+    let random = |rng: &mut smoke::Rng| smoke::random(rng, 64);
+    smoke::run_made("oracle_random", &[Vec::new()], 3_000, random, exercise);
 }

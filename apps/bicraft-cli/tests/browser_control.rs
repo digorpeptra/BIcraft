@@ -99,6 +99,7 @@ in_each_browser!(chromium Chromium, firefox Firefox, webkit WebKit; {
     two_editors_for_a_day,
     a_page_open_for_days,
     documents_nobody_looks_at,
+    what_is_done_while_a_file_opens_again,
     the_page_by_gesture,
     a_frames_figures_are_the_engines_under_each_role,
     the_first_click_counts,
@@ -617,6 +618,9 @@ fn pressed_page(which: Which, tmp: &TempDir) -> Option<(Kill, Agent, Box<dyn Pag
         shots: shots_dir(tmp, "keys"),
     };
     agent.wait_ready();
+    // the fixture has a group saved by BIcraft 0.9.0: what its reader has to say of it is shown over the page
+    let state = agent.call("ui.close", json!({"what": "dialog"}));
+    assert_eq!(state["dialog"], false, "{state}");
     page.eval("document.getElementById('bicraft_canvas').focus()");
     Some((server, agent, page))
 }
@@ -818,7 +822,7 @@ fn the_panes_are_elements_of_the_page_in_a_browser(which: Which) {
         "(window.tab = [...{WINDOW}.querySelectorAll('h2')].find(e => e.textContent === 'Page tabs')
          .nextElementSibling.nextElementSibling, window.tab.focus(), window.tab.click())"
     ));
-    page.until("window.tab.getAttribute('aria-pressed') === 'true'");
+    page.until("window.tab.getAttribute('aria-current') === 'true'");
     assert!(
         page.eval(&format!(
             "{WINDOW}.textContent.includes('Report page: ' + window.tab.textContent)"
@@ -1026,6 +1030,11 @@ fn find<'a>(v: &'a Value, name: &str) -> Option<&'a Value> {
         Value::Array(a) => a.iter().find_map(|x| find(x, name)),
         _ => None,
     }
+}
+
+/// What a tab asks while its view opens again ([`tabs`]).
+fn what_is_done_while_a_file_opens_again(which: Which) {
+    tabs::what_is_done_while_a_file_opens_again(which);
 }
 
 /// Documents behind, and a page nobody sees ([`tabs`]).

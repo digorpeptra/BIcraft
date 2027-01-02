@@ -381,6 +381,7 @@ impl Engine<'_, '_> {
                 | FKind::Fact(..)
                 | FKind::Cond(_)
                 | FKind::Row(_)
+                | FKind::AsOne(_)
                 | FKind::Together(_) => None,
                 FKind::Code(x) => {
                     let Some(c) = f.cols.first().copied() else {
@@ -608,7 +609,7 @@ impl Engine<'_, '_> {
                 let name = |t: usize| self.tabs.get(t).map(|i| i.name.as_str()).unwrap_or_default();
                 format!("'{}' rows reaching the same '{}' rows", name(f.table), name(l.to))
             }
-            FKind::Cond(_) | FKind::Together(_) => {
+            FKind::Cond(_) | FKind::Together(_) | FKind::AsOne(_) => {
                 let cols: Vec<String> = f.cols.iter().map(|c| self.col_name(*c)).collect();
                 format!("a condition on {}", cols.join(", "))
             }

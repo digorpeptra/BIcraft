@@ -69,12 +69,19 @@ pub mod func {
 /// Execute options.
 pub mod exec {
     pub const PARSE: u32 = 0x01;
+    /// The columns' types are given anew: those the client reads the values in.
+    pub const DEFINE: u32 = 0x10;
     pub const EXECUTE: u32 = 0x20;
     pub const FETCH: u32 = 0x40;
     pub const NOT_PLSQL: u32 = 0x8000;
     /// The execute flag clients send with a statement's text.
     pub const FLAG_IMPLICIT_RESULTSET: u32 = 0x8000;
 }
+
+/// A defined column's flag: its nulls are said.
+pub const USE_INDICATORS: u8 = 1;
+/// The largest value of a column defined as `LONG` or `LONG RAW`.
+pub const MAX_LONG: u32 = 0x7fff_ffff;
 
 /// The TNS protocol versions: the one asked for, the oldest offered, the oldest accepted (12.1).
 pub const VERSION_DESIRED: u16 = 319;

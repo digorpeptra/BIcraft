@@ -15,21 +15,23 @@ use std::time::Duration;
 
 use bicraft_model::{DataType, SemanticModel};
 use bicraft_pbix::structural::EncodedTable;
-use bicraft_scan::pool::Looking as _;
 use bicraft_vertipaq::{CellValue, CodedColumn};
 
 use super::super::store::{
     ColData, LateColumn, LiteralTable, Miss, VertipaqStore, keyed_table, literal_key, model_table,
 };
 use super::super::{Ctx, Fail, MAX_BACKUP_BYTES, PreviewLimits, State};
-use super::{Engine, V};
+use super::Engine;
 
 /// Longest time spent evaluating one calculated table or column.
 const MAX_TOTAL: Duration = Duration::from_secs(120);
 
+/// The columns of a table as they were computed: the name of each, its type where its expression tells it, its rows.
+pub(crate) type ComputedCols = Vec<(String, Option<DataType>, CodedColumn)>;
+
 /// A calculated table's result: columns with their (lineage) data type and values.
 pub(crate) struct EvalTable {
-    pub columns: Vec<(String, Option<DataType>, Vec<CellValue>)>,
+    pub columns: ComputedCols,
     /// Per column, the model column it takes its name and values from, as the engine writes a
     /// calculated table column's `sourceColumn` (`Table[Column]`, names as they are); `None`
     /// for a computed or explicitly named column (`[Name]`).
@@ -264,8 +266,17 @@ impl StructEval {
         self.st.columns.retain(|(t, _), _| *t != lower);
     }
 
-    /// Evaluates a calculated table expression.
+    /// Evaluates a calculated table expression whose columns alone are wanted now: in the time of a visual.
     pub(crate) fn table(&mut self, expression: &str) -> Result<EvalTable, String> {
+        self.table_within(expression, None)
+    }
+
+    /// Evaluates a calculated table expression whose rows are stored: in the time a calculated column has.
+    pub(crate) fn table_to_store(&mut self, expression: &str) -> Result<EvalTable, String> {
+        self.table_within(expression, Some(MAX_TOTAL))
+    }
+
+    fn table_within(&mut self, expression: &str, most: Option<Duration>) -> Result<EvalTable, String> {
         let expression = &crate::udf::expand_calls(&self.model, expression);
         let mut ctx = Ctx {
             s: &self.session,
@@ -273,11 +284,22 @@ impl StructEval {
             model: &self.model,
             limits: &self.limits,
         };
-        calculated_table(&mut ctx, expression)
+        calculated_table(&mut ctx, expression, most)
     }
 
-    /// Evaluates a calculated column of `table`: one value per row.
+    /// [`StructEval::column_of`] of a column whose type is not known.
+    #[cfg(test)]
     pub(crate) fn column(&mut self, table: &str, expression: &str) -> Result<CodedColumn, String> {
+        self.column_of(table, expression, DataType::Unknown)
+    }
+
+    /// Evaluates a calculated column of `table`, declared of type `ty`: one value per row.
+    pub(crate) fn column_of(
+        &mut self,
+        table: &str,
+        expression: &str,
+        ty: DataType,
+    ) -> Result<CodedColumn, String> {
         let expr = parse(&crate::udf::expand_calls(&self.model, expression))?;
         let mut ctx = Ctx {
             s: &self.session,
@@ -295,14 +317,8 @@ impl StructEval {
         let made = eng.rows_by_plan(t, &expr, None).map_err(Fail::told)?;
         // (a stored column spells equal texts one way)
         let pool = eng.ctx.st.memory.process_pool();
-        made.into_coded(&eng.text_keys(), pool)
+        made.into_coded(&eng.text_keys(), pool, Some(ty))
     }
-}
-
-/// The value of row `row` (from 0) as a column holds it.
-fn held(v: &V, row: usize) -> Result<CellValue, String> {
-    v.stored()
-        .map_err(|f| format!("row {}: {}", row.saturating_add(1), f.told()))
 }
 
 fn miss_text(m: Miss) -> String {
@@ -311,29 +327,26 @@ fn miss_text(m: Miss) -> String {
     }
 }
 
-/// Evaluates calculated table `expression` over the data of `ctx`, in an empty filter context.
-pub(crate) fn calculated_table(ctx: &mut Ctx<'_>, expression: &str) -> Result<EvalTable, String> {
+/// Evaluates calculated table `expression` over the data of `ctx`, in an empty filter context; `most`: the longest it may
+/// take, where that is not the time of a visual.
+pub(crate) fn calculated_table(
+    ctx: &mut Ctx<'_>,
+    expression: &str,
+    most: Option<Duration>,
+) -> Result<EvalTable, String> {
     let expr = parse(expression)?;
     let mut eng = Engine::new(ctx);
+    if let Some(most) = most {
+        (eng.max_time, eng.max_work) = (most, u64::MAX);
+    }
     eng.ready_to_go_back(expression, &expr);
     let expr = eng.with_variables(expr);
-    let tab = eng.table_by_plan(&expr).map_err(Fail::told)?;
-    // Rows of a model table: its columns but the hidden row number, then the added ones.
-    let cols = eng.tab_cols(&tab);
-    // read column by column: a list of rows would take twice as much again
-    let bytes = tab
-        .len()
-        .saturating_mul(cols.len())
-        .saturating_mul(size_of::<CellValue>());
-    let n = tab.len();
-    let _held = eng
-        .charge_bytes(&|| format!("the {n} rows of the calculated table"), bytes)
-        .map_err(Fail::told)?;
-    bicraft_mem::fits_in_fact(bytes)
-        .map_err(|e| format!("the {n} rows of the calculated table do not fit in memory: {e}"))?;
-    let mut columns: Vec<(String, Option<DataType>, Vec<CellValue>)> = Vec::new();
+    // rows of a model table: its columns but the hidden row number, then the added ones
+    let (cols, made) = eng.stored_by_plan(&expr).map_err(Fail::told)?;
+    let (keys, pool) = (eng.text_keys(), eng.ctx.st.memory.process_pool());
+    let mut columns = ComputedCols::with_capacity(cols.len());
     let mut sources = Vec::new();
-    for (i, c) in cols.iter().enumerate() {
+    for (c, values) in cols.iter().zip(made) {
         let lineage = c.lin.and_then(|l| eng.cols.get(l)).map(|info| {
             let table = eng.tabs.get(info.table).map_or("", |t| t.name.as_str());
             (table.to_string(), info.name.clone())
@@ -358,15 +371,9 @@ pub(crate) fn calculated_table(ctx: &mut Ctx<'_>, expression: &str) -> Result<Ev
         if columns.iter().any(|(n, _, _)| n.same_name(&name)) {
             return Err(format!("the result has two columns named `{name}`"));
         }
-        let values = eng
-            .tab_column(&tab, i)
-            .map_err(Fail::told)?
-            // (in the place of the values)
-            .into_iter()
-            .enumerate()
-            .looking()
-            .map(|(row, v)| held(&v, row))
-            .collect::<Result<_, String>>()
+        // (each is let go of once it has its codes)
+        let values = values
+            .into_coded(&keys, pool, data_type)
             .map_err(|e| format!("column [{name}], {e}"))?;
         columns.push((name, data_type, values));
     }
@@ -466,5 +473,82 @@ mod tests {
             why.contains("values need about") && why.contains("over the memory limit"),
             "{why}"
         );
+    }
+
+    /// A table of `rows` rows: an id, an amount now and then, and a text of some.
+    fn lines(rows: i64) -> StructEval {
+        let model = bicraft_tmsl::read(
+            r#"{"name": "m", "model": {"tables": [{"name": "T", "columns": [
+                {"name": "Id", "dataType": "int64", "sourceColumn": "Id"},
+                {"name": "Amount", "dataType": "decimal", "sourceColumn": "Amount"},
+                {"name": "Name", "dataType": "string", "sourceColumn": "Name"}]}]}}"#,
+        )
+        .unwrap();
+        let mut ev = StructEval::new(None, model, 1_000_000);
+        let columns = [
+            ("Id", (0..rows).map(CellValue::Int).collect()),
+            (
+                "Amount",
+                (0..rows).map(|i| CellValue::Decimal(i % 7 * 5_000)).collect(),
+            ),
+            (
+                "Name",
+                (0..rows)
+                    .map(|i| CellValue::Text(format!("n{}", i % 50)))
+                    .collect(),
+            ),
+        ];
+        let columns: Vec<(String, Vec<CellValue>)> = columns
+            .into_iter()
+            .map(|(n, v): (&str, _)| (n.to_string(), v))
+            .collect();
+        ev.provide("T", rows as usize, &columns, false).unwrap();
+        ev
+    }
+
+    /// A calculated table takes what its codes and its different values do, not a cell for each row of each column (G438).
+    #[test]
+    fn a_calculated_table_is_held_by_its_codes() {
+        const ROWS: usize = 120_000;
+        let mut ev = lines(ROWS as i64);
+        let pool: &'static bicraft_mem::Pool = Box::leak(Box::new(bicraft_mem::Pool::new()));
+        pool.set_limit(Some(1 << 30));
+        ev.st.memory.pool = Some(pool);
+        let columns: Vec<String> = (0..12)
+            .map(|i| format!("\"c{i}\", {}", ["T[Name]", "T[Amount]", "T[Amount] * 2"][i % 3]))
+            .collect();
+        let made = ev
+            .table_to_store(&format!("SELECTCOLUMNS(T, {})", columns.join(", ")))
+            .unwrap();
+        let cells = ROWS * made.columns.len() * size_of::<CellValue>();
+        let peak = pool.stats().peak;
+        assert!(peak < cells / 2, "{peak} of {cells}");
+        for (i, (name, _, rows)) in made.columns.iter().enumerate() {
+            let want = |row: i64| match i % 3 {
+                0 => CellValue::Text(format!("n{}", row % 50)),
+                k => CellValue::Decimal(row % 7 * 5_000 * k as i64),
+            };
+            assert_eq!(rows.len(), ROWS, "{name}");
+            let same = (0..).zip(rows.iter()).all(|(row, v)| *v == want(row));
+            assert!(same, "{name}: {:?}", rows.get(1));
+        }
+    }
+
+    /// Amounts among the values of a column of decimal numbers are numbered as these are: a column of two kinds of values was
+    /// held as cells, each of which was copied to be converted (G506).
+    #[test]
+    fn amounts_among_decimal_numbers_are_numbered_as_these() {
+        const ROWS: i64 = 80_000;
+        let e = "[Id] * 1.0001 + [Amount] / 7";
+        let as_made = lines(ROWS).column("T", e).unwrap();
+        let made = lines(ROWS).column_of("T", e, DataType::Double).unwrap();
+        assert!(made.numbers().is_some(), "held as cells");
+        for (row, (v, as_made)) in made.iter().zip(as_made.iter()).enumerate() {
+            let want = match as_made {
+                CellValue::Decimal(units) => CellValue::Real(*units as f64 / 10_000.0),
+                other => other.clone(),
+            };
+            assert_eq!(*v, want, "row {row}");
+        }
     }
 }

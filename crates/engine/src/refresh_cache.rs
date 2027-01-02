@@ -132,6 +132,14 @@ fn unzeroed_remark(table: &str, trace: &Trace) -> Option<String> {
     ))
 }
 
+/// What a load says of the rows of `table` that a service left out of its answers.
+fn cut_remarks(table: &str, trace: &Trace) -> Vec<String> {
+    let cuts = trace.cuts();
+    cuts.iter()
+        .map(|said| format!("table '{table}': {said}"))
+        .collect()
+}
+
 /// Columns, each with one of its values; `None`: none.
 fn some_of(columns: &[(String, impl std::fmt::Display)]) -> Option<String> {
     const MOST: usize = 10;
@@ -146,10 +154,11 @@ fn some_of(columns: &[(String, impl std::fmt::Display)]) -> Option<String> {
     (!said.is_empty()).then(|| said.join(", "))
 }
 
-/// [`unread_remark`], [`rounded_remark`], [`misgrouped_remark`] and [`unzeroed_remark`].
+/// [`cut_remarks`], [`unread_remark`], [`rounded_remark`], [`misgrouped_remark`] and [`unzeroed_remark`].
 pub(crate) fn remarks(table: &str, trace: &Trace) -> impl Iterator<Item = String> {
-    unread_remark(table, trace)
+    cut_remarks(table, trace)
         .into_iter()
+        .chain(unread_remark(table, trace))
         .chain(rounded_remark(table, trace))
         .chain(misgrouped_remark(table, trace))
         .chain(unzeroed_remark(table, trace))

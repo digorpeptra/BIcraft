@@ -9,7 +9,9 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::together::Together;
-use super::{CCond, ColData, ColId, Combos, Cond, Engine, FCtx, FKind, Fail, TabId, V, mem};
+use super::{
+    CCond, ColData, ColId, Combos, Cond, Engine, FCtx, FKind, Fail, TabId, V, hops_to, mem, visible,
+};
 
 /// Bytes of a combination listed apart, its codes left out.
 const PER_COMBINATION: usize = 48;
@@ -162,7 +164,138 @@ impl Beside {
     }
 }
 
+/// The groups that the rows of a table given as a filter lead to, by the places of their columns among the groups.
+pub(super) struct Led {
+    at: Vec<usize>,
+    there: There,
+    _held: mem::Charge,
+}
+
+enum There {
+    /// One mark for each combination of codes, and how many values each column has.
+    Marked(Vec<bool>, Vec<usize>),
+    Listed(HashSet<Vec<u32>>),
+}
+
+/// The most combinations of codes with a mark each.
+const MARKS: usize = crate::preview::limit(1 << 24, 16);
+
+/// The place of a combination of codes among those of columns of so many values.
+fn mark(codes: impl Iterator<Item = u32>, of: &[usize]) -> usize {
+    let place = |at: usize, (code, n): (u32, &usize)| at.saturating_mul(*n).saturating_add(code as usize);
+    codes.zip(of).fold(0, place)
+}
+
+impl Led {
+    pub(super) fn holds(&self, combo: &[u32]) -> bool {
+        let codes = self.at.iter().map(|i| combo.get(*i).copied().unwrap_or(0));
+        match &self.there {
+            There::Marked(marks, of) => marks.get(mark(codes, of)).copied().unwrap_or(false),
+            There::Listed(all) => all.contains(&codes.collect::<Vec<u32>>()),
+        }
+    }
+}
+
 impl Engine<'_, '_> {
+    /// The groups that the rows of each table given as a filter (`FILTER(Sales, …)`) lead to, where the groups are of two of the tables
+    /// that it filters or more: a land and a year without such a sale together are no group, whatever a measure gives there (Power BI
+    /// Desktop 2.161.851.0, G1489). Not those of a table of `behind`, without a row of which no value is.
+    pub(super) fn groups_led_to(
+        &mut self,
+        fc: &FCtx,
+        groups: &[ColId],
+        behind: Option<&[TabId]>,
+    ) -> Result<Vec<Led>, Fail> {
+        let mut out = Vec::new();
+        if groups.len() < 2 {
+            return Ok(out);
+        }
+        let mut done: Vec<TabId> = Vec::new();
+        for f in &fc.filters {
+            let t = f.table;
+            if done.contains(&t)
+                || behind.is_some_and(|b| b.contains(&t))
+                || !self.is_of_rows(f, fc, &fc.filters)
+            {
+                continue;
+            }
+            done.push(t);
+            let path = self.expanded_in(fc, t);
+            let (mut at, mut read, mut tables) = (Vec::new(), Vec::new(), HashSet::new());
+            for (i, c) in groups.iter().enumerate() {
+                let of = self.col_table(*c)?;
+                let Some(hops) = hops_to(&path, of) else {
+                    continue;
+                };
+                let led = match hops.is_empty() {
+                    true => None,
+                    false => Some(self.leads(t, hops)?),
+                };
+                at.push(i);
+                read.push((self.col(*c)?, led));
+                tables.insert(of);
+            }
+            if tables.len() < 2 {
+                continue;
+            }
+            let own = fc
+                .filters
+                .iter()
+                .filter(|g| g.table == t && self.is_of_rows(g, fc, &fc.filters));
+            let own = FCtx {
+                filters: own.cloned().collect(),
+                rels: fc.rels.clone(),
+                ..FCtx::default()
+            };
+            let Some(rows) = self.mask(&own, t)? else {
+                continue;
+            };
+            let n = self.rows(t)?;
+            self.tick(n.saturating_mul(read.len()))?;
+            let codes = |row: usize| {
+                read.iter().map(move |(d, led)| {
+                    let at = match led {
+                        None => row,
+                        Some(l) => l.get(row).map_or(usize::MAX, |r| *r as usize),
+                    };
+                    // (no row: the blank one)
+                    d.codes.get(at).unwrap_or(0)
+                })
+            };
+            let of: Vec<usize> = read.iter().map(|(d, _)| d.values.len().max(1)).collect();
+            let all = of.iter().fold(1usize, |all, n| all.saturating_mul(*n));
+            // (the blank row too, where the filter keeps it: that of products under sales of none)
+            let last = match f.kind {
+                FKind::Fact(..) => n,
+                _ => n.saturating_add(1),
+            };
+            let kept = (0..last).filter(|r| visible(Some(&rows), *r));
+            let (there, _held) = if all <= MARKS {
+                let held =
+                    self.charge_bytes(&move || format!("marks of {all} combinations of groups"), all)?;
+                let mut marks = vec![false; all];
+                for row in kept {
+                    if let Some(m) = marks.get_mut(mark(codes(row), &of)) {
+                        *m = true;
+                    }
+                }
+                (There::Marked(marks, of), held)
+            } else {
+                let most = n.min(all);
+                let held = self.charge_bytes(
+                    &move || format!("the combinations of groups of {n} rows"),
+                    most.saturating_mul(read.len().saturating_mul(4).saturating_add(PER_COMBINATION)),
+                )?;
+                (
+                    There::Listed(kept.map(|row| codes(row).collect()).collect()),
+                    held,
+                )
+            };
+            out.push(Led { at, there, _held });
+        }
+        Ok(out)
+    }
+
     /// What the filters of `fc`, and the conditions `over` that no filter of it lists, say of the groups by `groups` where they are
     /// on other columns of two of their tables or more. `None`: there is no such filter.
     pub(super) fn beside_groups(

@@ -1,4 +1,4 @@
-//! The report on a phone, and in any window as narrow as one (docs/dev/interface.md, "On a phone"): under
+//! The report on a phone, and in any window as narrow as one (docs/dev/browser-app.md, "On a phone"): under
 //! [`NARROW`] points nothing is drawn on anything else, and a finger reaches everything.
 //!
 //! Role: navigate report page (ui)
@@ -555,7 +555,7 @@ pub fn page(app: &mut App, ui: &mut Ui, size: Vec2, draw: impl FnOnce(&mut App, 
 }
 
 /// What a window that showed a picture of the page while it was loading asks before the picture goes
-/// (docs/dev/interface.md, "The first page on a phone").
+/// (docs/dev/browser-app.md, "The first page on a phone").
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Opened {
     /// The page is not drawn yet.

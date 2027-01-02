@@ -1,5 +1,5 @@
 //! `TOPN` over a grouping in the order of its own columns: the first groups are read from the rows
-//! that can hold them (`docs/dev/engine.md`, "Lists of rows").
+//! that can hold them (`docs/dev/column-store.md`, "Lists of rows").
 //! Role: group table row (fast-path)
 //!
 //! A table visual by two columns of many values asks for its first 502 rows, and its grouping has a
@@ -744,7 +744,7 @@ impl Engine<'_, '_> {
             return false;
         }
         let d = depth.saturating_add(1);
-        if names.is_empty()
+        if names_none(e, &|n| names.iter().any(|x| x.same_name(n)), 0)
             && let Some((agg, c)) = self.direct_agg(e, env, 0)
         {
             return match agg {
@@ -1064,7 +1064,7 @@ impl Engine<'_, '_> {
                         days && count && matches!(args.next(), Some(Some(Expr::Name { .. })))
                     }
                     "KEEPFILTERS" => args.all(|a| a.as_ref().is_some_and(|a| self.same_everywhere(a, d))),
-                    "ALL" | "REMOVEFILTERS" | "ALLEXCEPT" => args.all(|a| match a {
+                    "ALL" | "REMOVEFILTERS" | "ALLEXCEPT" | "ALLSELECTED" => args.all(|a| match a {
                         Some(Expr::Name { name, .. }) => self.table_id(name).is_some(),
                         Some(a @ Expr::Column { .. }) => self.same_everywhere(a, d),
                         _ => false,
@@ -1614,6 +1614,20 @@ fn first_tried<'c, 'a: 'c, M: Maker<'c, 'a>>(
     Ok(Some(rest))
 }
 
+/// Whether the call or the measure `e` names nothing that `known`, the variables it is within, says to be one: an aggregation of a
+/// column after a `VAR` is what it is before it.
+pub(super) fn names_none(e: &Expr, known: &dyn Fn(&str) -> bool, depth: usize) -> bool {
+    match e {
+        Expr::Name { name, .. } => !known(name),
+        Expr::Column { .. } => true,
+        Expr::Call { args, .. } if depth < 4 => {
+            let d = depth.saturating_add(1);
+            args.iter().flatten().all(|a| names_none(a, known, d))
+        }
+        _ => false,
+    }
+}
+
 /// Whether a row without a value in the column aggregated changes nothing of `agg`.
 pub(super) fn blind(agg: Agg) -> bool {
     matches!(agg, Agg::Sum | Agg::Avg | Agg::Count | Agg::Min | Agg::Max)
@@ -1816,6 +1830,9 @@ thread_local! {
 
 #[path = "preview_eval_leading_shown.rs"]
 pub(super) mod shown;
+
+#[path = "preview_eval_leading_near.rs"]
+pub(super) mod near;
 
 /// What bounds the value `agg` of some rows, asked of more of them.
 pub(super) fn bound_of(agg: Agg) -> Agg {

@@ -157,6 +157,7 @@ do not go on the phone layout), and bookmarks hold no position
 |---|---|
 | `{"Column": {"Expression": {"SourceRef": {"Entity": T}}, "Property": C}}` | `Column { table: T, column: C }` |
 | `{"Measure": …same…}` | `Measure` |
+| `{"Measure": {"Expression": {"SourceRef": {"Schema": "extension", "Entity": T}}, "Property": N}}` | `Other { raw }`: a measure the report keeps (`reportExtensions.json`). `Schema` names the extension |
 | `{"Aggregation": {"Expression": {"Column": …}, "Function": n}}` | `Aggregation { function }` with `n` → `Sum` 0, `Avg` 1, `Count` 2 (distinct count), `Min` 3, `Max` 4, `CountNonNull` 5, `Median` 6, `StandardDeviation` 7, `Variance` 8 (codes from the public `semanticQuery` schema; unknown codes become their number as text) |
 | anything else (extra keys, `Schema`, hierarchies, expressions…) | `Other { raw }` |
 
@@ -535,7 +536,9 @@ M11.20).
 | Navigators | `pageNavigator`, `bookmarkNavigator` visuals | inserted without objects |
 | Shape (Insert › Shapes) | `visualType: "shape"`, `objects.shape[{properties: {tileShape: '<shape>'}}]` without selector, `drillFilterOtherVisuals: true`, `howCreated: "InsertVisualButton"` (`shape.add`) | `tileShape` is one of the 23 values of the public report theme schema's `visual-shape` (`rectangle`, `rectangleRounded`, `oval`, `line`, `triangleIsoc`, `triangleRight`, `arrow`, …); its adjustments (`rectangleRoundedCurve`, `hexagonSlant`…) sit in the same entry. Fill (`fill.fillColor`, `transparency`, `show`) and outline (`outline.lineColor`, `weight`, `transparency`, `show`) go to the `default` state entry, rotation (`rotation.shapeAngle`) without selector, where the render captures found Desktop reads them ([visual-options.md](visual-options.md), "State selectors"). BIcraft's own choices, not compared with a file Desktop inserted: the default size (300 × 200, a line 300 × 40) and writing no default fill or outline; the rotation property (`shapeAngle`, the schema's "Shape rotation"; `angle` is read too) |
 | Canvas background | `page.json` `objects.background[0].properties` | `color: {solid: {color: '#RRGGBB'}}`, `transparency: 20D`, `image: {image: {name: '<item>', url: <ResourcePackageItem>, scaling: 'Normal' / 'Fit' / 'Fill'}}` |
+| Page colour without `transparency` | the same, `color` alone | Power BI Desktop 2.161.851.0 (2027-01-01) showed `#1F1F1F` as `#3B3B3B`, an eighth of white; with `transparency: 0D`, as `page.format` writes it, in its colour |
 | Wallpaper | `objects.outspace[0].properties` | the same three properties |
+| Image behind a plot | `visual.objects.plotArea[0].properties` | `image` as above and `transparency` (`image.set` with `part` `plot_area`), on the fifteen visuals of the theme schema's `plotArea.image`; how Desktop scales it was not seen |
 | Vertical alignment | `objects.displayArea[0].properties.verticalAlignment` | `'Top'` / `'Middle'` |
 | Page size | `page.json` `width`, `height` | 16:9 = 1280 × 720, 4:3 = 960 × 720, Letter = 816 × 1056, Tooltip = 320 × 240 (the theme schema's `pageSize.pageSizeTypes`; BIcraft writes only the dimensions) |
 
@@ -956,6 +959,14 @@ visual level). `Passthrough` and unknown types are skipped (the latter are schem
 | `Include` with a `Contains` condition | no error | warning |
 | A measure filter on a page | shown in the filter pane ("Total is greater than 1"), no visual error | warning |
 | `VisualTopN` | tried 2026-10-15: a `{"VisualTopN": {"ItemCount": 2}}` condition keeps two rows; a plain `In` list runs as that list, no error | accepted with a `VisualTopN` item count or an `In` over a subquery; warning otherwise |
+
+**A filter, a sort or a rule on a measure the report keeps** (written since 2027-01-02) has the source of its bindings: `Schema`
+beside `Entity` where the expression names its table, and `{"Name": "s", "Schema": "extension", "Entity": "Sales", "Type": 0}` in
+the `From` of a filter, whose conditions name the alias. Both places are in the published
+[`semanticQuery` schema](https://developer.microsoft.com/json-schemas/fabric/item/report/definition/semanticQuery/1.4.0/schema.json)
+(`StandaloneSourceRefExpression`, `EntitySource`, which may leave it out for the default one). Where a filter reads the
+model's table too (a top N of a column by such a measure), each has an alias. Not seen in a file that Desktop saved
+([G1453](../gaps-open.md#g1453-a-filter-on-a-measure-of-the-report-what-desktop-writes-2027-01-01)).
 
 Shape rules (warnings): `TopN` holds an `In` with `Table`; `RelativeDate`/`RelativeTime` use
 `Now`, `DateAdd` or `DateSpan`; `Categorical`, `Include`, `Exclude`, `Tuple` hold value lists (no

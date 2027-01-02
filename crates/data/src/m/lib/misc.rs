@@ -483,6 +483,7 @@ fn error_record(_: &mut Interp, a: &[Value]) -> Res<Value> {
         parameters,
         code,
         view: false,
+        file: None,
         described: true,
     }))
 }

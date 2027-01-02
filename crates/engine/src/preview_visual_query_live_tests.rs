@@ -27,7 +27,7 @@ const COLUMNS: [(&str, &[(&str, &str)]); 3] = [
 ];
 
 /// A source that holds the rows of `s`, and a session that reads it live, but for the tables `imported`.
-fn live(s: &mut Session, imported: &[&str]) -> ((Source, TempDir), Session) {
+pub(super) fn live(s: &mut Session, imported: &[&str]) -> ((Source, TempDir), Session) {
     let source = Source::start();
     let dir = TempDir::new("visual-live");
     let mut held = Vec::new();
@@ -253,4 +253,12 @@ fn a_visual_by_day_under_pairs_read_live_has_the_days_of_its_own_pairs() {
     let mut s = sold();
     let (_source, mut over) = live(&mut s, &[]);
     super::clicks::days_of_pairs(&mut over, Some(&mut s));
+}
+
+/// The months of pairs under a filter on the land, read live (G1489).
+#[test]
+fn a_visual_by_month_under_pairs_and_a_filter_read_live_has_its_own_months() {
+    let mut s = sold();
+    let (_source, mut over) = live(&mut s, &[]);
+    super::clicks::dates_of_pairs(&mut over);
 }

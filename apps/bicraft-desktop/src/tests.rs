@@ -135,9 +135,10 @@ pub fn harness(mut app: App, size: (f32, f32)) -> Harness<'static, App> {
         )
 }
 
-/// Steps the window until `done` holds (the source and the renderer work on other threads).
+/// Steps the window until `done` holds (the source and the renderer work on other threads, which may wait their turn for a minute where
+/// every other test of the night runs beside this one, G1486).
 pub fn wait(h: &mut Harness<'_, App>, what: &str, done: impl Fn(&App) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_secs(180);
     loop {
         h.step();
         if done(h.state()) {

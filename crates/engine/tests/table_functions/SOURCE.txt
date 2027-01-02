@@ -1,0 +1,8 @@
+model.bim: synthetic model, ours: a shop of four products, three customers and nine sales, one that matches no product.
+
+expected.json: 119 table expressions, ours, and the columns, types and rows Microsoft's Analysis Services engine returned
+for each: that of Power BI Desktop 2.158 (docs/history/view-snapshot.md). The day and the last figures of the version
+were not written down.
+Black box only: our file in, the engine's answers out; no engine message is kept, a refused question has `error` alone.
+How the answers are compared: docs/dev/dax-oracle.md.
+Read by `table_functions_match_the_engine`, crates/engine/src/preview_eval_tests.rs.

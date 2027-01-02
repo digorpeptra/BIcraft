@@ -1,4 +1,4 @@
-//! A query of one value reads its rows through its filters (`docs/dev/engine.md`, "Requests for an aggregation").
+//! A query of one value reads its rows through its filters (`docs/dev/column-store.md`, "Requests for an aggregation").
 //! Role: filter column row (fast-path)
 //!
 //! `CALCULATE([Sales], Sales[Quantity] >= 8)` in each cell of a visual is one scan that sums for

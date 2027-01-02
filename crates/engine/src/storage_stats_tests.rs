@@ -86,6 +86,52 @@ fn streamed_reading_gives_the_same_statistics() {
     assert!(bicraft_pbix::storage::read_bytes(cut, &want, &limits).is_err());
 }
 
+/// The refresh times and the statistics of a project read the blocks that hold them (G736): most blocks, which hold
+/// rows, may be damaged and change neither.
+#[test]
+fn the_rows_of_a_backup_are_not_read_for_its_times_and_sizes() {
+    let dir = TempDir::new("stats-blocks");
+    let mut s = Session::new();
+    run(&mut s, "model.new", json!({"name": "M"}));
+    // numbers that hardly compress: a dictionary of several blocks
+    let m = "let R = List.Transform({1..1200000}, each _ * 7919.73 + Number.Mod(_ * 31.7, 977.13)), \
+             T = Table.FromColumns({R}, type table [X = number]) in T";
+    run(&mut s, "table.import", json!({"name": "Big", "m": m}));
+    let path = dir.join("big.pbip");
+    run(&mut s, "file.save_as", json!({"path": dir.join("big.pbix")}));
+    run(&mut s, "file.save_as", json!({"path": path}));
+    let read = |path: &std::path::Path| {
+        let mut s = Session::new();
+        run(&mut s, "file.open", json!({"path": path}));
+        let stats = s.execute("model.storage_stats", &json!({}));
+        let times = crate::refresh_info::load(&s).map(|i| i.times());
+        (stats, times)
+    };
+    let whole = read(&path);
+    assert!(whole.0.is_ok(), "{whole:?}");
+    assert!(
+        whole.1.as_ref().is_some_and(|t| t.contains_key("big")),
+        "{whole:?}"
+    );
+    let cache = dir.join("big.SemanticModel/.pbi/cache.abf");
+    let bytes = std::fs::read(&cache).unwrap();
+    let magic = bicraft_xpress9::XPRESS9_MAGIC.to_le_bytes();
+    let blocks = bytes.windows(4).enumerate().filter(|(_, w)| *w == magic);
+    let blocks: Vec<usize> = blocks.map(|(at, _)| at).collect();
+    assert!(blocks.len() > 4, "{}", blocks.len());
+    let unread = blocks.iter().filter(|at| {
+        // its codewords, after its header
+        let from = **at + bicraft_xpress9::BLOCK_HEADER_SIZE;
+        let mut damaged = bytes.clone();
+        damaged[from..from + 256].fill(0xFF);
+        assert!(bicraft_xpress9::decompress_datamodel(&damaged, 1 << 30).is_err());
+        std::fs::write(&cache, &damaged).unwrap();
+        read(&path) == whole
+    });
+    let unread = unread.count();
+    assert!(unread * 2 > blocks.len(), "{unread} of {} blocks", blocks.len());
+}
+
 #[test]
 fn iso_dates() {
     assert_eq!(crate::vpax::iso_utc(0), "1970-01-01T00:00:00Z");

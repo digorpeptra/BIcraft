@@ -47,6 +47,20 @@ pub fn refused(error: &str) -> Option<Ask> {
     })
 }
 
+/// Whether a server says, in the snapshot `snap`, that another program changed the file it has open.
+pub fn told(snap: &Value) -> bool {
+    snap.pointer("/view/changed_outside").and_then(Value::as_bool) == Some(true)
+}
+
+/// A server told of it ([`told`]): the changes are brought in, as the desktop app does by itself.
+pub fn bring_in(app: &mut App) {
+    let call = Call {
+        id: "file.take_changes",
+        params: json!({}),
+    };
+    app.run(call, Then::Outside { over: false });
+}
+
 /// The source says another program changed the file.
 pub fn arrived(app: &mut App, what: Outside) {
     let l = app.lang;

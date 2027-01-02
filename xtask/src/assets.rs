@@ -72,15 +72,17 @@ pub fn cmd() -> Result<(), String> {
         .map_err(|e| format!("assets: cannot read ATTRIBUTION.md: {e}"))?;
     let files = checked_files(&root)?;
     let problems = check(&attribution, &files);
-    let stray = stray_scripts(&crate::conflicts::tracked(&root)?);
-    if problems.is_empty() && stray.is_empty() {
+    let tracked = crate::conflicts::tracked(&root)?;
+    let stray = stray_scripts(&tracked);
+    let unsourced = unsourced(&tracked);
+    if problems.is_empty() && stray.is_empty() && unsourced.is_empty() {
         println!(
-            "assets: no stray script; {} files under assets/ and docs/images/, the vendored icons, the report templates, the map data, the bundled fonts and the UI's icons, each with an ATTRIBUTION.md row",
+            "assets: no stray script; the recorded answers say where they come from; {} files under assets/ and docs/images/, the vendored icons, the report templates, the map data, the bundled fonts and the UI's icons, each with an ATTRIBUTION.md row",
             files.len()
         );
         return Ok(());
     }
-    for p in problems.iter().chain(&stray) {
+    for p in problems.iter().chain(&stray).chain(&unsourced) {
         eprintln!("  - {p}");
     }
     let mut said = Vec::new();
@@ -96,7 +98,26 @@ pub fn cmd() -> Result<(), String> {
             stray.len()
         ));
     }
+    if !unsourced.is_empty() {
+        said.push(format!("{} folder(s) without a SOURCE.txt", unsourced.len()));
+    }
     Err(format!("assets: {}", said.join("; ")))
+}
+
+/// The name of a file of answers recorded from another program.
+const RECORDED: &str = "/expected.json";
+
+/// The folders of answers recorded from another program that have no `SOURCE.txt` beside them: who answered, when,
+/// what was asked (AGENTS.md, section 2).
+fn unsourced(tracked: &[String]) -> Vec<String> {
+    tracked
+        .iter()
+        .filter_map(|f| f.strip_suffix(RECORDED))
+        .filter(|folder| !tracked.iter().any(|f| *f == format!("{folder}/SOURCE.txt")))
+        .map(|folder| {
+            format!("{folder}: recorded answers without a SOURCE.txt: say what was asked, of which program and when")
+        })
+        .collect()
 }
 
 /// The tracked scripts and page sources outside `SCRIPT_PLACES`, each with where it should go.
@@ -472,6 +493,20 @@ Prose mentioning `assets/prose.svg` is not a row.
         let tracked = crate::conflicts::tracked(&crate::root()).unwrap();
         assert!(!tracked.is_empty());
         assert_eq!(stray_scripts(&tracked), Vec::<String>::new());
+    }
+
+    #[test]
+    fn recorded_answers_say_where_they_come_from() {
+        let p = unsourced(&files(&[
+            "crates/a/tests/one/expected.json",
+            "crates/a/tests/one/SOURCE.txt",
+            "crates/a/tests/two/expected.json",
+            "crates/a/tests/SOURCE.txt",
+        ]));
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(p[0].starts_with("crates/a/tests/two: "), "{p:?}");
+        let tracked = crate::conflicts::tracked(&crate::root()).unwrap();
+        assert_eq!(unsourced(&tracked), Vec::<String>::new());
     }
 
     /// The repository itself passes (what `cargo xtask ci` checks).

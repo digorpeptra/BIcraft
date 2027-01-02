@@ -1,5 +1,5 @@
 //! The reader's drill, matrix expansion, drillthrough and report-page tooltips
-//! (`docs/dev/interface.md`, "The state of a drill, a drillthrough and a page tooltip"). Like the rest of the
+//! (`docs/dev/viewer.md`, "The state of a drill, a drillthrough and a page tooltip"). Like the rest of the
 //! interaction state, nothing here reaches the files on its own: the state is applied to the
 //! derived reports of [`Interactions::effective`] with the fields Power BI Desktop writes when it
 //! saves a drilled visual (the projections' `active` flags, `filterConfig` containers with

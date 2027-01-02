@@ -995,6 +995,9 @@ fn multi_row_fluent2(cv: &mut Canvas, ds: &Dataset, b: Bx, ctx: &Ctx<'_>) {
 /// 2.161.732.0: 14 px Segoe UI, its lines 18.65 px apart).
 const FLUENT2_TEXT_PX: f32 = 14.0;
 
+/// How far below a text box its text is still measured (pixels).
+const MOST_BELOW: f32 = 4000.0;
+
 struct Piece {
     text: String,
     font: Font,
@@ -1109,7 +1112,8 @@ pub(crate) fn text_words(v: &Value, ctx: &Ctx<'_>) -> String {
     lines.join(" ")
 }
 
-pub fn text_body(cv: &mut Canvas, v: &Value, b: Bx, ctx: &Ctx<'_>) {
+/// Draws the text of text box `v` in `b`; the height it takes, which may be more than the box has.
+pub fn text_body(cv: &mut Canvas, v: &Value, b: Bx, ctx: &Ctx<'_>) -> f32 {
     let turned = crate::reads_rtl(v);
     let t = get(v, "text");
     let paras: Vec<(String, Vec<Run>)> = if let Some(ps) = t.get("paragraphs").and_then(Value::as_array) {
@@ -1214,7 +1218,7 @@ pub fn text_body(cv: &mut Canvas, v: &Value, b: Bx, ctx: &Ctx<'_>) {
             // no text in the snapshot: a faint placeholder bar
             let h = (ctx.text_px * 0.7).min(b.h * 0.5);
             cv.round_rect(0.0, 2.0, b.w * 0.62, h, 3.0, Some((ctx.fg, 0.07)), None);
-            return;
+            return 0.0;
         }
         raw.chars()
             .take(5000)
@@ -1236,7 +1240,7 @@ pub fn text_body(cv: &mut Canvas, v: &Value, b: Bx, ctx: &Ctx<'_>) {
     };
     let mut y = 0.0f32;
     for (align, runs) in &paras {
-        if y > b.h {
+        if y > b.h + MOST_BELOW {
             break;
         }
         let direction = bidi::paragraph(&runs.iter().map(|r| r.0.as_str()).collect::<String>());
@@ -1299,6 +1303,7 @@ pub fn text_body(cv: &mut Canvas, v: &Value, b: Bx, ctx: &Ctx<'_>) {
             }
         }
         let default_size = runs.first().map_or(ctx.text_px, |r| r.1.size);
+        let default_line = crate::text_lines::share(runs.first().map_or(&ctx.font, |r| &r.1.family));
         // lines
         let mut lines: Vec<Vec<Piece>> = vec![Vec::new()];
         let mut lw = 0.0f32;
@@ -1367,7 +1372,14 @@ pub fn text_body(cv: &mut Canvas, v: &Value, b: Bx, ctx: &Ctx<'_>) {
         for line in &lines {
             let size = line.iter().map(|p| p.font.size).fold(0.0f32, f32::max);
             let size = if size > 0.0 { size } else { default_size };
-            let lh = size * 1.25;
+            // (each font's own line, the tallest of them: docs/dev/render.md "Text boxes, shapes, buttons and navigators")
+            let own = |p: &Piece| p.font.size * crate::text_lines::share(&p.font.family);
+            let lh = line.iter().map(own).fold(0.0f32, f32::max);
+            let lh = if lh > 0.0 { lh } else { size * default_line };
+            if y > b.h {
+                y += lh;
+                continue;
+            }
             let (asc, desc) = line
                 .iter()
                 .map(|p| ctx.fonts.metrics(&p.font))
@@ -1414,6 +1426,7 @@ pub fn text_body(cv: &mut Canvas, v: &Value, b: Bx, ctx: &Ctx<'_>) {
             y += lh;
         }
     }
+    y
 }
 
 // --- buttons, shapes, images, navigators -----------------------------------------------------

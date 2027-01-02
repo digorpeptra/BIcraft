@@ -1,4 +1,4 @@
-//! The rows of each cell in the order of a column (`docs/dev/engine.md`, "Ranks and places in a group"; G643): the
+//! The rows of each cell in the order of a column (`docs/dev/column-store.md`, "Ranks and places in a group"; G643): the
 //! next call of the same person, the last report of each task.
 //! Role: evaluate measure cell (fast-path)
 //!

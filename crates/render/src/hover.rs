@@ -116,7 +116,7 @@ impl Plot {
     }
 }
 
-/// A page's plots as the live viewer's page reads them (`plots`, docs/dev/interface.md "The older HTML page"), up to
+/// A page's plots as the live viewer's page reads them (`plots`, docs/dev/viewer.md "The older HTML page"), up to
 /// [`MAX_JSON_STOPS`] categories.
 pub fn plots_json(plots: &[Plot]) -> Vec<Value> {
     let mut left = MAX_JSON_STOPS;

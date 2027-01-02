@@ -1,4 +1,4 @@
-//! The combinations of a grouping that a value can be in (`docs/dev/engine.md`, "Combinations that rows hold").
+//! The combinations of a grouping that a value can be in (`docs/dev/column-store.md`, "Combinations that rows hold").
 //! Role: filter column row (fast-path)
 //!
 //! `SUMMARIZECOLUMNS(Customer[Name], Product[Name], …, "x", [Sales])` crosses the customers with
@@ -406,7 +406,8 @@ impl Engine<'_, '_> {
             return None;
         }
         let d = depth.saturating_add(1);
-        if names.is_empty()
+        let known = |n: &str| names.iter().any(|(x, _)| *x == n.to_lowercase());
+        if super::leading::names_none(e, &known, 0)
             && let Some((agg, c)) = self.direct_agg(e, env, 0)
         {
             return self.empty_agg(agg, c, tabs);

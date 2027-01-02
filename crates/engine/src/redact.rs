@@ -30,6 +30,7 @@ use std::path::{Path, PathBuf};
 
 use bicraft_data::m::shape::Shapes;
 use bicraft_model::SemanticModel;
+use bicraft_pbix::metadata_save::StoredModel;
 use bicraft_pbix::structural::{Again, DataModelEditor, StructuralData};
 use bicraft_vertipaq::CellValue;
 use serde_json::{Map, Value, json};
@@ -1892,8 +1893,8 @@ struct Outcome {
 }
 
 impl Outcome {
-    /// Reserves what cleaning, then searching a copy of the `DataModel` `part` takes: the copy before and after, and its
-    /// backup read beside the one written.
+    /// Reserves what cleaning, then searching a copy of the `DataModel` `part` takes: the copy before and after, and what is read of
+    /// its backup at once; all of it, beside the one written, for a part that is not read by ranges.
     fn room(&mut self, part: &bicraft_opc::Part) -> Result<(), String> {
         let size = usize::try_from(part.len()).unwrap_or(usize::MAX);
         let mut take = |all: usize| {
@@ -1906,14 +1907,24 @@ impl Outcome {
             })
         };
         take(size.saturating_mul(2))?;
-        let backup = {
-            let bytes = part.bytes().map_err(|e| e.to_string())?;
-            bicraft_pbix::structural::backup_size(&bytes).map_err(|e| e.to_string())?
-        };
-        let backup = usize::try_from(backup).unwrap_or(usize::MAX);
-        take(size.saturating_add(backup).saturating_mul(2))
+        let bytes = part.bytes().map_err(|e| e.to_string())?;
+        let backup = bicraft_pbix::structural::backup_size(&bytes).map_err(|e| e.to_string())?;
+        let source = &&*bytes;
+        let stored = StoredModel::open(source, &bicraft_pbix::DataModelLimits::default());
+        // (the texts of a column are read from all of its dictionary, beside it)
+        let dictionaries = stored.iter().flat_map(|stored| stored.files());
+        let dictionaries = dictionaries.filter(|f| f.kind == bicraft_abf::FileKind::Dictionary);
+        let largest = dictionaries.map(|f| f.size).max().unwrap_or(0);
+        let read = usize::try_from(backup).unwrap_or(usize::MAX).saturating_mul(2);
+        take(size.saturating_mul(2).saturating_add(match stored.is_ok() {
+            true => read.min(READ_AT_ONCE.saturating_add(largest.saturating_mul(2))),
+            false => read,
+        }))
     }
 }
+
+/// The bytes of a stored backup held at once while it is read by ranges: a piece of it searched, and the blocks that others read.
+const READ_AT_ONCE: usize = if cfg!(test) { 1 << 20 } else { 128 << 20 };
 
 /// What a copy may hold that could not be checked: its code in the answer, and its words. In the order of the
 /// answer: what is most likely to tell something first.
@@ -3148,14 +3159,34 @@ fn look_at_all(
         if is_data_model(name) || name.to_ascii_lowercase().ends_with("cache.abf") {
             let Some(m) = &again.model else { continue };
             let limits = bicraft_pbix::DataModelLimits::default();
-            match bicraft_pbix::read_data_model_keeping(bytes, &limits) {
-                Ok((_, Some(abf))) => audit.backup(name, &abf, m),
-                _ => {
-                    done.unchecked.insert(("data_unread", name.clone()));
+            // (by ranges; a part that is not read so is decompressed)
+            let whole: &[u8] = bytes;
+            let source = &whole;
+            let stored = StoredModel::open(source, &limits);
+            match &stored {
+                Ok(stored) => {
+                    let data = |f: &bicraft_abf::FileEntry| stored.data(f);
+                    audit.backup(name, (stored.sqlitedb(), stored.files()), &data, m);
+                }
+                Err(_) => {
+                    let read = bicraft_pbix::read_data_model_keeping(bytes, &limits);
+                    let abf = read.ok().and_then(|(_, abf)| abf);
+                    let abf = abf.as_deref().and_then(|abf| bicraft_abf::Abf::parse(abf).ok());
+                    match abf.as_ref().and_then(|abf| Some((abf, abf.metadata_sqlitedb()?))) {
+                        Some((abf, db)) => {
+                            let data = |f: &bicraft_abf::FileEntry| abf.data(f).map(<[u8]>::to_vec);
+                            audit.backup(name, (db, abf.files()), &data, m);
+                        }
+                        None => {
+                            done.unchecked.insert(("data_unread", name.clone()));
+                        }
+                    }
                 }
             }
+            drop(stored);
             bicraft_mem::give_back();
-            let Ok(editor) = DataModelEditor::open(bytes, &limits) else {
+            let editor = DataModelEditor::open_stored(source, &limits);
+            let Ok(editor) = editor.or_else(|_| DataModelEditor::open(bytes, &limits)) else {
                 done.unchecked.insert(("data_unread", name.clone()));
                 continue;
             };
@@ -3255,8 +3286,9 @@ fn verify(
     };
     let (everywhere, in_code) = (needles(false), needles(true));
     let mut scanned = 0u64;
-    let mut scan = |what: &str, bytes: &[u8]| -> Result<(), String> {
-        scanned = scanned.saturating_add(bytes.len() as u64);
+    let longest = everywhere.longest();
+    let mut scan = |what: &str, bytes: &[u8], again: usize| -> Result<(), String> {
+        scanned = scanned.saturating_add(bytes.len().saturating_sub(again) as u64);
         let values = if is_visual_code(what) {
             &in_code
         } else {
@@ -3289,23 +3321,23 @@ fn verify(
         };
         let is_pkg = matches!(ext(f).as_deref(), Some("pbix" | "pbit"));
         if !is_pkg {
-            scan(&label, &bytes)?;
+            scan(&label, &bytes, 0)?;
         }
         if name == "cache.abf" {
             let part = bicraft_opc::Part::new("cache.abf", bytes, true);
-            verify_data("cache.abf", &part, model, &mut scan, done)?;
+            verify_data("cache.abf", &part, model, (&mut scan, longest), done)?;
         } else if is_pkg {
             let pkg = bicraft_opc::Package::read_bytes(&bytes).map_err(|e| e.to_string())?;
             drop(bytes);
             for part in &pkg.parts {
-                scan(&format!("part {}", part.name), part.name.as_bytes())?;
-                scan(&format!("part {}", part.name), &part.data)?;
+                scan(&format!("part {}", part.name), part.name.as_bytes(), 0)?;
+                scan(&format!("part {}", part.name), &part.data, 0)?;
                 if is_data_model(&part.name) {
-                    verify_data("DataModel", part, model, &mut scan, done)?;
+                    verify_data("DataModel", part, model, (&mut scan, longest), done)?;
                 }
                 if is_mashup(&part.name) {
                     walk_mashup(&part.data, &mut |name, data| {
-                        scan(&format!("the DataMashup part's {name}"), data)?;
+                        scan(&format!("the DataMashup part's {name}"), data, 0)?;
                         if is_m_part(name)
                             && let Ok((text, _)) = bicraft_opc::decode_text(name, data)
                             && let Some(kind) = place_survivor(r, text.trim_start_matches('\u{feff}'), None)
@@ -3324,25 +3356,52 @@ fn verify(
     Ok(scanned)
 }
 
-/// Searches bytes, given what they are; an error names a survivor.
-type Scan<'a> = dyn FnMut(&str, &[u8]) -> Result<(), String> + 'a;
+/// Searches bytes, given what they are, of which so many first ones were searched already; an error names a survivor.
+type Scan<'a> = dyn FnMut(&str, &[u8], usize) -> Result<(), String> + 'a;
 
 /// Searches a written `DataModel` with `scan`: its backup, and the texts of its columns, which the
-/// backup may hold compressed. What does not read is told in `done`.
+/// backup may hold compressed. No value searched for has more bytes than `longest`. What does not read is told in `done`.
 fn verify_data(
     name: &str,
     part: &bicraft_opc::Part,
     model: Option<&SemanticModel>,
-    scan: &mut Scan<'_>,
+    (scan, longest): (&mut Scan<'_>, usize),
     done: &mut Outcome,
 ) -> Result<(), String> {
     let limits = bicraft_pbix::DataModelLimits::default();
-    let Ok((_, Some(abf))) = bicraft_pbix::read_data_model_keeping(&part.data, &limits) else {
-        done.unchecked.insert(("data_unread", name.into()));
-        return Ok(());
+    let what = format!("the decompressed {name}");
+    // (some megabytes at a time, unless the part is not read so)
+    let bytes = part.bytes().map_err(|e| e.to_string())?;
+    let source = &&*bytes;
+    let by_ranges = StoredModel::open(source, &limits).ok().and_then(|stored| {
+        // (a value that two pieces share is whole in the second one)
+        let over = longest.saturating_sub(1);
+        let searched = stored.each_window(over, &mut |bytes, again| scan(&what, bytes, again));
+        Some((
+            searched.ok()?,
+            crate::redact_rows::metadata_texts(stored.sqlitedb()),
+        ))
+    });
+    let records = match by_ranges {
+        Some((searched, records)) => {
+            searched?;
+            records
+        }
+        None => {
+            let Ok((_, Some(abf))) = bicraft_pbix::read_data_model_keeping(&bytes, &limits) else {
+                done.unchecked.insert(("data_unread", name.into()));
+                return Ok(());
+            };
+            scan(&what, &abf, 0)?;
+            let abf = bicraft_abf::Abf::parse(&abf).map_err(|e| e.to_string());
+            abf.and_then(|abf| {
+                let db = abf.metadata_sqlitedb().ok_or("no metadata.sqlitedb")?;
+                crate::redact_rows::metadata_texts(db)
+            })
+        }
     };
-    scan(&format!("the decompressed {name}"), &abf)?;
-    match crate::redact_rows::metadata_texts(&abf) {
+    drop(bytes);
+    match records {
         Ok(all) => {
             for (table, text) in all {
                 let sure = |k: &str| matches!(k, "credential" | "connection" | "url" | "account");
@@ -3358,8 +3417,6 @@ fn verify_data(
             done.unchecked.insert(("data_unread", name.into()));
         }
     }
-    // (read again below, by its own reader)
-    drop(abf);
     let Some(model) = model else { return Ok(()) };
     let mut survivor = None;
     // (the blocks are decompressed as the columns are read)
@@ -3369,7 +3426,7 @@ fn verify_data(
             if unused {
                 done.unchecked.insert(("old_rows", format!("{table}[{column}]")));
             }
-            scan(&format!("the {name}'s stored texts"), all.as_bytes())
+            scan(&format!("the {name}'s stored texts"), all.as_bytes(), 0)
                 .inspect_err(|e| survivor = Some(e.clone()))
         })
     });
@@ -3423,5 +3480,33 @@ fn collect_files(p: &Path, out: &mut Vec<PathBuf>) {
         }
     } else if p.is_file() {
         out.push(p.to_path_buf());
+    }
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+
+    /// Cleaning and searching the stored rows asks for what is read of them at once, not for the whole of them twice (G506).
+    #[test]
+    fn the_stored_rows_are_counted_as_they_are_read() {
+        let dir = crate::tempdir::TempDir::new("redact-room");
+        let (_, path, _) = crate::whole_reads_tests::stock(&dir, 400_000);
+        let package = bicraft_opc::Package::open(&path).unwrap();
+        let part = package.get(bicraft_pbix::DATA_MODEL).unwrap();
+        let pool: &'static bicraft_mem::Pool = Box::leak(Box::new(bicraft_mem::Pool::new()));
+        pool.set_limit(Some(1 << 30));
+        let mut done = Outcome {
+            memory: pool.empty(bicraft_mem::Class::Io),
+            ..Outcome::default()
+        };
+        done.room(part).unwrap();
+        let bytes = part.bytes().unwrap();
+        let backup = bicraft_pbix::structural::backup_size(&bytes).unwrap() as usize;
+        let (asked, whole) = (done.memory.bytes(), (bytes.len() + backup) * 2);
+        assert!(
+            asked > bytes.len() * 2 && asked < whole - backup / 2,
+            "{asked} of {whole}"
+        );
     }
 }

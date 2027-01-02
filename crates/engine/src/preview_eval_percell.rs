@@ -1,4 +1,4 @@
-//! Members folded in the cells of a grouping (`docs/dev/engine.md`, "Measures computed for all the cells"):
+//! Members folded in the cells of a grouping (`docs/dev/column-store.md`, "Measures computed for all the cells"):
 //! `AVERAGEX(VALUES(Sales[Customer]), [Total])` by day, `MAXX`, `SUMX`, `COUNTX`, and
 //! `COUNTROWS(FILTER(VALUES(…), [Total] > 100))`.
 //! Role: evaluate measure (fast-path)

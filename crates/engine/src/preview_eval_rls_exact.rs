@@ -30,6 +30,9 @@ use super::{
     live_tables, most_keys, named, together, whole_all, whole_of,
 };
 
+#[path = "preview_eval_rls_measures.rs"]
+mod measures;
+
 /// Why the rows are read: a filter that no condition of the source's says whole.
 const PART: &str = "a filter of the roles is not a condition the source tells exactly as DAX does";
 /// Why: more than the relationships' own way.
@@ -71,6 +74,10 @@ pub(in crate::preview) fn of(
     if live.is_empty() || roles.is_empty() || roles.iter().any(open) {
         return Err(UNKNOWN);
     }
+    // (a condition on a measure as the keys it keeps)
+    let listed = measures::written(ctx, roles);
+    let listed: Option<Vec<&Role>> = listed.as_ref().map(|r| r.iter().collect());
+    let roles = listed.as_deref().unwrap_or(roles);
     ctx.st.dq_columns = needed(ctx.model, roles, &live);
     let mut eng = Engine::new(ctx);
     eng.max_time = super::super::MAX_TOTAL;

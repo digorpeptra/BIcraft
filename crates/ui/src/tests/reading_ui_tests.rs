@@ -875,3 +875,76 @@ fn a_page_is_not_drawn_again_for_what_another_one_shows() {
     steps(&mut h, 3);
     assert_ne!(picture(&h).1, first.1, "the page shows what it did");
 }
+
+/// A server says that another program changed the file (G684): the window brings the changes in by itself, once
+/// for each change, and says so; what cannot come in is asked about.
+#[test]
+fn a_file_changed_beside_the_server_is_brought_in() {
+    use crate::source::{Driver, Link, Loaded, Request};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    type Asked = Rc<RefCell<Vec<(u64, String)>>>;
+    struct Notes(Asked);
+    impl Driver for Notes {
+        fn request(&self, r: Request) {
+            if let Request::Command { tag, id, .. } = r {
+                self.0.borrow_mut().push((tag, id));
+            }
+        }
+    }
+    let links: Rc<RefCell<Option<Link>>> = Rc::default();
+    let asked = Asked::default();
+    let (keep, notes) = (Rc::clone(&links), Rc::clone(&asked));
+    let mut shell = engine_shell(Caps::BROWSER, reading_session);
+    shell.start_source = Box::new(move |_, link| {
+        *keep.borrow_mut() = Some(link);
+        Running::Driven(Box::new(Notes(Rc::clone(&notes))))
+    });
+    let mut app = App::new("en-US", shell).with_sync_render();
+    app.open_path(Path::new("reading.pbip"));
+    let mut h = harness(app, (1600.0, 860.0));
+    wait(&mut h, "the source started", |_| links.borrow().is_some());
+    let send = |u| links.borrow().as_ref().unwrap().send(u);
+    send(Update::Connected {
+        access: "editor".into(),
+    });
+    let snap = reading_session().snapshot();
+    let show = |changed: bool| {
+        let mut snap = snap.clone();
+        snap["view"] = json!({"changed_outside": changed});
+        send(Update::Snapshot(Loaded {
+            snap: std::sync::Arc::new(snap),
+            assets: Default::default(),
+            seq: 1,
+        }));
+    };
+    let takes = || -> Vec<u64> {
+        let all = asked.borrow();
+        let of = all.iter().filter(|(_, id)| id == "file.take_changes");
+        of.map(|(tag, _)| *tag).collect()
+    };
+    show(false);
+    steps(&mut h, 3);
+    assert!(takes().is_empty());
+    show(true);
+    wait(&mut h, "the changes asked for", |_| !takes().is_empty());
+    send(Update::Ran {
+        tag: takes()[0],
+        result: Ok(json!({"changed": true, "dirty": true})),
+    });
+    show(true);
+    wait(&mut h, "said", |h| h.state().status.contains("Another program"));
+    steps(&mut h, 3);
+    assert_eq!(takes().len(), 1, "asked once");
+    show(false);
+    steps(&mut h, 3);
+    show(true);
+    wait(&mut h, "asked again", |_| takes().len() == 2);
+    send(Update::Ran {
+        tag: takes()[1],
+        result: Err("unsaved edits: its changes cannot be brought in beside the unsaved edits: both changed the measure".into()),
+    });
+    wait(&mut h, "the question", |h| {
+        h.query_by_label_contains("changed by another program").is_some()
+    });
+}

@@ -52,6 +52,20 @@ pub fn text_of(pairs: &[(String, String)]) -> String {
     each.join("; ")
 }
 
+/// The key of a name: as an icon's ([`key_of`]), a whole number without the marks between its thousands, so that a year has the
+/// colour it was given when it was still written `2,017`.
+fn named_key(name: &str) -> String {
+    let key = key_of(name);
+    let mut parts = key.split([',', '.', ' ', '\u{a0}', '\u{202f}', '\u{2019}', '\'']);
+    let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    let first = parts.next().is_some_and(|p| p.len() <= 3 && digits(p));
+    if first && parts.all(|p| p.len() == 3 && digits(p)) {
+        key.chars().filter(char::is_ascii_digit).collect()
+    } else {
+        key
+    }
+}
+
 /// The colours by name a look carries.
 #[derive(Debug, Default)]
 pub(crate) struct Named(HashMap<String, String>);
@@ -61,7 +75,7 @@ impl Named {
         let text = k.id.as_ref().map_or("", |id| id.text("fills", "named"));
         let mut out = HashMap::new();
         for (name, color) in pairs(text) {
-            out.entry(key_of(&name)).or_insert(color);
+            out.entry(named_key(&name)).or_insert(color);
         }
         Named(out)
     }
@@ -71,7 +85,7 @@ impl Named {
         if self.0.is_empty() {
             return other;
         }
-        let key = key_of(&bare(label));
+        let key = named_key(&bare(label));
         self.0.get(&key).cloned().unwrap_or(other)
     }
 }

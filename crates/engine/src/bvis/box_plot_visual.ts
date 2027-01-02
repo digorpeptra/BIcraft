@@ -4,7 +4,7 @@
 
 import powerbi from "powerbi-visuals-api";
 import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructorOptions;
-import { SHAPES, layout, medianInk } from "./box_plot";
+import { ORDERS, SHAPES, layout, medianInk } from "./box_plot";
 import { rampAt, rampOf } from "./box_spread";
 import { Data, Unit, col, labelOf, optChoice, optColor, optFlag, textAt } from "./common";
 import { paneText } from "./spec";
@@ -67,6 +67,11 @@ const DEF: Def = {
             { value: "ranges", displayName: word(locale, "Lowest and highest") },
             { value: "values", displayName: word(locale, "Each value") },
         ];
+        const orders = [
+            { value: "data", displayName: word(locale, "As in the data") },
+            { value: "highest", displayName: word(locale, "Highest value") },
+            { value: "lowest", displayName: word(locale, "Lowest value") },
+        ];
         const centers = [
             { value: "median", displayName: word(locale, "Median") },
             { value: "mean", displayName: word(locale, "Mean") },
@@ -75,6 +80,7 @@ const DEF: Def = {
             card("box", word(locale, "Boxes"), [
                 group("box_group", word(locale, "Boxes"), [
                     dropdown("box", "shape", word(locale, "Shape"), shape, shapes),
+                    dropdown("box", "order", word(locale, "Order of the boxes"), optChoice(o, "box", "order", ORDERS), orders),
                     toggle("box", "mean", word(locale, "Show the mean"), optFlag(o, "box", "mean", true)),
                     toggle("box", "outliers", word(locale, "Show outliers"), optFlag(o, "box", "outliers", true)),
                     toggle("box", "horizontal", word(locale, "Horizontal"), optFlag(o, "box", "horizontal", false)),

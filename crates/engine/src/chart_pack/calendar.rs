@@ -9,7 +9,7 @@ pub(crate) const DEF: Def = Def {
     guid: "bicraftCalendarHeatmap1E3B5D7F9A2C4E6B8D0F",
     name: "bicraftCalendarHeatmap",
     display_name: "BIcraft Calendar Heatmap",
-    version: "2.6.1.0",
+    version: "2.7.0.0",
     description: "A calendar heatmap: one cell per day, weeks as columns and weekdays as rows, coloured by the day's value (BIcraft, docs/formats/chart-pack.md)",
     roles: &[
         Role {
@@ -71,6 +71,18 @@ pub(crate) const DEF: Def = Def {
                 super::LEGEND[1],
                 super::LEGEND[2],
                 super::LEGEND[3],
+                Prop {
+                    name: "limit1",
+                    display: "First limit marked",
+                    kind: PropKind::Numeric,
+                    key: "limit1",
+                },
+                Prop {
+                    name: "limit2",
+                    display: "Second limit marked",
+                    kind: PropKind::Numeric,
+                    key: "limit2",
+                },
             ],
         },
         Object {

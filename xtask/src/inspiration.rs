@@ -49,6 +49,22 @@ const PHONE_TITLE: f64 = 10.5;
 /// The longest title written in capitals on a phone.
 const PHONE_CAPITALS: usize = 26;
 
+/// The height of a text box that holds `lines` lines of `size` points in the font `look` gives the titles,
+/// without a scroll bar in Power BI Desktop (`report.render` notes one that is too low, G1493).
+fn high(lines: f64, size: f64, look: &Value) -> f64 {
+    let font = look.get("title_font").and_then(Value::as_str).unwrap_or("");
+    // (the renderer's `text_lines.rs`, which a test asks of the pages: a font that is not Segoe UI's may have taller lines)
+    let first = font.split(',').next().unwrap_or("").trim_matches('\'');
+    let share =
+        if matches!(first, "" | "Georgia" | "Helvetica Neue" | "Arial") || first.starts_with("Segoe UI") {
+            1.34
+        } else {
+            1.42
+        };
+    let line = share * size * 4.0 / 3.0;
+    (lines * line + 6.0).ceil()
+}
+
 /// A place on a page: `(x, y, width, height)`.
 type Place = (f64, f64, f64, f64);
 
@@ -443,7 +459,8 @@ impl Batch<'_> {
                 filled += wide + if filled > 0.0 { letter } else { 0.0 };
             }
         }
-        self.phone.put_text(&visual, size * 1.8 * lines + 6.0);
+        self.phone
+            .put_text(&visual, (size * 1.8 * lines + 10.0).max(high(lines, size, look)));
         self.add(
             "textbox.set",
             json!({"page": page, "visual": visual, "paragraphs": [{"runs": [run]}]}),
@@ -825,7 +842,12 @@ impl Batch<'_> {
         for q in questions.iter().filter(|q| q.get("tiles") == Some(&json!(true))) {
             const LEFT: f64 = 226.0;
             const TILE: f64 = (WIDTH - 2.0 * MARGIN - LEFT + GAP) / 6.0;
-            let name = (MARGIN, STYLES - 2.0, LEFT, 30.0);
+            let name = (
+                MARGIN,
+                STYLES + 28.0 - high(1.0, 15.0, &look),
+                LEFT,
+                high(1.0, 15.0, &look),
+            );
             self.line(page, name, text(q, "name")?, 15.0, true, &look)?;
             let ask = (MARGIN, STYLES + 25.0, LEFT, 24.0);
             self.line(page, ask, text(q, "ask")?, 9.5, false, &look)?;
@@ -857,7 +879,7 @@ impl Batch<'_> {
         let (name, says, back) = if head.side {
             let wide = SIDE - 16.0;
             let lines = f64::from(p.get("lines").and_then(Value::as_u64).unwrap_or(1).min(4) as u32);
-            let tall = lines * head.size * 1.75 + 10.0;
+            let tall = (lines * head.size * 1.75 + 10.0).max(high(lines, head.size, &look));
             (
                 (MARGIN, 18.0, wide, tall),
                 (MARGIN, 26.0 + tall, wide, 84.0),
@@ -865,8 +887,10 @@ impl Batch<'_> {
             )
         } else {
             let wide = width - left - MARGIN - 140.0;
+            // (up to the edge of the page for a font of tall lines)
+            let tall = (top - 46.0).max(high(1.0, head.size, &look)).min(top - 34.0);
             (
-                (left, 12.0, wide, top - 46.0),
+                (left, top - 34.0 - tall, wide, tall),
                 (left, top - 36.0, wide, 28.0),
                 (width - MARGIN - 116.0, 22.0, 116.0, 32.0),
             )

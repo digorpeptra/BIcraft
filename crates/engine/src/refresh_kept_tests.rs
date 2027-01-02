@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use super::Record;
+use super::{Entry, Record, SourceKind};
 use crate::Session;
 use crate::kept_here::{Home, Kind};
 use crate::tempdir::TempDir;
@@ -238,4 +238,25 @@ fn a_record_holds_paths_and_no_content() {
             std::fs::canonicalize(whole).unwrap()
         );
     }
+}
+
+/// A record for [`crate::fuzz`]: a table read from a file and a folder, another from nothing.
+pub(crate) fn seed() -> Vec<u8> {
+    let entry = |table: &str, sources: &[(SourceKind, &str)], said: &[&str]| Entry {
+        table: table.to_string(),
+        key: 0x0123_4567_89ab_cdef,
+        sources: sources.iter().map(|(k, p)| (*k, PathBuf::from(p))).collect(),
+        said: said.iter().map(ToString::to_string).collect(),
+    };
+    let from = [(SourceKind::File, "data/sales.csv"), (SourceKind::Folder, "data")];
+    Record {
+        version: "0.16.3".to_string(),
+        path: "reports/shop.pbix".to_string(),
+        file: 42,
+        entries: vec![
+            entry("Sales", &from, &["2 texts read as blank"]),
+            entry("Targets", &[], &[]),
+        ],
+    }
+    .bytes()
 }

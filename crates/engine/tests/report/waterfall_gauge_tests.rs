@@ -1582,6 +1582,9 @@ Object.keys(CASES).forEach(function (kind) {
   r.cards = v.getFormattingModel().cards.map(function (k) { return k.uid; });
   var frModel = fr.getFormattingModel();
   r.fr_cards = frModel.cards.map(function (k) { return k.displayName; });
+  // (Power BI writes the unit of a slider after its name: the name has none)
+  r.sliders = [];
+  frModel.cards.forEach(function (k) { (k.groups || []).forEach(function (g) { g.slices.forEach(function (x) { if (x.control.type === "Slider") { r.sliders.push(x.displayName); } }); }); });
   out[kind] = r;
 });
 require("fs").writeFileSync(process.argv[2], JSON.stringify(out));
@@ -1628,6 +1631,7 @@ fn the_packaged_visuals_run_under_node() {
             "role": "listbox",
             "label": "Month: Feb, Profit: -4, Running total: 6, Change: -40.0%",
             "tip": ["show", 4], "selected": ["Feb"], "menu": "Feb",
+            "sliders": ["Arrondi"],
             "contrast": "#FFFF00", "cards": ["waterfall", "idBars", "idFills", "idEdges", "idTitle", "idValues", "idNames", "idGround", "idAccent", "idIcons", "idTitleZone", "idLegendZone", "idChartZone", "idAxesZone", "idNoticeZone", "colors", "labels", "target", "valueAxis", "legend", "categoryAxis", "plotArea", "outline", "style"],
             "fr_cards": ["Cascade", "Barres", "Remplissage", "Contour et ombre", "Titre", "Toutes les valeurs", "Tous les noms", "Fond et lignes", "Ce qui ressort", "Icônes", "Zone du titre", "Zone de la légende", "Zone du graphique", "Zone des axes", "Zone de l'avis", "Couleurs", "Étiquettes", "Cible", "Axe Y", "Légende", "Axe X", "Zone de traçage", "Contour", "Style"]
         },
@@ -1637,6 +1641,7 @@ fn the_packaged_visuals_run_under_node() {
             "role": "listbox",
             "label": "Day: 2024-01-01, Sales: 50",
             "tip": ["show", 2], "selected": ["2024-01-01"], "menu": "2024-01-01",
+            "sliders": ["Arrondi"],
             "contrast": "#FFFF00", "cards": ["gauge", "idBars", "idFills", "idEdges", "idTitle", "idValues", "idNames", "idGround", "idIcons", "idTitleZone", "idChartZone", "idNoticeZone", "range", "colors", "scaleLabels", "targetLabel", "labels", "style"],
             "fr_cards": ["Jauge", "Barres", "Remplissage", "Contour et ombre", "Titre", "Toutes les valeurs", "Tous les noms", "Fond et lignes", "Icônes", "Zone du titre", "Zone du graphique", "Zone de l'avis", "Échelle", "Couleurs", "Étiquettes de l'échelle", "Étiquette de la cible", "Étiquettes de données", "Style"]
         },
@@ -1859,6 +1864,8 @@ fn drawn(s: &mut Session, names: &[&str]) {
 #[test]
 fn format_inks_reach_the_layout_options() {
     let mut s = session();
+    // (what the visual says itself: without the styles of a base theme, G1490)
+    s.report.as_mut().unwrap().theme_collection = Some(json!({}));
     let p = page(&s);
     let mut add = |kind: &str, y: i64, fields: Value| {
         run(
@@ -2115,7 +2122,9 @@ fn both_visuals_are_added_by_name_drawn_formatted_and_kept() {
             {"object": "labels", "property": "mode", "value": "both"}
         ]}),
     );
-    let wf_want = json!({"orientation": "horizontal", "subtotalEvery": 2.0, "colorBy": "rule", "ruleAbove": "#112233", "labelMode": "both"});
+    // (with what the base theme of a new report sets for every visual)
+    let wf_want = json!({"orientation": "horizontal", "subtotalEvery": 2.0, "colorBy": "rule", "ruleAbove": "#112233", "labelMode": "both",
+        "gridColor": "#F0F0F0", "gridStyle": "solid", "legendPosition": "Bottom", "legendTitleShow": false, "plotTransparency": 0.0});
     assert_eq!(snap_visual(&s, &wf)["chart_pack"]["options"], wf_want);
     run(
         &mut s,
@@ -2157,7 +2166,7 @@ fn both_visuals_are_added_by_name_drawn_formatted_and_kept() {
         drawn(&mut t, &[&wf, &bridge, &gauge]);
     }
     // both are in the pack and registered with their versions
-    for (kind, version) in [("waterfall", "2.6.1.0"), ("gauge", "2.6.1.0")] {
+    for (kind, version) in [("waterfall", "2.7.0.0"), ("gauge", "2.7.0.0")] {
         let d = find(kind).unwrap();
         assert_eq!(d.version, version);
         assert!(VISUALS.iter().any(|x| x.guid == d.guid));
