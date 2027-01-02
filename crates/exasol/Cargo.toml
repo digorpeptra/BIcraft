@@ -29,7 +29,7 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 aws-lc-rs.workspace = true
 # The WebSocket key and the encrypted password, already in the build (bicraft-postgres).
 # Licence: MIT/Apache-2.0.
-base64 = "0.22"
+base64 = "0.23"
 # The RSA encryption of the password (one modular exponentiation), already in Cargo.lock.
 # Licence: MIT/Apache-2.0.
 num-bigint = "0.4"

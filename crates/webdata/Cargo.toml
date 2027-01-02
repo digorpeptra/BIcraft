@@ -56,7 +56,7 @@ bicraft-webdata = { path = ".", features = ["fake-server"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 aws-lc-rs.workspace = true
 # the messages of NTLM (tests/windows_account.rs); already in the build
-base64 = "0.22"
+base64 = "0.23"
 
 [lints]
 workspace = true

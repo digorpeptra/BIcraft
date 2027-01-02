@@ -36,7 +36,7 @@ icu_properties = { version = "2", default-features = false, features = ["compile
 # THIRD_PARTY_NOTICES.md.
 # The sign-in on a proxy (RFC 7617, 7616 and NTLM); all already in the build.
 aws-lc-rs = { workspace = true, optional = true }
-base64 = { version = "0.22", optional = true }
+base64 = { version = "0.23", optional = true }
 md5 = { version = "0.6", optional = true }
 winauth = { version = "0.0.5", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"], optional = true }

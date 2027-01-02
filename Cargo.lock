@@ -619,7 +619,7 @@ name = "bicraft-azstorage"
 version = "0.16.3"
 dependencies = [
  "aws-lc-rs",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bicraft-azstorage",
  "bicraft-data",
  "bicraft-env",
@@ -635,7 +635,7 @@ dependencies = [
 name = "bicraft-bigquery"
 version = "0.16.3"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "bicraft-bigquery",
  "bicraft-data",
  "bicraft-env",
@@ -747,7 +747,7 @@ name = "bicraft-cosmosdb"
 version = "0.16.3"
 dependencies = [
  "aws-lc-rs",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bicraft-cosmosdb",
  "bicraft-data",
  "bicraft-env",
@@ -1061,7 +1061,7 @@ name = "bicraft-env"
 version = "0.16.3"
 dependencies = [
  "aws-lc-rs",
- "base64 0.22.1",
+ "base64 0.23.1",
  "crc32fast",
  "icu_normalizer",
  "icu_properties",
@@ -1081,7 +1081,7 @@ name = "bicraft-exasol"
 version = "0.16.3"
 dependencies = [
  "aws-lc-rs",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bicraft-data",
  "bicraft-env",
  "bicraft-exasol",
@@ -1117,7 +1117,7 @@ dependencies = [
 name = "bicraft-hive"
 version = "0.16.3"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "bicraft-data",
  "bicraft-env",
  "bicraft-hive",
@@ -1289,7 +1289,7 @@ dependencies = [
 name = "bicraft-opensearch"
 version = "0.16.3"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "bicraft-data",
  "bicraft-env",
  "bicraft-opensearch",
@@ -1409,7 +1409,7 @@ name = "bicraft-postgres"
 version = "0.16.3"
 dependencies = [
  "aws-lc-rs",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bicraft-data",
  "bicraft-env",
  "bicraft-locale",
@@ -1609,7 +1609,7 @@ dependencies = [
 name = "bicraft-trino"
 version = "0.16.3"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "bicraft-data",
  "bicraft-env",
  "bicraft-trino",
@@ -1747,7 +1747,7 @@ name = "bicraft-webdata"
 version = "0.16.3"
 dependencies = [
  "aws-lc-rs",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bicraft-data",
  "bicraft-env",
  "bicraft-locale",
@@ -1764,7 +1764,7 @@ dependencies = [
 name = "bicraft-xmla"
 version = "0.16.3"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "bicraft-data",
  "bicraft-env",
  "bicraft-opc",
