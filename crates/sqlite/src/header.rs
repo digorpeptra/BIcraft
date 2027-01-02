@@ -58,7 +58,7 @@ impl Header {
     }
 
     /// Parse and validate the header of a database image of `file_len` bytes.
-    pub(crate) fn parse(bytes: &[u8]) -> Result<Self> {
+    pub(crate) fn parse(bytes: &[u8], file_len: u64) -> Result<Self> {
         let h = bytes
             .get(..HEADER_LEN)
             .ok_or(Error::NotSqlite("file shorter than the 100-byte header"))?;
@@ -85,7 +85,7 @@ impl Header {
         let file_change_counter = be_u32(h, 24)?;
         let header_page_count = be_u32(h, 28)?;
         let version_valid_for = be_u32(h, 92)?;
-        let pages_in_file = u32::try_from(bytes.len() as u64 / u64::from(page_size)).unwrap_or(u32::MAX);
+        let pages_in_file = u32::try_from(file_len / u64::from(page_size)).unwrap_or(u32::MAX);
         // The in-header size is valid only when non-zero and written by a library that also
         // updated version-valid-for; otherwise the size comes from the file length.
         let page_count = if header_page_count != 0 && file_change_counter == version_valid_for {

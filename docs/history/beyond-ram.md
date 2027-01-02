@@ -1359,7 +1359,7 @@ for each query what is really allocated beside what is reserved, at its highest 
 ## Gestures under a limit (2026-12-29)
 
 What each gesture costs under a limit of 4, 2, 1 and a half times what its questions hold (what is kept between two and what one takes), beside the
-same without a limit, before and after the corrections of [G1040](../gaps-open.md#g1040-the-engine-on-by-default-run-where-no-suite-had-run-it-what-is-left-2026-12-29).
+same without a limit, before and after the corrections of [G1040](gaps-done.md#g1040-the-engine-on-by-default-run-where-no-suite-had-run-it-what-is-left-2026-12-29-closed-2027-01-02).
 `oracles/open-bench/limits.py` (kept by the maintainers), Linux, 4 cores, release without link-time optimisation, one run each on an idle machine, `bicraft-cli mcp`, BIcraft alone.
 
 **A page of 12 visuals** over 400,000 synthetic rows, whose questions hold 72 MB. Seconds, before → after; "let go" is the columns, values and results let go of, then the columns read:

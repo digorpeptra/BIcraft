@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
 use bicraft_data::store::{Head, StoredColumn, StoredTable, checked, read_head};
-use bicraft_model::{Partition, SemanticModel, Table};
+use bicraft_model::{Partition, SemanticModel, Table, rows_kept};
 use bicraft_pbix::structural;
 use serde_json::{Map, Value, json};
 
@@ -598,6 +598,12 @@ pub(crate) fn marked(
                 name: READ_BY.into(),
                 value,
             }));
+        // the rows of queries that read another place now
+        if let Some(h) = structural::stored_table(held, model, &t.name)
+            && structural::same_rows(h, t)
+        {
+            rows_kept::keep_rows(h, t, at(&h.name));
+        }
     }
     out
 }
@@ -615,8 +621,30 @@ pub(crate) fn marked_for_file(s: &Session, model: &SemanticModel) -> SemanticMod
 /// The rows of the tables `read` were just read by what `model` has.
 pub(crate) fn unmark(model: &mut SemanticModel, read: &dyn Fn(&str) -> bool) {
     for t in model.tables.iter_mut().filter(|t| read(&t.name)) {
-        t.annotations.retain(|a| a.name != READ_BY);
+        t.annotations
+            .retain(|a| a.name != READ_BY && a.name != rows_kept::ROWS_KEPT);
     }
+}
+
+/// The import tables of `now` that keep the rows their queries read from another place
+/// ([`rows_kept::keep_rows`]), stored in a file of the model `held`.
+fn kept_from_elsewhere(s: &Session, held: &SemanticModel, now: &SemanticModel) -> Vec<String> {
+    let noted = |m: &SemanticModel| {
+        let mut all = m.tables.iter().flat_map(|t| &t.annotations);
+        all.any(|a| a.name == rows_kept::ROWS_KEPT)
+    };
+    if !noted(held) && !noted(now) {
+        return Vec::new();
+    }
+    let info = crate::refresh_info::load(s);
+    let other = |t: &&Table| {
+        structural::stored_table(held, now, &t.name).is_some_and(|h| {
+            let read = info.as_ref().and_then(|i| i.table(&h.name)?.last_refresh());
+            structural::same_rows(h, t) && rows_kept::reads_elsewhere(h, t, read)
+        })
+    };
+    let tables = now.tables.iter().filter(other);
+    tables.map(|t| t.name.clone()).collect()
 }
 
 /// A table shown with rows older than the model.
@@ -739,9 +767,8 @@ pub(crate) fn older(s: &Session) -> Vec<Older> {
                     .is_none_or(|(marked, now)| marked == 0 || now <= marked)
             });
         }
-        if matches!(s.source, Some(Source::Package { .. })) {
-            names.extend(read_otherwise(s, model));
-        }
+        names.extend(read_otherwise(s, model));
+        names.extend(kept_from_elsewhere(s, held, model));
         return model
             .tables
             .iter()
@@ -756,6 +783,13 @@ pub(crate) fn older(s: &Session) -> Vec<Older> {
         incomplete && (tried.contains(&lower) || !crate::kept_data::runs_by_itself(s, t))
     };
     let mut out: Vec<Older> = model.tables.iter().filter(changed).map(one(true)).collect();
+    // a project made from a PBIX whose rows came from another place
+    let backup = crate::cache_abf::path(s).ok().flatten().and_then(|p| file_id(&p));
+    let mut elsewhere = backup
+        .and_then(|f| held(s, f))
+        .map_or_else(Vec::new, |h| kept_from_elsewhere(s, &h, model));
+    elsewhere.retain(|t| !n.kept.contains_key(&t.to_lowercase()) && !out.iter().any(|o| o.table == *t));
+    out.extend(elsewhere.into_iter().map(|table| Older { table, changed: true }));
     for t in model
         .tables
         .iter()

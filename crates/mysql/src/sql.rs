@@ -404,6 +404,16 @@ pub fn collations(schema: &str, item: &str) -> String {
     )
 }
 
+/// The decimal columns of four decimals at most of the table `schema`.`item`, from `information_schema.COLUMNS`.
+pub fn cents(schema: &str, item: &str) -> String {
+    format!(
+        "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = {} AND TABLE_NAME = {} \
+         AND DATA_TYPE = 'decimal' AND NUMERIC_SCALE <= 4",
+        text_literal(schema),
+        text_literal(item)
+    )
+}
+
 /// The columns of a table that hold no null (a null and the name), then those of each unique index
 /// over whole columns (the index's name and the column's), from `information_schema`; nothing for a
 /// view.

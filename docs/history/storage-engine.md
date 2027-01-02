@@ -1949,6 +1949,35 @@ A choice of a slicer was a filter of the scan, so each further choice read the r
 
 Test: `a_slicers_next_choices_read_no_row`, random models and choices beside the evaluator.
 
+### Distinct counts and several sums under a slicer clicked again (2027-01-02, G960)
+
+`Engine::by_choices` left three things to read the rows at each click.
+
+- **Several sums of one visual** are read in one scan (`prefetch_sums_scan`), which did not know of the slicers. It was the cause looked for
+  when a visual by a slicer's own column was seen reading the rows. It now goes by the same columns (`choices_of`).
+- **Distinct counts.** The scan by the slicers' columns holds the values of each group as a bitmap or a list, and a click puts
+  some of them together, those of the other choices left out (`scan::NO_GROUP`). Not where they would take more than 8 bytes a row
+  (`BYTES_A_ROW`) or 64 MB: the first click would take seven times one scan. Nor where one of the slicers clicked does
+  not fit: each of its clicks would make the scan again. Lists put together are marked in a bitmap, not sorted.
+- **`COUNTBLANK`**, which has the state of a count.
+
+Measured (`slicer_bench`, 3 M synthetic rows of three shapes, `even`, `ordered` and `wide`; release without link-time optimisation;
+medians of three runs, the program before the change and with it by turns; milliseconds of a click after the sixth):
+
+| | 4 threads, before | now | 1 thread, before | now |
+|---|---|---|---|---|
+| The page of six visuals | 4.6, 2.0, 3.5 | 1.2, 1.4, 1.3 | 9.5, 2.8, 5.2 | 1.2, 1.3, 1.2 |
+| A card of distinct customers | 1.99, 0.74, 2.45 | 0.10, 0.08, 0.17 | 3.91, 1.57, 4.18 | 0.09, 0.07, 0.13 |
+| Customers by category, a slicer's column | 2.29, 1.38, 3.35 | 0.36, 0.15, 0.50 | 4.62, 1.85, 5.80 | 0.31, 0.13, 0.49 |
+| Customers under segments of customers | 3.07, 1.21, 5.90 | 0.44, 0.10, 0.80 | 9.14, 3.32, 16.48 | 0.45, 0.10, 0.83 |
+| Distinct products by month | 1.60, 0.73, 1.35 | 0.22, 0.21, 0.21 | 3.81, 1.70, 3.78 | 0.18, 0.17, 0.18 |
+| Customers by region | 2.13, 1.78, 2.31 | 2.47, 0.32, 2.64 | 4.71, 2.40, 4.75 | 4.85, 0.41, 4.77 |
+
+The last line is the case left out for two of the shapes. The clicks that make the scan: 10 to 15 ms for a card of customers, once for each slicer, where one scan takes 2 to 4.
+180 drawn questions over six models of 1 M rows (seed 874814, drawn after the build), 1 and 4 threads: level, 0.98 of the time before.
+
+Tests: `every_kind_of_value_follows_a_slicer_without_the_rows`, `groups_left_out_add_nothing_to_a_union`.
+
 ### Rows looked for among those known (`PredSet::among_known`, 2026-12-31, G824)
 
 The rows that the slicers of a page keep are known (above, "Work done once for a page"). A condition of a measure beside

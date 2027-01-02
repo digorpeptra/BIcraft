@@ -356,6 +356,7 @@ pub(crate) fn flow(e: ConnectError) -> Flow {
             parameters: Value::Null,
             code: Value::Null,
             view: false,
+            file: None,
             described: false,
         })),
         ConnectErrorKind::Limit => Flow::Fatal(Error::LimitExceeded(e.message)),
@@ -1656,6 +1657,9 @@ fn fetch_chunks(
     };
     if stopped.is_none() {
         read.map_err(flow)?;
+        if let Some(said) = r.source.borrow_mut().cut() {
+            interp.mark_cut(said);
+        }
     }
     if interp.logs_requests() {
         let mut req = SourceRequest::new(r.connector, "query", String::new(), total, started);
@@ -4268,7 +4272,11 @@ fn fold_rows(interp: &mut Interp, r: &Remote, plan: &Plan, args: &[Value]) -> Re
     if plan.is_cut() {
         return Ok(None);
     }
-    let Some(pred) = rows_pred(interp, r, args, false, || visible(r, plan))? else {
+    let own = plan.rows.is_none() && plan.union.is_empty() && plan.joins.is_empty();
+    let saved = std::mem::replace(&mut interp.own_columns, own);
+    let pred = rows_pred(interp, r, args, false, || visible(r, plan));
+    interp.own_columns = saved;
+    let Some(pred) = pred? else {
         return Ok(None);
     };
     if !r.source.borrow().folds_filter(&pred) {
@@ -4393,6 +4401,20 @@ fn predicate(
         }
         Expr::Binary(op, a, b) => {
             let op = cmp_op(*op)?;
+            if let (Some((x, rounds)), Some((y, too))) =
+                (amount_of(interp, a, param, env), amount_of(interp, b, param, env))
+                && (rounds || too)
+            {
+                let mut source = r.source.borrow_mut();
+                if !(interp.stored_text && interp.own_columns && source.folds_columns()) {
+                    return None;
+                }
+                let cents = source.cents(&r.path).ok()?;
+                let held = |c: &str, rounds: bool| !rounds || cents.iter().any(|x| x == c);
+                return (held(x, rounds) && held(y, too))
+                    .then(|| two_columns(columns, x, op, y, true))
+                    .flatten();
+            }
             let (column, other, op) = match (field_of(a, param), field_of(b, param)) {
                 (Some(c), None) => (c, b, op),
                 (None, Some(c)) => (c, a, flip(op)),
@@ -4701,6 +4723,17 @@ fn field_of<'e>(e: &'e Expr, param: &str) -> Option<&'e str> {
         },
         _ => None,
     }
+}
+
+/// The field of the row that `e` reads, itself or rounded to four decimals (`Currency.From`, and `true`).
+fn amount_of<'e>(interp: &mut Interp, e: &'e Expr, param: &str, env: &Env) -> Option<(&'e str, bool)> {
+    if let Some(c) = field_of(e, param) {
+        return Some((c, false));
+    }
+    let Expr::Call(callee, args) = e else { return None };
+    let [arg] = args.as_slice() else { return None };
+    let c = field_of(arg, param)?;
+    (builtin(interp, callee, param, env) == Some("Currency.From")).then_some((c, true))
 }
 
 /// One comparison, when the source evaluates it as M does (with `stored_text`, also an equality

@@ -1,6 +1,6 @@
 //! The order of a column's or a table's values, for what needs the order of all of them (sort
 //! ranks) and for what needs only its ends (`MIN`, `MAX`, `FIRSTNONBLANK`, `LASTNONBLANK`, a
-//! `TOPN` whose first key is a text) (`docs/dev/engine.md`, "Sorts and first values"). A text's
+//! `TOPN` whose first key is a text) (`docs/dev/column-store.md`, "Sorts and first values"). A text's
 //! collation key is dear and large: keys are made by blocks on the scan pool
 //! (`preview_sort.rs`), and the ends are found without holding more keys than the values kept.
 //! Role: rank value

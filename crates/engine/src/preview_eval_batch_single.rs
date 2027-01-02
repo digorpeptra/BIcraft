@@ -415,6 +415,10 @@ impl Run<'_, '_, '_> {
             cols: Arc::new(o.cols.iter().copied().collect()),
             kind: FKind::Rows(Arc::new(mask)),
         };
+        let made = match o.of_cell {
+            true => self.eng.of_cell(made),
+            false => made,
+        };
         Ok(self.settled_from(made, Some(&o.from), f))
     }
 
@@ -447,6 +451,10 @@ impl Run<'_, '_, '_> {
         let codes: Vec<u32> = a.lists.codes(list).collect();
         let more = Some(a.cols.as_ref()).filter(|l| l.len() != 1 || !l.contains(&a.col));
         let made = self.settled_filter(a.col, more, &codes)?;
+        let made = match a.of_cell {
+            true => self.eng.of_cell(made),
+            false => made,
+        };
         Ok(self.settled_from(made, a.from.as_ref(), f))
     }
 
@@ -611,7 +619,8 @@ impl Run<'_, '_, '_> {
         }
         let mut base = around.child();
         let mut turned: Vec<Filter> = Vec::new();
-        for r in &c.rows {
+        // (a row whose every column an argument replaces is not read: it may not be there, as what does not depend on it is asked first)
+        for r in self.left_as_filters(c) {
             let row = self.row_alone(r, f)?;
             let own = self.turned_alone(&around, &row)?;
             let cols: HashSet<ColId> = own.iter().flat_map(|f| f.cols.iter().copied()).collect();
@@ -634,7 +643,7 @@ impl Run<'_, '_, '_> {
             let backs: Vec<_> = (selected.iter())
                 .map(|cols| (cols.as_ref(), back.filters.as_slice()))
                 .collect();
-            whole = super::super::super::apart::set_apart(&mut base.filters, &backs);
+            whole = self.eng.whole_of_backs(&mut base, &backs);
         }
         let mut gone: HashSet<ColId> = HashSet::new();
         for e in &effects {

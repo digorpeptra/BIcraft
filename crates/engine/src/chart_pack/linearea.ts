@@ -9,7 +9,7 @@
 // crates/render/src/timeaxis.rs (`stepsOf` here is the twin of `steps_of` there).
 "use strict";
 
-import { unitIn, MS_PER_DAY, Out, PAD, axisInk, gridLine, plotBack, fmtFixed, localNum, percentText, Prim, cellLabel, dressed, legendAside, legendPlace, legendTitle, shownOr, textIn, cellNum, cellText, circle, civilFromDays, compact, dashes, daysFromCivil, est, fit, highlighted, hlNum, langOf, legend, lookOfInput, line, optBool, optColor, optEnum, optNum, optNumOrNull, optText, optionsOf, otherInk, parseIso, placesOf, poly, r2, respelled, rowsOf, text, dateText, namesOf, titleAbove, titleBelow, titleRow, ownText, rect, legendFoot, legendRow } from "./kit";
+import { unitIn, MS_PER_DAY, Out, PAD, axisInk, gridLine, plotBack, fmtFixed, localNum, percentText, Prim, cellLabel, dressed, legendAside, legendPlace, legendTitle, shownOr, textIn, cellNum, cellText, circle, civilFromDays, compact, dashes, daysFromCivil, est, fit, formatIn, highlighted, hlNum, langOf, legend, lookOfInput, line, optBool, optColor, optEnum, optNum, optNumOrNull, optText, optionsOf, otherInk, parseIso, placesOf, poly, r2, respelled, rowsOf, text, dateText, namesOf, titleAbove, titleBelow, titleRow, ownText, rect, legendFoot, legendRow } from "./kit";
 import { Domain, domain, inside, tickDecimals } from "./spec";
 import { Events, STRIP } from "./events";
 import { Note, changedMost, typedNotes, writeNotes } from "./story";
@@ -23,7 +23,7 @@ import { inked } from "./runtime/contrast";
 import { everyTick, meets, nameIn, titled } from "./runtime/room";
 import { cultureOf, word } from "./runtime/strings";
 import { Cut, MAX_ROWS, cut, nothing, sums } from "./runtime/cuts";
-import { dateLabel } from "./runtime/format";
+import { dateLabel, tickText } from "./runtime/format";
 
 /** Most series; stacked, the last one past them, Other, adds up the rest, so that a stack and its shares are of all the data. */
 export const MAX_SERIES = 12;
@@ -792,7 +792,12 @@ export function layoutLineArea(input: any, w: number, h: number): Out {
         xt = timeTicks(lo, hi, gap, x0, x1, tx.set.size, axisFmt, lang);
     } else if (xd !== null) {
         const d = xd;
-        xt = d.ticks.map((t) => [sx(t), compact(t, tickDecimals(d.step), lang)]);
+        for (const t of d.ticks) {
+            const s = tickText(t, formatIn(input, 0), lang);
+            if (s !== "") {
+                xt.push([sx(t), s !== null ? s : compact(t, tickDecimals(d.step), lang)]);
+            }
+        }
     } else {
         xt = cats.map((c, i) => [sx(i), c]);
     }

@@ -651,6 +651,8 @@ pub fn pane(app: &mut App, ui: &mut Ui, sel: &VisualSel, v: &Value) {
             }
         }
     }
+    let own = crate::panes::report_measures(&snap).into_iter();
+    measures.extend(own.map(|(_, n, _)| crate::panes::measure_text(&n)).take(500));
     let palette: Vec<String> = bicraft_render::data_colors(&snap);
     let mut swatches: Vec<String> = palette.iter().take(10).cloned().collect();
     for n in ["#FFFFFF", "#F3F2F1", "#C8C6C4", "#605E5C", "#252423", "#000000"] {

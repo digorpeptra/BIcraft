@@ -40,7 +40,7 @@ use crate::towns::{City, towns};
 pub(crate) const MAP_KINDS: &[&str] = &["mapBubble", "mapFilled", "mapAzure", "mapShape"];
 
 /// Most bubbles and shapes drawn.
-const MAX_MARKS: usize = 5000;
+pub(crate) const MAX_MARKS: usize = 5000;
 /// Most areas of a map file drawn: as many as the engine reads of one.
 const MAX_SHAPES: usize = 10_000;
 /// Most points of one ring in a hit region.
@@ -690,6 +690,8 @@ struct Doubts {
     missed: Vec<(String, Miss)>,
     /// Each location (once) and the place it was read as.
     guessed: Vec<(String, String)>,
+    /// How many could not be placed, when the rows given are not all of them.
+    all: usize,
 }
 
 /// Most locations named in the count's tooltip and in the note, of each kind.
@@ -750,7 +752,10 @@ impl Doubts {
                 .iter()
                 .filter(|(_, m)| *m == miss)
                 .map(|(t, _)| t.clone());
-            let n = of.clone().count();
+            let mut n = of.clone().count();
+            if miss == Miss::Unknown {
+                n += self.all.saturating_sub(self.missed.len());
+            }
             if n > 0 {
                 out.push(format!("{n} location(s) {why}: {}", names(&mut of, n)));
             }
@@ -768,7 +773,7 @@ impl Doubts {
 
     /// The counts at the bottom left of a map, their tooltip naming the locations.
     fn mark(&self, cv: &mut Canvas, ctx: &Ctx<'_>, b: Bx) {
-        let (n, g) = (self.missed.len(), self.guessed.len());
+        let (n, g) = (self.missed.len().max(self.all), self.guessed.len());
         let mut text = Vec::new();
         if n > 0 {
             let words = ctx.own(if n == 1 { "map_missed_one" } else { "map_missed" });
@@ -1067,7 +1072,10 @@ pub(crate) fn bubble_map(
     let doubts = if latlon.is_some() && !filled {
         Doubts::default()
     } else {
-        Doubts::of(&texts, &answers, ctx.ui_lang == "fr")
+        Doubts {
+            all: ds.missed_places,
+            ..Doubts::of(&texts, &answers, ctx.ui_lang == "fr")
+        }
     };
     if latlon.is_none() && !(0..answers.len()).any(|i| place(i).is_some()) && !rows(ds).is_empty() {
         let words = ctx.own("map_offline");
@@ -1290,17 +1298,62 @@ pub(crate) fn bubble_map(
         let z = |i: &usize| pts.get(*i).and_then(|p| p.3).unwrap_or(0.0).abs();
         z(b).partial_cmp(&z(a)).unwrap_or(std::cmp::Ordering::Equal)
     });
+    // many points as a heat map, or those close to one another as one with their number
+    let heat = crate::map_layers::Heat::of(get(&f.raw, "map_heat"), ctx, one).filter(|_| !pts.is_empty());
+    let set = get(&f.raw, "map_clusters");
+    if let Some(heat) = &heat {
+        let weight = |z: Option<f64>| match heat.by_size {
+            true => z.map_or(0.0, |z| (z.abs() / zmax.max(f64::MIN_POSITIVE)) as f32),
+            false => 1.0,
+        };
+        let at: Vec<(f32, f32, f32)> = pts
+            .iter()
+            .map(|p| (view.px(p.1), view.py(p.2), weight(p.3)))
+            .collect();
+        let lat = view.cy.sinh().atan();
+        heat.draw(&mut layer, &at, (b.w, h), (view.k, lat));
+    }
+    // (a map's heat map takes the place of its bubbles; an Azure map has both unless they are off)
+    let plain = heat.is_none() || (kind == "mapAzure" && get(set, "bubbles") != &Value::Bool(false));
+    let clusters = crate::map_layers::Clusters::of(set, ctx, one).filter(|_| plain);
+    let mut alone: Option<std::collections::HashSet<usize>> = None;
+    if let Some(all) = &clusters {
+        let at: Vec<(f32, f32)> = pts.iter().map(|p| (view.px(p.1), view.py(p.2))).collect();
+        let mut one_by_one = std::collections::HashSet::new();
+        for c in all.gather(&at) {
+            if let [i] = c.of.as_slice() {
+                one_by_one.insert(*i);
+                continue;
+            }
+            let r = all.draw(&mut layer, ctx, &c, on.ring);
+            if ctx.ix.on() {
+                let of = crate::visual_words::word(&ctx.ui_lang, "Points");
+                let n = ctx.loc.number(c.of.len() as f64, 0, 0, true);
+                layer.hit(ctx.ix.hit(
+                    HitShape::Circle { cx: c.x, cy: c.y, r },
+                    HitAction::None,
+                    vec![(of.to_string(), n)],
+                ));
+            }
+        }
+        alone = Some(one_by_one);
+    }
     for i in order {
         let Some(&(ri, x, y, z)) = pts.get(i) else {
             continue;
         };
+        if alone.as_ref().is_some_and(|a| !a.contains(&i)) {
+            continue;
+        }
         let Some(r) = rows(ds).get(ri) else { continue };
         let rad = radius(z);
         let c = color_of(ri);
         let pt = point(r, &groups);
         let alpha = ctx.ix.alpha(&pt);
         let (x, y) = (view.px(x), view.py(y));
-        layer.circle(x, y, rad, Some((c, 0.85 * alpha)), Some((on.ring, 1.0)));
+        if plain {
+            layer.circle(x, y, rad, Some((c, 0.85 * alpha)), Some((on.ring, 1.0)));
+        }
         if ctx.ix.on() {
             let t = tip(ds, r, &[], ctx);
             layer.hit(ctx.ix.hit(
@@ -1661,6 +1714,7 @@ pub(crate) fn shape_map(cv: &mut Canvas, v: &Value, ds: &Dataset, b: Bx, f: &Fmt
             })
             .collect(),
         guessed: Vec::new(),
+        all: 0,
     };
     doubts.mark(cv, ctx, Bx { w: b.w, h: top + h });
     let note = if ci.is_some() && !rows(ds).is_empty() && matched == 0 {

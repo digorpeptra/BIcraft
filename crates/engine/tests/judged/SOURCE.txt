@@ -5,3 +5,5 @@ The first six are the smallest questions of what the judge found, or of what the
 
 model      the commands that make the model and its rows
 questions  the query, the names of its columns, its rows in any order (texts in small letters), how many columns name a row
+Three questions ask `PERCENTILEX.INC(…, 0.5)` where they asked `MEDIANX(…)` (2027-01-01): the SQL leaves the blanks out, and
+Power BI Desktop's `MEDIANX` takes them for 0 (`tests/documented/desktop.json`).

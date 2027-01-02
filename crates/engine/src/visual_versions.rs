@@ -249,6 +249,7 @@ pub(crate) fn report_update_visuals(s: &mut Session, p: &Value) -> Result<Value,
             }
         }
     }
+    let mut said = Vec::new();
     if !dry {
         own::make_ready(old.iter().map(|(b, _)| b.guid));
         // every package is built before the first is replaced
@@ -260,11 +261,17 @@ pub(crate) fn report_update_visuals(s: &mut Session, p: &Value) -> Result<Value,
         }
         // a setting an earlier BIcraft gave to one value, where Power BI wants the whole row
         crate::row_selectors::complete_all(s);
+        // an identity or a spec an earlier BIcraft did not say over the base theme's settings (G1490)
+        said = crate::identity::say_all(s)?;
+        said.extend(crate::spec_visual::say_all(s)?);
+        said.sort();
+        said.dedup();
     }
     Ok(json!({
         "updated": old.into_iter().map(|(_, row)| row).collect::<Vec<_>>(),
         "current": current,
         "newer": newer,
+        "said_over_theme": said,
         "dry_run": dry,
     }))
 }

@@ -537,6 +537,87 @@ fn a_deep_axis_has_a_row_of_names_for_each_level() {
     assert!(ys.windows(2).all(|w| w[1] > w[0]), "{ys:?}");
 }
 
+/// Beside bars, each level of the axis has its own column of names, the innermost the nearest to the bars: an outer
+/// name once, half way down the bars it holds.
+#[test]
+fn a_bar_charts_deep_axis_has_a_column_of_names_for_each_level() {
+    let fields = [("Region", "Category"), ("City", "Category"), ("Total", "Y")];
+    let rows = json!([
+        ["North", "Oslo", 4.0],
+        ["North", "Kiel", 3.0],
+        ["South", "Rome", 2.0]
+    ]);
+    for kind in ["clusteredBarChart", "barChart"] {
+        let of = |x: Value| texts(&page(kind, &fields, rows.clone(), json!({"x_axis": x})));
+        let t = of(json!({"concatenate": false}));
+        let end = |n: &str| run(&t, n).x + run(&t, n).w;
+        assert_eq!(t.iter().filter(|r| r.text == "North").count(), 1, "{kind}");
+        for (region, city) in [("North", "Oslo"), ("North", "Kiel"), ("South", "Rome")] {
+            assert!(end(region) < run(&t, city).x, "{kind}: {region} left of {city}");
+        }
+        let (north, oslo, kiel) = (run(&t, "North").y, run(&t, "Oslo").y, run(&t, "Kiel").y);
+        assert!((north - (oslo + kiel) / 2.0).abs() < 1.5, "{kind}: {north}");
+        for x in [json!({"concatenate": true}), json!({})] {
+            run(&of(x), "North Oslo");
+        }
+    }
+    let deep = ["A", "B", "C", "D", "E"].map(|n| (n, "Category"));
+    let fields: Vec<(&str, &str)> = deep.into_iter().chain([("Total", "Y")]).collect();
+    let rows = json!([["a", "b", "c", "d", "e", 1.0], ["a", "b", "c", "d", "f", 2.0]]);
+    let t = texts(&page("clusteredBarChart", &fields, rows, json!({})));
+    let xs: Vec<f32> = ["a", "b", "c", "d", "e"].iter().map(|n| run(&t, n).x).collect();
+    assert!(xs.windows(2).all(|w| w[1] > w[0]), "{xs:?}");
+}
+
+/// A title wider than its visual goes on under its first line where its text wrap setting asks, and the drawing
+/// begins lower; else it is cut. So does a subtitle.
+#[test]
+fn a_title_wraps_where_its_setting_asks() {
+    let long =
+        "How many bicycles each town lent to its visitors in the summer of the great exhibition and after it";
+    let fields = [("City", "Category"), ("Total", "Y")];
+    let of = |title: Value, subtitle: Value| {
+        let rows = json!([["Oslo", 4.0], ["Rome", 3.0]]);
+        let mut p = page(
+            "clusteredColumnChart",
+            &fields,
+            rows,
+            json!({"title": title, "subtitle": subtitle}),
+        );
+        p["report"]["pages"][0]["visuals"][0]["title"] = json!(long);
+        texts(&p)
+    };
+    let whole = |t: &[TextRun], from: &str| {
+        t.iter()
+            .any(|r| r.text.starts_with(from) && r.text.ends_with('\u{2026}'))
+    };
+    let none = json!({});
+    let show = |wrap: bool| json!({"show": true, "wrap": wrap, "font_size": 20});
+    let cut = of(show(false), none.clone());
+    assert!(whole(&cut, "How many"), "one line, cut");
+    let t = of(show(true), none);
+    let lines: Vec<&TextRun> = t
+        .iter()
+        .filter(|r| r.size == run(&t, lines_first(&t)).size)
+        .collect();
+    assert!(lines.len() > 1 && !whole(&t, "How many"), "{lines:?}");
+    assert!(lines.windows(2).all(|w| w[1].y > w[0].y));
+    let under = json!({"show": true, "wrap": true, "text": long, "font_size": 20});
+    let t = of(json!({"show": true}), under);
+    assert!(
+        t.iter()
+            .filter(|r| long.contains(r.text.as_str()) && r.text.len() > 12)
+            .count()
+            > 1,
+        "{t:?}"
+    );
+}
+
+/// The first line of a wrapped title.
+fn lines_first(t: &[TextRun]) -> &str {
+    &t.iter().find(|r| r.text.starts_with("How many")).unwrap().text
+}
+
 /// A waterfall draws the step of an item whose value did not change.
 #[test]
 fn a_waterfall_draws_a_step_of_nothing() {

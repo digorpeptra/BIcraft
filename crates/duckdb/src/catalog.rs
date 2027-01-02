@@ -6,6 +6,8 @@
 
 use std::sync::Arc;
 
+use bicraft_env::paged::Paged;
+
 use crate::block::{Header, Image, MetaReader};
 use crate::groups::Groups;
 use crate::serial::{C, De, Node, path_names};
@@ -234,6 +236,11 @@ impl Database {
     /// Reads a database's headers and catalog. The caller bounds the size of `bytes`
     /// ([`crate::MAX_FILE_BYTES`]).
     pub fn open(bytes: Vec<u8>) -> Result<Database> {
+        Database::open_paged(bytes.into())
+    }
+
+    /// Reads the headers and catalog of a database; of a file on the disk, the blocks of a table are read when its rows are.
+    pub fn open_paged(bytes: Paged) -> Result<Database> {
         let (img, header) = Image::open(bytes)?;
         let mut db = Database {
             img,

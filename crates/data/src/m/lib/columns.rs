@@ -511,7 +511,7 @@ pub(super) fn compare(v: View<'_>, x: usize, y: usize) -> Ordering {
 fn raw(c: &Cell<'_>) -> i64 {
     match c {
         Cell::Logical(b) => i64::from(*b),
-        Cell::Date(x) | Cell::DateTime(x) | Cell::Time(x) | Cell::Duration(x) => *x,
+        Cell::Date(x) | Cell::DateTime(x) | Cell::Time(x) | Cell::Duration(x) | Cell::Utc(x) => *x,
         Cell::Null | Cell::Double(_) | Cell::Decimal(..) | Cell::Text(_) => 0,
     }
 }
@@ -684,7 +684,7 @@ impl Seed {
         let h = match c {
             Cell::Text(t) => self.text(self.0, t.as_bytes()),
             Cell::Logical(b) => self.mix(self.0, u64::from(*b)),
-            Cell::Date(x) | Cell::DateTime(x) | Cell::Time(x) | Cell::Duration(x) => {
+            Cell::Date(x) | Cell::DateTime(x) | Cell::Time(x) | Cell::Duration(x) | Cell::Utc(x) => {
                 self.mix(self.mix(self.0, c.kind() as u64), *x as u64)
             }
             c => self.mix(self.0, number_bits(c).unwrap_or(1)),

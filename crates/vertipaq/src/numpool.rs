@@ -15,6 +15,9 @@ use crate::{CellValue, Error};
 /// Numbers written out by a thread at once.
 const BLOCK: Seam = Seam::new("vertipaq::numpool::BLOCK", if cfg!(test) { 32 } else { 1 << 16 }).or(1 << 16);
 
+/// Doubles below this that have no fraction are taken for whole numbers.
+pub const WHOLE: f64 = 9.0e15;
+
 /// The kind of the values of a [`NumberPool`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NumberKind {
@@ -159,6 +162,33 @@ impl NumberPool {
                 all.filter(|x| f64::from_le_bytes(**x) == 0.0).count() > 1
             }
         }
+    }
+
+    /// Makes them numbers of `kind`, each where it is; `false`, and they stay as they are, where one of them is no such
+    /// number or two of them would be one.
+    pub(crate) fn turn_into(&mut self, kind: NumberKind) -> bool {
+        /// The whole numbers a double holds one by one.
+        const EXACT: u64 = 1 << 53;
+        type Turn = fn([u8; 8]) -> [u8; 8];
+        let doubles = || self.numbers.iter().map(|n| f64::from_le_bytes(*n));
+        let wholes = || self.numbers.iter().map(|n| i64::from_le_bytes(*n));
+        let (apart, turn): (bool, Turn) = match (self.kind, kind) {
+            (from, to) if from == to => return true,
+            (NumberKind::Real, NumberKind::Int) => (
+                doubles().all(|x| x.fract() == 0.0 && x.abs() < WHOLE) && !self.may_be_alike(),
+                |n| (f64::from_le_bytes(n) as i64).to_le_bytes(),
+            ),
+            (NumberKind::Int, NumberKind::Real) => (wholes().all(|n| n.unsigned_abs() <= EXACT), |n| {
+                (i64::from_le_bytes(n) as f64).to_le_bytes()
+            }),
+            (NumberKind::Real, NumberKind::DateTime) => (true, |n| n),
+            _ => return false,
+        };
+        if apart {
+            self.numbers.iter_mut().for_each(|n| *n = turn(*n));
+            self.kind = kind;
+        }
+        apart
     }
 
     /// Adds a number; `false` for a value of another kind.

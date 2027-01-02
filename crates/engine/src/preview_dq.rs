@@ -38,12 +38,17 @@
 mod agg;
 pub(super) use agg::formats::DONE as FORMATS_DONE;
 pub(in crate::preview) use agg::others::{distinct_keys, many_side, unmatched};
-pub(in crate::preview) use agg::query::{Rewritten, answer as query_from_groups, columns as query_columns};
+pub(in crate::preview) use agg::query::{
+    Rewritten, answer as query_from_groups, columns as query_columns, with_parentheses,
+};
 pub(in crate::preview) use agg::valued_by_rows;
 #[path = "preview_dq_codes.rs"]
 pub(super) mod codes;
 #[path = "preview_dq_counted.rs"]
 mod counted;
+#[path = "preview_dq_firsts.rs"]
+mod firsts;
+pub(in crate::preview) use firsts::{MOST_KEYS, answer as first_rows};
 #[path = "preview_dq_runs.rs"]
 mod runs;
 
@@ -113,6 +118,8 @@ pub(super) struct Cache {
     /// The distinct values of a text column as the source holds them (`None`: not asked of the
     /// source), by the same key.
     texts: HashMap<Key, Option<Arc<Vec<String>>>>,
+    /// The distinct pairs of two text columns as the source holds them, by the same key.
+    pairs: HashMap<Key, Option<Arc<Vec<TextPair>>>>,
     /// How many keys a dimension has when its key column holds each non-null value once at the
     /// source (`preview_dq_agg.rs`; `None`: it does not), by the key of its distinct-keys query.
     unique: HashMap<Key, Option<usize>>,
@@ -897,6 +904,13 @@ fn m_literal(ty: DataType, src: Src, value: &Val) -> Option<(String, f64)> {
 /// condition `op value`, when it keeps every row DAX keeps: blank compares as 0 (or FALSE, or
 /// 1899-12-30) in DAX and as null in M, so the condition must exclude 0 itself.
 fn condition(column: &str, ty: DataType, src: Option<Src>, op: CmpOp, value: &Val) -> Option<Pushed> {
+    let (sent, keeps_blank) = compared(column, ty, src, op, value)?;
+    (!keeps_blank).then_some(sent)
+}
+
+/// [`condition`], with whether DAX keeps a blank, which the source never does: to be sent beside another condition on the same column
+/// that drops it.
+fn compared(column: &str, ty: DataType, src: Option<Src>, op: CmpOp, value: &Val) -> Option<(Pushed, bool)> {
     let field = format!("[#{}]", m_text(column));
     let (lit, x) = m_literal(ty, src?, value)?;
     let keeps_blank = match op {
@@ -906,7 +920,7 @@ fn condition(column: &str, ty: DataType, src: Option<Src>, op: CmpOp, value: &Va
         CmpOp::Lt => x > 0.0,
         CmpOp::Le => x >= 0.0,
     };
-    if keeps_blank || (matches!(value, Val::Bool(_)) && op != CmpOp::Eq) {
+    if matches!(value, Val::Bool(_)) && op != CmpOp::Eq {
         return None;
     }
     let sym = match op {
@@ -916,11 +930,12 @@ fn condition(column: &str, ty: DataType, src: Option<Src>, op: CmpOp, value: &Va
         CmpOp::Lt => "<",
         CmpOp::Le => "<=",
     };
-    Some(Pushed {
+    let sent = Pushed {
         column: column.to_string(),
         m: format!("{field} {sym} {lit}"),
         roles: false,
-    })
+    };
+    Some((sent, keeps_blank))
 }
 
 /// `List.Contains({values}, [column])` for a DAX `IN` list of one column, when every value is
@@ -1015,6 +1030,68 @@ pub(super) fn texts(s: &Session, model: &SemanticModel, t: &Table, column: &str)
     let got = read();
     learn(s, |c| c.texts.insert(key, got.clone()));
     got
+}
+
+/// Two texts of a row, `None` where the source holds a null.
+pub(super) type TextPair = [Option<String>; 2];
+
+/// [`texts`] of two columns of `t` together, nulls among them.
+pub(super) fn text_pairs(
+    s: &Session,
+    model: &SemanticModel,
+    t: &Table,
+    columns: [&str; 2],
+) -> Option<Arc<Vec<TextPair>>> {
+    let expr = crate::direct_query::source_query(t)?;
+    let expr = expr.as_str();
+    let cols = columns.map(str::to_string);
+    let group = format!("{{{}, {}}}, {{}}", m_text(columns[0]), m_text(columns[1]));
+    let text = wrap(expr, Some(&cols), &[], Some(&group));
+    let key = key_of(s, t, &text);
+    let known = cache(s).pairs.get(&key).cloned();
+    if let Some(known) = known {
+        return known;
+    }
+    let read = || -> Option<Arc<Vec<TextPair>>> {
+        let mut opts = options(s, model, t, expr, &text).ok()?;
+        let folded = asking(s, || bicraft_data::m::folding::probe(&text, &opts))
+            .is_ok_and(|p| p.folding == bicraft_data::m::folding::Folding::Folded);
+        if !folded {
+            return None;
+        }
+        opts.limits.max_rows = opts.limits.max_rows.min(MAX_DISTINCT_TEXTS);
+        let data = asking(s, || bicraft_data::m::folding::diagnose(&text, &opts))
+            .ok()?
+            .result
+            .ok()?;
+        let of = |name: &str| data.columns().iter().find(|c| c.name == name);
+        let (a, b) = (of(columns[0])?, of(columns[1])?);
+        let text = |v: &CellValue| match v {
+            CellValue::Text(x) => Some(Some(x.clone())),
+            CellValue::Null => Some(None),
+            _ => None,
+        };
+        let pairs = a.values.iter().zip(b.values.iter());
+        pairs
+            .map(|(a, b)| Some([text(a)?, text(b)?]))
+            .collect::<Option<Vec<_>>>()
+            .map(Arc::new)
+    };
+    let got = read();
+    learn(s, |c| c.pairs.insert(key, got.clone()));
+    got
+}
+
+/// The values of the measure `of` by the column `key`, without the roles: see [`agg::having::by_key`].
+pub(super) fn measure_by(
+    s: &Session,
+    st: &State,
+    model: &SemanticModel,
+    key: (&str, &str),
+    of: (&str, &str),
+    most: usize,
+) -> Option<Vec<(CellValue, CellValue)>> {
+    agg::having::by_key(s, &mut isolated(st), model, key, of, most)
 }
 
 /// The values of a text column of `t` (source name `source`) that DAX condition `cond` may keep:

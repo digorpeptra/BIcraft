@@ -59,7 +59,7 @@ fn close(a: &Value, b: f64) -> bool {
 #[test]
 fn the_groups_past_those_given_are_one_part_of_the_whole() {
     let mut s = bought();
-    for kind in ["pieChart", "donutChart", "funnel", "treemap"] {
+    for kind in ["pieChart", "donutChart", "funnel", "treemap", "waterfallChart"] {
         let (role, value) = match kind {
             "treemap" => ("Group", "Values"),
             _ => ("Category", "Y"),
@@ -133,4 +133,19 @@ fn a_ribbon_chart_has_the_others_of_each_series() {
         let want = but(&mut s, &d, 0, "[Sellers]", &format!(", T[Year] = {}", r[1]));
         assert!(r[0].is_null() && close(&r[2], want), "{want}: {r}");
     }
+}
+
+/// A matrix without rows is given a row for each of its columns, as many as it draws.
+#[test]
+fn a_matrix_of_columns_alone_has_all_it_draws() {
+    let mut s = bought();
+    let v = add(
+        &mut s,
+        "Main",
+        "pivotTable",
+        fields(&[("Columns", "T[Customer]"), ("Values", "[Total]")]),
+    );
+    let d = asked(&s, &v);
+    assert_eq!(d["rows"].as_array().unwrap().len(), 1500, "{}", d["truncated"]);
+    assert_eq!(d["truncated"], false);
 }

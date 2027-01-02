@@ -2,7 +2,7 @@
 //! numbers, of comparisons, `&&`, `||`, `NOT`, `IF`, `ISBLANK` and `COALESCE` over them, and of constants: every
 //! value of an operation is a decimal number, a Currency amount or a truth, whatever the row, so
 //! that a block is an array of machine values and not of values that each say what they are
-//! (`docs/dev/engine.md`, "Expressions computed by blocks").
+//! (`docs/dev/column-store.md`, "Expressions computed by blocks").
 //!
 //! What it gives is what the operations of [`super`] give. A block with a result that is not surely so (a
 //! whole number a double may not hold, an amount too large) is not computed here.

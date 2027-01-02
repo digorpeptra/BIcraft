@@ -1,0 +1,11 @@
+Ours, all written by BIcraft or by hand on synthetic data: nothing here comes from Power BI Desktop. The folder
+powerbi-visuals-api is vendored and has its own SOURCE.txt.
+
+bvis_golden.json, chart_pack_golden.json, map_golden.json, spec_golden.json, table_pack_golden.json,
+waterfall_gauge_golden.json: what the Rust layouts of BIcraft's visuals drew of the cases of the tests beside them
+(`*_tests.rs`). `BICRAFT_BLESS=1` writes them again.
+look_earlier.json: hashes of what those layouts drew before version 2.0.0.0 of the visuals, written by that code on 2026-12-30
+(`BICRAFT_BLESS_EARLIER=1`, look_earlier_tests.rs).
+look_minimal.json: hashes of what they drew under the Minimal preset before the second pass of the look, 2026-11-24, but for
+the changes that look_minimal_tests.rs lists (`BICRAFT_BLESS_MINIMAL=1`).
+schemas_params.json: parameters of commands, written by hand (schemas_tests.rs).

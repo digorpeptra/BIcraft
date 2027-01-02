@@ -77,6 +77,8 @@ pub struct Warehouse {
     pub chunk_rows: usize,
     /// The first requests answered HTTP 429.
     pub throttle_first: usize,
+    /// Hang up without an answer to this many statements, which were run.
+    pub lose_first: usize,
     /// A statement containing this text fails with `(error_code, message)`.
     pub fail: Option<(String, String, String)>,
     /// `WHERE` clause (as written, `:pN` markers included) + `|` + parameter values joined by
@@ -274,6 +276,13 @@ fn serve(conn: TcpStream, requests: &Mutex<Vec<Req>>, state: &Mutex<State>, base
         body: String::from_utf8_lossy(&body).into_owned(),
     };
     requests.lock().unwrap().push(req.clone());
+    if req.method == "POST" && req.path == "/api/2.0/sql/statements/" {
+        let mut st = state.lock().unwrap();
+        if st.wh.lose_first > 0 {
+            st.wh.lose_first -= 1;
+            return;
+        }
+    }
     let (status, extra, body) = match req.path.strip_prefix("/ext/") {
         // a link: no credentials expected
         Some(rest) => file(rest, state),

@@ -33,7 +33,7 @@ One value always ties in the order, and so in `<=`. The reverse does not hold, i
 | Members of a visual calculation's axes | `V::key` in `preview_viscalc.rs` | by ASCII case: `ILIK` and `ilik` one member in tr-TR |
 | The sort-by value of a value | `out_key` in `preview.rs` | by ASCII case: `ILIK` and `ilik` had one in tr-TR |
 | Filters on a field parameter | `preview_field_params.rs` | by lower case |
-| HTML page | `byColumn` in `page.html`, told the order by `mark_texts` ([interface.md](interface.md#the-older-html-page)) | the browser's language, sort-by columns ignored |
+| HTML page | `byColumn` in `page.html`, told the order by `mark_texts` ([interface.md](viewer.md#the-older-html-page)) | the browser's language, sort-by columns ignored |
 | A slicer's ticks, a click's mark, a value's colour, a Gantt's categories (app, images, PDF) | `sel_key` in `crates/render/src/data.rs`, `same` in `hits.rs` | by lower case |
 | The same on the HTML page | equality, the named values respelled as the rows' by `mark_texts` | by lower case |
 | `visual.analyze`, `visual.explain_anomaly` | `Spellings` in `visual_analyze.rs` | by lower case |

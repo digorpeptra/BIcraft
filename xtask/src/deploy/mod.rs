@@ -36,7 +36,7 @@ pub fn cmd(args: &[String]) -> Result<(), String> {
                     let bin = std::path::Path::new(bin);
                     if !crate::webui::binary_embeds(bin)? {
                         return Err(format!(
-                            "deploy check: {} has no browser app (docs/dev/interface.md: release binaries embed it)",
+                            "deploy check: {} has no browser app (docs/dev/browser-app.md: release binaries embed it)",
                             bin.display()
                         ));
                     }

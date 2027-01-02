@@ -5,7 +5,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use bicraft_sqlite::{Database, Value, apply_wal};
+use bicraft_env::paged::Paged;
+use bicraft_sqlite::{Database, Log, Value, apply_wal};
 use rusqlite::types::ValueRef;
 
 fn scratch(label: &str) -> PathBuf {
@@ -39,6 +40,17 @@ fn sqlite_rows(con: &rusqlite::Connection, sql: &str) -> Vec<Vec<Value>> {
         .unwrap()
         .map(Result::unwrap)
         .collect()
+}
+
+/// The database whose file holds `image`, read from the disk page by page, with the log beside it.
+fn from_disk(
+    path: &std::path::Path,
+    image: &[u8],
+    log: Option<Log>,
+) -> Result<Database, bicraft_sqlite::Error> {
+    let path = path.with_extension("image");
+    std::fs::write(&path, image).unwrap();
+    Database::open_paged(Paged::open(&path).unwrap(), log)
 }
 
 fn our_rows(db: &Database, table: &str) -> Vec<Vec<Value>> {
@@ -149,6 +161,13 @@ fn committed_wal_frames_are_applied() {
     );
 
     let fresh = Database::open(apply_wal(&db_bytes, &wal).unwrap()).unwrap();
+    let log = Log::wal(db_bytes.len() as u64, wal.clone()).unwrap();
+    assert!(log.is_some());
+    let paged = from_disk(&path, &db_bytes, log).unwrap();
+    assert_eq!(paged.schema(), fresh.schema());
+    for t in fresh.tables() {
+        assert_eq!(our_rows(&paged, &t.name), our_rows(&fresh, &t.name), "{}", t.name);
+    }
     assert_eq!(our_rows(&fresh, "t"), both);
 
     // a torn last frame: the last transaction never committed, the first one stays
@@ -199,7 +218,13 @@ fn blocks_of_a_table_hold_its_rows_in_order() {
     drop(con);
     let db = Database::open_path(&path).unwrap();
     // a WITHOUT ROWID table too, whose interior pages hold rows of their own
-    for (table, rows) in [("t", 60_000), ("kv", 53_347)] {
+    let paged = Database::open_paged(Paged::open(&path).unwrap(), None).unwrap();
+    for (db, table, rows) in [
+        (&db, "t", 60_000),
+        (&db, "kv", 53_347),
+        (&paged, "t", 60_000),
+        (&paged, "kv", 53_347),
+    ] {
         let blocks = db.blocks(table).unwrap().unwrap();
         assert!(blocks.len() >= 3, "{table}: {}", blocks.len());
         // the blocks read by several threads at once
@@ -274,6 +299,12 @@ fn a_hot_rollback_journal_is_undone() {
     // as it lies on disk the file holds changes nothing committed
     assert!(rows(image.clone()).map_or(true, |r| r != before));
     assert_eq!(rows(undo(&log).unwrap().unwrap()).unwrap(), before);
+    let of_disk = |log: &[u8]| {
+        let log = Log::journal(image.len() as u64, log.to_vec())?;
+        let rows = from_disk(&path, &image, log)?.rows_vec("t")?;
+        Ok::<_, bicraft_sqlite::Error>(rows.into_iter().map(|r| r.values).collect::<Vec<_>>())
+    };
+    assert_eq!(of_disk(&log).unwrap(), before);
     // no journal, one emptied or zeroed when its transaction ended: nothing to undo
     let mut zeroed = log.clone();
     zeroed[..28].fill(0);

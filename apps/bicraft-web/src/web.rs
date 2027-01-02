@@ -858,13 +858,16 @@ struct Browser {
     link: Link,
     /// The view's id and token: the page's, or a document view's once the server opened it.
     cfg: RefCell<Config>,
-    /// A document view (a workspace file's tab, docs/dev/interface.md, "Document tabs in the browser"): its own
+    /// A document view (a workspace file's tab, docs/dev/browser-app.md, "Document tabs in the browser"): its own
     /// session on the server, its commands at its own MCP endpoint.
     doc: bool,
     /// The workspace file of a document view (empty: the embed page's, which its token names).
     file: String,
     root: String,
     host: String,
+    /// The server is asked for the document's view ([`Browser::open_doc`]): what the window asks of it waits
+    /// ([`Browser::there`]).
+    opening: Cell<bool>,
     st: RefCell<State>,
 }
 
@@ -956,7 +959,7 @@ impl Driver for BrowserDriver {
 const PREFS_KEY: &str = "bicraft.ui";
 
 /// The browser's preferences: the UI preferences only ([`bicraft_ui::prefs::ui_only`]: theme,
-/// zoom, ribbon, tab), in `localStorage` (docs/dev/interface.md, "Browser storage"). Every access is
+/// zoom, ribbon, tab), in `localStorage` (docs/dev/browser-app.md, "Browser storage"). Every access is
 /// wrapped: storage that is blocked, absent or full, or a damaged value, gives the defaults.
 struct LocalStore;
 
@@ -1063,7 +1066,7 @@ fn shell() -> Shell {
         })
     }));
     // each workspace file opens in a tab of its own, a document view on the server with its own
-    // session (docs/dev/interface.md, "Document tabs in the browser"); Open > Browse lists the workspace's files on
+    // session (docs/dev/browser-app.md, "Document tabs in the browser"); Open > Browse lists the workspace's files on
     // `bicraft-cli serve`
     s.ws_tabs = true;
     s.workspace = web_sys::window()
@@ -1573,6 +1576,7 @@ fn start_source(origin: Origin, link: Link) -> Box<dyn Driver> {
         file: file.clone().unwrap_or_default(),
         root: protocol::api_root(&pathname),
         host,
+        opening: Cell::new(file.is_some()),
         st: RefCell::new(State::default()),
     });
     b.link.send(Update::Status(format!("{}…", b.host)));
@@ -1678,6 +1682,14 @@ impl Browser {
     /// is read. A refusal (the server's caps, its memory, a busy workspace) closes the tab with
     /// the message in the tab strip.
     async fn open_doc(self: Rc<Self>, file: String) {
+        self.opening.set(true);
+        if !Rc::clone(&self).open_view(file).await {
+            self.opening.set(false);
+        }
+    }
+
+    /// [`Browser::open_doc`]; whether it is asked again in a moment.
+    async fn open_view(self: Rc<Self>, file: String) -> bool {
         let asked_with = EMBED.with(|e| e.borrow().clone());
         let reader = self.st.borrow().reader_changes;
         // the page's own view names the page that holds this document view (the control channel)
@@ -1688,7 +1700,7 @@ impl Browser {
                 self.link.send(Update::Error(
                     "this embed page has no embed token: open it with #token=… in its address".into(),
                 ));
-                return;
+                return false;
             }
             match first::session().await {
                 Some(answer) => Ok(answer),
@@ -1705,12 +1717,13 @@ impl Browser {
             )
             .await
         };
-        // a frame has no tab to close and no one to open it again: what may pass is asked again
-        let passing = embedded()
-            && match &answer {
-                Ok((status, _)) => protocol::may_pass(*status),
-                Err(_) => true,
-            };
+        // a frame has no tab to close and no one to open it again: what may pass is asked again. So it is for
+        // a tab whose view the server lost: the file is shown already
+        let again = self.st.borrow().reopened;
+        let passing = match &answer {
+            Ok((status, _)) => embedded() && protocol::may_pass(*status),
+            Err(_) => embedded() || again,
+        };
         let r = match answer {
             Ok((status, bytes)) => protocol::read_session(status, &bytes),
             Err(e) => Err(protocol::Refusal::Error(protocol::wording(&e))),
@@ -1722,23 +1735,24 @@ impl Browser {
             {
                 close_now(&url, d.cfg.interact_token.as_deref().unwrap_or_default());
             }
-            return;
+            return false;
         }
         // the report opens for another reader meanwhile
         if self.st.borrow().reader_changes != reader {
-            return;
+            return true;
         }
         match r {
             Ok(d) => {
                 HELD.with(|h| h.borrow_mut().hold(&self.root, &d.cfg));
                 *self.cfg.borrow_mut() = d.cfg;
+                self.opening.set(false);
                 self.st.borrow_mut().reader = d.access == "reader";
                 self.link.send(Update::Connected { access: d.access });
                 if embedded() {
                     // (a frame's first view: nothing was done yet)
                     self.act_again().await;
                     if self.st.borrow().reader_changes != reader {
-                        return;
+                        return true;
                     }
                 }
                 self.changed(None);
@@ -1753,6 +1767,7 @@ impl Browser {
                         spawn_local(async move { b.open_doc(file).await });
                     }
                 });
+                return true;
             }
             Err(protocol::Refusal::Limit(why)) => self.link.send(Update::Refused(why)),
             Err(protocol::Refusal::Unauthorized) if embedded() => {
@@ -1770,6 +1785,29 @@ impl Browser {
                 self.link.send(Update::Error(format!("{}: {why}", self.host)));
             }
         }
+        false
+    }
+
+    /// Waits until the document has its view on the server: a command sent without one would go to the
+    /// workspace's own session, which may have another file open. `edits`: what is asked changes the file or
+    /// saves it. Then it is refused where the view that is gone held edits not saved: the new one is the file
+    /// as it was saved, and offers them.
+    async fn there(&self, edits: bool) -> Result<(), String> {
+        if !self.doc {
+            return Ok(());
+        }
+        // (until the new view is read, the window shows what the one before held)
+        let unsaved = {
+            let st = self.st.borrow();
+            st.unsaved && (st.reopened || self.cfg.borrow().view.is_none())
+        };
+        let mut left = protocol::OPENING_WAIT_MS;
+        while self.opening.get() && self.cfg.borrow().view.is_none() && left > 0 {
+            pause(protocol::OPENING_LOOK_MS).await;
+            left = left.saturating_sub(protocol::OPENING_LOOK_MS);
+        }
+        let there = self.cfg.borrow().view.is_some();
+        protocol::asked_while_opening(there, edits && unsaved)
     }
 
     fn opens_again(&self) -> bool {
@@ -1777,9 +1815,9 @@ impl Browser {
         protocol::opens_again(st.unsaved, st.recovers)
     }
 
-    /// The frame has no view yet, or no longer: nothing to ask of one.
+    /// The document has no view yet, or no longer: nothing to ask of one.
     fn opening(&self) -> bool {
-        embedded() && self.cfg.borrow().view.is_none()
+        self.cfg.borrow().view.is_none() && (embedded() || (self.doc && self.opening.get()))
     }
 
     /// The delay before the next try, longer after each failure; the window counts it down.
@@ -2077,6 +2115,13 @@ impl Browser {
 
     /// Sends `action`; `false` when what waits has to wait for a new view.
     async fn interact_now(self: Rc<Self>, action: Value) -> bool {
+        // (a frame's actions wait in their own order)
+        if !embedded()
+            && let Err(why) = self.there(false).await
+        {
+            self.link.send(Update::Interacted(Err(why)));
+            return true;
+        }
         let token = self.cfg.borrow().interact_token.clone();
         let Some(token) = token else {
             self.link.send(Update::Interacted(Err(
@@ -2143,6 +2188,7 @@ impl Browser {
         action: &Value,
         signal: Option<&web_sys::AbortSignal>,
     ) -> Result<Value, String> {
+        self.there(false).await?;
         let token = self.cfg.borrow().interact_token.clone();
         let token = token.ok_or("this viewer is read-only (started with --read-only)")?;
         let route = Route::Interact;
@@ -2193,6 +2239,14 @@ impl Browser {
     /// An engine command on the workspace's session through its MCP endpoint (`run_command`), with
     /// the browser's own credentials (the auth proxy's); `bicraft-cli view` has none.
     async fn command(self: Rc<Self>, tag: u64, id: String, params: Value) {
+        if let Err(why) = self.there(protocol::edits(&id)).await {
+            self.link.calls.done(tag);
+            self.link.send(Update::Ran {
+                tag,
+                result: Err(why),
+            });
+            return;
+        }
         // a read under this tab's own view (a window of a visual's rows, See records): through
         // the view, under the reader's own slicers and selections, not the session's (#35); it
         // changes nothing, so nothing is fetched again. A frame's token opens its view only, never
@@ -2260,7 +2314,13 @@ impl Browser {
                 } else {
                     let said = |now: Update| self.link.send(now);
                     match fetch_told(&url, &headers, &body, signal.as_ref(), &said).await {
-                        Ok((status, bytes)) => bicraft_ui::remote::command_answer(status, &bytes),
+                        Ok((status, bytes)) => {
+                            // (its view is gone: the snapshot asked for opens another)
+                            if self.doc && status == 404 {
+                                self.changed(None);
+                            }
+                            bicraft_ui::remote::command_answer(status, &bytes)
+                        }
                         Err(_) if raised() => Err(bicraft_ui::dax_query::CANCELLED.to_string()),
                         Err(e) => {
                             let said = protocol::wording(&e);
@@ -2280,6 +2340,10 @@ impl Browser {
             {
                 say_language(tag);
             }
+            // (the snapshot that says so may never come: the view can be lost first)
+            if self.doc && protocol::leaves_unsaved(&id) {
+                self.st.borrow_mut().unsaved = true;
+            }
             self.changed(None);
         }
         self.link.send(Update::Ran { tag, result });
@@ -2288,6 +2352,13 @@ impl Browser {
     /// An owner's embed tokens call (docs/dev/embedding.md, "The owner's screen"), signed with this
     /// view and its token.
     async fn embed(self: Rc<Self>, tag: u64, call: EmbedCall) {
+        if let Err(why) = self.there(false).await {
+            self.link.send(Update::Ran {
+                tag,
+                result: Err(why),
+            });
+            return;
+        }
         let (view, token) = {
             let cfg = self.cfg.borrow();
             (cfg.view.clone(), cfg.interact_token.clone())
@@ -2673,6 +2744,16 @@ fn after(ms: u32, f: impl FnOnce() + 'static) {
             i32::try_from(ms).unwrap_or(15_000),
         );
     }
+}
+
+/// Waits `ms` milliseconds.
+async fn pause(ms: u32) {
+    let over = js_sys::Promise::new(&mut |done, _| {
+        after(ms, move || {
+            let _ = done.call0(&JsValue::NULL);
+        });
+    });
+    let _ = JsFuture::from(over).await;
 }
 
 /// Whether this page is an embed page with its token.

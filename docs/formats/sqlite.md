@@ -8,7 +8,8 @@
 | Method | Implemented from those documents only. SQLite itself is used as the test oracle (fixtures written and read back through the `rusqlite` dev-dependency, SQLite compiled from its bundled source; never a normal dependency); no SQLite code is ported. |
 | Date | 2026-10-13 |
 
-The reader works on an in-memory image. For `metadata.sqlitedb` the file comes out of a
+The reader works on an image held in memory, or on a file left on the disk, whose pages are read as its tables are
+([reading from the disk](#reading-from-the-disk)). For `metadata.sqlitedb` the file comes out of a
 decompressed archive, so there is never a live writer, a WAL or a hot journal; a user's database
 in WAL mode is read with its `-wal` file's committed frames applied first ([`apply_wal`](#wal)). The [writer](#writer) produces a complete image in
 memory, so an edited `metadata.sqlitedb` can be packed back into a `DataModel` without bundling
@@ -155,6 +156,16 @@ alone and cut into blocks of about 4 MiB that several threads may read at once; 
 borrowed from the page, copied only when they run on to overflow pages or are UTF-16. The set of pages
 reached is shared by the threads, so a page two rows share is still an error.
 
+## Reading from the disk
+
+`Database::open_paged` takes a file that stays where it is (`bicraft_env::paged`): the schema's pages are read when it opens,
+a table's when its rows are. Parts of 64 KiB (of a block, for DuckDB) are read at once, and the last 32 MiB of them kept for
+the threads that ask again. The pages a log changes ([WAL](#wal), [rollback journal](#rollback-journal)) are found by their number in the log, which is held
+(`changes.rs`); the file itself is not copied. Each read looks whether the file was written to since it was opened, by its size and
+date: its pages would be of two moments, and the read is an error that says so. As a data source, a file up to 32 MiB is held whole. Checked
+on every fixture, on tables of several blocks read by several threads, with a log of each kind, and through the evaluator (`tests_sqlite.rs`,
+`tests_duckdb.rs` and `tests_fastdb.rs` leave every file on the disk).
+
 ## As a data source
 
 Power BI Desktop has no SQLite connector: people reach SQLite through its ODBC connector with a
@@ -179,8 +190,8 @@ on the maintainers' machine, and installing one needs the maintainer's OK. A pat
 | Area | Rule |
 |---|---|
 | Drivers | `Odbc.DataSource` and `Odbc.Query` run only when `driver=` names one of `SQLite3 ODBC Driver`, `SQLite ODBC Driver`, `SQLite ODBC (UTF-8) Driver` (the names Christian Werner's SQLite ODBC driver registers) or `Devart ODBC Driver for SQLite`, compared without regard to case, braces allowed. `database=` names the file. Any other driver, or a `dsn=`, is an external source BIcraft never runs (`Error::ExternalSource`); a SQLite driver without `database=` is a `DataSource.Error`. The connection may be a record of text fields. |
-| Paths | Absolute (Windows or POSIX), or relative to the first file root (Desktop's driver would resolve it from its working folder). Read as `File.Contents` reads a file: under the allowed roots, within the memory a load may take, stamped for the refresh cache, a `file` source for the privacy firewall and Data source settings. A missing file is a `DataSource.Error`, a file that is not SQLite a `DataFormat.Error`. |
-| WAL | A WAL-mode file (header bytes 18-19 = 2) has its `-wal` file's committed frames applied ([WAL](#wal)); the `-wal` path is stamped too, so a refresh sees a log that appears or changes. The log is read within the memory a load may take, like the file. |
+| Paths | Absolute (Windows or POSIX), or relative to the first file root (Desktop's driver would resolve it from its working folder). Read as `File.Contents` reads a file: under the allowed roots, [from the disk](#reading-from-the-disk) past 32 MiB, stamped for the refresh cache, a `file` source for the privacy firewall and Data source settings. A missing file is a `DataSource.Error`, a file that is not SQLite a `DataFormat.Error`. |
+| WAL | A WAL-mode file (header bytes 18-19 = 2) has its `-wal` file's committed frames applied ([WAL](#wal)); the `-wal` path is stamped too, so a refresh sees a log that appears or changes. The log is held whole, within the memory a load may take. |
 | Navigation table | `Name`, `Data`, `Schema` (null), `Item` (the name), `Kind` (`Table`, then `View`, in schema order); SQLite's own `sqlite_` tables and every index are left out. Each `Data` is read when first used. Options `HierarchicalNavigation` and `CreateNavigationProperties` (logical) are accepted and change nothing; any other option is refused. |
 | Views | A view's `Data` runs its statement with BIcraft's SQL subset ([local-sql.md](local-sql.md): joins, filters, grouping, ordering, `UNION ALL`, SQLite's affinity and NULL rules) when it is first used, within the row cap; views it names are expanded. A view outside the subset is listed with a `Data` error naming the construct, so the Navigator marks it not loadable. |
 | `Odbc.Query` | Runs one statement of the same subset (names quoted or not, `main.` allowed, one trailing `;`, comments skipped); a statement outside it is refused as unsupported, naming the construct. |
@@ -213,7 +224,7 @@ model column, as the Navigator item's error says.
 
 ### Limits
 
-As the other file sources: the file and its log within `max_bytes`, rows within `max_rows`, the
+The log of a file within the memory a load may take (`max_load_bytes`), and 32 MiB of the file itself; rows within `max_rows`, the
 evaluation's step budget; a damaged file is an error, never a crash (the reader's hostile and fuzz
 tests, `tests_sqlite.rs` in `bicraft-data` with a bit-flipped file).
 

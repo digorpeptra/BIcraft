@@ -15,7 +15,8 @@ Desktop, Git, a folder kept in step by a cloud service. Nobody's work is lost wi
 - **The file cannot be read for a moment** (Git is changing branch, a cloud folder is copying): the window keeps what
   it had, says so, and tries again.
 
-What another program does shows once it has saved. BIcraft does not lock a file while it is open.
+It is the same in the app and in the browser on a server, for who edits. What another program does shows once it has saved, and
+a project once Git or the cloud folder has finished writing it. BIcraft does not lock a file while it is open.
 
 ## From the command line or an agent
 

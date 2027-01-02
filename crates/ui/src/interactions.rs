@@ -1,4 +1,4 @@
-//! Power BI Desktop's "Edit interactions" mode (ROADMAP M11.15, docs/dev/interface.md "Edit interactions"). The
+//! Power BI Desktop's "Edit interactions" mode (ROADMAP M11.15, docs/dev/viewer.md "Edit interactions"). The
 //! ribbon's Edit interactions button (Visual tab, Interactions group) turns
 //! it on and off, Escape turns it off; readers cannot enter it. While it is on, the visual
 //! selected on the canvas is the *source*, and every other visual of the page that takes part in

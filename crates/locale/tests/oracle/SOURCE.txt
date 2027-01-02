@@ -1,0 +1,4 @@
+cases.json, m_cases.json: questions of ours (FORMAT, VALUE, DATEVALUE and sort orders; M text and date functions), culture
+by culture. expected.json, m_expected.json: what the engines of Power BI Desktop answered. The versions, the days and how
+they were asked: ../../SOURCE.txt and docs/formats/locales.md. Read by crates/locale/tests/oracle.rs
+and crates/data/tests/locale_oracle.rs.

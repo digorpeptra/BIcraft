@@ -6,7 +6,7 @@
 import powerbi from "powerbi-visuals-api";
 import VisualConstructorOptions = powerbi.extensibility.visual.VisualConstructorOptions;
 import IVisual = powerbi.extensibility.visual.IVisual;
-import { Point, PackVisual, RoleColumn, cellOf, formatsOf, idOf, namesOfColumns, roleColumn, rowsOf, styleOptions, tipLine, tooltipColumns, tooltipLines } from "./base";
+import { Point, PackVisual, RoleColumn, cellOf, formatsOf, idOf, idsOf, namesOfColumns, roleColumn, rowsOf, styleOptions, tipLine, tooltipColumns, tooltipLines } from "./base";
 import { Hit, Out, cellText, optNum, turnedInput } from "./kit";
 import { GridOut, turnGrid } from "./multiples";
 import { COLORS, FIGURES, HOLE, MIDDLES, PARTS, PLACES, layoutRing, legendSide } from "./ring";
@@ -116,9 +116,8 @@ export class Visual extends PackVisual implements IVisual {
         const sum = { displayName: name(value, "Value"), value: formatValue(hit.value, value ? value.format : "", this.locale) };
         if (around && hit.other === undefined) {
             // a part split around, or one of those around, stands for several rows
-            const ids = of.map((r) => idOf(this.host, grouping, r)).filter((id) => id !== undefined);
             const own = hit.around === undefined ? tipLine(category, hit.row, this.locale) : [{ displayName: name(category, "Category"), value: hit.of }, { displayName: name(around, "Around"), value: hit.around }];
-            return { id: ids.length === 0 ? undefined : ids.length === 1 ? ids[0] : ids, tip: tipLine(multiple, of[0], this.locale).concat(own, [sum, share], hit.row < 0 ? [] : tooltipLines(this.tips, hit.row, this.locale)) };
+            return { id: idsOf(this.host, grouping, of), tip: tipLine(multiple, of[0], this.locale).concat(own, [sum, share], hit.row < 0 ? [] : tooltipLines(this.tips, hit.row, this.locale)) };
         }
         if (hit.row < 0) {
             const tip = [
@@ -127,8 +126,7 @@ export class Visual extends PackVisual implements IVisual {
             ];
             const rows = of;
             const named = rows.slice(0, NAMED).map((r) => ({ displayName: tipLine(category, r, this.locale)[0].value, value: (tipLine(value, r, this.locale)[0] || { value: "" }).value }));
-            const ids = rows.map((r) => idOf(this.host, grouping, r)).filter((id) => id !== undefined);
-            return { id: ids.length === 0 ? undefined : ids.length === 1 ? ids[0] : ids, tip: tipLine(multiple, rows.length > 0 ? rows[0] : -1, this.locale).concat(tip, [share], named) };
+            return { id: idsOf(this.host, grouping, rows), tip: tipLine(multiple, rows.length > 0 ? rows[0] : -1, this.locale).concat(tip, [share], named) };
         }
         return {
             id: idOf(this.host, grouping, hit.row),

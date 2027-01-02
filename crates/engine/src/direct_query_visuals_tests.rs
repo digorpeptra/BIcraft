@@ -795,6 +795,17 @@ const SHOP_ROLES: &[Kind] = &[
     ),
     ("decimal", &[&[("Sales", "Sales[Price] > 19.5")]], false),
     ("lines-both-ways", &[&[("Sales", "Sales[StoreId] = 7")]], true),
+    // (what a function makes of a measure, and a sum of it over the years)
+    (
+        "best-products",
+        &[&[("Product", "ROUND([Turnover] / 1000, 0) > 1200")]],
+        false,
+    ),
+    (
+        "best-years",
+        &[&[("Product", "SUMX(VALUES(Calendar[Year]), [Turnover]) > 2000000")]],
+        false,
+    ),
     (
         "two-roles",
         &[

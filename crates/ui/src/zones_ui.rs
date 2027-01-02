@@ -472,9 +472,17 @@ fn place_text(part: Part, r: Rect, l: Lang) -> String {
 
 /// What could not be as it was set, in words; none when all is.
 pub fn lost_text(z: &Zones, l: Lang) -> Option<String> {
+    let none = z.lost.contains(&bicraft_render::zones::NO_LEGEND).then(|| {
+        l.t(
+            "The legend zone has no effect here: no legend is drawn. Names at the ends of the lines or beside the parts stand for it, or it is switched off.",
+            "La zone de la légende est sans effet ici : aucune légende n'est dessinée. Les noms au bout des lignes ou à côté des parts en tiennent lieu, ou elle est désactivée.",
+        )
+        .to_string()
+    });
     let names: Vec<&str> = z
         .lost
         .iter()
+        .filter(|p| **p != bicraft_render::zones::NO_LEGEND)
         .map(|p| match *p {
             "legend" => l.t("the legend", "la légende"),
             "axes" => l.t("the room of the axes", "la place des axes"),
@@ -482,14 +490,16 @@ pub fn lost_text(z: &Zones, l: Lang) -> Option<String> {
             _ => l.t("the chart", "le graphique"),
         })
         .collect();
-    (!names.is_empty()).then(|| {
+    let small = (!names.is_empty()).then(|| {
         crate::tr!(
             l,
             "Not enough room to keep as set: {parts}",
             "Pas assez de place pour garder tel quel : {parts}",
             parts = names.join(", ")
         )
-    })
+    });
+    let said: Vec<String> = small.into_iter().chain(none).collect();
+    (!said.is_empty()).then(|| said.join(". "))
 }
 
 /// What the Format pane says of the zones of visual `sel` when one is set.

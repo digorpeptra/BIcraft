@@ -1,4 +1,4 @@
-//! The numbers that the rows of a table bring to a scan that adds up groups as it meets them (`docs/dev/engine.md`,
+//! The numbers that the rows of a table bring to a scan that adds up groups as it meets them (`docs/dev/column-store.md`,
 //! "Groups told apart by their hash"): whole ones, units of Currency or doubles, by the code of their column or by
 //! row.
 //!

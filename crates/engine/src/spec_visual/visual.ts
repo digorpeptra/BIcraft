@@ -409,10 +409,11 @@ export class Visual implements IVisual {
         }
         // each value's own format string, for a measure whose format is dynamic
         const formats = columns.slice(0, 16).map((c: any) => (c && Array.isArray(c.objects) && Array.isArray(c.values) ? c.values.map((_: any, i: number) => rowFormat(c, i)) : []));
+        const valueFormats = columns.slice(0, 16).map((c: any) => formatOf(c && c.source ? c.source.format : ""));
         const source = category && category.source ? category.source : {};
         const names = columns.slice(0, 16).map((c: any) => (c && c.source && typeof c.source.displayName === "string" ? c.source.displayName : ""));
         const catName = typeof source.displayName === "string" ? source.displayName : "";
-        return { cats, values, highlights: highlights.length === values.length ? highlights : [], catFormat: formatOf(source.format), lang: langOf(this.locale), locale: this.locale, catName, names, facets, texts: someTexts(texts), formats: someTexts(formats) };
+        return { cats, values, highlights: highlights.length === values.length ? highlights : [], catFormat: formatOf(source.format), lang: langOf(this.locale), locale: this.locale, catName, names, facets, texts: someTexts(texts), formats: someTexts(formats), valueFormats, facetFormat: formatOf(facet && facet.source ? facet.source.format : "") };
     }
 
     private element(p: Prim): Shape | null {

@@ -7,6 +7,8 @@
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU8, Ordering};
 
+use bicraft_env::paged::{AT_ONCE, Page, Paged};
+
 use crate::{Error, Result, corrupt, unsupported};
 
 /// The size of the main header and of each database header.
@@ -86,16 +88,16 @@ pub(crate) fn le_u32(b: &[u8], at: usize) -> Option<u32> {
 }
 
 /// A header's checksummed body: the 4088 bytes after its checksum, when the checksum matches.
-fn header_body<'a>(bytes: &'a [u8], at: usize, what: &str) -> Result<&'a [u8]> {
+fn header_body(bytes: &Paged, at: usize, what: &str) -> Result<Vec<u8>> {
     let area = bytes
-        .get(at..at + HEADER_SIZE)
+        .get(at as u64, HEADER_SIZE)?
         .ok_or_else(|| corrupt(format!("the file ends inside its {what}")))?;
     let (sum, body) = area.split_at(CHECKSUM_SIZE);
     let stored = le_u64(sum, 0).unwrap_or_default();
     if stored != checksum(body) {
         return Err(corrupt(format!("the checksum of the {what} does not match")));
     }
-    Ok(body)
+    Ok(body.to_vec())
 }
 
 fn text_of(b: &[u8]) -> String {
@@ -103,9 +105,9 @@ fn text_of(b: &[u8]) -> String {
     String::from_utf8_lossy(b.get(..end).unwrap_or_default()).into_owned()
 }
 
-/// A whole DuckDB file in memory, with its blocks checked on first use.
+/// A DuckDB file, held in memory or read from the disk block by block, with its blocks checked on first use.
 pub(crate) struct Image {
-    bytes: Vec<u8>,
+    bytes: Paged,
     alloc: usize,
     blocks: u64,
     /// Per block: 0 not checked yet, 1 checksum good (several threads may read one block).
@@ -115,11 +117,11 @@ pub(crate) struct Image {
 impl Image {
     /// Reads the headers and keeps the image; the active database header is the one with the
     /// higher iteration count.
-    pub(crate) fn open(bytes: Vec<u8>) -> Result<(Image, Header)> {
-        if bytes.get(8..12) != Some(b"DUCK") {
+    pub(crate) fn open(bytes: Paged) -> Result<(Image, Header)> {
+        if bytes.get(8, 4)?.as_deref() != Some(b"DUCK") {
             return Err(Error::NotDuckDb("the magic bytes DUCK are missing at offset 8"));
         }
-        let main = header_body(&bytes, 0, "main header")?;
+        let main = &header_body(&bytes, 0, "main header")?;
         let stated = le_u64(main, 4).unwrap_or_default();
         let newest = |version: u64| {
             unsupported(format!(
@@ -144,7 +146,7 @@ impl Image {
         }
         let mut best: Option<(u64, [u64; 6])> = None;
         for at in [HEADER_SIZE, 2 * HEADER_SIZE] {
-            let body = header_body(&bytes, at, "database header")?;
+            let body = &header_body(&bytes, at, "database header")?;
             let mut f = [0u64; 7];
             for (i, slot) in f.iter_mut().enumerate() {
                 *slot = le_u64(body, i * 8).unwrap_or_default();
@@ -183,7 +185,7 @@ impl Image {
             )));
         }
         let alloc_us = usize::try_from(alloc).map_err(|_| corrupt("block size"))?;
-        let in_file = (bytes.len().saturating_sub(BLOCK_START) / alloc_us) as u64;
+        let in_file = bytes.len().saturating_sub(BLOCK_START as u64) / alloc;
         let blocks = block_count.min(in_file);
         let checked = (0..blocks).map(|_| AtomicU8::new(0)).collect();
         let header = Header {
@@ -199,7 +201,7 @@ impl Image {
         };
         Ok((
             Image {
-                bytes,
+                bytes: bytes.in_parts(BLOCK_START as u64, alloc_us),
                 alloc: alloc_us,
                 blocks,
                 checked,
@@ -209,19 +211,19 @@ impl Image {
     }
 
     /// The usable bytes of a block (after its checksum), checked on first use.
-    pub(crate) fn block(&self, id: i64) -> Result<&[u8]> {
+    pub(crate) fn block(&self, id: i64) -> Result<Page<'_>> {
         let n = u64::try_from(id).map_err(|_| corrupt(format!("block {id}")))?;
         if n >= self.blocks {
             return Err(corrupt(format!("block {id} is past the end of the file")));
         }
         let i = usize::try_from(n).map_err(|_| corrupt(format!("block {id}")))?;
-        let start = i
-            .checked_mul(self.alloc)
-            .and_then(|o| o.checked_add(BLOCK_START))
+        let start = n
+            .checked_mul(self.alloc as u64)
+            .and_then(|o| o.checked_add(BLOCK_START as u64))
             .ok_or_else(|| corrupt(format!("block {id}")))?;
         let area = self
             .bytes
-            .get(start..start + self.alloc)
+            .get(start, self.alloc)?
             .ok_or_else(|| corrupt(format!("block {id} is past the end of the file")))?;
         let (sum, body) = area.split_at(CHECKSUM_SIZE);
         let state = self
@@ -234,13 +236,14 @@ impl Image {
             }
             state.store(1, Ordering::Relaxed);
         }
-        Ok(body)
+        area.part(CHECKSUM_SIZE..self.alloc)
+            .ok_or_else(|| corrupt(format!("block {id}")))
     }
 
     /// Makes every block the file holds readable, past the block count of its header: the
     /// blocks DuckDB wrote for rows its `.wal` names but no checkpoint recorded.
     pub(crate) fn extend_to_file(&mut self) {
-        let in_file = (self.bytes.len().saturating_sub(BLOCK_START) / self.alloc) as u64;
+        let in_file = self.bytes.len().saturating_sub(BLOCK_START as u64) / self.alloc as u64;
         if in_file > self.blocks {
             self.blocks = in_file;
             self.checked.resize_with(in_file as usize, || AtomicU8::new(0));
@@ -259,7 +262,7 @@ impl Image {
 
     /// The sub-block a metadata pointer names: the block in its low 56 bits, the sub-block index
     /// in its high 8.
-    fn meta_sub(&self, pointer: u64) -> Result<&[u8]> {
+    fn meta_sub(&self, pointer: u64) -> Result<Page<'_>> {
         let block = (pointer & ((1u64 << 56) - 1)) as i64;
         let index = pointer >> 56;
         if index >= META_COUNT {
@@ -268,13 +271,13 @@ impl Image {
         let size = self.meta_size();
         let at = (index as usize) * size;
         self.block(block)?
-            .get(at..at + size)
+            .part(at..at + size)
             .ok_or_else(|| corrupt("a metadata sub-block past its block"))
     }
 
     /// The length of the whole file.
     pub(crate) fn len(&self) -> usize {
-        self.bytes.len()
+        usize::try_from(self.bytes.len()).unwrap_or(usize::MAX)
     }
 }
 
@@ -282,7 +285,7 @@ impl Image {
 /// sub-block each one names in its first 8 bytes (`u64::MAX` ends the chain).
 pub(crate) struct MetaReader<'a> {
     img: &'a Image,
-    cur: &'a [u8],
+    cur: Page<'a>,
     pos: usize,
     next: Option<u64>,
     visited: HashSet<u64>,
@@ -294,7 +297,7 @@ impl<'a> MetaReader<'a> {
     pub(crate) fn new(img: &'a Image, pointer: u64, offset: u64) -> Result<MetaReader<'a>> {
         let mut r = MetaReader {
             img,
-            cur: &[],
+            cur: Page::Held(&[]),
             pos: 0,
             next: None,
             visited: HashSet::new(),
@@ -318,7 +321,7 @@ impl<'a> MetaReader<'a> {
     pub(crate) fn flat(img: &'a Image, bytes: &'a [u8]) -> MetaReader<'a> {
         MetaReader {
             img,
-            cur: bytes,
+            cur: Page::Held(bytes),
             pos: 0,
             next: None,
             visited: HashSet::new(),
@@ -336,7 +339,7 @@ impl<'a> MetaReader<'a> {
             return Err(corrupt("a metadata chain loops"));
         }
         let sub = self.img.meta_sub(pointer)?;
-        let next = le_u64(sub, 0).ok_or_else(|| corrupt("metadata sub-block"))?;
+        let next = le_u64(&sub, 0).ok_or_else(|| corrupt("metadata sub-block"))?;
         self.next = (next != u64::MAX).then_some(next);
         self.cur = sub;
         self.pos = 8;
@@ -394,8 +397,12 @@ impl<'a> MetaReader<'a> {
                 "a length of {n} bytes, more than the file holds"
             )));
         }
-        let mut v = vec![0u8; n];
-        self.read(&mut v)?;
+        let mut v = Vec::new();
+        while v.len() < n {
+            let from = v.len();
+            v.resize(n.min(from.saturating_add(AT_ONCE)), 0);
+            self.read(v.get_mut(from..).unwrap_or_default())?;
+        }
         Ok(v)
     }
 }
@@ -437,10 +444,10 @@ pub(crate) mod tests {
     #[test]
     fn a_flipped_byte_in_a_block_is_refused() {
         let mut file = image_with_meta(&[1, 2, 3]);
-        let (img, _) = Image::open(file.clone()).unwrap();
+        let (img, _) = Image::open(file.clone().into()).unwrap();
         assert!(img.block(0).is_ok());
         file[BLOCK_START + 100] ^= 1;
-        let (img, _) = Image::open(file).unwrap();
+        let (img, _) = Image::open(file.into()).unwrap();
         assert!(matches!(img.block(0), Err(Error::Corrupt(_))));
     }
 
@@ -452,7 +459,7 @@ pub(crate) mod tests {
         let alloc = MIN_ALLOC as usize;
         let sum = checksum(&file[BLOCK_START + 8..BLOCK_START + alloc]);
         file[BLOCK_START..BLOCK_START + 8].copy_from_slice(&sum.to_le_bytes());
-        let (img, _) = Image::open(file).unwrap();
+        let (img, _) = Image::open(file.into()).unwrap();
         let mut r = MetaReader::new(&img, 0, 0).unwrap();
         let mut buf = vec![0u8; 10_000];
         assert!(matches!(r.read(&mut buf), Err(Error::Corrupt(_))));

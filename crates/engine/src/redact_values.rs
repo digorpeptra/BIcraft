@@ -45,6 +45,12 @@ impl<T> Values<T> {
         Self { by_head, starts }
     }
 
+    /// The bytes of the longest of them.
+    pub(crate) fn longest(&self) -> usize {
+        let all = self.by_head.values().flatten();
+        all.map(|(v, _)| v.len()).max().unwrap_or(0)
+    }
+
     /// The longest value that starts `tail`: its length and what is known of it.
     fn starting(&self, tail: &[u8]) -> Option<(usize, &T)> {
         let [a, b, ..] = tail else { return None };

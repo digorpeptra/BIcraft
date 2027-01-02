@@ -44,6 +44,8 @@ pub struct Cte {
     pub columns: Vec<String>,
     /// `MATERIALIZED` (true) or `NOT MATERIALIZED` (false), which change no row.
     pub materialized: Option<bool>,
+    /// It may name itself: after `RECURSIVE`, which SQLite does not ask for.
+    pub recursive: bool,
     pub query: std::rc::Rc<Query>,
 }
 
@@ -227,6 +229,8 @@ pub enum Expr {
         pattern: Box<Expr>,
         /// `ILIKE` (DuckDB).
         insensitive: bool,
+        /// The text of its `ESCAPE`: one character, or none in DuckDB.
+        escape: Option<String>,
         not: bool,
     },
     Case {

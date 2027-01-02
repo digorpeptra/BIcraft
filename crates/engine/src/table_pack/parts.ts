@@ -91,7 +91,12 @@ export function optsOf(o: any, prefix: string, size: number, ink: string): TextO
 
 /** A text option as set, on one line. */
 export function lineOf(s: any, max: number): string {
-    return typeof s === "string" ? Array.from(s.slice(0, 2 * max)).slice(0, max).join("").replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ") : "";
+    if (typeof s !== "string") {
+        return "";
+    }
+    // (cut between two letters, never in one: a short text is not cut)
+    const cut = s.length <= max ? s : Array.from(s.slice(0, 2 * max)).slice(0, max).join("");
+    return cut.replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ");
 }
 
 /** The input's names (of the fields of its last role), at most `max`. */

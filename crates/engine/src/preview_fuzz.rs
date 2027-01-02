@@ -6,16 +6,19 @@
 use crate::Session;
 
 /// Reads `data` as one of the files kept, by its first byte: report-derived aggregations, the columns of a table, the
-/// record of a file checked before, or what a report last showed, put in the session `report`.
+/// record of a file checked before, what a report last showed, put in the session `report`, what is known of columns, or what
+/// the tables of a file were read from.
 pub fn kept_files(data: &[u8], report: &Session) {
     let Some((which, file)) = data.split_first() else {
         return;
     };
-    match which % 4 {
+    match which % 6 {
         0 => super::general::storage::aggs::disk::fuzz(file),
         1 => super::kept::fuzz(file),
         2 => super::store::fuzz_known(file),
-        _ => super::last::fuzz(file, report),
+        3 => super::last::fuzz(file, report),
+        4 => super::facts::fuzz(file),
+        _ => crate::refresh_kept::fuzz(file),
     }
 }
 
@@ -41,7 +44,9 @@ mod tests {
         for text in super::super::last::tests::seeds(&report) {
             seed(3, &text);
         }
-        smoke::run("kept_files", &seeds, smoke::JSON_DICT, 4_000, |d| {
+        seed(4, &super::super::facts::tests::seed());
+        seed(5, &crate::refresh_kept::tests::seed());
+        smoke::run("kept_files", &seeds, smoke::JSON_DICT, 6_000, |d| {
             super::kept_files(d, &report)
         });
     }

@@ -103,6 +103,8 @@ pub(crate) struct MError {
     /// Raised from a record `Table.ViewError` (or `Value.ViewError`, `Binary.ViewError`) made: a
     /// view does not fall back to its own table when a handler raises it.
     pub view: bool,
+    /// The file of several it comes from: said after its message to a person, not to M.
+    pub file: Option<Rc<str>>,
 }
 
 impl Drop for MError {
@@ -126,10 +128,14 @@ impl MError {
             Value::Number(n) => Some(n.f().to_string()),
             _ => None,
         };
-        match shown {
+        let mut told = match shown {
             Some(shown) => format!("{} Details: {shown}", self.message),
             None => self.message.clone(),
+        };
+        if let Some(file) = &self.file {
+            told.push_str(&format!(" (file: {file})"));
         }
+        told
     }
 }
 
@@ -190,6 +196,7 @@ pub(crate) fn err_about<T>(reason: &str, message: impl Into<String>, detail: Val
         parameters: Value::Null,
         code: Value::Null,
         view: false,
+        file: None,
         described: false,
     })))
 }

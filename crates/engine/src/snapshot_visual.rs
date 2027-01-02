@@ -1,4 +1,4 @@
-//! Per-visual viewer fields beyond the M8.2 ones (`docs/dev/interface.md`, "Visual details"):
+//! Per-visual viewer fields beyond the M8.2 ones (`docs/dev/viewer.md`, "Visual details"):
 //! text box paragraphs, button text and icon, slicer mode and selection, series and category
 //! colors, table column styles, reference lines and small multiples. Every field is optional
 //! and only present when the visual sets it.
@@ -421,6 +421,9 @@ pub(crate) fn text(v: &Visual) -> Option<Value> {
                         "font_family".into(),
                         json!(f.chars().take(200).collect::<String>()),
                     );
+                    // the line of that font, for the HTML page (the renderer asks for it itself)
+                    let line = f64::from(bicraft_render::text_lines::share(f));
+                    run.insert("line".into(), json!((line * 1e4).round() / 1e4));
                 }
             }
             if let Some(u) = r.get("url").and_then(Value::as_str) {

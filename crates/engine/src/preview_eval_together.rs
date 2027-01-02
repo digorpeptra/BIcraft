@@ -1,5 +1,5 @@
 //! A filter table over columns of several tables whose rows are not every combination of their values
-//! (`docs/dev/engine.md`, "Filters on several columns together"; G491): the ranges and years a visual
+//! (`docs/dev/column-store.md`, "Filters on several columns together"; G491): the ranges and years a visual
 //! filtered by a measure keeps, `TREATAS({("A", 2024), ("B", 2025)}, Product[Range], 'Date'[Year])`.
 //! Role: filter table column
 //!
@@ -20,7 +20,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash as _, Hasher as _};
 use std::sync::Arc;
 
-use super::beside::Beside;
+use super::beside::{Beside, Led};
 use super::comboset::{ComboSet, Read};
 use super::tuples::{Held, Tuples};
 use super::{
@@ -749,10 +749,12 @@ impl Engine<'_, '_> {
         &mut self,
         fc: &FCtx,
         groups: &[ColId],
+        behind: Option<&[TabId]>,
         combos: Combos,
     ) -> Result<Combos, Fail> {
         let held = GroupsHeld {
             filters: filters_over(fc, groups),
+            led: self.groups_led_to(fc, groups, behind)?,
             conditions: Vec::new(),
             beside: self.beside_groups(fc, groups, &[])?,
         };
@@ -808,15 +810,26 @@ impl Engine<'_, '_> {
         narrowed: Narrowed,
         behind: Option<&[TabId]>,
     ) -> Result<Combos, Fail> {
+        // (a group without the rows that every value needs is told by these)
+        let under = match behind {
+            None => self.listed_under(fc, groups)?,
+            Some(_) => None,
+        };
+        let fc = under.as_ref().unwrap_or(fc);
         let combos = self.combos(fc, groups, narrowed, behind)?;
-        let held = self.groups_over_tables(fc, groups)?;
+        let held = self.groups_over_tables(fc, groups, behind)?;
         self.combos_held(groups, combos, &held)
     }
 
     /// Which groups of a visual by `groups` its conditions over columns of several tables hold under `fc`. The rows of the
     /// facts are filtered by these conditions, and a measure that goes back to what is selected, or reads none of these rows,
     /// has a value for the other groups too: `SUMMARIZECOLUMNS` gives none of them (G1328).
-    pub(super) fn groups_over_tables(&mut self, fc: &FCtx, groups: &[ColId]) -> Result<GroupsHeld, Fail> {
+    pub(super) fn groups_over_tables(
+        &mut self,
+        fc: &FCtx,
+        groups: &[ColId],
+        behind: Option<&[TabId]>,
+    ) -> Result<GroupsHeld, Fail> {
         let mut conditions = Vec::new();
         let over = Arc::clone(&self.over_tables);
         for (cols, cond) in over.iter() {
@@ -836,6 +849,7 @@ impl Engine<'_, '_> {
         }
         Ok(GroupsHeld {
             filters: filters_over(fc, groups),
+            led: self.groups_led_to(fc, groups, behind)?,
             conditions,
             beside: self.beside_groups(fc, groups, &over)?,
         })
@@ -849,6 +863,7 @@ impl Engine<'_, '_> {
         let beside = held.beside.as_ref().map_or(0, Beside::filters);
         let tests = (held.filters.len())
             .saturating_add(held.conditions.len())
+            .saturating_add(held.led.len())
             .saturating_add(beside);
         self.tick(combos.len().saturating_mul(tests))?;
         let mut out = Combos::with_capacity(groups.len(), combos.len());
@@ -863,13 +878,15 @@ impl Engine<'_, '_> {
 pub(super) struct GroupsHeld {
     filters: Vec<(Vec<usize>, Together)>,
     conditions: Vec<(Vec<usize>, Vec<Arc<ColData>>, CCond)>,
+    /// Of each table given as a filter: the groups that its rows lead to.
+    led: Vec<Led>,
     beside: Option<Beside>,
 }
 
 impl GroupsHeld {
     /// It leaves no group out.
     pub(super) fn all(&self) -> bool {
-        self.filters.is_empty() && self.conditions.is_empty() && self.beside.is_none()
+        self.filters.is_empty() && self.conditions.is_empty() && self.led.is_empty() && self.beside.is_none()
     }
 
     /// Whether it holds the group of the codes `combo`.
@@ -882,6 +899,7 @@ impl GroupsHeld {
                 let value = |(i, d): (&usize, &Arc<ColData>)| code(i).map(|c| V::of_code(&d.values, c));
                 holds.holds(&at.iter().zip(values).filter_map(value).collect::<Vec<_>>())
             })
+            && self.led.iter().all(|l| l.holds(combo))
             && self.beside.as_ref().is_none_or(|b| b.holds(combo))
     }
 }

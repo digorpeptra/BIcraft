@@ -88,8 +88,64 @@ fn import_rejects_bad_parameters() {
     );
 }
 
+/// Evaluated values converted to the column type one by one (`Unknown`: inferred from them all), as the columns computed
+/// are by their different values: what these are compared with.
+fn coerce(values: Vec<CellValue>, t: DataType) -> Result<(Vec<CellValue>, DataType), String> {
+    let whole = |x: f64| x.fract() == 0.0 && x.abs() < 9.0e15;
+    let types: std::collections::BTreeSet<&str> = values
+        .iter()
+        .filter_map(|v| match v {
+            CellValue::Null => None,
+            CellValue::Int(_) => Some("int64"),
+            CellValue::Real(x) => Some(if whole(*x) { "int64" } else { "double" }),
+            CellValue::Decimal(_) => Some("decimal"),
+            CellValue::DateTime(_) => Some("dateTime"),
+            CellValue::Bool(_) => Some("boolean"),
+            CellValue::Text(_) => Some("string"),
+        })
+        .collect();
+    let types: Vec<&str> = types.into_iter().collect();
+    let t = match (t, types.as_slice()) {
+        (DataType::Unknown, []) => DataType::Int64,
+        (DataType::Unknown, [one]) => DataType::from_tmsl(one),
+        (DataType::Unknown, ["double", "int64"]) => DataType::Double,
+        (DataType::Unknown, _) => return Err("values of mixed types".into()),
+        (t, _) => t,
+    };
+    let mut out = Vec::new();
+    for (i, v) in values.into_iter().enumerate() {
+        let v = match (t, v) {
+            (DataType::Int64, CellValue::Real(x)) if whole(x) => CellValue::Int(x as i64),
+            (DataType::Double, CellValue::Int(n)) => CellValue::Real(n as f64),
+            (DataType::Double, CellValue::Decimal(n)) => CellValue::Real(n as f64 / 10_000.0),
+            (DataType::Decimal, CellValue::Int(n)) => CellValue::Decimal(n * 10_000),
+            (DataType::Decimal, CellValue::Real(x)) => CellValue::Decimal((x * 10_000.0).round() as i64),
+            (DataType::DateTime, CellValue::Real(x)) => CellValue::DateTime(x),
+            (DataType::Boolean, CellValue::Int(n @ (0 | 1))) => CellValue::Bool(n == 1),
+            (_, v) => v,
+        };
+        let fits = match (&v, t) {
+            (CellValue::Null, _) => true,
+            (CellValue::Int(_), t) => t == DataType::Int64,
+            (CellValue::Real(_), t) => t == DataType::Double,
+            (CellValue::Decimal(_), t) => t == DataType::Decimal,
+            (CellValue::DateTime(_), t) => t == DataType::DateTime,
+            (CellValue::Bool(_), t) => t == DataType::Boolean,
+            (CellValue::Text(_), t) => t == DataType::String,
+        };
+        if !fits {
+            return Err(format!("row {}: {}", i + 1, bicraft_data::misfit(&v, t)));
+        }
+        out.push(v);
+    }
+    Ok((out, t))
+}
+
 #[test]
 fn coerce_and_infer() {
+    let coerce = |values: Vec<CellValue>, t| {
+        coerce_typed(CodedColumn::from_values(values).unwrap(), t).map(|(v, t)| (v.to_vec(), t))
+    };
     let (v, t) = coerce(vec![CellValue::Real(1.0), CellValue::Null], DataType::Unknown).unwrap();
     assert_eq!(t, DataType::Int64);
     assert_eq!(v, vec![CellValue::Int(1), CellValue::Null]);
@@ -105,30 +161,59 @@ fn coerce_and_infer() {
     assert_eq!(v, vec![CellValue::Decimal(25_000)]);
 }
 
-/// A column that is of its type already is given as it is, whatever its type is called; one that is not is converted.
+/// A column of many numbers or texts is converted without a cell being made for each of them, into the values that
+/// its rows one by one are; the first row that does not fit is named.
 #[test]
-fn a_column_of_its_type_is_not_copied() {
-    use DataType::{Boolean, DateTime, Decimal, Double, Int64, Unknown};
-    let of = |v: &[CellValue]| CodedColumn::from_slice(v).unwrap();
-    let (real, whole) = (
-        of(&[CellValue::Real(0.5), CellValue::Null]),
-        of(&[CellValue::Real(2.0)]),
-    );
-    let int = of(&[CellValue::Null, CellValue::Int(2)]);
-    for (values, t, own) in [
-        (&real, Double, true),
-        (&real, Unknown, true),
-        (&real, Decimal, false),
-        (&real, DateTime, false),
-        (&whole, Double, true),
-        (&whole, Unknown, false),
-        (&int, Int64, true),
-        (&int, Double, false),
-        (&int, Boolean, false),
+fn a_column_of_many_values_is_converted_without_listing_them() {
+    use DataType::{Boolean, DateTime, Decimal, Double, Int64, String, Unknown};
+    const N: i64 = 70_000;
+    let many = |of: &dyn Fn(i64) -> CellValue, last: &[CellValue]| {
+        let rows = (0..N)
+            .map(of)
+            .chain([CellValue::Null])
+            .chain(last.iter().cloned());
+        rows.chain((0..9).map(of)).collect::<Vec<_>>()
+    };
+    let (real, text) = (CellValue::Real, |t: &str| CellValue::Text(t.into()));
+    let eighth = many(&|i| real(i as f64 / 8.0), &[]);
+    let whole = many(&|i| real(i as f64 - 9.5e4), &[]);
+    let zeros = many(&|i| real(i as f64), &[real(-0.0)]);
+    let broken = many(&|i| real(i as f64), &[real(0.5), real(0.25)]);
+    let fine = many(&|i| real(i as f64 / 80_000.0), &[]);
+    let int = many(&|i| CellValue::Int(i * 3 - 7), &[]);
+    let units = many(&|i| CellValue::Decimal(i * 7), &[]);
+    let days = many(&|i| CellValue::DateTime(i as f64 / 2.0), &[]);
+    let texts = many(&|i| text(&format!("t{i}")), &[]);
+    for rows in [
+        &eighth, &whole, &zeros, &broken, &fine, &int, &units, &days, &texts,
     ] {
-        assert_eq!(is_of(values, t), own, "{t:?}");
+        let column = CodedColumn::from_slice(rows).unwrap();
+        for t in [Unknown, Int64, Double, Decimal, DateTime, Boolean, String] {
+            let want = coerce(rows.clone(), t);
+            match (coerce_typed(column.clone(), t), want) {
+                (Ok((got, a)), Ok((want, b))) => {
+                    assert_eq!(a, b);
+                    // (of a few units the pool is made cells when it is small)
+                    assert!(
+                        got.numbers().is_some()
+                            || got.pool().is_some()
+                            || a == String
+                            || got.distinct_len() < 1 << 16
+                    );
+                    assert_eq!(got, CodedColumn::from_slice(&want).unwrap(), "{t:?}");
+                }
+                (got, want) => assert_eq!(got.map(|_| ()), want.map(|_| ()), "{t:?}"),
+            }
+        }
+    }
+    let few = |v: &[CellValue]| CodedColumn::from_slice(v).unwrap();
+    for (values, t) in [
+        (few(&[real(0.5), CellValue::Null]), DateTime),
+        (few(&[real(2.0)]), Unknown),
+        (few(&[CellValue::Null, CellValue::Int(2)]), Boolean),
+    ] {
         let rows = coerce(values.to_vec(), t).map(|r| r.0);
-        assert_eq!(coerce_coded(values.clone(), t).map(|c| c.to_vec()), rows, "{t:?}");
+        assert_eq!(coerce_coded(values, t).map(|c| c.to_vec()), rows, "{t:?}");
     }
 }
 
@@ -1121,7 +1206,7 @@ fn calculated_tables_match_the_engine() {
                 continue;
             }
         };
-        let cols = stored_cols(&m, false, coded(cols).unwrap()).unwrap();
+        let cols = stored_cols(&m, false, cols).unwrap();
         let t = model_table(&m, "P").unwrap();
         let ours: Vec<String> = t
             .columns
@@ -1253,8 +1338,8 @@ fn calendarauto_over_an_import_table_matches_desktop() {
         };
         assert_eq!(name, "Date");
         assert_eq!(values.len(), rows, "{expr}");
-        assert_eq!(values.first(), Some(&CellValue::DateTime(first)), "{expr}");
-        assert_eq!(values.last(), Some(&CellValue::DateTime(last)), "{expr}");
+        assert_eq!(values.get(0), Some(&CellValue::DateTime(first)), "{expr}");
+        assert_eq!(values.iter().last(), Some(&CellValue::DateTime(last)), "{expr}");
     }
 }
 
@@ -1359,10 +1444,10 @@ fn packed_chunks_map_onto_the_columns_as_their_cells() {
                 .unwrap()
                 .into_columns()
                 .into_iter()
-                .map(|c| (c.name, Some(c.data_type), c.values))
+                .map(|c| (c.name, Some(c.data_type), coded_column(c.values).unwrap()))
                 .collect();
             let (n, cols) = calculated_table_at(m, "T", result, &[], rows)?;
-            append_cols(&mut all, coded(cols)?)?;
+            append_cols(&mut all, cols)?;
             rows += n;
         }
         joined_cols(all)

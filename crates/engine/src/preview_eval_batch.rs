@@ -199,6 +199,8 @@ pub(super) struct Answered {
     /// The values of its one column, each once, and that of each row, where they are held so and the rows were not asked
     /// for: `tab` is then empty.
     coded: Option<(cols::Dict, cols::Codes)>,
+    /// The columns as they were made, and their rows, of a table that is stored: `tab` is then empty.
+    stored: (Vec<cols::Column>, usize),
 }
 
 impl Answered {
@@ -215,11 +217,12 @@ impl Answered {
             start,
             all: None,
             coded: None,
+            stored: Default::default(),
         }
     }
 
-    /// The one column of `cols` alone, each of its values once and that of each row.
-    fn numbered(cols: Vec<super::TCol>, coded: (cols::Dict, cols::Codes)) -> Answered {
+    /// The columns `cols` without a row.
+    fn of_columns(cols: Vec<super::TCol>) -> Answered {
         Answered {
             tab: Tab::Tuples {
                 cols: Arc::new(cols),
@@ -229,7 +232,16 @@ impl Answered {
             keys: Vec::new(),
             start: Vec::new(),
             all: None,
+            coded: None,
+            stored: Default::default(),
+        }
+    }
+
+    /// The one column of `cols` alone, each of its values once and that of each row.
+    fn numbered(cols: Vec<super::TCol>, coded: (cols::Dict, cols::Codes)) -> Answered {
+        Answered {
             coded: Some(coded),
+            ..Answered::of_columns(cols)
         }
     }
 }
@@ -241,6 +253,8 @@ struct Asked<'e> {
     start: &'e [Expr],
     /// Its one column is asked for, not its rows.
     column: bool,
+    /// Its columns are stored: none is listed.
+    stored: bool,
     /// How many of its first rows are shown, where the others are only counted.
     shown: usize,
 }
@@ -252,6 +266,7 @@ impl<'e> Asked<'e> {
             order: &[],
             start: &[],
             column: false,
+            stored: false,
             shown: usize::MAX,
         }
     }
@@ -346,6 +361,12 @@ pub(in crate::preview) struct OwnTypes(());
 pub(in crate::preview) fn own_types() -> OwnTypes {
     OWN_TYPES.with(|o| o.set(true));
     OwnTypes(())
+}
+
+/// Whether [`own_types`] holds on this thread.
+#[cfg(test)]
+pub(in crate::preview) fn own_types_kept() -> bool {
+    OWN_TYPES.with(std::cell::Cell::get)
 }
 
 #[cfg(test)]
@@ -559,6 +580,7 @@ impl Engine<'_, '_> {
             order: &s.order_by,
             start: &s.start_at,
             column: false,
+            stored: false,
             shown,
         });
         let of: Vec<Asked<'_>> = of.collect();
@@ -750,6 +772,7 @@ impl Engine<'_, '_> {
                 start,
                 shown,
                 column: a.column,
+                stored: a.stored,
                 first,
             });
         }
@@ -812,6 +835,13 @@ impl Engine<'_, '_> {
                 out.push(Ok(Answered::numbered(m.shape.cols, coded)));
                 continue;
             }
+            if m.stored {
+                out.push(Ok(Answered {
+                    stored: (rel.cols, n),
+                    ..Answered::of_columns(m.shape.cols)
+                }));
+                continue;
+            }
             // (the rows shown are chosen by their columns, before a value of the others is written out)
             if let Some((by, shown)) = &m.first
                 && *shown < n
@@ -832,12 +862,7 @@ impl Engine<'_, '_> {
             let bytes = listed_bytes(&rel);
             let listed = run.meanwhile(&move || format!("the {n} rows of an answer, listed,"), bytes)?;
             if bytes >= LISTED_LOOKED_AT {
-                bicraft_mem::fits_in_fact(bytes).map_err(|e| {
-                    Fail::Miss(super::super::store::Miss::Error(format!(
-                        "{}: {e}",
-                        super::MORE_MEMORY
-                    )))
-                })?;
+                run.fits_in_fact(bytes)?;
             }
             let keys = match m.keys.1.is_empty() {
                 true => Vec::new(),
@@ -854,6 +879,7 @@ impl Engine<'_, '_> {
                 start,
                 all,
                 coded: None,
+                stored: Default::default(),
             }));
             drop(listed);
         }
@@ -987,6 +1013,7 @@ struct Planned {
     /// The order of its rows by its own columns, and how many are shown.
     shown: Option<(ByColumns, usize)>,
     column: bool,
+    stored: bool,
     /// Its columns that order its rows, and how many are shown; `None`: something else tells which.
     first: Option<(Vec<(usize, bool)>, usize)>,
 }

@@ -155,11 +155,15 @@ fn hover_screenshots() {
         wait(&mut h, "the report", ready);
         h.get_by_label_contains(name).click();
         h.step();
+        // (the file opens on the page it was closed on, whose own chart is there until this one is drawn)
         wait(&mut h, "the chart's page", |a| {
-            ready(a)
-                && a.shown
-                    .as_ref()
-                    .is_some_and(|(_, i)| i.as_ref().is_ok_and(|i| !i.plots.is_empty()))
+            let drawn = a.shown.as_ref().filter(|_| ready(a));
+            drawn.is_some_and(|(key, i)| {
+                a.page_names()
+                    .get(key.page)
+                    .is_some_and(|(_, label, _)| label == name)
+                    && i.as_ref().is_ok_and(|i| !i.plots.is_empty())
+            })
         });
         let at = {
             let img = match &h.state().shown {

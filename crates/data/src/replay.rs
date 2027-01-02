@@ -240,6 +240,8 @@ struct KeptSource {
     memory: Replay,
     /// Whether another evaluation may have it: not once an answer was left on the way.
     sound: bool,
+    /// The last rows asked for.
+    asked: String,
 }
 
 impl Drop for KeptSource {
@@ -281,6 +283,7 @@ impl KeptSource {
             scope,
             memory: memory.clone(),
             sound: true,
+            asked: String::new(),
         }
     }
 
@@ -349,6 +352,10 @@ impl Source for KeptSource {
         self.once("whole decimals", &path, |s| s.whole_decimals(path))
     }
 
+    fn cents(&mut self, path: &[String]) -> Result<Vec<String>, ConnectError> {
+        self.once("cents", &path, |s| s.cents(path))
+    }
+
     fn durations(&mut self, path: &[String]) -> Result<Vec<String>, ConnectError> {
         self.once("durations", &path, |s| s.durations(path))
     }
@@ -358,7 +365,15 @@ impl Source for KeptSource {
     }
 
     fn fetch(&mut self, query: &RemoteQuery, max_rows: usize) -> Result<RemoteRows, ConnectError> {
+        self.asked = format!("{:?}", (query, max_rows));
         self.rows("rows", &(query, max_rows), |s| s.fetch(query, max_rows))
+    }
+
+    fn cut(&mut self) -> Option<String> {
+        let inner = self.inner.as_mut();
+        let key = format!("{}|cut|{}", self.scope, self.asked);
+        let told = |_: &Option<String>| 200;
+        self.memory.once(key, told, || Ok(inner.cut())).ok().flatten()
     }
 
     // `fetch_columns` stays the default, which reads these chunks
@@ -368,7 +383,8 @@ impl Source for KeptSource {
         max_rows: usize,
         chunk: &mut dyn FnMut(RemoteRows) -> Result<(), ConnectError>,
     ) -> Result<(), ConnectError> {
-        let key = format!("{}|chunks|{:?}", self.scope, (query, max_rows));
+        self.asked = format!("{:?}", (query, max_rows));
+        let key = format!("{}|chunks|{}", self.scope, self.asked);
         let (at, earlier) = self.memory.earlier::<Result<Vec<RemoteRows>, ConnectError>>(&key);
         if let Some(a) = earlier {
             return a?.into_iter().try_for_each(chunk);

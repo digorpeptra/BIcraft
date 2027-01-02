@@ -885,6 +885,10 @@ impl Source for HiveSource {
         true
     }
 
+    fn folds_having(&self) -> bool {
+        true
+    }
+
     fn folds_not(&self) -> bool {
         self.folds_group()
     }
