@@ -128,8 +128,9 @@ pub(crate) struct Calls {
     doing: Doing,
 }
 
-/// The name of what a call does among the `_meta` of its progress: `{what, table?, rows?, done?, of?}`, for a front
-/// end that says it in its reader's language.
+/// The name of what a call does among the `_meta` of its progress: `{what, table?, rows?, done?, of?, begun?}`, for a
+/// front end that says it in its reader's language. `begun`: how many tables it has begun to load, those whose
+/// progress was not told included.
 const DOING: &str = "bicraft/doing";
 
 /// What a call does now.
@@ -137,6 +138,8 @@ const DOING: &str = "bicraft/doing";
 pub(crate) struct Now {
     words: String,
     told: Option<Value>,
+    /// The tables the call began to load.
+    begun: std::collections::HashSet<String>,
 }
 
 /// What a call does now ([`bicraft_engine::Writing`]), as its progress says it.
@@ -146,17 +149,22 @@ pub(crate) struct Doing(Arc<Mutex<Now>>);
 impl Doing {
     fn say(&self, now: Writing<'_>) {
         let name = |table: &str| table.chars().take(MOST_SAID).collect::<String>();
-        let told = match now {
+        let mut held = lock(&self.0);
+        if let Writing::Loading(table) | Writing::Table(table, _) = now {
+            held.begun.insert(table.to_string());
+        }
+        let mut told = match now {
             Writing::Loading(table) => json!({"what": "loading", "table": name(table)}),
             Writing::Read(table, rows) => json!({"what": "loading", "table": name(table), "rows": rows}),
             Writing::Table(table, rows) => json!({"what": "writing", "table": name(table), "rows": rows}),
             Writing::File => json!({"what": "file"}),
             Writing::Drawing(done, of) => json!({"what": "drawing", "done": done, "of": of}),
         };
-        *lock(&self.0) = Now {
-            words: now.to_string().chars().take(MOST_SAID).collect(),
-            told: Some(told),
-        };
+        if !held.begun.is_empty() {
+            told["begun"] = json!(held.begun.len());
+        }
+        held.words = now.to_string().chars().take(MOST_SAID).collect();
+        held.told = Some(told);
     }
 
     fn clear(&self) {

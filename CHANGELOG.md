@@ -10,6 +10,10 @@ files.
 
 ## [Unreleased]
 
+### Added
+
+- **A refresh shows how far it has come**: a bar, the tables begun of those the file is written with, the one read now with its rows, and the time; in the browser too.
+
 ## [0.16.3] - 2027-01-02
 
 ### Fixed

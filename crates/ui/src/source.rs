@@ -193,6 +193,8 @@ pub enum Update {
     Status(String),
     /// The rows of this table are loading from their source, for the visuals (a status-bar message).
     Loading(String),
+    /// The command that runs on the server has begun to load so many tables.
+    Begun(usize),
     /// So many rows were read for this table so far (a status-bar message).
     Reading(String, u64),
     /// A save or a refresh writes the rows of this table, so many of them; `None`: it puts the file together (a

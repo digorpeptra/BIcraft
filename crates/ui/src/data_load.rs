@@ -56,6 +56,7 @@ pub fn read(app: &mut App, tables: Vec<String>, from: &Value, said: String) -> b
         params["hold"] = json!(true);
     }
     app.cmd.refreshed = params.clone();
+    crate::refresh_progress::restart(app);
     app.status = app
         .lang
         .t("Loading the data…", "Chargement des données…")

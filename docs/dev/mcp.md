@@ -54,7 +54,7 @@ The messages are read while a call runs.
   the files, the model and the undo steps as they were. A command whose file is already in its place is done, and says so. An atomic batch is rolled back. What a cancellation does not stop:
   [G1103](../history/gaps-done.md#g1103-what-a-cancellation-does-not-stop-2026-12-29-closed-2027-01-01).
 - A call with `_meta.progressToken` gets `notifications/progress` each second (`TELL_EVERY`): `progress` is the seconds it has run, `message` what is done now. For a program, the same is in
-  `_meta["bicraft/doing"]`: `{what: "loading" | "writing" | "file" | "drawing", table?, rows?, done?, of?}`. No `total`: it is not known. A command says what it does with
+  `_meta["bicraft/doing"]`: `{what: "loading" | "writing" | "file" | "drawing", table?, rows?, done?, of?, begun?}`, `begun` being how many tables it has begun to load. No `total`: it is not known. A command says what it does with
   `Session::tell_writing`.
 - When the input ends, the client has left. What it had sent is still run, but the questions stop one second later (`AFTER_THE_END`), since nobody reads them; what may write is finished, so
   a script that writes its messages and closes loses no file.
