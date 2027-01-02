@@ -10,6 +10,11 @@ files.
 
 ## [Unreleased]
 
+### Added
+
+- **The refresh of a PBIX asks before it reads a source**, as that of a project did: it was refused with a message about `allow_connectors`. **Remember for this report** keeps the answer on this computer until the report names another source, or until *Data source settings* is told to ask again. An editor in a browser is asked too, on a server started with `--allow-network`, and may allow the folder of the workspace a report reads its files from.
+- **A link to a report opens it for an editor too**: `…/view/app/?report=Shop.pbix` showed an empty window to whoever may edit.
+
 ## [0.16.3] - 2027-01-02
 
 ### Fixed

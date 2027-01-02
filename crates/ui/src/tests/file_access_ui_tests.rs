@@ -12,7 +12,7 @@ use super::backstage_tests::{engine_shell_for, steps};
 use super::harness;
 use crate::App;
 use crate::shell::Caps;
-use crate::source::Origin;
+use crate::source::{Origin, Running, Server, Update};
 use crate::tempdir::TempDir;
 
 /// `Shop.pbip` in `dir`, whose one table reads `dir/orders.csv`, open as after a restart.
@@ -243,4 +243,54 @@ fn files_and_a_database_are_allowed_in_one_question() {
         .clone()
         .expect("the status bar tells the refresh");
     assert_eq!(v["tables"].as_array().map(Vec::len), Some(2), "{v}");
+}
+
+/// An editor's page of a server picks no folder: the one the report names is offered, and the refresh reads it.
+#[test]
+fn an_editors_page_allows_the_folder_the_report_names() {
+    let dir = TempDir::new("ui-file-access-served");
+    drop(reopened(&dir));
+    let root = dir.path().to_path_buf();
+    let mut shell = engine_shell_for(Caps::BROWSER, move |o| {
+        let mut s = Session::server(bicraft_engine::ServerConfig::new(&root).unwrap());
+        if let Origin::Workspace { file, .. } = o {
+            s.execute("file.open", &json!({"path": file})).unwrap();
+        }
+        s
+    });
+    // the page's own tab: the server says who asks, and nothing is open
+    let files = std::mem::replace(
+        &mut shell.start_source,
+        Box::new(|_, _| Running::Driven(Box::new(super::Idle))),
+    );
+    shell.start_source = Box::new(move |o, link| match o {
+        Origin::Workspace { .. } => files(o, link),
+        _ => {
+            link.send(Update::Connected {
+                access: "editor".into(),
+            });
+            Running::Driven(Box::new(super::Idle))
+        }
+    });
+    shell.workspace = Some("w".into());
+    shell.ws_tabs = true;
+    shell.asked_file = Some("Shop.pbip".into());
+    let mut app = App::new("en-US", shell).with_sync_render();
+    app.open_origin(Origin::Remote(Server {
+        url: "http://127.0.0.1:1".into(),
+        workspace: "w".into(),
+        token: String::new(),
+    }));
+    let mut h = harness(app, (1400.0, 1000.0));
+    steps(&mut h, 10);
+    assert!(h.state().workspace_doc("Shop.pbip").is_some());
+    refresh(&mut h);
+    assert!(rows(&h).is_none(), "nothing is read before the user agrees");
+    h.get_by_label("Allow and refresh").click();
+    steps(&mut h, 8);
+    // (over HTTP the folder is the workspace's own, a relative one: this session refuses the whole path)
+    let sent = h.state().sent.last().unwrap();
+    assert_eq!(sent.id, "model.refresh");
+    let folder = sent.params["data_root"].as_str().unwrap();
+    assert_eq!(Path::new(folder), dir.path());
 }

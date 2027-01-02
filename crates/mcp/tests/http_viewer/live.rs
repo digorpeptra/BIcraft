@@ -349,6 +349,13 @@ fn editors_read_on_while_the_report_is_refreshed() {
         json!({"name": "Total", "expression": "SUM(Rates[Amount])"}),
     );
     run(a, ed, "file.save", json!({}));
+    // the editor's page is told what to ask before it refreshes, and a reader's is not
+    let asks = |token: &str| {
+        let cookie = bearer(token);
+        state(a, &cookie, &page(a, &cookie))["model"]["refresh_asks"].clone()
+    };
+    assert_eq!(asks(ed)["connectors"], json!(["web"]));
+    assert_eq!(asks(&t.reader), Value::Null);
     let refresh = || {
         let args = json!({"allow_connectors": ["web"]});
         call(a, ed, "refresh_model", args)

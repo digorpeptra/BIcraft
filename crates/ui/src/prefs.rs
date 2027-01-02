@@ -135,6 +135,62 @@ impl PrivacyLevel {
     }
 }
 
+/// Most reports whose permission is kept, and most sources of each.
+const MAX_ALLOWED: usize = 200;
+const MAX_ALLOWED_SOURCES: usize = 200;
+
+/// What the user allowed a report to read at each refresh without being asked again (`crate::data_age`): its sources
+/// at their addresses, and the folder of its files. On this computer only.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Allowed {
+    /// The report's path.
+    pub report: String,
+    pub connectors: Vec<String>,
+    /// (kind, address), without what may hold a secret ([`Allowed::address`]).
+    pub sources: Vec<(String, String)>,
+    pub folder: Option<String>,
+}
+
+impl Allowed {
+    /// `source` as it is kept: without its query, its fragment and its user name, where a key or a password may be.
+    pub fn address(source: &str) -> String {
+        let Some((scheme, rest)) = source.split_once("://") else {
+            return source.to_string();
+        };
+        let rest = rest.split(['?', '#']).next().unwrap_or_default();
+        let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+        let host = host.rsplit('@').next().unwrap_or_default();
+        format!("{scheme}://{host}{path}")
+    }
+
+    fn from_json(v: &Value) -> Option<Allowed> {
+        let short = |v: &Value| {
+            v.as_str()
+                .filter(|t| !t.is_empty() && t.len() <= 8 * 1024)
+                .map(str::to_string)
+        };
+        let list = |k: &str| v.get(k).and_then(Value::as_array).into_iter().flatten();
+        Some(Allowed {
+            report: v.get("report").and_then(short)?,
+            connectors: list("connectors")
+                .take(MAX_ALLOWED_SOURCES)
+                .filter_map(short)
+                .collect(),
+            sources: list("sources")
+                .take(MAX_ALLOWED_SOURCES)
+                .filter_map(|s| Some((short(s.get("kind")?)?, short(s.get("source")?)?)))
+                .collect(),
+            folder: v.get("folder").and_then(short),
+        })
+    }
+
+    fn to_json(&self) -> Value {
+        let sources = self.sources.iter().map(|(k, s)| json!({"kind": k, "source": s}));
+        json!({"report": self.report, "connectors": self.connectors, "sources": sources.collect::<Vec<_>>(),
+               "folder": self.folder})
+    }
+}
+
 /// Recent commands kept (the command palette lists them first).
 pub const MAX_RECENT_COMMANDS: usize = 12;
 
@@ -289,6 +345,8 @@ pub struct Prefs {
     pub play: crate::play::Choice,
     /// The user's privacy levels of data sources, in the order set (desktop only).
     pub privacy: Vec<PrivacyLevel>,
+    /// What each report may read at a refresh without asking, the last allowed first (desktop only).
+    pub allowed: Vec<Allowed>,
     /// The settings read that this version does not know, by their names: another version's, written back as they
     /// were read.
     pub others: serde_json::Map<String, Value>,
@@ -581,6 +639,14 @@ impl Prefs {
                 .take(MAX_PRIVACY)
                 .filter_map(PrivacyLevel::from_json)
                 .collect(),
+            allowed: v
+                .get("allowed")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .take(MAX_ALLOWED)
+                .filter_map(Allowed::from_json)
+                .collect(),
             others: serde_json::Map::new(),
         };
         prefs.others = not_known(v, &prefs.known());
@@ -619,6 +685,7 @@ impl Prefs {
             "query_editor": self.pq_look.to_json(),
             "play": self.play.to_json(),
             "privacy": self.privacy.iter().map(PrivacyLevel::to_json).collect::<Vec<_>>(),
+            "allowed": self.allowed.iter().map(Allowed::to_json).collect::<Vec<_>>(),
         })
     }
 
@@ -638,6 +705,13 @@ impl Prefs {
             self.privacy.push(l);
         }
         true
+    }
+
+    /// Keeps what `a`'s report may read, in the stead of what was kept for it.
+    pub fn allow(&mut self, a: Allowed) {
+        self.allowed.retain(|x| x.report != a.report);
+        self.allowed.insert(0, a);
+        self.allowed.truncate(MAX_ALLOWED);
     }
 
     /// Puts command `id` first in the recent commands.
@@ -931,6 +1005,30 @@ mod command_tests {
 #[cfg(test)]
 mod privacy_tests {
     use super::*;
+
+    /// The permissions kept hold no key or password an address may carry, and never leave the computer.
+    #[test]
+    fn a_permission_kept_holds_no_secret_and_stays_here() {
+        let kept = |s: &str| Allowed::address(s);
+        assert_eq!(
+            kept("https://me:pw@h.example:80/a@b?key=1#x"),
+            "https://h.example:80/a@b"
+        );
+        assert_eq!(kept("https://h.example?key=1"), "https://h.example");
+        assert_eq!(kept("srv;db"), "srv;db");
+        let mut p = Prefs::default();
+        let a = Allowed {
+            report: "C:/r.pbix".into(),
+            connectors: vec!["web".into()],
+            sources: vec![("web".into(), "https://h.example".into())],
+            folder: Some("C:/data".into()),
+        };
+        p.allow(a.clone());
+        p.allow(a);
+        assert_eq!(p.allowed.len(), 1);
+        assert_eq!(Prefs::from_json(&p.to_json()).allowed, p.allowed);
+        assert!(Prefs::from_json(&ui_only(&p.to_json())).allowed.is_empty());
+    }
 
     /// The levels `source.privacy` answers are kept, changed and cleared, survive the settings
     /// file, and never reach a browser's storage.

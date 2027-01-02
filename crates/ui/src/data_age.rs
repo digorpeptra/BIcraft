@@ -3,6 +3,8 @@
 //! for), and opens the dialog that says why the rows are out of date, reads them again or removes them.
 //! A refresh refused because its queries reach a source nobody allowed opens the same dialog, once per open
 //! report. It is one question, whatever a refresh needs: the sources and the folder of the files (gaps G618, G814).
+//! A PBIX, which keeps its rows in itself, is asked the same way (`model.refresh_asks`). On this computer the answer can be
+//! remembered for the report ([`crate::prefs::Allowed`]): it is asked again once the report names another source.
 //! [`unread`] is what every other place says of rows the engine may not read, in the stead of its refusal.
 //!
 //! The engine tells it all in the snapshot's `model.data_state` (`crates/engine/src/kept_data.rs`).
@@ -16,6 +18,7 @@ use crate::App;
 use crate::actions::Call;
 use crate::app::Then;
 use crate::i18n::Lang;
+use crate::prefs::Allowed;
 use crate::theme::Tokens;
 use crate::widgets;
 
@@ -36,6 +39,8 @@ pub struct DataAge {
     allowed: Option<(Value, Vec<Value>)>,
     /// The folder that holds the files a refresh reads, once known.
     folder: Option<String>,
+    /// The answer is to be remembered for this report.
+    remember: bool,
 }
 
 /// The way to rows the engine may not read yet.
@@ -101,6 +106,113 @@ fn state(app: &App) -> Option<&Value> {
     v.is_object().then_some(v)
 }
 
+/// What a refresh asks to allow, in any report of this computer.
+fn asks(app: &App) -> Option<&Value> {
+    let v = app.loaded.as_ref()?.snap.pointer("/model/refresh_asks")?;
+    v.is_object().then_some(v)
+}
+
+/// What the question is about: the rows a project keeps, else what a refresh asks to allow.
+fn asked(app: &App) -> Option<&Value> {
+    state(app).or_else(|| asks(app))
+}
+
+/// The sources of `asks` as they are kept.
+fn addresses(asks: &Value) -> Vec<(String, String)> {
+    let of = |s: &Value| (text(s, "kind").to_string(), Allowed::address(text(s, "source")));
+    list(asks, "sources").iter().map(of).collect()
+}
+
+/// What the user allowed the open report for good, if it still asks for nothing else.
+fn kept(app: &App) -> Option<&Allowed> {
+    if !app.local_session() {
+        return None;
+    }
+    let here = report(app);
+    let a = app
+        .prefs
+        .allowed
+        .iter()
+        .find(|a| here.as_str() == Some(&a.report))?;
+    let asks = asks(app)?;
+    let all = list(asks, "connectors")
+        .iter()
+        .all(|c| a.connectors.iter().any(|k| c == k))
+        && addresses(asks).iter().all(|s| a.sources.contains(s))
+        && asks.get("computed") == Some(&Value::Bool(false))
+        && (asks.get("files") != Some(&Value::Bool(true)) || a.folder.is_some());
+    all.then_some(a)
+}
+
+/// Whether the answer of a question can be remembered: a report in a file of this computer, whose sources are all named.
+pub(crate) fn can_remember(app: &App) -> bool {
+    app.local_session()
+        && report(app).is_string()
+        && asks(app).is_some_and(|a| a.get("computed") == Some(&Value::Bool(false)))
+}
+
+/// Keeps what was just allowed for the open report.
+pub(crate) fn remember(app: &mut App, folder: Option<String>) {
+    let (Some(report), Some(asks)) = (report(app).as_str().map(str::to_string), asks(app)) else {
+        return;
+    };
+    let connectors = list(asks, "connectors").iter().filter_map(Value::as_str);
+    let a = Allowed {
+        connectors: connectors.map(str::to_string).collect(),
+        sources: addresses(asks),
+        // (allowed before in this session: it was not asked now)
+        folder: folder.or_else(|| {
+            let before = app.prefs.allowed.iter().find(|a| a.report == report);
+            before.and_then(|a| a.folder.clone())
+        }),
+        report,
+    };
+    app.prefs.allow(a);
+    app.save_prefs();
+}
+
+/// Runs the refused refresh `params` with what the user allowed this report for good. False: nothing was, or it was
+/// given already, so the refusal is of something else.
+pub(crate) fn run_remembered(app: &mut App, params: &Value) -> bool {
+    let Some(a) = kept(app) else { return false };
+    let given = list(params, "allow_connectors");
+    let needs: Vec<Value> = a.connectors.iter().map(|c| json!(c)).collect();
+    let folder = a.folder.clone().filter(|_| params.get("data_root").is_none());
+    if needs.iter().all(|c| given.contains(c)) && folder.is_none() {
+        return false;
+    }
+    run(app, params.clone(), needs, folder);
+    true
+}
+
+/// Whether the open report refreshes without asking.
+pub(crate) fn remembered(app: &App) -> bool {
+    kept(app).is_some()
+}
+
+/// Forgets what the open report was allowed: its next refresh asks.
+pub(crate) fn forget(app: &mut App) {
+    let here = report(app);
+    app.prefs.allowed.retain(|a| here.as_str() != Some(&a.report));
+    app.cmd.data_age.allowed = None;
+    app.save_prefs();
+}
+
+/// The box that remembers the answer, or why it cannot be.
+pub(crate) fn remember_box(ui: &mut Ui, l: Lang, can: bool, on: &mut bool) {
+    ui.add_space(4.0);
+    if can {
+        ui.checkbox(
+            on,
+            l.t("Remember for this report", "Mémoriser pour ce rapport"),
+        )
+        .on_hover_text(l.t(
+            "On this computer only. It is asked again when the report names another source. Data source settings forget it.",
+            "Sur cet ordinateur seulement. La question revient si le rapport nomme une autre source. Les paramètres de source de données l'oublient.",
+        ));
+    }
+}
+
 /// Whether the open PBIX shows rows older than its model: read by another value of a parameter, say.
 fn older(app: &App) -> bool {
     let snap = app.loaded.as_ref().map(|l| &l.snap);
@@ -128,14 +240,15 @@ pub(crate) fn report(app: &App) -> Value {
 
 /// Whether a refresh reads local files, and no folder was allowed.
 fn files(s: &Value) -> bool {
-    s.get("files").and_then(Value::as_bool).unwrap_or(false)
+    s.get("files") == Some(&Value::Bool(true)) && s.get("folder_allowed") != Some(&Value::Bool(true))
 }
 
 /// Opens the dialog on the refresh `params`.
 fn open(app: &mut App, params: Value) {
     let d = &mut app.cmd.data_age;
     (d.open, d.params, d.folder) = (true, params, None);
-    if state(app).is_some_and(files) && crate::file_access::can_allow(app) {
+    app.cmd.data_age.remember = false;
+    if asked(app).is_some_and(files) && crate::file_access::can_name(app) {
         app.run(
             Call {
                 id: "sources.list",
@@ -144,6 +257,16 @@ fn open(app: &mut App, params: Value) {
             Then::DataFolder,
         );
     }
+}
+
+/// Opens the question on the refresh `params` of a server's session, refused for its files. False: nothing is known to ask.
+pub(crate) fn ask_named(app: &mut App, params: Value) -> bool {
+    let known = asked(app).is_some();
+    if known {
+        app.cmd.result = None;
+        open(app, params);
+    }
+    known
 }
 
 /// The answer of `sources.list`: the folder to name.
@@ -224,7 +347,7 @@ pub fn refused(app: &mut App, id: &str, answer: &Result<Value, String>) -> bool 
     if id != REFRESH || !matches!(answer, Err(e) if blocked(e)) {
         return false;
     }
-    let needs = state(app)
+    let needs = asked(app)
         .map(|s| list(s, "connectors").to_vec())
         .unwrap_or_default();
     let params = app.cmd.refreshed.clone();
@@ -238,6 +361,8 @@ pub fn refused(app: &mut App, id: &str, answer: &Result<Value, String>) -> bool 
     let known = app.cmd.data_age.allowed.as_ref();
     if known.is_some_and(|(r, c)| *r == here && needs.iter().all(|n| c.contains(n))) {
         run(app, params, needs, None);
+    } else if run_remembered(app, &params) {
+        return true;
     } else {
         open(app, params);
     }
@@ -247,7 +372,7 @@ pub fn refused(app: &mut App, id: &str, answer: &Result<Value, String>) -> bool 
 /// Opens the question on a refresh refused for its files when it reaches sources to allow too: one question
 /// for both. False: only the files are to be allowed.
 pub(crate) fn ask_with_files(app: &mut App, params: &Value) -> bool {
-    let needs = state(app).map(|s| list(s, "connectors").to_vec());
+    let needs = asked(app).map(|s| list(s, "connectors").to_vec());
     let given = list(params, "allow_connectors");
     let here = report(app);
     let known = app.cmd.data_age.allowed.as_ref().filter(|(r, _)| *r == here);
@@ -301,12 +426,15 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     if !app.cmd.data_age.open {
         return;
     }
-    let Some(s) = state(app).cloned() else {
+    let Some(s) = asked(app).cloned() else {
         app.cmd.data_age.open = false;
         return;
     };
     let l = app.lang;
     let t = Tokens::get(ctx);
+    let project = state(app).is_some();
+    let can_remember = can_remember(app);
+    let mut keep = app.cmd.data_age.remember;
     let read = text(&s, "from") == "bicraft-data";
     let sources = list(&s, "sources");
     let files = files(&s) && app.cmd.data_age.params.get("data_root").is_none();
@@ -319,7 +447,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     };
     let elsewhere = elsewhere(app);
     let (mut open, mut refresh, mut forget, mut close, mut choose) = (true, false, false, false, false);
-    egui::Window::new(l.t("Data of this project", "Données de ce projet"))
+    let title = match project {
+        true => l.t("Data of this project", "Données de ce projet"),
+        false => l.t("Allow the data sources", "Autoriser les sources de données"),
+    };
+    egui::Window::new(title)
         .id(egui::Id::unique("bicraft-data-age"))
         .collapsible(false)
         .resizable(false)
@@ -328,7 +460,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .show(ctx, |ui| {
             widgets::dialog_width(ui, 460.0);
             widgets::dialog_body(ui, "bicraft-data-age-body", |ui| {
-                if read {
+                if !project {
+                    // (a PBIX has its rows, and this is only the question)
+                } else if read {
                     let at = when(text(&s, "read_at"));
                     ui.label(format!("{} {at}.", l.t("Data read from its sources", "Données lues dans leurs sources")));
                 } else if text(&s, "from") == "cache.abf" {
@@ -364,12 +498,21 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     }
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new(l.t(
+                        RichText::new(if !project {
+                            l.t(
+                                "Allow it only if you trust the report: its queries run there with your sign-in, and the \
+                                 rows they read go into the report.",
+                                "N'autorisez que si vous faites confiance au rapport : ses requêtes s'y exécutent sous votre \
+                                 connexion, et les lignes lues vont dans le rapport.",
+                            )
+                        } else {
+                            l.t(
                             "Allow it only if you trust the report: its queries run there with your sign-in. The rows are \
                              kept in the project's folder, for you only and out of git.",
                             "N'autorisez que si vous faites confiance au rapport : ses requêtes s'y exécutent sous votre \
                              connexion. Les lignes sont gardées dans le dossier du projet, pour vous seul et hors de git.",
-                        ))
+                        )
+                        })
                         .color(t.text_dim),
                     );
                 }
@@ -393,10 +536,13 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                             });
                         }
                     }
-                    if can_allow {
+                    if can_allow || folder.is_some() {
                         ui.add_space(4.0);
                         ui.label(RichText::new(crate::file_access::trust(l)).color(t.text_dim));
                     }
+                }
+                if !sources.is_empty() || files {
+                    remember_box(ui, l, can_remember, &mut keep);
                 }
             });
             let other = l.t("Choose a folder…", "Choisir un dossier…");
@@ -404,10 +550,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             let primary = widgets::Primary {
                 label: match sources.is_empty() {
                     _ if pick && folder.is_none() => other,
-                    true if !pick => l.t("Refresh", "Actualiser"),
+                    true if !pick && !(files && folder.is_some()) => l.t("Refresh", "Actualiser"),
                     _ => l.t("Allow and refresh", "Autoriser et actualiser"),
                 },
-                enabled: (!files || can_allow) && runs.is_ok(),
+                enabled: (!files || can_allow || folder.is_some()) && runs.is_ok(),
                 why: match &runs {
                     Err(why) if !files => why,
                     _ => elsewhere,
@@ -431,15 +577,17 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let refresh = refresh || picked.is_some();
     if refresh {
         let params = std::mem::take(&mut app.cmd.data_age.params);
-        let folder = picked.map(|p| p.display().to_string()).or(folder);
-        run(
-            app,
-            params,
-            list(&s, "connectors").to_vec(),
-            folder.filter(|_| files),
-        );
+        let folder = picked
+            .map(|p| p.display().to_string())
+            .or(folder)
+            .filter(|_| files);
+        if keep && can_remember {
+            remember(app, folder.clone());
+        }
+        run(app, params, list(&s, "connectors").to_vec(), folder);
     } else if forget && let Some(c) = crate::registry::find(FORGET) {
         crate::ribbon::send(app, c, json!({}));
     }
+    app.cmd.data_age.remember = keep;
     app.cmd.data_age.open = open && !close && !refresh && !forget && !crate::keyboard::escape(ctx);
 }

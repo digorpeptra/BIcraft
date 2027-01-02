@@ -44,8 +44,8 @@ They are not in the list an agent is given, and are refused when called anyway. 
 
 ## The network: closed
 
-A query that reads a database or the web fails, unless the server was started with `--allow-network`. Even then, no query
-reaches:
+A query that reads a database or the web fails, unless the server was started with `--allow-network`: an editor's **Refresh**
+then asks which sources to allow. Even then, no query reaches:
 
 - **the machine the server runs on**, by any of its addresses;
 - its local link and its **cloud's metadata service**, which hands out the machine's credentials.

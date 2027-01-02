@@ -47,6 +47,8 @@ const IGNORE_LINE: &str = "**/.pbi/bicraft-data.bin";
 const MAX_GIT_FILE: u64 = 64 << 20;
 /// Sources named at most.
 const MAX_SOURCES: usize = 20;
+/// Most sources named to the user who allows them.
+const MAX_ASKED: usize = 200;
 
 /// The user names this session gives its sources, by kind and source. Names only, in memory.
 #[derive(Clone, Default)]
@@ -577,8 +579,72 @@ fn compute(s: &Session, model: &SemanticModel, path: &Path, bytes: Option<u64>) 
     })
 }
 
+/// What a refresh of the open report asks the user to allow, for the window's question: `{connectors,
+/// files, folder_allowed, sources: [{kind, source}], computed}`, where `folder_allowed` says that the files it reads have
+/// their folder already, and `computed` says that `sources` does not name them all (an address
+/// made by a query, or too many). `null`: nothing, or a server whose network is closed and a source it does not reach.
+pub(crate) fn refresh_asks(s: &Session) -> Value {
+    let reaches = s.server_config().is_none_or(|c| c.network_allowed());
+    let Some(model) = s.model.as_ref() else {
+        return Value::Null;
+    };
+    let lock = || (s.refresh_asks.0.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
+    let seen: Seen = (s.revision, None, Vec::new(), s.data_root.is_some(), 0);
+    if let Some((before, v)) = &*lock()
+        && *before == seen
+    {
+        return v.clone();
+    }
+    let (mut connectors, mut files) = (Vec::new(), false);
+    for t in model.tables.iter().filter(|t| imported(model, t)) {
+        let (needs, reads) = needs(s, t);
+        files |= reads;
+        for f in needs {
+            if !connectors.contains(&f) {
+                connectors.push(f);
+            }
+        }
+    }
+    let v = match connectors.is_empty() && !files || !reaches && !connectors.is_empty() {
+        true => Value::Null,
+        false => {
+            let named = match connectors.is_empty() {
+                true => Vec::new(),
+                false => named_sources(s, MAX_ASKED.saturating_add(1)),
+            };
+            json!({
+                "computed": !connectors.is_empty() && (named.len() > MAX_ASKED || makes_an_address(s)),
+                "sources": named,
+                "connectors": connectors,
+                "files": files,
+                "folder_allowed": s.data_root.is_some(),
+            })
+        }
+    };
+    *lock() = Some((seen, v.clone()));
+    v
+}
+
+/// Whether a query calls a connector with an address, or another argument, that is not written in it.
+fn makes_an_address(s: &Session) -> bool {
+    let Ok(listed) = crate::sources::sources_list(s, &json!({})) else {
+        return true;
+    };
+    let list = |v: &Value, k: &str| v.get(k).and_then(Value::as_array).cloned().unwrap_or_default();
+    list(&listed, "sources").iter().any(|call| {
+        let function = call.get("function").and_then(Value::as_str).unwrap_or_default();
+        let hidden = |a: &Value| a.get("value").is_none_or(Value::is_null);
+        crate::refresh::family_of(function).is_some() && list(call, "arguments").iter().any(hidden)
+    })
+}
+
 /// The databases and web sources the model's queries name: `[{kind, source}]`.
 fn sources(s: &Session) -> Value {
+    Value::Array(named_sources(s, MAX_SOURCES))
+}
+
+/// The first `most` of [`sources`].
+fn named_sources(s: &Session, most: usize) -> Vec<Value> {
     let listed = crate::source_settings::source_settings(s, &json!({})).unwrap_or_default();
     listed
         .get("sources")
@@ -593,7 +659,7 @@ fn sources(s: &Session) -> Value {
                 .is_some_and(|f| !f.is_empty());
             used && !matches!(kind, "file" | "folder")
         })
-        .take(MAX_SOURCES)
+        .take(most)
         .map(|v| json!({"kind": v.get("kind"), "source": v.get("source")}))
         .collect()
 }

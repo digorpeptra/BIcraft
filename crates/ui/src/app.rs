@@ -1597,6 +1597,11 @@ impl App {
                 self.ended = false;
                 // a server's reader goes to the viewer (crate::reading)
                 crate::reading::on_access(self);
+                if let Some(file) = self.shell.asked_file.take()
+                    && crate::reading::may_edit(self)
+                {
+                    self.open_ws_file(&file);
+                }
             }
             Update::Interacted(r) => {
                 let r = own(r);

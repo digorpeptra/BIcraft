@@ -78,7 +78,7 @@ http://127.0.0.1:7878/w/shop/view/app/?report=Shop.pbix
 
 Without `?report=`, she sees the report that an editor or an agent has open in the workspace. When nobody has opened one
 ([an agent's first call](#connect-an-agent) does), a computer shows an empty window and a phone the list of reports. Her
-slicers and filters are hers; she can change nothing.
+slicers and filters are hers; she can change nothing. An editor who follows the same address gets the report open to edit.
 
 In the app, **File › Home › Connect to server** takes the address, the workspace and the token, and shows the reports.
 For more than a few people, let them [sign in with their company account](auth.md#three-ways-to-sign-in) instead of tokens.

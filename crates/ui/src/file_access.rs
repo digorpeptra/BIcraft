@@ -34,6 +34,8 @@ pub struct Ask {
     after: After,
     /// The folder that holds every file the report names, when there is one.
     pub folder: Option<String>,
+    /// The answer is to be remembered for this report.
+    remember: bool,
 }
 
 /// Whether `error` is the engine refusing a file no allowed folder holds.
@@ -44,6 +46,13 @@ pub fn blocked(error: &str) -> bool {
 /// Whether this window may allow a folder: the session runs on this computer.
 pub fn can_allow(app: &App) -> bool {
     app.local_session() && app.shell.pick_folder.is_some()
+}
+
+/// Whether this window may allow the folder the report names: also that of a server's session its user may
+/// refresh, which reads no folder outside its workspace.
+pub(crate) fn can_name(app: &App) -> bool {
+    let served = !app.local_session() && !app.shell.no_commands;
+    can_allow(app) || served && crate::ribbon::state(app, REFRESH).is_ok()
 }
 
 /// What allowing a folder means.
@@ -62,7 +71,11 @@ pub fn ask_for_query(app: &mut App) {
 }
 
 fn ask(app: &mut App, after: After) {
-    app.cmd.file_access = Some(Ask { after, folder: None });
+    app.cmd.file_access = Some(Ask {
+        after,
+        folder: None,
+        remember: false,
+    });
     app.run(
         Call {
             id: "sources.list",
@@ -75,9 +88,14 @@ fn ask(app: &mut App, after: After) {
 /// Opens the question when `answer` is a refresh refused for want of a folder; false: the answer
 /// is shown as any other.
 pub fn refused(app: &mut App, id: &str, answer: &Result<Value, String>) -> bool {
-    let asks = id == REFRESH && can_allow(app) && matches!(answer, Err(e) if blocked(e));
+    let asks = id == REFRESH && can_name(app) && matches!(answer, Err(e) if blocked(e));
     if !asks {
         return false;
+    }
+    // no folder is picked on a server: the one the report names, or none
+    if !can_allow(app) {
+        let params = app.cmd.refreshed.clone();
+        return params.get("data_root").is_none() && crate::data_age::ask_named(app, params);
     }
     app.cmd.result = None;
     let mut params = std::mem::take(&mut app.cmd.refreshed);
@@ -92,6 +110,9 @@ pub fn refused(app: &mut App, id: &str, answer: &Result<Value, String>) -> bool 
         }
         params["data_root"] = json!(folder);
         crate::ribbon::send(app, c, params);
+        return true;
+    }
+    if params.get("data_root").is_none() && crate::data_age::run_remembered(app, &params) {
         return true;
     }
     // databases to allow as well: one question for both
@@ -157,7 +178,7 @@ fn name(part: &str) -> &str {
 
 /// Draws the question when it is open.
 pub fn show(app: &mut App, ctx: &egui::Context) {
-    let Some(ask) = app.cmd.file_access.take() else {
+    let Some(mut ask) = app.cmd.file_access.take() else {
         return;
     };
     let l = app.lang;
@@ -166,6 +187,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let mut close = false;
     let mut allow = false;
     let mut choose = false;
+    let can_remember = crate::data_age::can_remember(app) && ask.after != After::Query;
     egui::Window::new(l.t("Allow access to files", "Autoriser l'accès aux fichiers"))
         .id(egui::Id::unique("bicraft-file-access"))
         .collapsible(false)
@@ -202,6 +224,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 ui.label(
                     RichText::new(trust(l)).color(t.text_dim),
                 );
+                crate::data_age::remember_box(ui, l, can_remember, &mut ask.remember);
             });
             let other = l.t("Choose a folder…", "Choisir un dossier…");
             let primary = widgets::Primary {
@@ -235,6 +258,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         };
         if !params.is_object() {
             params = json!({});
+        }
+        if ask.remember && can_remember {
+            crate::data_age::remember(app, Some(folder.clone()));
         }
         params["data_root"] = json!(folder);
         if let Some(c) = crate::registry::find(REFRESH) {
