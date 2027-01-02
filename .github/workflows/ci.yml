@@ -15,20 +15,18 @@ jobs:
   probe:
     runs-on: ubuntu-latest
     timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        ref: [v0.16.2, v0.16.3, ci/day-0164j]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false, path: probe }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { persist-credentials: false, ref: "${{ matrix.ref }}", path: tree }
+        with: { persist-credentials: false, ref: ci/day-0164l, path: tree }
       - run: rustup toolchain install 1.99.1 --profile minimal --no-self-update && rustup default 1.99.1
-      - name: replay
+      - name: with the correction, then without
         working-directory: tree
         run: |
-          cat ../probe/probe.rs >> crates/engine/src/preview_eval_same_bodies_tests.rs
-          cargo test --locked -p bicraft-engine --lib --no-run
-          cargo test --locked -p bicraft-engine --lib -- probe_kept_blank_member --nocapture 2>&1 | grep -v Compiling | cut -c1-900 || true
-          for s in 1514013526 1514013500; do BICRAFT_FUZZ_SEED=$s BICRAFT_FUZZ_CASES=480 BICRAFT_FUZZ_FAILURES=20 cargo test --locked -p bicraft-engine --lib -- a_body_over_chosen_rows_reads_the_context_of_the_cell --nocapture 2>&1 | tail -n 150 | cut -c1-700 || true; done
+          t() { cargo test --locked -p bicraft-engine --lib -- "$@" 2>&1 | grep -v Compiling | tail -n 60 | cut -c1-900 || true; }
+          echo "=== WITH"; t a_measure_of_rows_between_limits_is_under_the_filters_around
+          for s in 1514013526 1514023500; do export BICRAFT_FUZZ_SEED=$s BICRAFT_FUZZ_CASES=2400 BICRAFT_FUZZ_FAILURES=20; t a_body_over_chosen_rows_reads_the_context_of_the_cell; done
+          unset BICRAFT_FUZZ_SEED BICRAFT_FUZZ_CASES BICRAFT_FUZZ_FAILURES
+          cp ../probe/old_between.rs crates/engine/src/preview_eval_batch_between.rs
+          echo "=== WITHOUT"; t a_measure_of_rows_between_limits_is_under_the_filters_around
