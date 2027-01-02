@@ -48,6 +48,7 @@ mod metrics;
 #[cfg(test)]
 mod older_versions_tests;
 mod ops;
+mod outside;
 mod overdue;
 mod paths;
 mod ratelimit;
@@ -487,6 +488,8 @@ struct Workspace {
     beside: AtomicBool,
     /// The uploads and deletions that wait for the session, or have it.
     replacing: AtomicUsize,
+    /// Whether another program changed the open file ([`outside`]).
+    outside: Mutex<outside::Outside>,
 }
 
 /// [`Workspace::replaces_file`].
@@ -531,6 +534,7 @@ impl Workspace {
             reopen: Mutex::new(None),
             warned: AtomicBool::new(false),
             file_seen: Mutex::new(None),
+            outside: Mutex::default(),
             refreshing: Mutex::new(None),
             live: AtomicBool::new(false),
             told: Mutex::new(None),
@@ -637,6 +641,8 @@ pub struct HttpServer {
     rest_watch: Option<JoinHandle<()>>,
     /// The thread that looks for readers who left.
     departures_watch: Option<JoinHandle<()>>,
+    /// Looks at the files that other programs may change ([`outside`]).
+    outside_watch: Option<JoinHandle<()>>,
     /// The thread that serves the event streams of the open pages.
     streams_serve: Option<JoinHandle<()>>,
     /// The thread that reads the TLS certificate files again when they change
@@ -842,6 +848,18 @@ impl HttpServer {
         } else {
             None
         };
+        let outside_watch = if state.config.viewer && !state.config.read_only {
+            let watch_state = Arc::clone(&state);
+            Some(
+                thread::Builder::new()
+                    .name("bicraft-outside".into())
+                    .spawn(move || {
+                        every_until_stop(&watch_state, outside::EVERY, || outside::look(&watch_state));
+                    })?,
+            )
+        } else {
+            None
+        };
         let departures_watch = if state.config.viewer {
             let watch_state = Arc::clone(&state);
             Some(
@@ -938,6 +956,7 @@ impl HttpServer {
             lists_watch,
             rest_watch: Some(rest_watch),
             departures_watch,
+            outside_watch,
             streams_serve,
             tls_watch,
         })
@@ -1031,6 +1050,7 @@ impl Drop for HttpServer {
             &self.lists_watch,
             &self.rest_watch,
             &self.departures_watch,
+            &self.outside_watch,
             &self.tls_watch,
         ];
         for t in watches.into_iter().flatten() {
@@ -1059,6 +1079,9 @@ impl Drop for HttpServer {
             let _ = t.join();
         }
         if let Some(t) = self.streams_serve.take() {
+            let _ = t.join();
+        }
+        if let Some(t) = self.outside_watch.take() {
             let _ = t.join();
         }
         if let Some(t) = self.departures_watch.take() {

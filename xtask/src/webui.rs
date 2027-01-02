@@ -1,4 +1,4 @@
-//! `cargo xtask webui`: builds the browser app (`apps/bicraft-web`, docs/dev/interface.md, "Building and embedding")
+//! `cargo xtask webui`: builds the browser app (`apps/bicraft-web`, docs/dev/browser-app.md, "Building and embedding")
 //! and
 //! `cargo xtask webui check`, the wasm32 check that `cargo xtask ci` runs.
 //!
@@ -256,7 +256,7 @@ fn wasm_opt(bg: &Path) -> Result<(), String> {
     let mut c = Command::new(&exe);
     c.args(WASM_OPT).arg("-o").arg(&small).arg(bg);
     run(c, &format!("wasm-opt {}", WASM_OPT[0]))
-        .map_err(|e| format!("{e}: {} (binaryen, docs/dev/interface.md)", exe.display()))?;
+        .map_err(|e| format!("{e}: {} (binaryen, docs/dev/browser-app.md)", exe.display()))?;
     std::fs::rename(&small, bg).map_err(|e| format!("{}: {e}", bg.display()))
 }
 

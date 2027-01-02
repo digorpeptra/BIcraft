@@ -1,4 +1,4 @@
-//! Renderer formatting keys (M9.6, `docs/dev/interface.md`, "Formatting keys for the renderer"): data label
+//! Renderer formatting keys (M9.6, `docs/dev/viewer.md`, "Formatting keys for the renderer"): data label
 //! units, precision, position, density and background; line markers, style and steps; the new
 //! card's accent bar, callout, label, reference labels, layout and image; gauge axis bounds and
 //! callout; pie/donut slices. Resolved like the other `format` keys: the theme's visual styles
@@ -852,7 +852,8 @@ pub(super) fn add(o: &mut Map<String, Value>, v: &Visual, theme: Option<&Theme>)
         if drawing != bicraft_render::crowd::Drawing::Auto {
             sc.insert("drawing".into(), json!(drawing.as_str()));
         }
-        let shown = crate::preview::scatter::volume(v);
+        let of_theme = crate::preview::scatter::theme_volume(v, theme).and_then(|n| usize::try_from(n).ok());
+        let shown = of_theme.unwrap_or_else(|| crate::preview::scatter::volume(v));
         if shown != bicraft_render::crowd::USUAL {
             sc.insert("data_volume".into(), json!(shown));
         }

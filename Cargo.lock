@@ -566,6 +566,7 @@ dependencies = [
 name = "bicraft-access"
 version = "0.16.3"
 dependencies = [
+ "bicraft-env",
  "jiff",
  "thiserror 2.0.21",
 ]
@@ -1424,6 +1425,7 @@ name = "bicraft-powerpivot"
 version = "0.16.3"
 dependencies = [
  "bicraft-abf",
+ "bicraft-env",
  "bicraft-model",
  "bicraft-opc",
  "bicraft-vertipaq",
@@ -1438,6 +1440,7 @@ dependencies = [
 name = "bicraft-rdata"
 version = "0.16.3"
 dependencies = [
+ "bicraft-env",
  "flate2",
  "thiserror 2.0.21",
 ]
@@ -1446,6 +1449,7 @@ dependencies = [
 name = "bicraft-rdl"
 version = "0.16.3"
 dependencies = [
+ "bicraft-env",
  "bicraft-opc",
  "roxmltree",
  "serde",
@@ -1777,6 +1781,7 @@ dependencies = [
 name = "bicraft-xpress8"
 version = "0.16.3"
 dependencies = [
+ "bicraft-env",
  "thiserror 2.0.21",
 ]
 

@@ -170,11 +170,6 @@ pub(super) struct Bound<'m> {
     pub guards: Vec<String>,
     /// The divisions by a blank or 0 the source counts instead ([`Resolved`]), one per division.
     pub resolved: Vec<Resolved>,
-    /// For a value whose rows mix a Currency with the double of a `DIVIDE` or of its alternate (`m` then holds every
-    /// row's double): the M of the Currency rows' value, null on the others' rows. A group whose
-    /// values are all Currency (as many values of `cur` as of `m`) gets the Currency aggregate
-    /// of `cur`, any other the double one of `m`, as the evaluator's iterators.
-    pub cur: Option<String>,
 }
 
 /// An `IF` / `SWITCH` branch or a `DIVIDE`'s alternate or quotient: its M, kind, and the
@@ -248,11 +243,6 @@ struct Binder<'b, 'a, 'm> {
     tail: Option<bool>,
     /// The tests of the divisions whose infinities are counted ([`Resolved`]), with their path.
     resolved: Vec<[String; 3]>,
-    /// The second binding of a mixed value: the Currency rows' value, the other branches blank
-    /// ([`Binder::join`]).
-    currency: bool,
-    /// Whether rows of a Currency and of a double were bound as doubles.
-    mixed: bool,
 }
 
 /// What one binding of a row expression gives (see [`bind`]).
@@ -262,18 +252,15 @@ struct Pass<'m> {
     reads: Vec<&'m Column>,
     guards: Vec<String>,
     resolved: Vec<[String; 3]>,
-    mixed: bool,
 }
 
-/// `value` (kept by `filter`) bound once: as every row's value, or with `currency` as the
-/// Currency rows' value of a mixed one.
+/// `value` (kept by `filter`) bound as every row's value.
 fn pass<'m>(
     model: &'m SemanticModel,
     fact: &'m Table,
     value: &Expr,
     filter: Option<&Expr>,
     asked: &mut Asked<'_, 'm>,
-    currency: bool,
 ) -> Option<Pass<'m>> {
     let mut b = Binder {
         model,
@@ -288,8 +275,6 @@ fn pass<'m>(
         rounds: 0,
         tail: None,
         resolved: Vec::new(),
-        currency,
-        mixed: false,
     };
     let (m, kind) = b.value_at(value, Some(false))?;
     let mut guards = std::mem::take(&mut b.guards);
@@ -312,7 +297,6 @@ fn pass<'m>(
         reads: b.reads,
         guards,
         resolved,
-        mixed: b.mixed,
     })
 }
 
@@ -338,12 +322,6 @@ fn alternates(e: &Expr, depth: usize) -> usize {
         }
         _ => 0,
     }
-}
-
-/// Whether an argument of the function `e` is an `IF` or a `SWITCH`.
-fn chooses_within(e: &Expr) -> bool {
-    let choice = |x: &Expr| matches!(x, Expr::Call { name, .. } if ["IF", "IF.EAGER", "SWITCH"].iter().any(|f| name.eq_ignore_ascii_case(f)));
-    matches!(e, Expr::Call { args, .. } if args.iter().flatten().any(choice))
 }
 
 /// Whether what `e` holds leaves open here if a mix of a Currency and whole numbers is a Currency by its type: a `DIVIDE`, a
@@ -373,19 +351,7 @@ pub(super) fn bind<'m>(
     filter: Option<&Expr>,
     asked: &mut Asked<'_, 'm>,
 ) -> Option<Bound<'m>> {
-    let first = pass(model, fact, value, filter, &mut *asked, false)?;
-    // a mixed value: its Currency rows' value too (its guards are among the first binding's,
-    // which converts the Currency branches to doubles)
-    let cur = if first.mixed {
-        // (a `DIVIDE` that chooses within, or is a part of another choice: its type is left to the rows)
-        if !is_divide(value) || alternates(value, 0) > 1 || chooses_within(value) {
-            return None;
-        }
-        let second = pass(model, fact, value, filter, asked, true)?;
-        (second.kind == Kind::Currency).then_some(Some(second.m))?
-    } else {
-        None
-    };
+    let first = pass(model, fact, value, filter, asked)?;
     let counted = |g: &String| format!("if {g} then 1 else null");
     let guards = first.guards.iter().map(counted).collect();
     let resolved = first
@@ -403,7 +369,6 @@ pub(super) fn bind<'m>(
         reads: first.reads,
         guards,
         resolved,
-        cur,
     })
 }
 
@@ -786,25 +751,17 @@ impl<'m> Binder<'_, '_, 'm> {
         }
     }
 
-    /// The branches' M (`None`: blank) and their kind. `one`: they have one type, told by all of them (an `IF`'s, a
-    /// `SWITCH`'s; a `DIVIDE`'s where the quotient is a Currency and the alternate a whole number): a Currency where
-    /// they are Currency and whole numbers (each exact, one past its range guarded), a double where one is a double.
-    /// Otherwise each row keeps the type of its own: where it is the row's value (un-negated: the evaluator's `-` of a
-    /// Currency 0 is +0), all are bound as doubles and the binding is marked mixed; in the Currency binding the
-    /// doubles are blank.
-    fn join(
-        &mut self,
-        branches: &[Branch],
-        one: bool,
-        tail: Option<bool>,
-    ) -> Option<(Vec<Option<String>>, Kind)> {
+    /// The branches' M (`None`: blank) and their kind. They have one type, told by all of them: a Currency where
+    /// they are Currency and whole numbers (each exact, one past its range guarded), a double where one is a double. (A
+    /// `DIVIDE` is of the type of its quotient, which the caller sees to.)
+    fn join(&mut self, branches: &[Branch]) -> Option<(Vec<Option<String>>, Kind)> {
         let (first, rest) = branches.split_first()?;
         let joined = rest.iter().try_fold(first.kind, |k, b| Kind::either(k, b.kind));
         if let Some(kind) = joined {
             return Some((branches.iter().map(|b| Some(b.m.clone())).collect(), kind));
         }
         let double = branches.iter().any(|b| b.kind == Kind::Double);
-        if one && !double {
+        if !double {
             if branches.iter().any(|b| b.open) {
                 return None;
             }
@@ -818,19 +775,6 @@ impl<'m> Binder<'_, '_, 'm> {
             }
             let ms = branches.iter().map(|b| Some(b.m.clone())).collect();
             return Some((ms, Kind::Currency));
-        }
-        if !one {
-            if tail != Some(false) {
-                return None;
-            }
-            if self.currency {
-                let ms = branches
-                    .iter()
-                    .map(|b| (b.kind == Kind::Currency).then(|| b.m.clone()))
-                    .collect();
-                return Some((ms, Kind::Currency));
-            }
-            self.mixed = true;
         }
         let mut ms = Vec::with_capacity(branches.len());
         for b in branches {
@@ -964,7 +908,7 @@ impl<'m> Binder<'_, '_, 'm> {
                         continue;
                     }
                     // a Currency and a double: a double, of the Currency's nearest one; a `DIVIDE` with an
-                    // alternate does not tell which of the two it is
+                    // alternate is left to the rows
                     if alternates(e, 0) > 0 {
                         return None;
                     }
@@ -1057,8 +1001,11 @@ impl<'m> Binder<'_, '_, 'm> {
                             path: self.path.clone(),
                             open: false,
                         };
-                        let one = kind == Kind::Currency && o.kind == Kind::Whole;
-                        let (ms, kind) = self.join(&[o, q], one, tail)?;
+                        // (of the type of the quotient: a decimal number would be rounded to an amount, which is left to the rows)
+                        if kind == Kind::Currency && o.kind == Kind::Double {
+                            return None;
+                        }
+                        let (ms, kind) = self.join(&[o, q])?;
                         let [o, q] = ms.as_slice() else {
                             return None;
                         };
@@ -1080,7 +1027,7 @@ impl<'m> Binder<'_, '_, 'm> {
                     None => Some((format!("if {c} then ({}) else null", a.m), a.kind)),
                     Some(b) => {
                         let b = self.under(format!("not ({c})"), |x| x.branch(b, tail))?;
-                        let (ms, kind) = self.join(&[a, b], true, tail)?;
+                        let (ms, kind) = self.join(&[a, b])?;
                         let [a, b] = ms.as_slice() else {
                             return None;
                         };
@@ -1188,7 +1135,7 @@ impl<'m> Binder<'_, '_, 'm> {
         let last = last?;
         let has_else = last.is_some();
         branches.extend(last);
-        let (ms, kind) = self.join(&branches, true, tail)?;
+        let (ms, kind) = self.join(&branches)?;
         let (values, last) = if has_else {
             let (last, values) = ms.split_last()?;
             (values, last.as_ref().map(|o| format!("({o})")))
@@ -1740,34 +1687,6 @@ mod tests {
         .map(|b| (b.m, b.kind, b.guards))
     }
 
-    /// The M of every row's double and of the Currency rows' value of `value` (optionally under
-    /// `filter`), whose rows mix a Currency with another kind.
-    fn mixed(value: &str, filter: Option<&str>) -> Option<(String, String)> {
-        let model = model();
-        let fact = model.tables.first().unwrap();
-        let v = bicraft_dax::parse_expression(value).0.unwrap();
-        let f = filter.map(|f| bicraft_dax::parse_expression(f).0.unwrap());
-        let mut rel = |_: &Table, c: &Column| Some(format!("rel_{}", c.name));
-        let b = bind(
-            &model,
-            fact,
-            &v,
-            f.as_ref(),
-            &mut asked(&mut rel, &mut |_, _| None),
-        )?;
-        assert_eq!(b.kind, Kind::Double, "{value}");
-        Some((b.m, b.cur?))
-    }
-
-    /// The Currency rows' value of `value`, when its rows keep the types of their own.
-    fn mixed_as(value: &str) -> Option<String> {
-        let model = model();
-        let fact = model.tables.first().unwrap();
-        let v = bicraft_dax::parse_expression(value).0.unwrap();
-        let mut rel = |_: &Table, c: &Column| Some(format!("rel_{}", c.name));
-        bind(&model, fact, &v, None, &mut asked(&mut rel, &mut |_, _| None))?.cur
-    }
-
     /// The guards of `value` (optionally under `filter`).
     fn guards(value: &str, filter: Option<&str>) -> Vec<String> {
         bound(value, filter).map(|b| b.2).unwrap_or_default()
@@ -1874,10 +1793,9 @@ mod tests {
             ("Sales[Qty] / 0", None),
             ("Sales[Qty] / -0.0", None),
             ("DIVIDE(Sales[Qty])", None),
-            // a quotient and an alternate of two types within a part of the value, or negated; a whole number
+            // an amount and an alternate that would be rounded to one; an alternate beside an amount; a whole number
             // that is a decimal one by its type; a condition that is not a comparison, text
-            ("DIVIDE(Sales[Qty], Sales[Price], Sales[Amount]) + 1", None),
-            ("-DIVIDE(Sales[Qty], Sales[Price], Sales[Amount])", None),
+            ("DIVIDE(Sales[Amount], Sales[Qty], Sales[Price]) + 1", None),
             ("Sales[Amount] + DIVIDE(Sales[Qty], Sales[Price], 0)", None),
             ("IF(Sales[Qty] > 0, Sales[Amount], 1.0)", None),
             ("IF(Sales[Qty], 1, 0)", None),
@@ -1948,7 +1866,6 @@ mod tests {
             ("-IF(Sales[Qty] > 0, Sales[Price], Sales[Amount])", Kind::Double),
         ] {
             assert_eq!(m(value, None).map(|x| x.1), Some(kind), "{value}");
-            assert_eq!(mixed_as(value), None, "{value}");
         }
         // a Currency and a double added: a double, the amounts before it added as amounts
         assert_eq!(
@@ -1974,18 +1891,26 @@ mod tests {
                 Kind::Double
             ))
         );
-        assert_eq!(
-            mixed("IF(Sales[Qty] > 0, Sales[Amount], Sales[Price])", None),
-            None
-        );
-        // the alternate of a division keeps its own type: in a choice, the rows tell
-        assert_eq!(
-            m(
-                "IF(Sales[Qty] > 0, DIVIDE(Sales[Qty], Sales[Price], Sales[Amount]), Sales[Price])",
-                None
+        // a division is of the type of its quotient: an amount in its place is a double, and a double in the place of an amount,
+        // which would be rounded, is left to the rows
+        for (value, kind) in [
+            (
+                "DIVIDE(Sales[Qty], Sales[Price], Sales[Amount])",
+                Some(Kind::Double),
             ),
-            None
-        );
+            (
+                "-DIVIDE(Sales[Qty], Sales[Price], Sales[Amount]) + 1",
+                Some(Kind::Double),
+            ),
+            (
+                "IF(Sales[Qty] > 0, DIVIDE(Sales[Qty], Sales[Price], Sales[Amount]), Sales[Price])",
+                Some(Kind::Double),
+            ),
+            ("DIVIDE(Sales[Amount], Sales[Qty], Sales[Price])", None),
+            ("DIVIDE(Sales[Amount], Sales[Qty], 1)", Some(Kind::Currency)),
+        ] {
+            assert_eq!(m(value, None).map(|x| x.1), kind, "{value}");
+        }
         // the Currency's range is guarded where its branch is taken
         assert_eq!(
             guards("IF(Sales[Qty] > 0, Sales[Price], Sales[Amount])", None),
@@ -1993,25 +1918,6 @@ mod tests {
                 r#"if (not ({qty})) and (((([#"AMOUNT"]) ?? 0) > 900719925474) or ((([#"AMOUNT"]) ?? 0) < -900719925474)) then 1 else null"#
             )]
         );
-        assert_eq!(
-            mixed("DIVIDE(Sales[Qty], Sales[Price], Sales[Amount])", None).map(|x| x.1),
-            Some(r#"if (([#"PRICE"]) ?? 0) = 0 then ([#"AMOUNT"]) else null"#.into())
-        );
-        // one kind, or whole numbers with doubles: no Currency binding
-        let model = model();
-        let fact = model.tables.first().unwrap();
-        let mut rel = |_: &Table, c: &Column| Some(format!("rel_{}", c.name));
-        for v in [
-            "IF(Sales[Qty] > 0, Sales[Amount], Sales[Fee])",
-            "IF(Sales[Qty] > 0, 1, Sales[Price])",
-        ] {
-            let e = bicraft_dax::parse_expression(v).0.unwrap();
-            assert_eq!(
-                bind(&model, fact, &e, None, &mut asked(&mut rel, &mut |_, _| None)).map(|b| b.cur),
-                Some(None),
-                "{v}"
-            );
-        }
     }
 
     /// A date is compared as a filter would compare it, a blank being 1899-12-30.

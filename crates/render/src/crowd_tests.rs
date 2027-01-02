@@ -206,3 +206,49 @@ fn rows_without_a_place_and_hostile_data_are_read() {
         }
     }
 }
+
+/// The points of the cells that an axis ends before are counted under the drawing, in both scatter charts.
+#[test]
+fn points_past_the_end_of_an_axis_are_counted() {
+    let heat = crate::pdf_tests::heat_map();
+    let power_bi = |axis: Value| {
+        let mut v = heat.clone();
+        v["format"] = json!({"x_axis": axis});
+        let s = json!({"version": 1, "model": {"culture": "en-US", "tables": []},
+            "report": {"theme": null, "pages": [{"name": "p", "width": 700, "height": 400, "visuals": [v]}]}});
+        let o = crate::RenderOptions {
+            system_fonts: false,
+            text_dump: true,
+            ..crate::RenderOptions::default()
+        };
+        let none = std::collections::HashMap::<String, Vec<u8>>::new();
+        let img = crate::render_page(&s, 0, &none, &crate::FontBook::bundled_only(), &o).unwrap();
+        img.texts
+            .iter()
+            .map(|t| t.text.clone())
+            .collect::<Vec<_>>()
+            .join("|")
+    };
+    let ours = |options: Value| {
+        let input = json!({"rows": [["P1", null, 80, 45, null], ["P0", null, 0, 5, null]], "crowd": heat["data"]["scatter"], "options": options});
+        chart_pack_said(&input)
+    };
+    let said = "Points past the ends of an axis: 4,999";
+    for (whole, cut) in [
+        (power_bi(json!({})), power_bi(json!({"max": 10}))),
+        (ours(json!({})), ours(json!({"xEnd": 10}))),
+    ] {
+        assert!(!whole.contains("past the ends"), "{whole}");
+        assert!(cut.contains(said), "{cut}");
+    }
+}
+
+/// The texts of Scatter+ drawn of `input`.
+fn chart_pack_said(input: &Value) -> String {
+    let out = crate::chart_pack::layout("scatter", input, 640.0, 360.0);
+    let l = out.prims.iter().filter_map(|p| match p {
+        crate::spec::Prim::Text { text, .. } => Some(text.clone()),
+        _ => None,
+    });
+    l.collect::<Vec<_>>().join("|")
+}

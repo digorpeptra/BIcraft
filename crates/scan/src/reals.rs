@@ -1,6 +1,6 @@
 //! Sums of a column of doubles by group, without an error ([`exact`](crate::exact)): each value is a whole
 //! multiple of the column's [`Grid`], added in 128 bits, so that the workers take the rows in any order and
-//! the groups of one scan add up to those of another (`docs/dev/engine.md`, "Sums of doubles"; G772).
+//! the groups of one scan add up to those of another (`docs/dev/column-store.md`, "Sums of doubles"; G772).
 //!
 //! The values are read from a table by code or, for a column with nearly as many values as rows, whose table
 //! no cache holds, as one number a row in the order of the rows ([`RealValues`]): in four bytes where every value is

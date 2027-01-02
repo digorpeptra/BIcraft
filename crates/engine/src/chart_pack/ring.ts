@@ -17,8 +17,8 @@ import { formatNumber } from "./runtime/format";
 import { Row, casts, outlineOf, roundingOf, wider } from "./runtime/identity";
 import { legendFirst, reach } from "./runtime/legend";
 import { markOf, marked } from "./runtime/marks";
-import { nameIn } from "./runtime/room";
-import { aside, sideLegend, sideWidth } from "./runtime/side_legend";
+import { nameIn, nameSize } from "./runtime/room";
+import { aside, sideLegend, sideMost, sideWidth } from "./runtime/side_legend";
 import { LEFT_MULTIPLES, SEEN_MULTIPLES } from "./runtime/scroll";
 import { word } from "./runtime/strings";
 import { Look, color as colorOf, dim, ledBy, minimal, mix, onColor, part, pushCard, textW, valueWeight } from "./runtime/style";
@@ -417,7 +417,9 @@ function one(input: any, w: number, h: number, whose: Whose): One {
                 }
             }
             const wide = (w: number) => sideWidth(title, all, "bar", tg.set.size, w);
-            const side = aside(at) ? Math.max(wide(w), Math.min(wide(1e4), Math.floor(w - h))) : 0;
+            // (half of a visual no wider than high too, where the names are whole in it)
+            const most = wide(1e4) < sideMost() ? Math.max(w - h, w / 2) : w - h;
+            const side = aside(at) ? Math.max(wide(w), Math.min(wide(1e4), Math.floor(most))) : 0;
             if (side > 0) {
                 const look = Object.assign({}, k, { align: k.align === null ? 0.5 : k.align });
                 const view = sideLegend(out.prims, look, at, side, title, written(side - PAD - 3 - reach("bar")), colors, "bar", tg.set.size, k.label, w, h, (p) => dressed(p, tg), (i) => ({ kind: "hatch", n: i }), legendFirst(input ? input.legendFirst : 0));
@@ -609,8 +611,10 @@ function middle(out: Out, input: any, k: Look, tl: TextOpts, parts: Part[], c: P
     if (size < 9) {
         return;
     }
-    const ns = Math.min(k.name, size);
-    const below = nameIn(name, ns, (2 * r0 * 0.66) / wider(k, "names"));
+    // (the word is written smaller before it is cut)
+    const room = (2 * r0 * 0.66) / wider(k, "names");
+    const ns = nameSize(name, Math.min(k.name, size), room);
+    const below = nameIn(name, ns, room);
     const two = below !== "" && size / 2 + ns * 1.5 <= r0 * 0.7;
     const y = c[1] - (two ? ns * 0.62 : 0);
     out.prims.push(valueText(k, tl, [c[0], y], figure, size, tl.set.color, "middle"));

@@ -4807,6 +4807,8 @@ fn is_filtered(ctx: &Ctx, cols: &HashSet<ColId>) -> bool {
 
 #[path = "preview_eval_batch_cells.rs"]
 mod cells;
+#[path = "preview_eval_batch_cut.rs"]
+mod cut;
 
 #[cfg(test)]
 pub(super) use cells::{counted, in_cells};

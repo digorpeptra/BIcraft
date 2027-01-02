@@ -1,5 +1,5 @@
 //! Row-level security for View as (Desktop's Modeling › View as; `view.interact {action:
-//! "view_as"}`, `docs/dev/interface.md` "View as").
+//! "view_as"}`, `docs/dev/viewer.md` "View as").
 //!
 //! Under View as every evaluation (visuals, slicers, cards, `dax.evaluate`, `table.rows`,
 //! `visual.records`, a slicer's values, the Filters pane's lists) reads the data through the

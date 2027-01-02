@@ -20,6 +20,11 @@ fn wide(page: i64) -> Option<&'static encoding_rs::Encoding> {
     })
 }
 
+/// Whether every byte of a text in this code page is one character, so that the text may be cut anywhere.
+pub(crate) fn one_byte(page: i64) -> bool {
+    matches!(page, 1252 | 28591 | 20127) || (wide(page).is_none() && decode(b"", page).is_some())
+}
+
 /// The code page Windows gives the texts of a culture's language that are not Unicode
 /// (<https://learn.microsoft.com/en-us/windows/win32/intl/code-page-identifiers>).
 pub fn of_culture(name: &str) -> i64 {

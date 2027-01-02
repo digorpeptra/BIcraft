@@ -285,7 +285,7 @@ The readers' copies of the file are closed first. Tests: `crates/mcp/tests/http_
 
 ## The pages on a server
 
-`viewer.rs` serves the pages for people under `/w/<id>/view/`. They are those of `bicraft-cli view` ([the viewer server](interface.md#the-viewer-server)), with an identity, and a view for
+`viewer.rs` serves the pages for people under `/w/<id>/view/`. They are those of `bicraft-cli view` ([the viewer server](viewer.md#the-viewer-server)), with an identity, and a view for
 each page.
 
 | Route, under `/w/<id>/view/` | Answer |
@@ -293,7 +293,7 @@ each page.
 | `GET` the folder itself | leads to `app/`; the older HTML page with `--ui html`, or in a build without the app |
 | `GET app/` and its files | the browser app; each load makes a view, its id and token written in the page |
 | `GET embed/` and its files | the app for another site's frame, without a credential ([embedding.md](embedding.md)) |
-| `GET api/state?v=` | the view's [snapshot](interface.md#the-snapshot) |
+| `GET api/state?v=` | the view's [snapshot](viewer.md#the-snapshot) |
 | `GET api/first?v=` | the first page of a phone, drawn by the server, with the snapshot |
 | `GET api/events?v=` | server-sent events: `snapshot` each time the view should ask again |
 | `GET api/asset/…`, `api/font/…`, `api/contrast/…`, `api/drawn/…` | an image, glyphs, a page drawn by the server |

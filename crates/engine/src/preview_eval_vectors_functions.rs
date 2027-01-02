@@ -1,4 +1,4 @@
-//! The functions of numbers, amounts and dates on vectors of one type (`docs/dev/engine.md`, "Expressions computed by
+//! The functions of numbers, amounts and dates on vectors of one type (`docs/dev/column-store.md`, "Expressions computed by
 //! blocks"): `ROUND`, `INT`, `MOD`, `POWER`, `MIN` and `MAX` of two values, arithmetic on dates and their parts, `==`.
 //!
 //! Role: evaluate function vector (fast-path)
@@ -40,7 +40,7 @@ pub(super) enum Fun {
     Day,
     Quarter,
     /// The seconds into the day, over the first, without the second's whole times.
-    Clock(i64, i64),
+    Clock(i64, i64, bool),
     /// The boundaries of an interval of [`INTERVALS`] between two dates.
     Between(&'static str),
     /// `==`: a blank is equal to a blank alone.
@@ -87,6 +87,8 @@ impl Typed {
             (!cur || ty.most < HELD).then_some((Fun::Places(how, d, cur), ty))
         };
         let whole_below = |most: f64| numbers(true, most);
+        // (the time of a number below 0 is not that of a date: `Moment::of_number`)
+        let dated = ta.kd == Kd::Date;
         let (fun, ty, doubles) = match op {
             Op::Whole("INT", _) if cur => (Fun::Int(true), Ty::cur(ta.most + currency::SCALE, ta.st), false),
             Op::Whole("INT", _) => {
@@ -99,9 +101,9 @@ impl Typed {
             Op::One("MONTH", ..) => (Fun::Month, whole_below(12.0), true),
             Op::One("DAY", ..) => (Fun::Day, whole_below(31.0), true),
             Op::One("QUARTER", ..) => (Fun::Quarter, whole_below(4.0), true),
-            Op::One("HOUR", ..) => (Fun::Clock(3_600, 24), Ty::num(true, 24.0, ta.st), true),
-            Op::One("MINUTE", ..) => (Fun::Clock(60, 60), Ty::num(true, 60.0, ta.st), true),
-            Op::One("SECOND", ..) => (Fun::Clock(1, 60), Ty::num(true, 60.0, ta.st), true),
+            Op::One("HOUR", ..) => (Fun::Clock(3_600, 24, dated), Ty::num(true, 24.0, ta.st), true),
+            Op::One("MINUTE", ..) => (Fun::Clock(60, 60, dated), Ty::num(true, 60.0, ta.st), true),
+            Op::One("SECOND", ..) => (Fun::Clock(1, 60, dated), Ty::num(true, 60.0, ta.st), true),
             Op::One(name, f, _) => (Fun::One(name, f), numbers(false, f64::INFINITY), false),
             Op::Two("MOD", ..) if !cur => {
                 let whole = ta.whole && tb.whole;
@@ -559,8 +561,9 @@ pub(super) fn step(
             }
             blank_as(a, None, out);
         }
-        Fun::Clock(over, turn) => {
+        Fun::Clock(over, turn, dated) => {
             one(&a.nums, &mut out.nums, |x| {
+                let x = if dated { x } else { x.abs() };
                 (text::seconds_into(x) / over % turn) as f64
             });
             out.st.clone_from(&a.st);

@@ -1,5 +1,5 @@
 //! A few rows of a table, read alone: the codes they give the columns of a grouping, the groups they make
-//! and the aggregations of those (`docs/dev/engine.md`, "Lists of rows").
+//! and the aggregations of those (`docs/dev/column-store.md`, "Lists of rows").
 //!
 //! The first groups of a table visual are held by a few thousand rows of ten million. Each scan under the
 //! filters that leave them reads every row again to find them, and the combinations of a dimension's columns
@@ -18,6 +18,7 @@ use super::super::super::store::ColData;
 use super::super::held::{ListKey, Of};
 use super::super::mem::Charge;
 use super::super::{Agg, ColId, Combos, Engine, FCtx, Fail, TabId, as_num, internal};
+use super::fan::Through;
 use super::numbered::Numbered;
 use super::{Acc, Entry, EntryKey, FewCodes, Lut, PredSet, entry_bytes, rel_key, scan, state_of};
 
@@ -38,6 +39,28 @@ impl Left {
     pub(in crate::preview::general) fn len(&self) -> usize {
         self.set.len()
     }
+
+    /// Whether each row of the table is one of them.
+    pub(in crate::preview::general) fn mask(&self) -> Vec<bool> {
+        let set = &self.set;
+        let mut all = vec![false; set.rows()];
+        let fill = |from: usize, part: &mut [bool]| {
+            set.fill(from, part);
+        };
+        if scan::pool::parts(&mut all, 1, fill).is_none() {
+            set.fill(0, &mut all);
+        }
+        all
+    }
+}
+
+/// The groups that some rows make: how many, their codes one group after the other, their numbers and that of each row.
+struct Grouped {
+    len: usize,
+    codes: Vec<u32>,
+    by: Arc<Numbered>,
+    ids: Arc<Vec<u32>>,
+    _held: Charge,
 }
 
 /// Columns whose codes a few rows hold, about.
@@ -82,7 +105,10 @@ impl Engine<'_, '_> {
         let Some(_noted) = self.room_for(&|| format!("which of {n} rows are read"), bytes) else {
             return Ok(None);
         };
-        let mut p = self.pred(fc, t)?.unwrap_or_else(|| PredSet::all(n));
+        let own = self.pred(fc, t)?;
+        // (no row is left out: no scan is there to note which are)
+        let every = own.is_none() && only.is_none();
+        let mut p = own.unwrap_or_else(|| PredSet::all(n));
         if let Some((c, codes)) = only {
             let Some(l) = self.group_lut(fc, t, c)? else {
                 return Ok(None);
@@ -102,12 +128,18 @@ impl Engine<'_, '_> {
             };
             p.narrow_same(self.col(l.col)?, allowed);
         }
-        let found = Arc::new(scan::Found::new(n));
-        p.kept = None;
-        p.found = Some(Arc::clone(&found));
-        self.selected(n, Some(&p))?;
-        self.trace_scanned(n);
-        let Some(set) = found.set() else {
+        let set = match every {
+            true => Some(scan::RowSet::all(n)),
+            false => {
+                let found = Arc::new(scan::Found::new(n));
+                p.kept = None;
+                p.found = Some(Arc::clone(&found));
+                self.selected(n, Some(&p))?;
+                self.trace_scanned(n);
+                found.set()
+            }
+        };
+        let Some(set) = set else {
             return Ok(None);
         };
         let Some(_held) = self.room_for(&|| "the codes of a few rows".into(), bytes_of(&set)) else {
@@ -211,8 +243,29 @@ impl Engine<'_, '_> {
         Ok(Some(codes))
     }
 
+    /// Those of `rows` that `keep` keeps, told their place among them, nothing of them being read; `None`: there is no room for them.
+    pub(in crate::preview::general) fn left_among(
+        &mut self,
+        rows: &Left,
+        keep: impl FnMut(usize) -> bool,
+    ) -> Option<Left> {
+        let set = rows.set.among(keep);
+        let _held = self.room_for(&|| "the codes of a few rows".into(), bytes_of(&set))?;
+        Some(Left {
+            table: rows.table,
+            set,
+            codes: HashMap::new(),
+            given: HashMap::new(),
+            _held,
+        })
+    }
+
     /// The codes of `c`, a column of the rows' own table.
-    fn own_codes(&mut self, rows: &mut Left, c: ColId) -> Result<Arc<Vec<u32>>, Fail> {
+    pub(in crate::preview::general) fn own_codes(
+        &mut self,
+        rows: &mut Left,
+        c: ColId,
+    ) -> Result<Arc<Vec<u32>>, Fail> {
         if let Some(codes) = rows.codes.get(&c) {
             return Ok(Arc::clone(codes));
         }
@@ -221,6 +274,80 @@ impl Engine<'_, '_> {
         let codes = Arc::new(codes.ok_or_else(|| Fail::Unsupported("a storage scan failed".into()))?);
         rows.codes.insert(c, Arc::clone(&codes));
         Ok(codes)
+    }
+
+    /// The groups of `rows` by the columns that `through` leads to, `width` of them. `None`: a row leads to several values of one, or there is
+    /// no room for them.
+    fn groups_of_left(
+        &mut self,
+        rows: &mut Left,
+        fc: &FCtx,
+        through: &Through,
+        width: usize,
+    ) -> Result<Option<Grouped>, Fail> {
+        let count = rows.len();
+        // (its codes, its number and its combination, twice while they are sorted)
+        let bytes = count.saturating_mul(width.saturating_mul(8).saturating_add(48));
+        let Some(_held) = self.room_for(&|| format!("the groups of {count} rows"), bytes) else {
+            return Ok(None);
+        };
+        if !through.fanned.is_empty() || through.keys.len() != width {
+            return Ok(None);
+        }
+        let mut held: Vec<(Arc<Vec<u32>>, usize)> = Vec::with_capacity(width);
+        for (g, l) in &through.keys {
+            match self.codes_left(rows, fc, *g)? {
+                Some(codes) => held.push((codes, l.card)),
+                None => return Ok(None),
+            }
+        }
+        let columns: Vec<(&[u32], usize)> = held.iter().map(|(c, card)| (c.as_slice(), *card)).collect();
+        let Some((by, ids)) = numbered_rows(&columns, count)? else {
+            return Ok(None);
+        };
+        // a row of each group, whose codes are the group's
+        let len = by.groups();
+        let mut row_of = vec![0u32; len];
+        for (row, g) in (0u32..).zip(&ids) {
+            if let Some(r) = row_of.get_mut(*g as usize) {
+                *r = row;
+            }
+        }
+        let mut codes = vec![0u32; len.saturating_mul(width)];
+        for (out, row) in codes.chunks_mut(width.max(1)).zip(&row_of) {
+            for (slot, (of, _)) in out.iter_mut().zip(&columns) {
+                *slot = of.get(*row as usize).copied().unwrap_or(0);
+            }
+        }
+        Ok(Some(Grouped {
+            len,
+            codes,
+            by: Arc::new(by),
+            ids: Arc::new(ids),
+            _held,
+        }))
+    }
+
+    /// The combinations of `groups` that `rows`, some of those that `fc` leaves of their table, have. `None`: as [`Engine::groups_of_left`]
+    /// says it.
+    pub(in crate::preview::general) fn combos_of_rows(
+        &mut self,
+        rows: &mut Left,
+        fc: &FCtx,
+        groups: &[ColId],
+    ) -> Result<Option<Combos>, Fail> {
+        let through = self.read_unmade(fc, rows.table, groups)?;
+        let Some(made) = self.groups_of_left(rows, fc, &through, groups.len())? else {
+            return Ok(None);
+        };
+        let width = groups.len();
+        let at = |i: usize, out: &mut [u32]| {
+            let from = i.saturating_mul(width);
+            for (o, code) in out.iter_mut().zip(made.codes.iter().skip(from)) {
+                *o = *code;
+            }
+        };
+        Ok(Some(Combos::filled(width, made.len, at)))
     }
 
     /// Makes ready what the grouping of `rows`, those `fc` leaves of their table, by `groups` reads: its
@@ -233,43 +360,13 @@ impl Engine<'_, '_> {
         groups: &[ColId],
         aggs: &[(Agg, ColId)],
     ) -> Result<bool, Fail> {
-        let (t, count) = (rows.table, rows.len());
-        // (its codes, its number and its combination, twice while they are sorted)
-        let bytes = count.saturating_mul(groups.len().saturating_mul(8).saturating_add(48));
-        let Some(held_bytes) = self.room_for(&|| format!("the groups of {count} rows"), bytes) else {
-            return Ok(false);
-        };
+        let t = rows.table;
         let through = self.read_unmade(fc, t, groups)?;
-        if !through.fanned.is_empty() || through.keys.len() != groups.len() {
-            return Ok(false);
-        }
-        let mut held: Vec<(Arc<Vec<u32>>, usize)> = Vec::with_capacity(groups.len());
-        for (g, l) in &through.keys {
-            match self.codes_left(rows, fc, *g)? {
-                Some(codes) => held.push((codes, l.card)),
-                None => return Ok(false),
-            }
-        }
-        let columns: Vec<(&[u32], usize)> = held.iter().map(|(c, card)| (c.as_slice(), *card)).collect();
-        let Some((by, ids)) = numbered_rows(&columns, count)? else {
+        let Some(made) = self.groups_of_left(rows, fc, &through, groups.len())? else {
             return Ok(false);
         };
-        // a row of each group, whose codes are the group's
-        let len = by.groups();
-        let mut row_of = vec![0u32; len];
-        for (row, g) in (0u32..).zip(&ids) {
-            if let Some(r) = row_of.get_mut(*g as usize) {
-                *r = row;
-            }
-        }
-        let width = groups.len();
-        let mut codes = vec![0u32; len.saturating_mul(width)];
-        for (out, row) in codes.chunks_mut(width.max(1)).zip(&row_of) {
-            for (slot, (of, _)) in out.iter_mut().zip(&columns) {
-                *slot = of.get(*row as usize).copied().unwrap_or(0);
-            }
-        }
-        let (by, ids) = (Arc::new(by), Arc::new(ids));
+        let (len, width) = (made.len, groups.len());
+        let (codes, by, ids, held_bytes) = (made.codes, made.by, made.ids, made._held);
         let base = through.base.filters;
         let mut fps = Vec::with_capacity(base.len());
         for f in &base {

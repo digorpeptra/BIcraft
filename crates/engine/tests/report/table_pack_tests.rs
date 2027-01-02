@@ -1515,6 +1515,13 @@ fire(key(turned, "cell|1|1|South"), "mousemove"); r.on_rows_tip = turned.host.it
 fire(key(turned, "cell|1|1|South"), "click"); r.on_rows_cell = turned.host.sel.map(function (s) { return s.k; });
 r.on_rows_foot = turned.points().filter(function (p) { return /=total$/.test(p.attrs["data-key"]) && /^cell/.test(p.attrs["data-key"]); }).length;
 r.widths = (function () { var c = drawn({ widths: { byValue: "Margin = 50" } }, 700); return [0, 1].map(function (i) { return +key(c, "cell|" + i + "|South").attrs.width; }); })().map(function (w) { return w > 60; });
+// a click on the header of a value, or of the rows, asks the host to sort by it, and selects nothing
+r.sorts = (function () {
+  var c = matrix({}), dv = two({}); c.host.applyCustomSort = function (a) { c.log.push(a.sortDescriptors.map(function (d) { return [d.queryName, d.sortDirection]; })[0]); };
+  dv.matrix.valueSources[1].sort = 2; c.update(dv, 480, 240); c.log.length = 0;
+  ["col|0|1", "col|1|1", "corner|-1|="].forEach(function (k) { fire(key(c, k), "click"); });
+  return c.log.concat([(c.host.sel || []).length]);
+})();
 hostile(make("en-US"), view()); hostile(make("en-US"), two({ labels: { onRows: true } }));
 "##,
     );
@@ -1529,14 +1536,14 @@ hostile(make("en-US"), view()); hostile(make("en-US"), two({ labels: { onRows: t
         "right": "cell|0|North\u{1f}Oslo", "past_blank": "cell|0|South", "foot": "cell|0|=total", "widened": true,
         "rtl": [true, "cell|0|North\u{1f}Oslo"], "named": 2, "no_totals": -1, "alone": ["Area", "Sales", "South", "15"], "scrolls": ["vertical", true], "scrolled": true,
         "own": ["1.007", "2.013,0 mixed", "3.020"], "own_tip": "2.013,0 mixed", "contrast": "#FFFF00",
-        "cards": [["heading", "Titre"], ["idBars", "Barres"], ["idFills", "Remplissage"], ["idEdges", "Contour et ombre"], ["idValues", "Toutes les valeurs"], ["idNames", "Tous les noms"], ["idGround", "Fond et lignes"], ["idIcons", "Icônes"], ["idTitleZone", "Zone du titre"], ["idChartZone", "Zone du graphique"], ["idNoticeZone", "Zone de l'avis"], ["columnHeaders", "En-têtes de colonnes"], ["rowHeaders", "En-têtes de lignes"], ["labels", "Valeurs"], ["subTotals", "Sous-totaux et totaux"], ["widths", "Largeurs des colonnes"], ["bars", "Barres dans les cellules"], ["rowLine", "Une courbe par ligne"], ["grid", "Grille"], ["style", "Style"]]
+        "cards": [["heading", "Titre"], ["idBars", "Barres"], ["idFills", "Remplissage"], ["idEdges", "Contour et ombre"], ["idValues", "Toutes les valeurs"], ["idNames", "Tous les noms"], ["idGround", "Fond et lignes"], ["idIcons", "Icônes"], ["idTitleZone", "Zone du titre"], ["idChartZone", "Zone du graphique"], ["idNoticeZone", "Zone de l'avis"], ["columnHeaders", "En-têtes de colonnes"], ["rowHeaders", "En-têtes de lignes"], ["labels", "Valeurs"], ["subTotals", "Sous-totaux et totaux"], ["widths", "Largeurs des colonnes"], ["bars", "Barres dans les cellules"], ["rules", "Couleurs et icônes selon une règle"], ["rowLine", "Une courbe par ligne"], ["grid", "Grille"], ["style", "Style"]]
     });
     let two = json!({
         "by_column": ["Area", "2024", "2025", "Total", "Sales", "Margin", "Sales", "Margin", "Sales", "Margin",
                       "South", "7", "1.0", "8", "2.0", "15", "3.0", "Total", "70", "10.0", "80", "20.0", "150", "30.0"],
         "on_rows": ["Area", "2024", "2025", "Total", "South", "Sales", "7", "8", "15", "Margin", "1.0", "2.0", "3.0",
                     "Total", "Sales", "70", "80", "150", "Margin", "10.0", "20.0", "30.0"], "on_rows_tip": ["Area=South", "Year=2025", "Margin=2.0"], "on_rows_cell": ["South|2025"], "on_rows_foot": 6,
-        "widths": [true, false]
+        "widths": [true, false], "sorts": [["F.Sales", 2], ["F.Margin", 1], ["F.Area", 1], 0]
     });
     for (k, v) in two.as_object().unwrap() {
         want[k] = v.clone();
@@ -1834,6 +1841,49 @@ fn a_list_slicer_filters_the_page_and_is_kept() {
     assert_eq!(cities(&s).len(), 40);
     let want = json!({"selectAll": true, "searchBox": true, "styleDirection": "rtl"});
     kept(&mut s, "slicer", &v, &want);
+}
+
+/// A click on a header of the matrix sorts by it: a value from its highest first, then the other way; the rows' field from its first.
+#[test]
+fn a_matrix_sorts_by_its_headers() {
+    use bicraft_render::hits::HitAction;
+    let mut s = session();
+    let v = add(
+        &mut s,
+        "bicraftMatrix",
+        0,
+        json!([{"role": "Rows", "field": "F[Area]"}, {"role": "Values", "field": "[Sales]"}, {"role": "Values", "field": "[Mean]"}]),
+    );
+    let sorts = |s: &Session| -> Vec<Value> {
+        let all = hits(s, &v, 0).into_iter();
+        all.filter_map(|h| match h.action {
+            HitAction::Send { action: a, .. } if a["action"] == "sort" => Some(Value::clone(&a)),
+            _ => None,
+        })
+        .collect()
+    };
+    let areas = |s: &Session| -> Vec<String> {
+        let d = snap_visual(s, &v);
+        let rows = d["data"]["rows"].as_array().unwrap().clone();
+        rows.iter().map(|r| r[0].as_str().unwrap().to_string()).collect()
+    };
+    let l = sorts(&s);
+    let asked: Vec<(&str, &str)> = l
+        .iter()
+        .map(|a| (a["field"].as_str().unwrap(), a["direction"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        asked,
+        [("F[Area]", "asc"), ("[Sales]", "desc"), ("[Mean]", "desc")]
+    );
+    assert_eq!(areas(&s), ["North", "South"]);
+    run(&mut s, "view.interact", l[1].clone());
+    assert_eq!(areas(&s), ["South", "North"]);
+    // sorted by it from the highest: from the lowest next
+    let again = sorts(&s)[1].clone();
+    assert_eq!(again["direction"], "asc");
+    run(&mut s, "view.interact", again);
+    assert_eq!(areas(&s), ["North", "South"]);
 }
 
 /// The matrix in a report: subtotals evaluated at their own level (an average is no sum), a row

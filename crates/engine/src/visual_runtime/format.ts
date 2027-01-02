@@ -986,3 +986,20 @@ export function formatDate(d: Date, format: string, locale?: string | null): str
     const date = `${pad2(p.y, 4)}-${pad2(p.M, 2)}-${pad2(p.d, 2)}`;
     return p.H !== 0 || p.m !== 0 || p.s !== 0 ? `${date} ${pad2(p.H, 2)}:${pad2(p.m, 2)}:${pad2(p.s, 2)}` : date;
 }
+
+/** `v` written with format string `f`; null without one, for a date's or for one that writes nothing. The twin of `number_text` in crates/render/src/bvis.rs. */
+export function numberText(v: number, f: string, lang: string): string | null {
+    if (f.trim() === "" || isDateFormat(f)) {
+        return null;
+    }
+    const s = formatNumber(v, f, lang);
+    return s !== "" ? s : null;
+}
+
+/** The label of tick `v` of an axis of numbers that are names (a year, a rank), as their format `f` writes it: "" for a part of a whole number the format does not write (2017.5 in `0`), null without a format. The twin of `tick_as` in crates/render/src/chart_pack.rs. */
+export function tickText(v: number, f: string, lang: string): string | null {
+    const s = numberText(v, f, lang);
+    // (half away from zero, as the renderer rounds)
+    const whole = v < 0 ? -Math.round(-v) : Math.round(v);
+    return s !== null && Math.abs(v - whole) >= 1e-9 && numberText(whole, f, lang) === s ? "" : s;
+}

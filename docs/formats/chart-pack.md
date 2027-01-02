@@ -365,6 +365,8 @@ Since 2026-12-30 (G1219), in every preset:
 - **Minimal follows the theme**: `high` is the theme's first colour and `low` its tint, as in Modern (without a theme, the
   earlier blues); its legend is 12 px under the last days, right-aligned to them, no longer at the foot of the visual.
 - The legend has its place under a grid narrower than itself too.
+- **Limits of the author** (`legend.limit1`, `legend.limit2`, since 2.7.0.0): up to two values marked on the scale by a stroke, each with its figure, in every style, with the stripes, in a column at one side and
+  in a zone of its own. One that is not between the lowest and the highest value has no place on the scale and is not drawn.
 
 **The year as stripes** (`range.stripes`, layout key `stripes`, off by default, G1218, 2026-12-30; One stripe per day, Une
 rayure par jour; `crates/render/src/chart_pack/calendar_stripes.rs`, `stripes` in `calendar.ts`):

@@ -28,6 +28,40 @@ struct State {
     legacy: bool,
     queries: Vec<String>,
     answers: Vec<Result<Value, String>>,
+    /// The model diagram.
+    diagram: Option<Value>,
+    /// The tabs of the DAX query view and of the TMDL view: a project keeps them.
+    tabs: [Value; 2],
+    /// What the file says of its Copilot files: their paths, sizes and counts.
+    copilot: Value,
+}
+
+/// The tabs of both views, each with its text.
+fn tabs(s: &mut Session) -> Result<[Value; 2], String> {
+    let mut of = |id: &str| -> Result<Value, String> {
+        let v = s.execute(id, &json!({}))?;
+        Ok(json!([v["tabs"], v["default_tab"]]))
+    };
+    Ok([of("dax.queries")?, of("tmdl.scripts")?])
+}
+
+/// Two tabs for each view, and the instructions, the schema and an answer of a Copilot folder.
+const TABS: [&str; 2] = ["dax.set_queries", "tmdl.set_scripts"];
+
+fn copilot_files(rng: &mut Rng) -> Vec<(String, Vec<u8>)> {
+    if !rng.one_in(3) {
+        return Vec::new();
+    }
+    let f = |path: &str, text: &str| (path.to_string(), text.as_bytes().to_vec());
+    vec![
+        f("Copilot/version.json", "{\"version\":\"1.0.0\"}"),
+        f(
+            "Copilot/Instructions/instructions.md",
+            "Réponds avec les ventes \u{1F4C8}\n",
+        ),
+        f("Copilot/settings.json", "{\"indexingEnabled\":false}"),
+        f("Copilot/VerifiedAnswers/definitions/a.json", "{\"q\": 1}"),
+    ]
 }
 
 fn is_legacy(s: &Session) -> bool {
@@ -80,6 +114,14 @@ fn state(s: &mut Session, seed: u64, asked: Option<&State>) -> Result<State, Str
     if let Some(e) = &s.report_error {
         return Err(format!("no report: {e}"));
     }
+    let diagram = s.diagram_layout.as_ref().map(|d| serde_json::from_str(d));
+    let diagram = diagram.transpose().map_err(|e| format!("the diagram: {e}"))?;
+    let tabs = tabs(s)?;
+    let mut copilot = s.execute("file.inspect", &json!({}))?["details"]["copilot"].clone();
+    // (a package lists its parts in their order)
+    if let Some(files) = copilot["files"].as_array_mut() {
+        files.sort_by_key(|f| f["path"].to_string());
+    }
     let (report, legacy) = (
         s.report.clone(),
         is_legacy(s) || s.report.as_ref().is_some_and(from_legacy),
@@ -101,6 +143,9 @@ fn state(s: &mut Session, seed: u64, asked: Option<&State>) -> Result<State, Str
         legacy,
         queries,
         answers,
+        diagram,
+        tabs,
+        copilot,
     })
 }
 
@@ -210,6 +255,27 @@ fn without_source(m: &SemanticModel) -> bool {
     parts.any(|p| p.expression.as_deref() == Some(gen_run::UNRUNNABLE))
 }
 
+/// What is beside the model and the report. `project`: `after` is a project, which alone keeps the tabs;
+/// `bim`: a model alone, which keeps none of it.
+fn same_beside(before: &State, after: &State, project: bool, bim: bool) -> Result<(), String> {
+    if bim {
+        return Ok(());
+    }
+    if before.diagram.is_some() && before.diagram != after.diagram {
+        return Err(format!(
+            "the diagram: {:?} became {:?}",
+            before.diagram, after.diagram
+        ));
+    }
+    if project && before.tabs != after.tabs {
+        return Err(format!("the tabs: {:?} became {:?}", before.tabs, after.tabs));
+    }
+    if before.copilot != after.copilot {
+        return Err(format!("Copilot: {} became {}", before.copilot, after.copilot));
+    }
+    Ok(())
+}
+
 /// `after` holds what `before` did. `emptied`: the tables the step said it wrote without rows.
 fn same(before: &State, after: &State, no_report: bool, emptied: bool) -> Result<(), String> {
     same_model(&before.model, &after.model)?;
@@ -259,9 +325,10 @@ pub(crate) fn first(rng: &mut Rng, seed: u64, dir: &Path) -> Result<PathBuf, Str
     let model = gen_run::model(seed);
     let dir = dir.join("start");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let copilot = copilot_files(rng);
     let extras = bicraft_pbixwriter::Extras {
         diagram_layout: None,
-        copilot: &[],
+        copilot: &copilot,
     };
     let kind = rng.below(5);
     // no file opens in Desktop without a page
@@ -277,6 +344,9 @@ pub(crate) fn first(rng: &mut Rng, seed: u64, dir: &Path) -> Result<PathBuf, Str
         let project =
             bicraft_pbip::create_project(&dir, "Start", &model, format).map_err(|e| e.to_string())?;
         bicraft_pbip::save_report(&project, &report).map_err(|e| e.to_string())?;
+        if !copilot.is_empty() {
+            bicraft_pbip::write_copilot_files(&project, &copilot).map_err(|e| e.to_string())?;
+        }
         return Ok(dir.join("Start.pbip"));
     }
     if kind == 2 {
@@ -366,7 +436,7 @@ fn edit(rng: &mut Rng, s: &Session, step: usize) -> Option<(&'static str, Value)
         .as_ref()
         .filter(|r| !r.pages.is_empty())
         .map(|r| rng.pick(&r.pages));
-    Some(match rng.below(21) {
+    Some(match rng.below(24) {
         0 => (
             "measure.add",
             json!({"table": t.name, "name": fresh, "expression": count}),
@@ -452,6 +522,15 @@ fn edit(rng: &mut Rng, s: &Session, step: usize) -> Option<(&'static str, Value)
             "table.swap",
             json!({"a": tables.first()?.name, "b": tables.get(1)?.name}),
         ),
+        21 => ("diagram.add", json!({"name": fresh, "tables": [t.name]})),
+        22 => (
+            "diagram.move",
+            json!({"table": t.name, "x": 40 * step + 10, "y": 25}),
+        ),
+        23 => (
+            "table.set_storage_mode",
+            json!({"table": t.name, "mode": "directQuery"}),
+        ),
         20 => (
             "hierarchy.add",
             json!({"table": t.name, "name": fresh, "levels": [column]}),
@@ -533,6 +612,16 @@ fn chain(seed: u64) -> Result<(), String> {
                 }
             }
         }
+        // (no steps to undo: text beside the file)
+        if rng.one_in(3) {
+            let id = TABS[step % 2];
+            let (a, b) = (gen_values::text(rng), gen_values::text(rng));
+            let p = json!({"tabs": [{"name": format!("Essai {step}"), "text": a}, {"name": "b", "text": b}],
+                "default_tab": "b"});
+            s.execute(id, &p)
+                .map_err(|e| fail(&trail, format!("{id}: {e}")))?;
+            trail.push(id.into());
+        }
         let before = state(&mut s, seed, None)?;
         // the open file shows its edits before they are saved
         let shown = state(&mut s, seed, Some(&before))?;
@@ -598,8 +687,12 @@ fn chain(seed: u64) -> Result<(), String> {
         }
         same(&before, &own, !kept_report, emptied)
             .map_err(|e| fail(&trail, format!("{e}\n  in the session")))?;
+        let bim = matches!(s.source, Some(Source::Bim { .. }));
+        same_beside(&before, &own, true, bim).map_err(|e| fail(&trail, format!("{e}\n  in the session")))?;
         let mut other = open(&path).map_err(|e| fail(&trail, e))?;
         let now = state(&mut other, seed, Some(&before))?;
+        let project = matches!(other.source, Some(Source::Project { .. }));
+        same_beside(&before, &now, project, bim).map_err(|e| fail(&trail, e))?;
         same(&before, &now, !kept_report, emptied).map_err(|e| fail(&trail, e))?;
         if rng.one_in(2) {
             s = other;

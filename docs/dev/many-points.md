@@ -6,7 +6,7 @@ says so in `data.scatter`. The renderer draws what it is told (`crates/render/sr
 | `mode` | When | What is drawn |
 |---|---|---|
 | none | up to 10,000 points (`crowd::MANY`) | each point |
-| `sample` | Power BI's chart, more points than it shows (`general.dataVolume`), up to 10,000 | that many of them; a map at a latitude and a longitude does the same past 3,500 |
+| `sample` | Power BI's chart, more points than it shows (`general.dataVolume`, the chart's or else its theme's), up to 10,000 | that many of them; a map at a latitude and a longitude does the same past 3,500 |
 | `heat` | more than 10,000 | a heat map |
 | `points` | more than 10,000, and they were asked for one by one | up to 100,000, a sample past that, with a warning |
 

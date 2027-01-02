@@ -1,4 +1,4 @@
-//! Report-derived aggregations, first half (`docs/dev/engine.md`, "What a report needs"): what
+//! Report-derived aggregations, first half (`docs/dev/kept-results.md`, "What a report needs"): what
 //! each visual of the report needs from the model, read deterministically from the report and
 //! the model alone (no data).
 //!

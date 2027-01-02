@@ -11,7 +11,7 @@
 //! (`visual_props.rs`, `report.apply`), handled by [`parse`] / [`apply`] / [`extract`]:
 //!
 //! - `axes`: `{x?, y?, y2?}`, each `{show?, title?: bool|"text", title_text?, min?, max?,
-//!   start_at_zero?: true, scale?: linear|log, gridlines?: bool|{show?, color?, width?, style?},
+//!   min_measure?, max_measure? (a measure for the start or the end, instead of `min` or `max`), start_at_zero?: true, scale?: linear|log, gridlines?: bool|{show?, color?, width?, style?},
 //!   display_units?: auto|none|thousands|millions|billions|trillions, precision?, font_size?,
 //!   color?, invert?, type?: categorical|continuous (x: `axisType`)}` or `null` (removes that
 //!   axis' formatting). `x` is `categoryAxis`, `y` `valueAxis`, `y2` the secondary value axis

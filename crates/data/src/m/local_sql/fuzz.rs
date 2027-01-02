@@ -33,6 +33,10 @@ const VIEWS: &[(&str, &str)] = &[
         "win",
         "CREATE VIEW win AS WITH x AS (SELECT a, b FROM t) SELECT a, rank() OVER (ORDER BY b) FROM x",
     ),
+    (
+        "rec",
+        "CREATE VIEW rec AS WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5) SELECT n FROM r",
+    ),
 ];
 
 struct Fixed(Dialect);

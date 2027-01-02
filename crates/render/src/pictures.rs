@@ -14,6 +14,7 @@ use tiny_skia::{Path, Pixmap, PremultipliedColorU8, Transform};
 use crate::canvas::{Canvas, Rgb};
 use crate::identity::Identity;
 use crate::imgs;
+use crate::look::Look;
 use crate::spec::r2;
 
 /// The longer side of an image at 100 %, in pixels: a smaller one keeps its own size.
@@ -97,6 +98,31 @@ pub struct Pic {
 fn whole(n: f64) -> f64 {
     (n + 0.5).floor()
 }
+
+/// The images that the marks or the ground of `k` ask for and its report does not hold: those of a visual copied to
+/// another report by a program that leaves them behind (pictures.ts `missingImages`).
+pub(crate) fn missing(k: &Look) -> Vec<String> {
+    let Some(id) = &k.id else { return Vec::new() };
+    let marks: &[&str] = if id.text("fills", "kind") == "image" {
+        &["image1", "image2", "image3", "image4"]
+    } else {
+        &[]
+    };
+    let names = marks
+        .iter()
+        .map(|key| ("fills", *key))
+        .chain([("ground", "image")]);
+    let mut out: Vec<String> = Vec::new();
+    for name in names.map(|(s, key)| id.text(s, key)) {
+        if !name.is_empty() && id.get("images", name).is_none() && !out.iter().any(|n| n == name) {
+            out.push(name.to_string());
+        }
+    }
+    out
+}
+
+/// What is said of [`missing`].
+pub(crate) const MISSING: &str = "Images not in this report: {0}";
 
 impl Pic {
     fn once(&self) -> bool {

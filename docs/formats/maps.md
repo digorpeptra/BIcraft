@@ -150,7 +150,7 @@ The licence asks for GeoNames' name: the map says "Made with Natural Earth, GeoN
 and the packaged BIcraft Map carries it in its description and its source.
 
 The browser app asks its server for these files and for the 1:50m layers when a map first needs
-them ([interface.md](../dev/interface.md#parts-loaded-when-asked-for)); until then the map says that it is loading.
+them ([interface.md](../dev/browser-app.md#parts-loaded-when-asked-for)); until then the map says that it is loading.
 
 ### The open basemap's detailed layers (2026-11-24)
 

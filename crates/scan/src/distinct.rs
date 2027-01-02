@@ -1,4 +1,4 @@
-//! The distinct values of each group (`docs/dev/engine.md`, "Distinct counts"), three ways:
+//! The distinct values of each group (`docs/dev/column-store.md`, "Distinct counts"), three ways:
 //!
 //! - [`distinct_bits`]: a bitmap of the column's values per group. A compressed column is read by
 //!   its data ids, without looking up each row's code. Bitmaps too large for a worker's cache are

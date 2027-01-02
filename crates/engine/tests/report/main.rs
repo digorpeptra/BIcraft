@@ -54,6 +54,8 @@ mod no_made_up_tests;
 mod ols_tests;
 mod optimize_tests;
 mod overflow_g165_tests;
+mod own_exact_tests;
+mod own_formats_tests;
 #[path = "../../../../testsupport/own_sizes.rs"]
 mod own_sizes;
 mod own_sizes_tests;

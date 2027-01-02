@@ -1,5 +1,5 @@
 //! BIcraft's own visuals and the maps in the live viewer's HTML page (`bicraft-cli view`,
-//! docs/dev/interface.md "The older HTML page"): the page draws none of them itself (a map's countries,
+//! docs/dev/viewer.md "The older HTML page"): the page draws none of them itself (a map's countries,
 //! regions and towns alone are more bytes than its picture), so the publisher adds to each one
 //! of the snapshot a `drawing`: the renderer's image of the visual (a PNG served at
 //! `/api/asset/<id>`, drawn as `report.render` and the app draw it, with its selection dimmed)

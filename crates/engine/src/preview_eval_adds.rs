@@ -106,6 +106,39 @@ pub(in crate::preview) fn blank_outside(
     })
 }
 
+/// Whether the click on `clicked`, several columns where `pairs`, would be one filter with those on `others`, or have the rows of a cell
+/// alone, were it a filter given to the query of `v`: as the model's value filter behavior says of these, and not of what a
+/// `CALCULATE` sets. No value tells where each is a sum or a count of rows.
+pub(in crate::preview) fn made_one(
+    ctx: &mut Ctx<'_>,
+    v: &Visual,
+    (clicked, pairs): (&[FieldRef], bool),
+    others: &[FieldRef],
+) -> bool {
+    let mut eng = Engine::of_visual(ctx);
+    if eng.filters_are_independent() {
+        return false;
+    }
+    let same = |a: &str, b: &str| a.same_name(b);
+    let meets = |f: &FieldRef| {
+        clicked.iter().any(|c| match (c, f) {
+            (
+                FieldRef::Column { table, column },
+                FieldRef::Column {
+                    table: t,
+                    column: other,
+                },
+            ) => same(table, t) && !same(column, other),
+            _ => false,
+        })
+    };
+    (pairs || others.iter().any(meets))
+        && v.fields.iter().any(|b| match &b.field {
+            f @ FieldRef::Measure { .. } => eng.counted(f).is_none(),
+            _ => false,
+        })
+}
+
 impl Engine<'_, '_> {
     /// The expression the session's model has for `measure`, where another one is evaluated: over the groups of a source any
     /// measure they hold is a sum of a column, which its rows imported do not say.

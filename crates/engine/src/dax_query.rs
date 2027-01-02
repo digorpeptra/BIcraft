@@ -841,6 +841,33 @@ fn from_source(
     if let Some(value) = super::super::dq::query_from_groups(s, st, qm, (q, text), limits, &mut ask) {
         return Some(Ok(Answer { value, rows }));
     }
+    let of = (q, text);
+    // (a list of a live table's rows: the first ones, and how many there are)
+    let over = |st: &mut State, m: &SemanticModel, of: (&Query, &str), (max_rows, as_text): (usize, bool)| {
+        let how = Evaluated {
+            max_rows,
+            as_text,
+            ..*how
+        };
+        over_tables(s, st, (m, m), of, (None, &[]), &how).ok()
+    };
+    let mut keys = |st: &mut State, m: &SemanticModel, text: &str| {
+        let (q, _) = bicraft_dax::parse_query(text);
+        let mut apart = super::super::dq::isolated(st);
+        apart.dq_model = Some(Arc::new(m.clone()));
+        let told = over(&mut apart, m, (&q?, text), (super::super::dq::MOST_KEYS, false))?;
+        let rows = told.value.pointer("/results/0/rows")?.as_array()?.iter();
+        rows.map(|r| r.as_object()?.values().next().cloned()).collect()
+    };
+    let mut ask = |st: &mut State| {
+        let told = over(st, qm, of, (how.max_rows, how.as_text))?;
+        rows = told.rows;
+        Some(told.value)
+    };
+    let found = super::super::dq::first_rows(s, st, qm, of, how.max_rows, &mut keys, &mut ask);
+    if let Some(value) = found {
+        return Some(Ok(Answer { value, rows }));
+    }
     let columns = super::super::dq::query_columns(s, st, qm, text)?;
     let mut apart = super::super::dq::isolated(st);
     apart.dq_columns = columns;

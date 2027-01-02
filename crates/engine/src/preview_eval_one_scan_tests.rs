@@ -1,4 +1,4 @@
-//! Sums that one scan of the facts holds are not read by two (`docs/dev/engine.md`, "A kept scan that answers
+//! Sums that one scan of the facts holds are not read by two (`docs/dev/kept-results.md`, "A kept scan that answers
 //! another question", G824): each shape beside the general evaluator, and the scans it made counted.
 //! Role: check query (test)
 

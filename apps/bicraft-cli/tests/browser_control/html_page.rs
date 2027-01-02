@@ -1,4 +1,4 @@
-//! The older HTML page (`bicraft-cli view --ui html`, docs/dev/interface.md "The older HTML page") worked with a
+//! The older HTML page (`bicraft-cli view --ui html`, docs/dev/viewer.md "The older HTML page") worked with a
 //! mouse in a real browser, and read in every setting of contrast a system has. Its pictures are compared
 //! with one another, in one run and on one machine: what a click changes and what it leaves, and the page as it
 //! was once the click is undone. So no picture is kept, and no machine has pictures of its own.

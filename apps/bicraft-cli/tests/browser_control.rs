@@ -617,6 +617,9 @@ fn pressed_page(which: Which, tmp: &TempDir) -> Option<(Kill, Agent, Box<dyn Pag
         shots: shots_dir(tmp, "keys"),
     };
     agent.wait_ready();
+    // the fixture has a group saved by BIcraft 0.9.0: what its reader has to say of it is shown over the page
+    let state = agent.call("ui.close", json!({"what": "dialog"}));
+    assert_eq!(state["dialog"], false, "{state}");
     page.eval("document.getElementById('bicraft_canvas').focus()");
     Some((server, agent, page))
 }
@@ -818,7 +821,7 @@ fn the_panes_are_elements_of_the_page_in_a_browser(which: Which) {
         "(window.tab = [...{WINDOW}.querySelectorAll('h2')].find(e => e.textContent === 'Page tabs')
          .nextElementSibling.nextElementSibling, window.tab.focus(), window.tab.click())"
     ));
-    page.until("window.tab.getAttribute('aria-pressed') === 'true'");
+    page.until("window.tab.getAttribute('aria-current') === 'true'");
     assert!(
         page.eval(&format!(
             "{WINDOW}.textContent.includes('Report page: ' + window.tab.textContent)"

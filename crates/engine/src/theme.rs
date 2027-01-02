@@ -1,4 +1,4 @@
-//! Theme and formatting for the live-viewer snapshot (M8.2, `docs/dev/interface.md`, "Formatting keys for the
+//! Theme and formatting for the live-viewer snapshot (M8.2, `docs/dev/viewer.md`, "Formatting keys for the
 //! renderer").
 //!
 //! Role: convert theme colour

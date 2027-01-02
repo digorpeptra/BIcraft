@@ -391,6 +391,9 @@ culture of the host locale (the renderer: the UI language): `416,198.52` in Engl
 `416 198,52` in French (a no-break space groups the thousands), as Waterfall+'s axis already did
 and as the runtime's `formatNumber` writes tooltips.
 
+Since 2.7.0.0 a value is written in the format of its column where none is its own, in the labels, on the axes and in the facets' names: a share in `0%` is `24%`, and a year in
+`0` is `2017`, a number used as a name included. The nineteen visuals do the same; a colour given to the name `2,017` before is still found.
+
 **Seen in Desktop** (2.160.1151.0, French UI, 2026-11-25): a PBIX written by BIcraft with a
 scatter chart over two measures switched to the Spec visual (`visual.set_type`) and a Spec visual
 over one measure, both with the data labels' text size set to 18 through `visual.format`

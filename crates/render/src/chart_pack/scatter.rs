@@ -1779,11 +1779,13 @@ fn heat_cells(
     filled.most = heat.fullest;
     let last = inks.map_or(0, |l| l.len().saturating_sub(1));
     let some_lit = heat.cells.iter().any(|c| c.lit.is_some());
+    let mut left = 0usize;
     for (i, c) in heat.cells.iter().enumerate() {
         let (cx, cy) = heat.lattice.centre(c.at);
         // (an axis whose ends are set leaves out what is past them)
         let past = |v: f64, d: &Domain, s: Scale| !(-0.02..=1.02).contains(&s.place(v, d, 0.0, 1.0));
         if past(cx, &f.xd, f.scales[0]) || past(cy, &f.yd, f.scales[1]) {
+            left = left.saturating_add(c.n);
             continue;
         }
         let shape = heat.lattice.corners(c.at, 0.95).map(|(x, y)| (f.sx(x), f.sy(y)));
@@ -1832,6 +1834,7 @@ fn heat_cells(
         out.hit(-1, extra);
         out.prims.push(if lit { m } else { dim(m) });
     }
+    out.cuts.add(crate::heat::PAST, left);
     filled
 }
 

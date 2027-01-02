@@ -408,7 +408,7 @@ report's pages by themselves in a loop ([interface.md](interface.md#pages-that-t
 ## The reports of a workspace
 
 `crates/mcp/src/http/reports.rs`: what a reader may go to from the home of a phone
-([interface.md](interface.md#the-reports-of-a-server)). For readers only, every caller of a `--read-only` server among them: an
+([interface.md](browser-app.md#the-reports-of-a-server)). For readers only, every caller of a `--read-only` server among them: an
 editor and an embed token are refused (403).
 
 | Request, under `/w/<id>/view/` | Answer |

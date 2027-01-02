@@ -1,4 +1,4 @@
-//! Report images for the live viewer (M8, `docs/dev/interface.md`, "Images").
+//! Report images for the live viewer (M8, `docs/dev/viewer.md`, "Images").
 //!
 //! The snapshot names each image by a content hash (`{id, mime, width, height}`); the bytes are
 //! served apart by the viewer ([`Session::snapshot_assets`]), never inlined in the snapshot.

@@ -73,7 +73,7 @@ and its icon. The Visualizations pane lists them after Power BI's own types, whe
 | A role the visual does not have | refused by `visual.add` and `report.apply` without `force` |
 | A Spec visual without a spec | it starts with the template `bar`, which draws each value as its own series (`default_spec`) |
 | A save of an edited report | `drop_unused` takes away the package of a BIcraft visual that nothing uses any more. A save that fails puts it back |
-| `report.custom_visuals` | lists them in `bicraft`: `embedded`, `embedded_version`, `current`, `used_by` |
+| `report.custom_visuals` | lists them in `bicraft`: `embedded`, `embedded_version`, `current` (the very package of this build), `used_by` |
 | A legacy report (`Report/Layout`) | refused: convert it first |
 
 A package that `visual.import_custom` brought under another guid is never touched.

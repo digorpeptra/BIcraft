@@ -137,6 +137,16 @@ item against `ROADMAP.md` before you start on it.
 
 ## P0: blocks a common workflow
 
+### G1371. Five browser tests fail in Chromium (2026-12-31, closed 2027-01-02)
+
+- **What.** `shift_f10_opens_a_visuals_menu_at_every_press_in_a_browser`, `the_app_has_its_keys_before_the_browser`, `the_page_says_what_the_focus_reached_in_a_browser` and `the_panes_are_elements_of_the_page_in_a_browser` open `visuals.pbip` of the layout oracle, which has a group saved by BIcraft 0.9.0: the window "Import notes" covers the page and takes their keys.
+- **Why it matters.** The nightly browser job would be red from its first run, and a true fault of the keyboard would hide behind it.
+- **Left.** `pressed_page` in `apps/bicraft-cli/tests/browser_control.rs` opens a file without notes, or closes them before the first key: `ui.close` of the control channel has no word for that window (`crates/ui/src/control.rs`), which an agent lacks too. Seen in Chromium: `cargo test -p bicraft-cli --test browser_control -- --ignored chromium::` with `BICRAFT_CHROMIUM` and the app built by `cargo xtask webui`.
+- **Priority.** P3.
+- **Before 2027-01-01:** [the former entry](gaps-told.md#g1371-five-browser-tests-fail-in-chromium-2026-12-31).
+- **Closed (2027-01-02, lot `tidied-up`).** `ui.close` of the control channel takes `dialog`, any window over the app, closed as its reader's Escape does, and `ui.inspect` says whether one is open (`close_top`, `crates/ui/src/keyboard.rs`): an agent no longer stays in front of a window without a word of its own. `pressed_page` closes the notes so. Test over every dialog of the app: `an_agent_closes_every_dialog`.
+  Behind the notes, `the_panes_are_elements_of_the_page_in_a_browser` still asked a page tab for `aria-pressed`, where the app says `aria-current` since 2026-12-25: the test was behind. In Chromium 29 of the 30 tests pass; the last is [G1441](../gaps-open.md#g1441-a-file-shown-in-the-browser-whose-save-says-that-no-model-is-open-once-2027-01-01). Firefox and WebKit were not there.
+
 ### G1494. By day and land under a filter on pairs of a land and a year, the days of pairs left out have a row (2027-01-01, closed 2027-01-01)
 
 - **What.** Seen beside Power BI Desktop 2.161.851.0 on 2027-01-01, by day and land under PAIRS (the year is filtered, not grouped). Desktop gives only the days of a kept pair: FR 2007, DE 2008, FR 2009, 981 rows with forms 1, 2, 3 and 5, 923 with form 4. Ours also gives days of FR in 2008 and of DE in 2009, with an empty `[Total]` and a running total: 1,712 rows, and 1,199 with form 4. On the rows both give, forms 1 to 4 are equal; form 5 is 40 too high on the 365 days of FR in 2009.
@@ -150,6 +160,118 @@ item against `ROADMAP.md` before you start on it.
   The drawn questions against the general evaluator (`groups_beside_pairs_*`) passed without the correction too, both being wrong alike: they guard that the ways stay alike.
 - **Speed.** Without a filter on columns of several tables the new code returns before it reads anything. The engine's work, counted on its sixty questions (`work_counts`), is within the reviewed counts.
 - **Not told** by these answers: [G1495](../gaps-open.md#g1495-which-groups-power-bi-desktop-lists-beside-pairs-where-its-answers-of-g1494-do-not-tell-2027-01-01).
+
+### G1501. Filters on columns of one table are not made one, as the model's value filter behavior says (2027-01-01, closed 2027-01-01)
+
+- **What.** Microsoft's page [value filter behavior](https://learn.microsoft.com/power-bi/transform-model/value-filter-behavior) (read 2027-01-01): with the setting *Automatic*, the default, or *Coalesced*, filters on several columns of one table become one filter of the combinations that exist. Under a year and two colours of which one was not sold that year, `CALCULATE([m], ALL(Catalog[Year]))` counts the other colour alone: 5 in its example. With *Independent* it is 6.
+- **Here, until that day.** The setting was read and written (`valueFilterBehavior`), and the engine never used it: every model was read as *Independent*. Models made by BIcraft are set to *independent*, so theirs is right; an older `.pbix` without the setting may show another figure than Power BI.
+- **Asked of Power BI Desktop 2.161.851.0, 2027-01-01**, with the three settings (model at level 1702). A table `'Catalog'` of our own (year, colour, product) and its sales `Sold`, each row a power of ten so that a sum names its rows: 2023 Red A 1, 2024 Red A 10, 2024 Red B 100, 2023 Blue A 1000, 2022 Blue B 10000, 2024 Green A 100000, 2023 Green B 1000000. Filters: the year 2024, and Red and Blue; no Blue in 2024. 111 is Red in every year, 11111 is Red and Blue. `ALL('Catalog'[Year])`, `REMOVEFILTERS('Catalog'[Year])` and `ALLEXCEPT('Catalog', 'Catalog'[Colour])` gave the same figure in every line; `[m]` alone is 110.
+
+  | Setting | Question (the three measures) | Desktop | BIcraft |
+  |---|---|---|---|
+  | automatic, coalesced | `SUMMARIZECOLUMNS`, two `TREATAS`, by year | **111** | 11111 |
+  | independent | the same | 11111 | 11111 |
+  | automatic, coalesced | the same, no group | **111** | 11111 |
+  | independent | the same, no group | 11111 | 11111 |
+  | automatic, coalesced | a page: two slicers, a card for each measure | **111** | not drawn |
+  | independent | the same page | 11.11K | not drawn |
+  | automatic, coalesced | the colours under `ALL('Catalog'[Year])`, no group | **Red** | Blue, Red |
+  | independent | the same | Blue, Red | Blue, Red |
+  | all three | by colour; by year and colour | Red 111, no row for Blue | the same |
+  | all three | by year, the filter on the colours alone | 11111 each year | the same |
+  | all three | the two filters in `CALCULATETABLE(ROW(…), …)`, in one `CALCULATE`, or one `CALCULATE` in another | 11111 | the same |
+
+  The same on two tables (`Years`, `Colours`, and the facts `Star` with the same rows):
+
+  | Setting | Question (the three measures) | Desktop | BIcraft |
+  |---|---|---|---|
+  | all three | by year; no group; `CALCULATETABLE`; one `CALCULATE`, or one in another | 11111 | the same |
+  | all three | by colour; by year and colour | Blue 11000, Red 111 | the same |
+  | all three | by year, the filter on the colours alone | 11111 each year | the same |
+  | all three | the page with two slicers | 11.11K | not drawn |
+
+- **The rule, deduced.** *Automatic* and *coalesced* were alike in every question. With them, the filters given to `SUMMARIZECOLUMNS` (so those of slicers) on columns of **one table** become one filter, of the combinations that exist in the table. Not made one: filters on two tables, the filters of `CALCULATE` and `CALCULATETABLE`, and a filter with the group of a cell when it is alone on its table. A second effect of the setting, on a filter that has several columns to begin with, whatever their tables, is in [G1489](../gaps-open.md#g1489-what-power-bi-desktop-answers-to-allselected-beside-pairs-where-the-questions-of-g1487-do-not-tell-2027-01-01): in a cell it keeps the rows of the cell alone. With *independent* neither happens.
+- **Left uncertain.** A model where *automatic* and *coalesced* differ was not found. Not asked: filters of the filters pane (report, page, visual), a filter on a measure, two tables linked one to the other (a product and its category), three columns, a role's filter, DirectQuery.
+- **Closed** on branch `claude/filters-as-the-model-says`: both effects, by the model's setting, in one place (`crates/engine/src/preview_eval_as_one.rs`) for queries, every kind of visual and its totals, exports and live sources. Each line of the tables above is a case of `crates/engine/tests/documented/desktop.json` (`catalog`, `catalog-coalesced`, `catalog-independent`). The rule: [dax-functions.md](../formats/dax-functions.md#filters-given-to-a-query-and-the-models-value-filter-behavior-2027-01-01). What was not asked is in [G1503](../gaps-open.md#g1503-what-power-bi-desktop-was-not-asked-of-the-value-filter-behavior-2027-01-01), what no rule gives in [G1489](../gaps-open.md#g1489-what-power-bi-desktop-answers-to-allselected-beside-pairs-where-the-questions-of-g1487-do-not-tell-2027-01-01).
+  The second table of that day, on pairs and rows of the facts (`shop.bim`; *automatic* and *coalesced* alike):
+
+  | Setting | Question | Desktop | BIcraft |
+  |---|---|---|---|
+  | automatic, coalesced | 4. by land | DE **136**; FR **276.5** | 96; 316.5 |
+  | independent | 4. by land | DE 96; FR 316.5 | the same |
+  | automatic, coalesced | 4. by year | 2007 **316.5**; 2008 **96**; 2009 **316.5** | 412.5 three times |
+  | independent | 4. by year | 412.5 three times | the same |
+  | all three | 4. by land and year | DE 2008 **136**; FR 2007 and 2009 **276.5** | 96; 316.5 twice |
+  | automatic, coalesced | 5. running total, `Sales[Qty] > 1` | DE 2008 96; FR 2007 80.5; FR 2008 **40**; FR 2009 **16** | 96; 80.5; 120.5; 136.5 |
+  | independent | 5. | 96; 80.5; 120.5; 136.5 | the same |
+  | automatic, coalesced | `CALCULATE([Total], ALL(Cal))` by year under PAIRS | 2007 **316.5**; 2008 **96**; 2009 **316.5** | 412.5 three times |
+  | independent | the same | 412.5 three times | the same |
+  | automatic, coalesced | `CALCULATE([Total], ALL(Cal))` by land and year, `Sales[Qty] > 1` | DE 2008 96; FR 2007 **80.5**; FR 2008 **40**; FR 2009 **16** | 96; FR 136.5 three times |
+  | independent | the same | 96; FR 136.5 three times | the same |
+
+- **The rule, deduced.** The first rule above (in a cell, a filter on several columns has the rows of the cell alone) holds where the setting is *automatic* or *coalesced*, on the facts' rows too, and without `ALLSELECTED` or an iterator; with *independent* the filter stays whole. It gives every answer of the table but two: by land DE 136 (automatic), and by land and year, which no setting changes.
+- **Answers followed already that an *independent* model does not give.** The 41 cases of G1487, G1489 and G1494 on `shop.bim` come from a model without the setting. Asked again of the *independent* copy, 32 are as before and as BIcraft; the four questions above make four more, and these five are of the first kind of model only, where BIcraft gives the figure of *automatic* to every model, those it makes itself included:
+
+  | Case of `desktop.json` | Desktop, automatic | Desktop, independent | BIcraft |
+  |---|---|---|---|
+  | `days-selected-under-facts-by-land` (this branch) | DE 2; FR 4 | 6; 6 | 2; 4 |
+  | `days-selected-under-facts-by-land-and-year` (this branch) | DE 2; FR 4 each year | DE 3; FR 6 each year | 2; 4 |
+  | `pairs-of-two-tables-by-land-running`, FR (G1487) | 276.5 | 316.5 | 276.5 |
+  | `pairs-of-one-table`, `COUNTROWS(ALLSELECTED(Cal[Year]))` (G1487) | 1 | 2 | 1 |
+  | `days-of-kept-pairs-selected` (G1494), FR, last day of 2009 | not read: only the 981 rows were kept | 316.5 (981 rows; 365 days differ, all FR in 2009) | 276.5 |
+
+### G1406. Five visuals ignore the fixed format of a measure (2026-12-31, closed 2027-01-01)
+
+- **What.** A share whose measure has the format `0%` is labelled `0.24` by BIcraft Bullet; Spec writes `7` and `6.10` side by side for a measure in `0.0`, and `2,017` for a year whose column is in `0`. Histogram, Box Plot and Dumbbell take the same path. Only a dynamic format string is followed, value by value.
+- **Why it matters.** Every share and every amount with a currency is written otherwise than in the card beside it.
+- **Left.**
+  - Give the layouts the column's format when a value has none of its own, in the labels and on the value axis: `own`, near `has_own_formats`, in `crates/render/src/bvis.rs`, `formats` in `spec.rs`, and their twins `crates/engine/src/bvis/common.ts` and `spec_visual/visual.ts`.
+  - Golden cases of the five visuals, then a test that walks every BIcraft visual with a measure in `0%`.
+- **Meanwhile.** A dynamic format string on the measure gives the right text.
+- **Priority.** P2.
+- **Before 2027-01-01:** [the former entry](gaps-told.md#g1406-five-visuals-ignore-the-fixed-format-of-a-measure-2026-12-31).
+- **Done (2027-01-01, branch `claude/own-visuals-exact`).** Read again first: Bullet, Histogram, Box Plot and Dumbbell already followed the format since G1220; the Spec visual did not. Looked for elsewhere, it was wider than its entry: a **number used as a name** (a year in `0`) was written `2,017`
+  in every one of the nineteen visuals, and the days and scale of the Calendar, the Org Chart, the Map and the numeric axis of Line / Area+ ignored a fixed format. All follow it now, in labels, axes, legends and tooltips, in both drawers; a colour given by name to `2,017` is still found for `2017`.
+  Test: `every_visual_writes_a_share_and_a_year_as_their_formats_say`, which walks the nineteen visuals with a measure in `0%` and a year in `0`. Not seen in Power BI Desktop.
+
+### G1370. The word under a ring's total is cut while there is room (2026-12-31, closed 2027-01-01)
+
+- **What.** The word under a ring's total is cut with an ellipsis where a smaller size would hold: `docs/images/visuals/icons-ring.png`, first ring, reads "Producti…".
+- **Why it matters.** It is the one word that says what the large figure is.
+- **Left.** In `middle` (`crates/render/src/chart_pack/ring.rs`) the name has the size of the other names and is cut by `room::name` to two thirds of the hole. Try smaller sizes, down to the smallest text BIcraft draws, before it is cut; the same in its twin `crates/engine/src/chart_pack/ring.ts`, then draw the pictures again. Check the gauge and the card for the same.
+  A test: a hole where the word holds at a smaller size shows it whole, in both.
+- **Priority.** P3. S.
+- **Before 2027-01-01:** [the former entry](gaps-told.md#g1370-the-word-under-a-rings-total-is-cut-while-there-is-room-2026-12-31).
+- **Done (2027-01-01, branch `claude/own-visuals-exact`).** The word under a ring's total and the labels of a card are written smaller, 8 px at least, before they are cut, in both drawers; one that no size holds keeps its size and its ellipsis. The gauge was right: it takes its shorter words. Test: `a_word_is_written_smaller_before_it_is_cut`.
+  The pictures of the documentation were not drawn again.
+
+### G1407. Settings a careful page misses (2026-12-31, closed 2027-01-01)
+
+- **What.** Met while composing the showcase reports; each would serve any report.
+- **Why it matters.** The author has to go round each with a calculated column or a sentence.
+- **Left.**
+  - **Box Plot, order of the boxes.** A sort by the measure orders the boxes by their best sample, not by the middle value drawn. `crates/render/src/bvis_box.rs`, `crates/engine/src/bvis/box_plot.ts`.
+  - **Card, ranking.** The column of the gap to the first cannot be left out in a wide visual (`wg`, `crates/render/src/chart_pack/ranking.rs`, `table_pack/ranking.ts`).
+  - **Calendar Heatmap.** A limit of the author's (20 and 45 µg) marked on the legend. `crates/render/src/chart_pack/calendar.rs`.
+  - **Histogram, durations.** The axis writes 3.5 for 3 h 30. `crates/render/src/bvis_histogram.rs`.
+- **Done (2027-01-01, branch `claude/figures-right-again`).** A histogram whose size makes more than 200 classes takes the least multiple of it that makes 200 or fewer, so that the classes stay on the steps of the data and none has false peaks. Both drawers, BIcraft Histogram 2.6.1.0; `widened_bins_fall_on_the_steps_asked`.
+- **Priority.** P3.
+- **Before 2027-01-01:** [the former entry](gaps-told.md#g1407-settings-a-careful-page-misses-2026-12-31).
+- **Done (2027-01-01, branch `claude/own-visuals-exact`).** Four settings, in both drawers and both Format panes, each off by default: `box.order` (the groups from the highest or the lowest of the value marked in their middle; `boxes_are_in_the_order_of_their_middles`), `ranking.gap`
+  (`a_ranking_goes_without_the_gap_to_the_first`), `legend.limit1` and `limit2` of the Calendar (`a_calendars_scale_marks_the_authors_limits`; a limit outside the values is not drawn), `bins.time` of the Histogram (3.5 hours is `3:30` on the axis and in the tooltip; `durations_are_hours_and_minutes_on_the_axis`).
+  Not seen in Power BI Desktop.
+
+### G1449. The ready-made reports in the fonts they name: what is left (2027-01-01, closed 2027-01-01)
+
+- **What.** Two drawings seen while the ready-made reports were given room for the fonts they name.
+- **Why it matters.** Both are in what a visitor looks at first.
+- **Left.**
+  - **A figure past its card.** Page 40 of `examples/inspiration.json`, Comic look: `3,091` passes the edge in DejaVu Sans Bold, which stands for Arial Black on Linux. Render the page with the fonts of Linux alone; the figure of a card should shrink to its room, whatever the font. Look for the cause in the card's drawer before the example.
+  - **A name cut with room beside it.** `examples/visual-patterns.json`: the legend beside the ring writes *Succulents* shortened. Its width is asked in `crates/render/src/chart_pack/ring.rs` (`side_legend::width`); Power BI's drawing must agree.
+- **Priority.** P3.
+- **Before 2027-01-01:** [the former entry](gaps-told.md#g1449-the-ready-made-reports-in-the-fonts-they-name-what-is-left-2027-01-01).
+- **Done (2027-01-01, branch `claude/own-visuals-exact`).** The cause was in the drawers, not in the examples: the width of a figure was told without the font the identity names for it. A card, a ranking and a gauge measure it in that font and write the figure smaller, even where a size is set (`a_figure_stays_in_its_card_in_a_wide_font`).
+  The names beside a ring take up to half of the visual when that makes them whole; a name that no column holds takes no more than before (`a_name_beside_the_ring_is_whole_where_it_has_room`). The two example pages themselves were not drawn again.
 
 ### G1487. A filter on pairs of columns of two tables is undone by `ALLSELECTED` of one of them where the query has groups (2027-01-01, closed 2027-01-01)
 
@@ -1037,7 +1159,7 @@ Found by comparing visual calculations of dates with the same measures (G544).
   test alone was stopped after 90 seconds.
 - **Want.** Each measure's answer kept for the evaluation (its tables with it), and the work counted.
 - **Effort.** S (estimated). **Priority.** P2: a report whose measures are built on one another may never show.
-- **Done (2026-12-24).** The merge review ([G672](../gaps-open.md#g672-the-merges-of-24-december-after-eight-read-again-what-is-left-2026-12-24)) keeps what each measure is for the grouping, with its
+- **Done (2026-12-24).** The merge review ([G672](gaps-done.md#g672-the-merges-of-24-december-after-eight-read-again-what-is-left-2026-12-24-closed-2027-01-01)) keeps what each measure is for the grouping, with its
   tables; the same fault as in G666.
 
 ### G628. A top N filter over an aggregation table loses a row of columns alone (2026-12-24)
@@ -4998,7 +5120,7 @@ Found by the review of [G285](../gaps-open.md#g285-every-fast-path-gives-the-gen
   ([ALLNOBLANKROW](https://learn.microsoft.com/dax/allnoblankrow-function-dax)); `REMOVEFILTERS` and
   `ALLCROSSFILTERED` gave a table, which they are not; columns of two tables were read by one's rows. `ALL`,
   `ALLEXCEPT` and `REMOVEFILTERS` as filter arguments were right with one, several and all columns.
-  Left: [G545](../gaps-open.md#g545-two-readings-of-the-all-functions-not-observed-2026-12-24).
+  Left: [G545](gaps-done.md#g545-two-readings-of-the-all-functions-not-observed-2026-12-24-closed-2027-01-01).
 
 ### G452. Renaming a grouped column leaves its groups' definition with the old name (2026-12-23, closed 2026-12-24)
 
@@ -5390,7 +5512,7 @@ without that work too.
 - **Effort.** S.
 - **Closed (2026-12-24, branch `claude/kept-rows-and-stale-gaps`).** The same fault as G662, mended by G672 (`Engine::empty_measure`, commit 08d0468b), in the rows a cell keeps too
   (`reads_rows_of`). Its test passes on the merged tree. The like walk left, `over_row_at`, is in
-  [G672](../gaps-open.md#g672-the-merges-of-24-december-after-eight-read-again-what-is-left-2026-12-24).
+  [G672](gaps-done.md#g672-the-merges-of-24-december-after-eight-read-again-what-is-left-2026-12-24-closed-2027-01-01).
 
 ### G685. Measures nested a thousand deep do not finish (2026-12-24, closed 2026-12-24)
 
@@ -6515,7 +6637,7 @@ Found by [G285](../gaps-open.md#g285-every-fast-path-gives-the-general-evaluator
   [has none](https://learn.microsoft.com/power-bi/transform-model/desktop-relationships-understand) ("Limited relationships").
 - **Found** by the judge of [G1006](#g1006-answers-judged-by-engines-that-share-nothing-with-ours-2026-12-28-closed-2027-01-01) once it drew roles: 18 of 1,078 questions, and 21 of 900 answers that changed with the hidden rows. None after.
 - **Done (2026-12-28, branch `claude/judge-roles`).** The blank row of a many side follows the other side's; a table that is not the one side has none. Tests, seen failing: `a_role_two_tables_away_keeps_no_row_without_a_match` (1,101 for 1), `a_role_over_many_to_many_keeps_no_row_without_a_match` (1,101 for 1).
-- **Left.** What Desktop says: [G1053](../gaps-open.md#g1053-roles-and-rows-without-a-match-the-questions-for-desktop-2026-12-28). Whether the published versions need a private advisory ([SECURITY.md](../../SECURITY.md)) is the maintainers' to decide.
+- **Left.** What Desktop says: [G1053](gaps-done.md#g1053-roles-and-rows-without-a-match-the-questions-for-desktop-2026-12-28-closed-2027-01-01). Whether the published versions need a private advisory ([SECURITY.md](../../SECURITY.md)) is the maintainers' to decide.
 
 ### G1039. `ALLSELECTED()` inside a calculation item (2026-12-28, closed 2026-12-29)
 
@@ -6863,7 +6985,7 @@ Found by [G285](../gaps-open.md#g285-every-fast-path-gives-the-general-evaluator
   - **0.15.2 showed one that is refused**: a constant alone, 1 million rows. It listed the pairs that have a reading, though it crosses the members where they are few (1,500 of 1,500, but 57 of 85,500 past its limit). The refusal is right.
   - **Three faults of the lot itself**, never merged, found by the drawn tables: with a table without rows the crossing is empty, and shown; telling was charged to the work of the visual, which then lacked it; a few moments of three readings were enough to tell nothing.
   - Tests: `a_crossing_too_large_is_refused_before_its_rows_are_read` (by counts of listings and readings), `a_crossing_with_a_table_without_rows_is_not_refused`, `no_table_is_refused_that_its_rows_would_show` (drawn tables with and without what is told first, under roles, filters, any order and any limit).
-  - What is left: [G1190](../gaps-open.md#g1190-a-table-with-a-row-for-every-combination-what-is-left-2026-12-30).
+  - What is left: [G1190](#g1190-a-table-with-a-row-for-every-combination-what-is-left-2026-12-30-closed-2027-01-01).
 
 ### G1085. An agent on stdio that cancels a question waits for its end all the same (2026-12-29, closed 2026-12-29)
 
@@ -7001,7 +7123,7 @@ Found by the random comparison of G597.
   - The old evaluator is not changed. The random comparisons with it accept a difference when the plan, each result left its own type, has the evaluator's answer to the digit (`only_by_type`, `own_types`).
   - Tests, seen failing: `a_value_has_the_type_of_its_expression_whichever_is_taken` (each pair of six types in nine forms), `a_figure_is_rounded_by_the_type_of_its_expression`, `a_calculation_item_gives_one_type_too`, `a_visual_and_a_query_show_one_type`,
     `random_choices_have_the_type_of_the_rules` (against a reading of the rules that shares nothing with the engine).
-- **Left**, for Desktop: [G1056](../gaps-open.md#g1056-the-type-of-coalesce-divide-and-lookupvalue-of-two-number-types-2026-12-28).
+- **Left**, for Desktop: [G1056](gaps-done.md#g1056-the-type-of-coalesce-divide-and-lookupvalue-of-two-number-types-2026-12-28-closed-2027-01-01).
 
 ### G1289. A short answer without `ORDER BY` comes in another order when memory is short (2026-12-30, closed 2026-12-30)
 
@@ -13239,7 +13361,7 @@ Found by the bench on real public data: the register of the Landsat scenes (9.6 
 - **Where.** `crates/vertipaq/src/textpool.rs`, `growing.rs`, `coded.rs`, `crates/parquet/src/typed.rs`, `crates/pbix/src/structural.rs`,
   `crates/engine/src/read_rows.rs`, `preview_store_values.rs`.
 - **Effort.** L (estimated). **Priority.** P2.
-- **Closed 2027-01-01** (lot `sorted-a-second-time`). What the entry left was done by later lots: codes wait until a question asks for them (G927), numbers of many values take eight bytes (numpool.rs, G844), the encoded files go to a temporary file (G438), an end of the order no longer ranks the texts (docs/dev/engine.md "Sorts and first values", end_code), the "one" side of a relationship is told from the codes (check_one_side, crates/engine/src/preview.rs:1036)
+- **Closed 2027-01-01** (lot `sorted-a-second-time`). What the entry left was done by later lots: codes wait until a question asks for them (G927), numbers of many values take eight bytes (numpool.rs, G844), the encoded files go to a temporary file (G438), an end of the order no longer ranks the texts (docs/dev/column-store.md "Sorts and first values", end_code), the "one" side of a relationship is told from the codes (check_one_side, crates/engine/src/preview.rs:1036)
 
 ### G927. An imported column made ready when a question reads it: what is left (2026-12-27, closed 2027-01-01)
 
@@ -13827,7 +13949,7 @@ The code passes with Rust 1.99.1 and 1.100.1 ([ci.md](ci.md#the-next-rust-2026-1
   been opened there (whether the host lets the wheel and a drag through in its editing view, the
   bars, a photo's drawing); high contrast is in [G105](../gaps-open.md#g105-bicrafts-own-visuals-one-look-at-all-of-them-in-desktop-2026-11-23). A photo stands as its camera was held since
   2027-01-01 (EXIF, `crates/render/src/photo.rs`), here and in image visuals. Without Desktop: the live viewer's HTML page draws a large tree whole, as small as it takes, because it
-  cannot redraw one that is moved (not taken up: that page goes in 0.17.0, [interface.md](../dev/interface.md#the-older-html-page)); in the app's Report view a drag moves the visual, not its tree
+  cannot redraw one that is moved (not taken up: that page goes in 0.17.0, [interface.md](../dev/viewer.md#the-older-html-page)); in the app's Report view a drag moves the visual, not its tree
   (the bars, the wheel and focus mode move it); BIcraft has no SVG export of a page, so none was
   checked.
   Earlier "Left" lines on images, drag, the spread and the series colours are superseded.
@@ -15118,3 +15240,99 @@ Found by the nightly comparisons at full length
 - **Where.** `crates/engine/tests/report/`.
 - **Priority.** P1.
 - **Closed (2027-01-01).** All of them pass on `day-0163` at f9b32a35d and since, in the runs of every test on Linux, Windows and macOS: what they found was corrected by G1487, G1494 and the lots joined since. The same as [G1463](gaps-done.md#g1463-seven-tests-of-the-engine-fail-at-ffd65398a-2027-01-01-closed-2027-01-01).
+
+### G1190. A table with a row for every combination: what is left (2026-12-30, closed 2027-01-01)
+
+- **What.** A measure that has a value without a row (`AVERAGE(…) + 1`, `COALESCE(…, 0)`, a text, a rank) gives a table a row for every crossing. Past 5 million, a table whose columns of one table come apart in the visual's order (moment, sensor, pressure) is refused, at once, naming the measure and what to write.
+- **Why it matters.** The user sees a refusal where the first 1,000 rows could be read.
+- **Left.**
+  - Show its first rows, as where the columns stand together. `Walk::blocks` (`preview_eval_first.rs`) reads the rows of the table once for each combination of the columns before, though the pressures of a moment are the same for every sensor: one reading could give those of the first moments.
+- **Priority.** P3.
+- **Before 2027-01-01:** [the former entry](gaps-told.md#g1190-a-table-with-a-row-for-every-combination-what-is-left-2026-12-30).
+- **Done 2027-01-01** (lot `long-tables-again`). The reading that finds the pressures of one moment gives those of the moments after it too, and they serve every sensor (`Ahead`, `Level::read_ahead`, `preview_eval_first.rs`). The refusal told before any row is read stays where the rows cannot be read once for each time that the order comes back to their table: some 200 million of them.
+  Test `a_crossing_whose_columns_come_apart_reads_its_rows_a_few_times`. Power BI Desktop's answer to these tables was not seen.
+
+### G835. Saving a table just imported reads its file again (2026-12-26, closed 2027-01-01)
+
+- **What.** A save of a `.pbix` takes the rows an import read, but only while the import still keeps them: the first question about the table takes them for itself (`read_rows.rs`, "They are given once"), and a save after it runs the table's query again.
+- **Why it matters.** Import a large file, look at a visual, save: the usual order is the slow one.
+- **Left.**
+  - `preview_store.rs` (`read_table`) gives its rows back to the save when every source has the size and time it had (`read_rows::reads`), the file the same to the byte as today's. Calculated columns, several partitions and the memory limit need the care a refresh takes. To see it fail: import a CSV, ask a sum, count the reads of the file during `file.save`.
+- **Priority.** P3.
+- **Before 2027-01-01:** [the former entry](gaps-told.md#g835-saving-a-table-just-imported-reads-its-file-again-2026-12-26).
+- **Done 2027-01-01** (lot `long-tables-again`). A save takes the rows from what the question made of them, when the query, the options, the size and the time of every file are those of the import (`ReadRows::taken`, `read_rows.rs`). The columns written are the same to the byte. The file is read again where two numbers that the query tells apart are one in the model, where the question's table is gone,
+  for several partitions, or without room in the memory for the rows once more. Calculated columns are computed by the save as before. Tests `a_save_after_a_question_writes_the_same_columns`, `a_save_writes_the_rows_an_import_read`.
+
+### G545. Two readings of the `ALL` functions not observed (2026-12-24, closed 2027-01-01)
+
+- **What.** Two rules on filters over several columns that no page states. BIcraft follows one reading of each, by every way of evaluating.
+- **Why it matters.** Both change a figure: a share of what is selected, a list under pairs.
+- **Left, in Desktop's DAX query view.**
+  - **`ALLSELECTED` of several columns under a filter on another.** `crates/engine/tests/documented/shop.bim` converted to a PBIX: a slicer `Cal[Year] = 2024` and a table by `Town[Shop]` of `CALCULATE([Total], ALLSELECTED(Town[Land], Town[Shop]))` beside `ALLSELECTED(Town)`. Ours: the combinations left by every outer filter, as for one column (`crates/engine/src/preview_eval_context.rs`). Same value as `ALLSELECTED(Town)`: close; another: filters on other columns are not kept. In a query that lists the values, 2 says ours is right, 4 that they are not.
+  - **A filter over columns of several tables, and a table that leads to some of them only** (was G642). A star `Sales`, `Product[Class]`, `Store[Town]`: `EVALUATE CALCULATETABLE(VALUES(Product[Class]), TREATAS({("A", "Lyon"), ("B", "Oslo")}, Product[Class], Store[Town]))`, and `COUNTROWS(Product)` under the same. Ours: classes A and B, each table filtered by its part (`crates/engine/src/preview_eval_together.rs`). Every class: the part is not applied; only pairs that have sales: it is read through the facts.
+- **Known.** One column and a whole table: [what `ALLSELECTED` goes back to](../formats/dax-functions.md#what-allselected-goes-back-to-2026-12-29). Pairs across a bridge were answered (2026-12-29).
+- **Answered (Power BI Desktop 2.161.851.0, 2027-01-01, asked through the public client on its local port).** The filter over columns of two tables is as ours (classes A and B, 2 rows of each). `ALLSELECTED(Town[Land], Town[Town])` beside `ALLSELECTED(Town)`: the same sums and counts under `Cal[Year] = 2008` in a table by town, as ours. **The list is not as ours:** under `Town[TK] IN {1, 3}`, `COUNTROWS(ALLSELECTED(Town[Land], Town[Town]))` is 5 there and 2 here: the filter on another column of the same table is not kept. Left: that rule.
+- **Priority.** P3.
+- **Before 2027-01-01:** [the former entry](gaps-told.md#g545-two-readings-of-the-all-functions-not-observed-2026-12-24).
+- **Done 2027-01-01** (lot `as-desktop-answers`). The list follows: a filter on another column of the same table is not kept by `ALLSELECTED` of several columns as a table, in the general evaluator and the plan by blocks. As a filter of `CALCULATE` it was right. Left as they were, and asked in G1498: one column, other tables, window functions. Tests: the cases of `crates/engine/tests/documented/desktop.json`.
+
+### G1053. Roles and rows without a match: the questions for Desktop (2026-12-28, closed 2027-01-01)
+
+- **What.** Over two relationships that apply security both ways, one after the other, the far table keeps no blank member in BIcraft where the facts kept have no match in the table between; the facts stay in the totals. Read, not seen in Desktop. The other questions of roles were answered on 2026-12-29 and are as ours.
+- **Why it matters.** What a role shows. Ours hides, so nothing is told that should not be.
+- **Left**, on `crates/engine/tests/documented/linked.bim` (`bicraft-cli convert`): `Sales[Product]` to `Product[Id]` and `Product[Family]` to `Family[Id]` filtering both ways, "Apply security filter in both directions" on for the two, a role `Sales[Status] = "Lost"` whose one sale (100) has a product that `Product` does not hold.
+  As that role: `EVALUATE VALUES(Family[Name])` and `EVALUATE ROW("v", SUM(Sales[Qty]))`. Ours: no family, and 100. The other readings: a blank family beside the 100, or no 100.
+- **Where.** `crates/engine/src/preview_eval_rls.rs`; the answers go to `tests/documented/desktop.json`.
+- **Answered (Power BI Desktop 2.161.851.0, 2027-01-01, asked through the public client on its local port).** As the role "Lost": **one family, blank**, and 100. Ours: no family, and 100. Left: to show the blank member. Found beside it: Desktop refuses a model where a table that a role filters has a relationship with security both ways.
+- **Priority.** P3.
+- **Before 2027-01-01:** [the former entry](gaps-told.md#g1053-roles-and-rows-without-a-match-the-questions-for-desktop-2026-12-28).
+- **Done 2027-01-01** (lot `as-desktop-answers`). The blank member of the far table stays where the blank row of the table between is kept (`cross`, `crates/engine/src/preview_eval_rls.rs`, which imported tables and live sources share), under one role. Model `lost.bim`, two cases. Several roles: asked in G1498. Tests: the cases of `crates/engine/tests/documented/desktop.json`.
+
+### G1056. The type of `COALESCE`, `DIVIDE` and `LOOKUPVALUE` of two number types (2026-12-28, closed 2027-01-01)
+
+- **What.** An expression has [one type](../formats/dax-functions.md#one-type-for-an-expression), whichever result it takes. For these questions neither Microsoft's pages nor Desktop's recorded answers say which. BIcraft gives the first answer: each value keeps its own type.
+- **Why it matters.** It shows past the fourth decimal, once such a value is divided.
+- **Left**, each with `EVALUATE ROW("x", …)`; an amount divided has four decimals.
+
+  | | Question | Ours | The other reading |
+  |---|---|---|---|
+  | 1 | `COALESCE(2, CURRENCY(3)) / 7` | 0.285714… | 0.2857 |
+  | 2 | `COALESCE(IF(1 > 2, 1.5), CURRENCY(3)) / 7` | 0.4286 | 0.428571… |
+  | 3 | `COALESCE(CURRENCY(3), 1.5) / 7` | 0.4286 | 0.428571… |
+  | 4 | `DIVIDE(1, 0, CURRENCY(3)) / 7` | 0.4286 | 0.428571… |
+  | 5 | `DIVIDE(CURRENCY(1), 2, 1.5) / 7` | 0.0714 | 0.071428… |
+  | 6 | `LOOKUPVALUE(T[amount], T[key], 99, 2) / 7`, no row having 99 | 0.285714… | 0.2857 |
+  | 7 | `(IF(1 > 2, TRUE(), 2) + CURRENCY(1)) / 7` | 0.4286 | the truth and the 2 are one type |
+  | 8 | `MAXX({1, 2}, IF([Value] = 1, 4611686018427387905, CURRENCY(3)))` | that number | an error: no amount holds it |
+  | 9 | `AVERAGEX(Sales, RELATED(Prod[Price]) + Sales[Qty])`, a Currency price blank on every row, quantities 1, 1, 2 | 1.3333, imported and in DirectQuery | 1.3333333333333333 |
+- **Where.** `given_type` (`crates/engine/src/preview_eval_tables.rs`) for 1 to 5, 7 and 8; `looked_up` (`preview_eval_batch_functions.rs`) for 6.
+- **Answered (Power BI Desktop 2.161.851.0, 2027-01-01, asked through the public client on its local port).** 5 and 7 as ours. **1 and 6: 0.2857. 2, 3 and 4: 0.42857142857142855. 8: 3.** So one type is given to the whole expression, decided before the values are known: with `COALESCE(2, CURRENCY(3))` an amount, with a decimal number among the results a decimal number. Left: 9, not asked, and the correction.
+- **Priority.** P3.
+- **Before 2027-01-01:** [the former entry](gaps-told.md#g1056-the-type-of-coalesce-divide-and-lookupvalue-of-two-number-types-2026-12-28).
+- **Done 2027-01-01** (lot `as-desktop-answers`). `COALESCE` and `LOOKUPVALUE` have the one type of `IF`, `DIVIDE` that of its quotient, in the plan by blocks, the column store, visual calculations and the row-by-row evaluator; over DirectQuery a `DIVIDE` of an amount with a decimal alternate result is no longer sent. Question 8 stays as it is on purpose: 3 is the whole number gone round, and BIcraft gives the true one (G820). Question 9 goes to G1498. Tests: the cases of `crates/engine/tests/documented/desktop.json`.
+
+### G672. The merges of 24 December after eight, read again: what is left (2026-12-24, closed 2027-01-01)
+
+- **What.** A project opened over Desktop's `cache.abf` shows its stored rows under the names the model has now. When a rename rewrites the formula of a calculated column, that column and the calculated tables that read it are computed again, though their values are the same: the formulas are compared as text (`VertipaqStore::following`, `crates/engine/src/preview_store_names.rs`).
+- **Why it matters.** A calculated table whose DAX BIcraft refuses shows no rows after an innocent rename. The file keeps them, and Desktop's refresh gives them back.
+- **Left.** Compare the formulas after the renames, as an open PBIX does (`recalc::keeping_values`, used by `crates/engine/src/preview_stored.rs`). To see it fail: a project with a `cache.abf`, `Sales[Gross]` read by a calculated column, a calculated table over it that calls a refused function; `column.rename` of `Sales[Gross]`, then a question about the table. S to M.
+- **Priority.** P3.
+- **Before 2027-01-01:** [the former entry](gaps-told.md#g672-the-merges-of-24-december-after-eight-read-again-what-is-left-2026-12-24).
+- **Closed (2027-01-01, lot `saves-and-projects`).** It does not happen: a project over its `cache.abf` is read through the view of `newest_rows.rs`, which compares the formulas after the renames (`recalc::keeping_values`), as an open PBIX does; the comparison as text of `following` is met only where the file's own model cannot be read. Kept as a test, over a table that draws random numbers, in a PBIX and in a project: `a_rename_does_not_compute_calculated_tables_again`.
+
+### G1340. Seen in the code while its pages were written again (2026-12-31, closed 2027-01-02)
+
+- **What.** Small faults seen while the code's pages were written. None changes an answer.
+- **Why it matters.** A check that looks at the wrong thing lets a real fault through.
+- **Done (2027-01-01, lot `tidied-up`).** All but the theme schema:
+  - The smoke tests of the eight readers go through `testsupport/smoke.rs`, and every `fuzz_smoke` is in the night run: `every_smoke_test_runs_longer_at_night` fails on a crate left out (36 were).
+  - The night counts found one disagreement at once: a damaged column of Parquet that says it is always null was refused by one of the two readings (`what_an_always_null_column_holds_is_not_read`).
+  - `kept_files` fuzzes the facts of columns too, and the records of what a refresh read.
+  - The catalogue test tolerates no refusal: none of the 2,945 questions it asks is refused.
+  - `ui methods` names every key of `ui.set`, held by a test.
+  - The pictures of the HTML page are made once somebody opens that page, not at each publication for the app.
+  - The comments are up to the code.
+- **Done (2027-01-01, lot `own-visuals-exact`).** `REPORT_THEME_SCHEMA_VERSION` is `2.159`, the version of the file kept, which a test reads from its name (`the_theme_schema_is_that_of_the_file_kept`).
+- **Priority.** P3.
+- **Before 2027-01-01:** [the former entry](gaps-told.md#g1340-seen-in-the-code-while-its-pages-were-written-again-2026-12-31).
+- **Closed (2027-01-01).** All of its points are done, in the lots `tidied-up` and `own-visuals-exact`.

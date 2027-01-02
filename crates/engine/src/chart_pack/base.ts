@@ -528,6 +528,7 @@ export abstract class PackVisual {
         // a data view cut by Power BI, and what the layout leaves out, are said under the drawing
         input.unread = unreadOf(this.dataView);
         input.notAdding = notAdding(this.dataView);
+        input.$most = MAX_PRIMS;
         const out = this.turn(input, said(input, this.w, this.h, this.maxRows(), (i, w, h) => this.layout(i, w, h)));
         this.frame.told(out.zones);
         const shape = svgOf(this.w, this.h, this.sheet.name);
@@ -548,7 +549,11 @@ export abstract class PackVisual {
             solid[i] = true;
         }
         const prims = out.prims;
-        for (let i = 0, n = 0; i < prims.length && n < MAX_PRIMS; i++, n++) {
+        for (let i = 0, n = 0; i < prims.length && n < 2 * MAX_PRIMS; i++, n++) {
+            if (prims[i].left) {
+                shapes.push(null);
+                continue;
+            }
             const end = contrast ? i : runOf(prims, i, hitPrims);
             if (end > i) {
                 const one = decorate(shape, prims[i], runShape(prims.slice(i, end)));

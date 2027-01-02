@@ -59,6 +59,15 @@ pub struct LongRun {
     pub env: &'static [(&'static str, &'static str)],
 }
 
+/// The `fuzz_smoke` binary of `package`, with the count of inputs in `env`.
+const fn smoke(package: &'static str, env: &'static [(&'static str, &'static str)]) -> LongRun {
+    LongRun {
+        package,
+        filter: "binary(fuzz_smoke)",
+        env,
+    }
+}
+
 /// Longer runs of the gate's loops. `BICRAFT_FUZZ_SMOKE_ITERS` sets the mutated inputs of every
 /// target of a `fuzz_smoke` binary (each target's gate count is in its `smoke::run` call); the
 /// value is about ten times the largest gate count of the binary.
@@ -281,61 +290,17 @@ pub const LONG_RUNS: &[LongRun] = &[
         env: &[("BICRAFT_DAY_ROUNDS", "60")],
     },
     // The readers, given hostile bytes.
-    LongRun {
-        package: "bicraft-abf",
-        filter: "binary(fuzz_smoke)",
-        env: &[("BICRAFT_FUZZ_SMOKE_ITERS", "150000")],
-    },
-    LongRun {
-        package: "bicraft-dax",
-        filter: "binary(fuzz_smoke)",
-        env: &[("BICRAFT_FUZZ_SMOKE_ITERS", "400000")],
-    },
-    LongRun {
-        package: "bicraft-layout",
-        filter: "binary(fuzz_smoke)",
-        env: &[("BICRAFT_FUZZ_SMOKE_ITERS", "6000")],
-    },
-    LongRun {
-        package: "bicraft-mcp",
-        filter: "binary(fuzz_smoke)",
-        env: &[("BICRAFT_FUZZ_SMOKE_ITERS", "20000")],
-    },
-    LongRun {
-        package: "bicraft-metadata",
-        filter: "binary(fuzz_smoke)",
-        env: &[("BICRAFT_FUZZ_SMOKE_ITERS", "60000")],
-    },
-    LongRun {
-        package: "bicraft-opc",
-        filter: "binary(fuzz_smoke)",
-        env: &[("BICRAFT_FUZZ_SMOKE_ITERS", "500000")],
-    },
-    LongRun {
-        package: "bicraft-pbir",
-        filter: "binary(fuzz_smoke)",
-        env: &[("BICRAFT_FUZZ_SMOKE_ITERS", "6000")],
-    },
-    LongRun {
-        package: "bicraft-pbix",
-        filter: "binary(fuzz_smoke)",
-        env: &[("BICRAFT_FUZZ_SMOKE_ITERS", "30000")],
-    },
-    LongRun {
-        package: "bicraft-sqlite",
-        filter: "binary(fuzz_smoke)",
-        env: &[("BICRAFT_FUZZ_SMOKE_ITERS", "150000")],
-    },
-    LongRun {
-        package: "bicraft-tmdl",
-        filter: "binary(fuzz_smoke)",
-        env: &[("BICRAFT_FUZZ_SMOKE_ITERS", "100000")],
-    },
-    LongRun {
-        package: "bicraft-tmsl",
-        filter: "binary(fuzz_smoke)",
-        env: &[("BICRAFT_FUZZ_SMOKE_ITERS", "200000")],
-    },
+    smoke("bicraft-abf", &[("BICRAFT_FUZZ_SMOKE_ITERS", "150000")]),
+    smoke("bicraft-dax", &[("BICRAFT_FUZZ_SMOKE_ITERS", "400000")]),
+    smoke("bicraft-layout", &[("BICRAFT_FUZZ_SMOKE_ITERS", "6000")]),
+    smoke("bicraft-mcp", &[("BICRAFT_FUZZ_SMOKE_ITERS", "20000")]),
+    smoke("bicraft-metadata", &[("BICRAFT_FUZZ_SMOKE_ITERS", "60000")]),
+    smoke("bicraft-opc", &[("BICRAFT_FUZZ_SMOKE_ITERS", "500000")]),
+    smoke("bicraft-pbir", &[("BICRAFT_FUZZ_SMOKE_ITERS", "6000")]),
+    smoke("bicraft-pbix", &[("BICRAFT_FUZZ_SMOKE_ITERS", "30000")]),
+    smoke("bicraft-sqlite", &[("BICRAFT_FUZZ_SMOKE_ITERS", "150000")]),
+    smoke("bicraft-tmdl", &[("BICRAFT_FUZZ_SMOKE_ITERS", "100000")]),
+    smoke("bicraft-tmsl", &[("BICRAFT_FUZZ_SMOKE_ITERS", "200000")]),
     LongRun {
         package: "bicraft-vertipaq",
         filter: "binary(fuzz_smoke) & not test(=waiting_columns)",
@@ -347,63 +312,58 @@ pub const LONG_RUNS: &[LongRun] = &[
         filter: "binary(fuzz_smoke) & test(=waiting_columns)",
         env: &[("BICRAFT_FUZZ_SMOKE_ITERS", "1500")],
     },
-    LongRun {
-        package: "bicraft-xpress9",
-        filter: "binary(fuzz_smoke)",
-        env: &[("BICRAFT_FUZZ_SMOKE_ITERS", "100000")],
-    },
+    smoke("bicraft-xpress9", &[("BICRAFT_FUZZ_SMOKE_ITERS", "100000")]),
     // What a server, a file or a person hands the readers added on 2026-12-23. `data` and `engine` hold
     // several targets of unlike cost: ten times the slowest one's count.
-    LongRun {
-        package: "bicraft-auth",
-        filter: "binary(fuzz_smoke)",
-        env: &[("BICRAFT_FUZZ_SMOKE_ITERS", "300000")],
-    },
-    LongRun {
-        package: "bicraft-bpa",
-        filter: "binary(fuzz_smoke)",
-        env: &[("BICRAFT_FUZZ_SMOKE_ITERS", "60000")],
-    },
-    LongRun {
-        package: "bicraft-controller",
-        filter: "binary(fuzz_smoke)",
-        env: &[("BICRAFT_FUZZ_SMOKE_ITERS", "100000")],
-    },
-    LongRun {
-        package: "bicraft-data",
-        filter: "binary(fuzz_smoke)",
-        env: &[("BICRAFT_FUZZ_SMOKE_ITERS", "30000")],
-    },
-    LongRun {
-        package: "bicraft-engine-tests",
-        filter: "binary(fuzz_smoke)",
-        env: &[("BICRAFT_FUZZ_SMOKE_ITERS", "6000")],
-    },
-    LongRun {
-        package: "bicraft-locale",
-        filter: "binary(fuzz_smoke)",
-        env: &[("BICRAFT_FUZZ_SMOKE_ITERS", "400000")],
-    },
-    LongRun {
-        package: "bicraft-render",
-        filter: "binary(fuzz_smoke)",
-        env: &[("BICRAFT_FUZZ_SMOKE_ITERS", "15000")],
-    },
-    LongRun {
-        package: "bicraft-scripts",
-        filter: "binary(fuzz_smoke)",
-        env: &[("BICRAFT_FUZZ_SMOKE_ITERS", "300000")],
-    },
-    LongRun {
-        package: "bicraft-tsbuild",
-        filter: "binary(fuzz_smoke)",
-        env: &[("BICRAFT_FUZZ_SMOKE_ITERS", "15000")],
-    },
-    LongRun {
-        package: "bicraft-web",
-        filter: "binary(fuzz_smoke)",
-        env: &[("BICRAFT_FUZZ_SMOKE_ITERS", "200000")],
-    },
+    smoke("bicraft-auth", &[("BICRAFT_FUZZ_SMOKE_ITERS", "300000")]),
+    smoke("bicraft-bpa", &[("BICRAFT_FUZZ_SMOKE_ITERS", "60000")]),
+    smoke("bicraft-controller", &[("BICRAFT_FUZZ_SMOKE_ITERS", "100000")]),
+    smoke("bicraft-data", &[("BICRAFT_FUZZ_SMOKE_ITERS", "30000")]),
+    smoke("bicraft-engine-tests", &[("BICRAFT_FUZZ_SMOKE_ITERS", "6000")]),
+    smoke("bicraft-locale", &[("BICRAFT_FUZZ_SMOKE_ITERS", "400000")]),
+    smoke("bicraft-render", &[("BICRAFT_FUZZ_SMOKE_ITERS", "15000")]),
+    smoke("bicraft-scripts", &[("BICRAFT_FUZZ_SMOKE_ITERS", "300000")]),
+    smoke("bicraft-tsbuild", &[("BICRAFT_FUZZ_SMOKE_ITERS", "15000")]),
+    smoke("bicraft-web", &[("BICRAFT_FUZZ_SMOKE_ITERS", "200000")]),
+    // What a cloud service answers: the connectors over HTTP.
+    smoke("bicraft-amazons3", &[("BICRAFT_FUZZ_SMOKE_ITERS", "500000")]),
+    smoke("bicraft-athena", &[("BICRAFT_FUZZ_SMOKE_ITERS", "500000")]),
+    smoke("bicraft-azstorage", &[("BICRAFT_FUZZ_SMOKE_ITERS", "500000")]),
+    smoke("bicraft-bigquery", &[("BICRAFT_FUZZ_SMOKE_ITERS", "500000")]),
+    smoke("bicraft-clickhouse", &[("BICRAFT_FUZZ_SMOKE_ITERS", "500000")]),
+    smoke("bicraft-cosmosdb", &[("BICRAFT_FUZZ_SMOKE_ITERS", "500000")]),
+    smoke("bicraft-databricks", &[("BICRAFT_FUZZ_SMOKE_ITERS", "500000")]),
+    smoke("bicraft-deltasharing", &[("BICRAFT_FUZZ_SMOKE_ITERS", "500000")]),
+    smoke("bicraft-fhir", &[("BICRAFT_FUZZ_SMOKE_ITERS", "500000")]),
+    smoke("bicraft-kusto", &[("BICRAFT_FUZZ_SMOKE_ITERS", "500000")]),
+    smoke("bicraft-opensearch", &[("BICRAFT_FUZZ_SMOKE_ITERS", "500000")]),
+    smoke("bicraft-resourcegraph", &[("BICRAFT_FUZZ_SMOKE_ITERS", "500000")]),
+    smoke("bicraft-salesforce", &[("BICRAFT_FUZZ_SMOKE_ITERS", "500000")]),
+    smoke("bicraft-snowflake", &[("BICRAFT_FUZZ_SMOKE_ITERS", "500000")]),
+    smoke("bicraft-trino", &[("BICRAFT_FUZZ_SMOKE_ITERS", "500000")]),
+    smoke("bicraft-xmla", &[("BICRAFT_FUZZ_SMOKE_ITERS", "500000")]),
+    // What a database or a directory answers on its own protocol.
+    smoke("bicraft-db2", &[("BICRAFT_FUZZ_SMOKE_ITERS", "200000")]),
+    smoke("bicraft-exasol", &[("BICRAFT_FUZZ_SMOKE_ITERS", "200000")]),
+    smoke("bicraft-hana", &[("BICRAFT_FUZZ_SMOKE_ITERS", "200000")]),
+    smoke("bicraft-hive", &[("BICRAFT_FUZZ_SMOKE_ITERS", "400000")]),
+    smoke("bicraft-ldap", &[("BICRAFT_FUZZ_SMOKE_ITERS", "500000")]),
+    smoke("bicraft-mysql", &[("BICRAFT_FUZZ_SMOKE_ITERS", "200000")]),
+    smoke("bicraft-oracle", &[("BICRAFT_FUZZ_SMOKE_ITERS", "100000")]),
+    smoke("bicraft-postgres", &[("BICRAFT_FUZZ_SMOKE_ITERS", "200000")]),
+    smoke("bicraft-sqlserver", &[("BICRAFT_FUZZ_SMOKE_ITERS", "200000")]),
+    // What is read beside them: a certificate's state, OData, files of other programs, an editor's messages, a merge.
+    smoke("bicraft-http", &[("BICRAFT_FUZZ_SMOKE_ITERS", "200000")]),
+    smoke("bicraft-webdata", &[("BICRAFT_FUZZ_SMOKE_ITERS", "200000")]),
+    smoke("bicraft-access", &[("BICRAFT_FUZZ_SMOKE_ITERS", "20000")]),
+    smoke("bicraft-duckdb", &[("BICRAFT_FUZZ_SMOKE_ITERS", "15000")]),
+    smoke("bicraft-parquet", &[("BICRAFT_FUZZ_SMOKE_ITERS", "200000")]),
+    smoke("bicraft-powerpivot", &[("BICRAFT_FUZZ_SMOKE_ITERS", "6000")]),
+    smoke("bicraft-rdata", &[("BICRAFT_FUZZ_SMOKE_ITERS", "150000")]),
+    smoke("bicraft-rdl", &[("BICRAFT_FUZZ_SMOKE_ITERS", "15000")]),
+    smoke("bicraft-xpress8", &[("BICRAFT_FUZZ_SMOKE_ITERS", "30000")]),
+    smoke("bicraft-lsp", &[("BICRAFT_FUZZ_SMOKE_ITERS", "20000")]),
+    smoke("bicraft-diff", &[("BICRAFT_FUZZ_SMOKE_ITERS", "30000")]),
     // Generated models and reports written in every format and read back (gate: 12 to 400 cases).
     LongRun {
         package: "bicraft-tmdl",
@@ -530,6 +490,30 @@ mod tests {
             assert!(!t.test.contains(' ') && !t.package.is_empty(), "{t:?}");
             assert!(!t.why.is_empty() && !t.covered_by.is_empty(), "{t:?}");
         }
+    }
+
+    /// A reader fuzzed in the gate is fuzzed longer at night: a crate left off the list would say nothing.
+    #[test]
+    fn every_smoke_test_runs_longer_at_night() {
+        let crates = crate::root().join("crates");
+        let mut left = Vec::new();
+        for e in std::fs::read_dir(crates).unwrap() {
+            let dir = e.unwrap();
+            if !dir.path().join("tests/fuzz_smoke.rs").exists() {
+                continue;
+            }
+            // (the tests of the engine are a package of their own)
+            let package = match dir.file_name().to_str().unwrap() {
+                "layout-bb" => "bicraft-layout".to_string(),
+                "engine" => "bicraft-engine-tests".to_string(),
+                name => format!("bicraft-{name}"),
+            };
+            let runs = |r: &LongRun| r.package == package && r.filter.contains("binary(fuzz_smoke)");
+            if !LONG_RUNS.iter().any(runs) {
+                left.push(package);
+            }
+        }
+        assert!(left.is_empty(), "not in LONG_RUNS: {left:?}");
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! A grouped scan read from a kept one instead of the table's rows (`docs/dev/engine.md`,
+//! A grouped scan read from a kept one instead of the table's rows (`docs/dev/kept-results.md`,
 //! "A kept scan that answers another question"): sales by month in one year from sales by date, by
 //! category from by product.
 //! Role: reuse aggregation (fast-path)

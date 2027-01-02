@@ -24,7 +24,7 @@
 //!
 //! The phone canvas is drawn as focus mode draws its page ([`crate::focus`]): a derived snapshot,
 //! the page 324 wide with only the visuals placed on it, at their phone positions and with their
-//! phone format (`visuals[].mobile`, docs/dev/interface.md, "Mobile layout data"), which the renderer draws as any page
+//! phone format (`visuals[].mobile`, docs/dev/viewer.md, "Mobile layout data"), which the renderer draws as any page
 //! and the canvas's helpers read while it is drawn.
 //!
 //! **Narrow windows** (in the reading views, and with View › Phone layout when narrow, a preference,

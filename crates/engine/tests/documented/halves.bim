@@ -1,0 +1,32 @@
+{
+ "name": "halves",
+ "compatibilityLevel": 1605,
+ "model": {
+  "culture": "en-US",
+  "discourageImplicitMeasures": true,
+  "tables": [
+   {
+    "name": "Hlf",
+    "columns": [
+     {
+      "type": "calculatedTableColumn",
+      "name": "a",
+      "dataType": "decimal",
+      "isNameInferred": true,
+      "isDataTypeInferred": true,
+      "sourceColumn": "[a]"
+     }
+    ],
+    "partitions": [
+     {
+      "name": "Hlf",
+      "source": {
+       "type": "calculated",
+       "expression": "DATATABLE(\"a\", CURRENCY, {{0.0001}, {0.0003}, {0.0005}, {0.0007}, {0.0009}, {0.0011}, {0.0013}, {0.0015}, {0.0017}, {0.0019}})"
+      }
+     }
+    ]
+   }
+  ]
+ }
+}

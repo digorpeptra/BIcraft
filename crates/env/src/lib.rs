@@ -10,6 +10,7 @@
 //! crash or a full disk leaves the old ones ([`files`], [`changes`]), what they hold set aside on the disk
 //! while they are made ([`aside`]), noted as they were written ([`placed`]), within the time ([`deadline`])
 //! and the room ([`quota`]) a server gives. [`names`] says which names are one file, and which are none.
+//! [`paged`] reads a large file where it is asked for.
 //! It starts the threads nobody waits for ([`threads`]), and holds the sizes that cut the loops of the crates above
 //! ([`seams`]).
 //!
@@ -27,6 +28,7 @@ pub mod encode;
 pub mod files;
 pub mod letters;
 pub mod names;
+pub mod paged;
 pub mod pause;
 pub mod placed;
 pub mod proxy;

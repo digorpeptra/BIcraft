@@ -253,7 +253,7 @@ An identity that is applied leaves the icons, which are of the visual's data; sa
 
 ## In a report
 
-Switching the drawing's title on in the pane hides the container's and takes its text; switching it off brings it back.
+Switching the drawing's title on in the pane hides the container's and takes its text; switching it off brings it back, as Plain and an identity without a title do.
 
 `identity.apply` writes an identity in the report's theme, under `visualStyles.<visual type>.*` for each of ours, so
 a visual added later has it by itself. It clears the settings of an identity the visuals hold themselves,

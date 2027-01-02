@@ -96,7 +96,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )?;
             }
         }
-        // a file of its own: the browser app loads the language chosen (docs/dev/interface.md, "Parts loaded when
+        // a file of its own: the browser app loads the language chosen (docs/dev/browser-app.md, "Parts loaded when
         // asked for")
         let part = format!("lang-{}.txt", s(&v, "language"));
         std::fs::write(to.join(&part), &phrases)?;

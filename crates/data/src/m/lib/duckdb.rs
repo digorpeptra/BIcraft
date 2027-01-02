@@ -19,7 +19,7 @@ use std::rc::Rc;
 use bicraft_duckdb::{Database, Error as DuckError, TableInfo, Type, ViewInfo};
 
 use super::conv_err;
-use super::files::{database_companion, database_contents, file_to_stream};
+use super::files::{database_companion, database_file, file_to_stream, unread};
 use super::generated;
 use super::misc::binary;
 use super::odbc::{as_data_error, view_error};
@@ -78,13 +78,13 @@ fn open(interp: &mut Interp, path: &str) -> Res<Database> {
     let checkpoint = beside(".wal.checkpoint");
     interp.mark_source(crate::stamp::SourceKind::File, &wal);
     interp.mark_source(crate::stamp::SourceKind::File, &checkpoint);
-    let bytes = binary(&database_contents(interp, path)?)?;
-    if bytes.get(8..12) != Some(b"DUCK") {
+    let file = database_file(interp, path)?;
+    if file.get(8, 4).or_else(|e| unread(path, e))?.as_deref() != Some(b"DUCK") {
         return err("DataFormat.Error", format!("'{path}' is not a DuckDB database."));
     }
-    let bytes = Rc::try_unwrap(bytes).unwrap_or_else(|b| (*b).clone());
-    let mut db = match Database::open(bytes) {
+    let mut db = match Database::open_paged(file) {
         Ok(db) => db,
+        Err(DuckError::Io(e)) => return unread(path, e),
         Err(e @ DuckError::Unsupported(_)) => {
             return err(
                 "DataSource.Error",

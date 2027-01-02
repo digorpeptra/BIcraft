@@ -24,7 +24,7 @@ use super::super::textof::Finder;
 use super::super::tuples::BLANK;
 use super::super::{V, date_part, dax_error, num, text_of, truth, whole};
 use super::cols::{Args, Codes, Column, Data, Errors, Wrong, caught, of_measure, whole_as_is};
-use super::func::{Kernel, Known, count, endless};
+use super::func::{Kernel, Known, count, endless, nearest};
 use super::text::Op;
 use crate::preview::limit;
 
@@ -218,6 +218,18 @@ impl Cells<'_> {
         match self.number(p) {
             Some(x) if x.abs() <= 1.0e9 => Ok(x as i64),
             _ => count(&self.get(p).into_v()).map_err(|e| to.note(e)),
+        }
+    }
+
+    /// [`Self::count`] of `LEFT`, `RIGHT` and `MID`.
+    fn nearest(&self, p: usize, to: &Wrongs) -> Result<i64, u32> {
+        match self.mark(p) {
+            0 => {}
+            e => return Err(e),
+        }
+        match self.number(p) {
+            Some(x) if x.abs() <= 1.0e9 => Ok(pieces::nearest(x) as i64),
+            _ => nearest(&self.get(p).into_v()).map_err(|e| to.note(e)),
         }
     }
 
@@ -691,7 +703,7 @@ impl Node {
     /// or `None` where any of them may be.
     fn read(&self, most: &mut [Option<usize>]) {
         let of = |v: &Node| match v {
-            Node::Const(v) => count(v).ok().and_then(|n| usize::try_from(n).ok()),
+            Node::Const(v) => nearest(v).ok().and_then(|n| usize::try_from(n).ok()),
             _ => None,
         };
         let mut note = |k: usize, n: Option<usize>| {
@@ -1017,7 +1029,7 @@ impl<'t> Block<'t> {
             let c = all.get(k)?;
             match &c.of {
                 _ if !c.err.is_empty() => None,
-                Of::One(Item::Is(V::Num(x))) if plain(*x) => Some((*x as u32, &[])),
+                Of::One(Item::Is(V::Num(x))) if plain(*x) => Some((pieces::nearest(*x) as u32, &[])),
                 Of::Nums(false, v) if v.len() >= at.len() && v.iter().all(|x| plain(*x)) => Some((0, v)),
                 _ => None,
             }
@@ -1028,7 +1040,8 @@ impl<'t> Block<'t> {
             _ => (of(1)?, of(2)?),
         };
         // (a start before the first character is an error)
-        if from.0 == 0 && from.1.iter().any(|x| *x < 1.0) || from.0 == 0 && from.1.is_empty() {
+        if from.0 == 0 && from.1.iter().any(|x| pieces::nearest(*x) < 1.0) || from.0 == 0 && from.1.is_empty()
+        {
             return None;
         }
         let cut = self.cut.and_then(|c| u32::try_from(c).ok()).unwrap_or(u32::MAX);
@@ -1045,11 +1058,11 @@ impl<'t> Block<'t> {
         let made = match (from.1, n.1) {
             ([], []) => at.iter().map(|x| one(*x, from.0, n.0)).collect(),
             (v, []) => (at.iter().zip(v))
-                .map(|(x, from)| one(*x, *from as u32, n.0))
+                .map(|(x, from)| one(*x, pieces::nearest(*from) as u32, n.0))
                 .collect(),
             (from_, n_) => (at.iter().enumerate())
                 .map(|(i, x)| {
-                    let k = |v: &[f64], or: u32| v.get(i).map_or(or, |x| *x as u32);
+                    let k = |v: &[f64], or: u32| v.get(i).map_or(or, |x| pieces::nearest(*x) as u32);
                     one(*x, k(from_, from.0), k(n_, n.0))
                 })
                 .collect(),
@@ -1514,10 +1527,11 @@ impl<'t> Block<'t> {
                 }
                 Op::Moment(name, part) => {
                     let x = match &first.of {
-                        Of::Nums(_, v) => v.get(p).copied(),
+                        Of::Nums(dates, v) => v.get(p).map(|x| (*dates, *x)),
                         _ => None,
                     };
-                    if let Some(n) = x.and_then(|x| part.from(x)) {
+                    let of = |(date, x)| if date { part.from(x) } else { part.of_number(x) };
+                    if let Some(n) = x.and_then(of) {
                         return out.double(p, false, n);
                     }
                     let v = first.get(p).into_v();
@@ -1608,14 +1622,12 @@ impl<'t> Block<'t> {
                     if let Some(t) = first.stored(p) {
                         self.has(t, usize::MAX);
                         return match cut(op, Cow::Borrowed(t), &all, p, &self.wrongs) {
-                            Ok(Some(t)) => out.cow(p, t),
-                            Ok(None) => out.v(p, V::Blank),
+                            Ok(t) => out.cow(p, t),
                             Err(e) => out.fail(p, e),
                         };
                     }
                     return match cut(op, first.get(p).text(), &all, p, &self.wrongs) {
-                        Ok(Some(t)) => out.write(p, &[&t]),
-                        Ok(None) => out.v(p, V::Blank),
+                        Ok(t) => out.write(p, &[&t]),
                         Err(e) => out.fail(p, e),
                     };
                 }
@@ -1798,7 +1810,7 @@ fn span(op: Op, all: &[Rc<Cells<'_>>], p: usize) -> Option<(usize, usize)> {
         let x = c
             .number(p)
             .filter(|x| (0.0..1.0e9).contains(x) && c.err.is_empty())?;
-        Some(x as usize)
+        Some(pieces::nearest(x) as usize)
     };
     match op {
         Op::Left if all.len() == 1 => Some((0, 1)),
@@ -1810,16 +1822,17 @@ fn span(op: Op, all: &[Rc<Cells<'_>>], p: usize) -> Option<(usize, usize)> {
     }
 }
 
-/// The text that `op` makes of `t`, its first argument in row `p`; `None`: a blank.
+/// The text that `op` makes of `t`, its first argument in row `p`.
 fn cut<'x>(
     op: Op,
     t: Cow<'x, str>,
     all: &[Rc<Cells<'_>>],
     p: usize,
     to: &Wrongs,
-) -> Result<Option<Cow<'x, str>>, u32> {
+) -> Result<Cow<'x, str>, u32> {
     let failed = |f: Fail| to.fail(f);
     let number = |k: usize, or: i64| all.get(k).map_or(Ok(or), |c| c.count(p, to));
+    let near = |k: usize, or: i64| all.get(k).map_or(Ok(or), |c| c.nearest(p, to));
     let words = |k: usize| match all.get(k) {
         None => Err(to.odd()),
         Some(c) => match c.mark(p) {
@@ -1827,10 +1840,10 @@ fn cut<'x>(
             e => Err(e),
         },
     };
-    Ok(Some(match op {
-        Op::Left => pieces::left(t, number(1, 1)?).map_err(failed)?,
-        Op::Right => pieces::right(t, number(1, 1)?).map_err(failed)?,
-        Op::Mid => pieces::mid(t, number(1, 1)?, number(2, 0)?).map_err(failed)?,
+    Ok(match op {
+        Op::Left => pieces::left(t, near(1, 1)?).map_err(failed)?,
+        Op::Right => pieces::right(t, near(1, 1)?).map_err(failed)?,
+        Op::Mid => pieces::mid(t, near(1, 1)?, near(2, 0)?).map_err(failed)?,
         Op::Trim => pieces::trimmed(t),
         Op::Substitute => {
             let (old, new) = (words(1)?, words(2)?);
@@ -1844,10 +1857,7 @@ fn cut<'x>(
             let (start, n, new) = (number(1, 1)?, number(2, 0)?, words(3)?);
             Cow::Owned(pieces::replaced(&t, start, n, &new).map_err(failed)?)
         }
-        Op::Rept => match pieces::repeated(&t, number(1, 0)?).map_err(failed)? {
-            Some(t) => Cow::Owned(t),
-            None => return Ok(None),
-        },
+        Op::Rept => Cow::Owned(pieces::repeated(&t, number(1, 0)?).map_err(failed)?),
         _ => return Err(to.odd()),
-    }))
+    })
 }

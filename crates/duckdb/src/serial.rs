@@ -1102,7 +1102,7 @@ mod tests {
         let file = stream_of(&[
             0x7f, 0x80, 0x7f, 0x2a, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00,
         ]);
-        let Ok((img, _)) = Image::open(file) else {
+        let Ok((img, _)) = Image::open(file.into()) else {
             panic!("image");
         };
         let mut r = MetaReader::new(&img, 0, 0).unwrap();

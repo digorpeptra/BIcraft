@@ -1,4 +1,4 @@
-//! Report interactions of the live viewer (`docs/dev/interface.md`, "What a reader does on a page").
+//! Report interactions of the live viewer (`docs/dev/viewer.md`, "What a reader does on a page").
 //!
 //! The viewer is a report reader: a click on a slicer item, a data point, a page tab or a button
 //! changes the *interaction state* held here, in the session, and the next snapshot shows the
@@ -2185,7 +2185,7 @@ pub(crate) fn drill_filters_default(r: &Report) -> bool {
 }
 
 /// What the Edit interactions mode offers for a visual (`interactivity` in the snapshot,
-/// docs/dev/interface.md "Edit interactions"): whether it takes part (`target`: a visual with fields,
+/// docs/dev/viewer.md "Edit interactions"): whether it takes part (`target`: a visual with fields,
 /// so a source or a target), whether it can highlight (`highlight`, the same table as
 /// [`mode_of`]), and whether it is a slicer (a slicer's selection only filters or does nothing).
 pub(crate) fn interactivity(v: &Visual) -> Value {

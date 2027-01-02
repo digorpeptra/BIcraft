@@ -1,4 +1,4 @@
-//! Row expressions computed on vectors of one type, inside the grouped scan (`docs/dev/engine.md`,
+//! Row expressions computed on vectors of one type, inside the grouped scan (`docs/dev/column-store.md`,
 //! "Expressions computed by blocks"): the usual bodies and conditions of an iterator, `IF`, `SWITCH`,
 //! `DIVIDE`, comparisons, logic and arithmetic on whole numbers, Currency and doubles; the functions of these and of dates
 //! are in `preview_eval_vectors_functions.rs`.
