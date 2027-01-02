@@ -105,6 +105,8 @@ pub struct DocUi {
     pub kept: crate::kept_page::Kept,
     /// The age of the rows the project keeps ([`crate::data_age`]).
     pub data_age: crate::data_age::DataAge,
+    /// How far the refresh that runs has come ([`crate::refresh_progress`]).
+    pub progress: crate::refresh_progress::Progress,
     /// The Mark as date table dialog, while it is open (`crate::mark_date_dialog`).
     pub mark_date: Option<crate::mark_date_dialog::Dialog>,
     /// The Insert › Icons gallery, while it is open (`crate::icon_gallery`).
@@ -1184,6 +1186,7 @@ pub fn send(app: &mut App, c: &'static Cmd, params: Value) {
         app.cmd.view = None;
         if c.id == "model.refresh" {
             app.cmd.refreshed = params.clone();
+            crate::refresh_progress::restart(app);
         }
         Then::Show(c.id)
     } else {
@@ -1265,6 +1268,10 @@ pub fn result_ui(app: &mut App, ctx: &egui::Context) {
         Some(Ok(v)) => crate::readable::of(app, id, v),
         _ => None,
     };
+    let progress = match (&answer, id) {
+        (None, "model.refresh") => crate::refresh_progress::shown(app, ctx.input(|i| i.time)),
+        _ => None,
+    };
     let policy_left: Vec<String> = answer
         .as_ref()
         .and_then(|r| r.as_ref().ok()?.get("policy_not_applied")?.as_array())
@@ -1304,17 +1311,12 @@ pub fn result_ui(app: &mut App, ctx: &egui::Context) {
                 .show(ui, |ui| {
                     widgets::page_keys(ui);
                     match &answer {
-                        None => {
-                            ui.horizontal(|ui| {
+                        None => match &progress {
+                            Some(p) => crate::refresh_progress::show(ui, p, l, &t),
+                            None => {
                                 ui.spinner();
-                                if id == "model.refresh" {
-                                    ui.label(l.t(
-                                "Refreshing: the file is written once every table has loaded",
-                                "Actualisation : le fichier est écrit une fois toutes les tables chargées",
-                            ));
-                                }
-                            });
-                        }
+                            }
+                        },
                         Some(Ok(v)) => {
                             // a refresh: one line, then its per-table results as a grid
                             let v = if id == "model.refresh" {

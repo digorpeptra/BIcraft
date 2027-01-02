@@ -169,6 +169,7 @@ mod readable;
 pub mod reading;
 pub mod recovery;
 pub mod refresh_policy_dialog;
+pub mod refresh_progress;
 pub mod registry;
 pub mod relationships_dialog;
 pub mod remote;

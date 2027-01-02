@@ -1481,7 +1481,9 @@ impl App {
             Update::Loading(_) | Update::Reading(..) | Update::Writing(_) | Update::Drawing(..)
                 if crate::stop_ui::asked(self) => {}
             Update::Status(s) => self.status = own(s),
+            Update::Begun(n) => crate::refresh_progress::counted(self, n),
             Update::Loading(table) => {
+                crate::refresh_progress::begins(self, &table);
                 self.status = crate::tr!(
                     self.lang,
                     "Loading the data of {table}…",
@@ -1520,6 +1522,7 @@ impl App {
                 );
             }
             Update::Writing(None) => {
+                crate::refresh_progress::writes_the_file(self);
                 self.status = self
                     .lang
                     .t("Putting the file together…", "Assemblage du fichier…")

@@ -150,7 +150,7 @@ mod tests {
                 .to_string()
         };
         let said = |d: Value| match doing(&event(d)) {
-            Told::Doing(now) => now,
+            Told::Doing(mut now) => now.pop(),
             Told::Answer => panic!("an answer"),
         };
         let sales =
@@ -165,6 +165,11 @@ mod tests {
             said(serde_json::json!({"what": "file"})),
             Some(Update::Writing(None))
         ));
+        // how many tables were begun comes with each
+        let counted = serde_json::json!({"what": "loading", "table": "Sales", "begun": 7});
+        assert!(
+            matches!(doing(&event(counted)), Told::Doing(now) if matches!(now[..], [Update::Begun(7), Update::Loading(_)]))
+        );
         // a server that says something else, or nothing
         assert!(said(serde_json::json!({"what": "new"})).is_none() && said(Value::Null).is_none());
         let answer = r#"{"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"ok":true},"isError":false}}"#;
@@ -331,7 +336,7 @@ pub fn command_body_told(id: &str, params: &Value) -> String {
 #[derive(Debug)]
 pub enum Told {
     /// What the command does, to say while it runs; `None`: nothing that is known here.
-    Doing(Option<crate::source::Update>),
+    Doing(Vec<crate::source::Update>),
     /// The answer, for [`command_answer`].
     Answer,
 }
@@ -354,7 +359,7 @@ pub fn doing(event: &str) -> Told {
     };
     let number = |key: &str| told?.get(key)?.as_u64();
     let whole = |key: &str| usize::try_from(number(key)?).ok();
-    Told::Doing(match told.and_then(|t| t.get("what")?.as_str()) {
+    let now = match told.and_then(|t| t.get("what")?.as_str()) {
         Some("loading") => table().map(|t| match number("rows") {
             Some(rows) => Update::Reading(t, rows),
             None => Update::Loading(t),
@@ -365,7 +370,9 @@ pub fn doing(event: &str) -> Told {
             .zip(whole("of"))
             .map(|(done, of)| Update::Drawing(done, of)),
         _ => None,
-    })
+    };
+    let begun = whole("begun").map(Update::Begun);
+    Told::Doing(begun.into_iter().chain(now).collect())
 }
 
 /// Most bytes of an unfinished event the stream reader keeps (the events are small: an inline
