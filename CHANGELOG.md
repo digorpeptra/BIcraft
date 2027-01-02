@@ -10,6 +10,10 @@ files.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A visual over the automatic date hierarchy of a date column** (Year, Quarter, Month, Day) is drawn: it said that BIcraft cannot compute its data.
+
 ## [0.16.3] - 2027-01-02
 
 ### Fixed

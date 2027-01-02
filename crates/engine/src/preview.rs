@@ -10488,7 +10488,7 @@ fn projections(v: &Visual) -> Vec<&Value> {
 /// none of these.
 pub(crate) fn normalized(model: &SemanticModel, v: &Visual) -> Option<Visual> {
     let level = |f: &FieldRef| match f {
-        FieldRef::Other { raw } => bicraft_report::query::hierarchy_level(raw),
+        FieldRef::Other { raw } => crate::hierarchy::field_column(model, raw),
         _ => None,
     };
     let group = |f: &FieldRef| match f {
@@ -10521,16 +10521,12 @@ pub(crate) fn normalized(model: &SemanticModel, v: &Visual) -> Option<Visual> {
             b.field = FieldRef::Column { table, column };
             continue;
         }
-        let Some((table, hierarchy, name)) = level(&b.field) else {
-            continue;
-        };
-        let Some(column) = crate::hierarchy::level_column(model, &table, &hierarchy, &name) else {
+        let Some((table, column, name)) = level(&b.field) else {
             continue;
         };
         if b.display_name.is_none() && !name.eq_ignore_ascii_case(&column) {
             b.display_name = Some(name);
         }
-        let table = model.table(&table).map_or(table, |t| t.name.clone());
         b.field = FieldRef::Column { table, column };
     }
     Some(d)
