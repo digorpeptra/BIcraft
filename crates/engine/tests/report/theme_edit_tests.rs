@@ -94,7 +94,7 @@ fn get_on_a_report_without_theme() {
     assert_eq!(out["custom"], Value::Null);
     assert_eq!(out["base"], Value::Null);
     assert_eq!(out["resolved"], Value::Null);
-    assert_eq!(out["schema_version"], "2.157");
+    assert_eq!(out["schema_version"], "2.159");
     // theme.get is read-only: the revision does not move
     let rev = s.revision;
     run(&mut s, "theme.get", json!({}));

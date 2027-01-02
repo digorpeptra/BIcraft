@@ -858,7 +858,7 @@ struct Browser {
     link: Link,
     /// The view's id and token: the page's, or a document view's once the server opened it.
     cfg: RefCell<Config>,
-    /// A document view (a workspace file's tab, docs/dev/interface.md, "Document tabs in the browser"): its own
+    /// A document view (a workspace file's tab, docs/dev/browser-app.md, "Document tabs in the browser"): its own
     /// session on the server, its commands at its own MCP endpoint.
     doc: bool,
     /// The workspace file of a document view (empty: the embed page's, which its token names).
@@ -956,7 +956,7 @@ impl Driver for BrowserDriver {
 const PREFS_KEY: &str = "bicraft.ui";
 
 /// The browser's preferences: the UI preferences only ([`bicraft_ui::prefs::ui_only`]: theme,
-/// zoom, ribbon, tab), in `localStorage` (docs/dev/interface.md, "Browser storage"). Every access is
+/// zoom, ribbon, tab), in `localStorage` (docs/dev/browser-app.md, "Browser storage"). Every access is
 /// wrapped: storage that is blocked, absent or full, or a damaged value, gives the defaults.
 struct LocalStore;
 
@@ -1063,7 +1063,7 @@ fn shell() -> Shell {
         })
     }));
     // each workspace file opens in a tab of its own, a document view on the server with its own
-    // session (docs/dev/interface.md, "Document tabs in the browser"); Open > Browse lists the workspace's files on
+    // session (docs/dev/browser-app.md, "Document tabs in the browser"); Open > Browse lists the workspace's files on
     // `bicraft-cli serve`
     s.ws_tabs = true;
     s.workspace = web_sys::window()

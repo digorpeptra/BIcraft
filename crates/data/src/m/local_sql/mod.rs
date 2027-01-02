@@ -14,6 +14,8 @@ pub mod fuzz;
 mod lex;
 pub(crate) mod names;
 mod parse;
+mod parts;
+mod printf;
 pub(crate) mod val;
 
 pub use lex::{MAX_SQL_BYTES, MAX_TOKENS};

@@ -62,6 +62,14 @@ export function identityOf(v: any): Identity | null {
     return out;
 }
 
+/** The images that the marks or the ground of `id` ask for and its report does not hold: those of a visual copied to another report in Power BI, which leaves them behind (pictures.rs `missing`). */
+export function missingImages(id: Identity | null): string[] {
+    const images = (id && id.images) || {};
+    const marks = setting(id, "fills", "kind", "") === "image" ? ["image1", "image2", "image3", "image4"].map((key) => setting(id, "fills", key, "")) : [];
+    const names: string[] = marks.concat(setting(id, "ground", "image", ""));
+    return names.filter((n, i) => n !== "" && !Object.prototype.hasOwnProperty.call(images, n) && names.indexOf(n) === i);
+}
+
 /** Whether `section` says where a part of the visual stands (./zones): high contrast keeps it. */
 export function isZone(section: string): boolean {
     return /Zone$/.test(section);

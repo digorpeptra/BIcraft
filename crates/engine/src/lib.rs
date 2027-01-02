@@ -110,6 +110,7 @@ mod icons;
 mod identity;
 mod images;
 mod import;
+mod inferred_types;
 mod interact;
 mod kept_data;
 mod kept_here;
@@ -1464,6 +1465,11 @@ impl Session {
             recovery::before(self, id, params)
         };
         let queries = mquery::before(self, id);
+        let typed = if probe || is_dry(params) {
+            None
+        } else {
+            inferred_types::before(self, id)
+        };
         let recorded = if probe || is_dry(params) {
             None
         } else {
@@ -1482,7 +1488,7 @@ impl Session {
         // were read)
         let forgets = ["file.", "project."].iter().any(|p| id.starts_with(p))
             || matches!(id, "model.new" | "model.refresh");
-        let takes = matches!(id, "file.save" | "file.save_as") && !self.read_rows.is_empty();
+        let takes = matches!(id, "file.save" | "file.save_as") && self.read_rows.has_some();
         if takes {
             let pool = self.preview.memory_pool();
             self.read_rows.spare(self.model.as_ref(), pool);
@@ -1532,6 +1538,7 @@ impl Session {
         }
         if result.is_ok() {
             mquery::after(self, queries);
+            inferred_types::after(self, typed);
             // (nothing is read from a source until a connector is allowed)
             if !self.direct_query.allow.is_empty() && direct_query::changes_sources(id, params) {
                 direct_query::read_again(self);
@@ -1598,7 +1605,9 @@ impl Session {
             self.revision = self.revision.saturating_add(1);
             self.preview.revised();
         }
-        if result.is_ok() && is_mutating(id) && !probe {
+        // (a dry run changes nothing: what another caller read still holds)
+        let dry_run = params.get("dry_run") == Some(&Value::Bool(true));
+        if result.is_ok() && is_mutating(id) && !probe && !dry_run {
             self.revision = self.revision.saturating_add(1);
             self.preview.revised();
             if id == "dax.clear_cache" {

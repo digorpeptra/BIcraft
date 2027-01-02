@@ -1,11 +1,12 @@
-//! L4: renders report pages to PNG from a viewer snapshot (`docs/dev/interface.md`, "The snapshot") in pure
+//! L4: renders report pages to PNG from a viewer snapshot (`docs/dev/viewer.md`, "The snapshot") in pure
 //! Rust, so agents can look at a page without Power BI Desktop (`report.render`,
 //! `bicraft-cli render`). The drawing is a port of the live viewer's (`crates/view/src/page.html`):
 //! same layout, theme, evaluated data, slicer selections, images, text boxes, titles, conditional
 //! formatting and backgrounds. Rasterization: tiny-skia; glyphs: skrifa over the system's
 //! fonts (Segoe UI…) with the bundled Selawik (SIL OFL) as fallback. See `docs/dev/render.md`.
 //!
-//! The renderer only reads JSON: it depends on no other bicraft crate.
+//! The renderer only reads JSON: it knows neither the engine nor the formats, and depends only on the crates of words,
+//! icons and outlines below it (`locale`, `visuals`, `lucide`, `parts`, `env`).
 #![deny(
     clippy::unwrap_used,
     clippy::expect_used,

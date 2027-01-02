@@ -5309,6 +5309,7 @@
     {"en": "The last save of this project did not complete. The project is as it was before that save.", "note": "in import_notes", "to": ""},
     {"en": "The last save of this project was interrupted, and its files changed since. They were left as they are; what was being saved is in the folder {folder}.", "note": "in import_notes; keep {folder}", "to": ""},
     {"en": "The last save of this project was interrupted. It is finished now: all of it is in the project.", "note": "in import_notes", "to": ""},
+    {"en": "The legend zone has no effect here: no legend is drawn. Names at the ends of the lines or beside the parts stand for it, or it is switched off.", "note": "in zones_ui", "to": ""},
     {"en": "The length or part of the text", "note": "in pq_tabs", "to": ""},
     {"en": "The licence of BIcraft and of the software it contains", "note": "in backstage", "to": ""},
     {"en": "The lineage tags that are no identifier", "note": "in backstage", "to": ""},

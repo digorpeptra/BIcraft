@@ -66,14 +66,6 @@ fn merged(a: Of, b: Of) -> (Of, Of) {
     }
 }
 
-/// `COALESCE` and `DIVIDE`: a whole number in place of an amount is one; the others are not told (G1056) and keep theirs.
-fn of_the_first(a: Of, b: Of) -> (Of, Of) {
-    match (a, b) {
-        (Amount, Whole) => (Amount, Amount),
-        both => both,
-    }
-}
-
 fn data() -> Session {
     let mut d = Few::new();
     for (qty, score, amount) in [(2, 2.5, 30_000), (5, 4.0, 25_000)] {
@@ -169,7 +161,7 @@ fn a_value_has_the_type_of_its_expression_whichever_is_taken() {
             "COALESCE",
             "COALESCE({A}, {B})",
             "COALESCE(IF(Sales[Qty] = 9, {A}), {B})",
-            of_the_first,
+            merged,
         ),
         (
             "MAXX",
@@ -270,9 +262,20 @@ fn a_figure_is_rounded_by_the_type_of_its_expression() {
             "VAR a = 1.5 VAR b = (VAR a = [a amount] RETURN IF([a whole] = 2, 2, a)) RETURN b / 7",
             amount(2.0 / 7.0),
         ),
-        // not told (G1056): each value keeps its type
-        ("COALESCE(Sales[Qty], [a amount]) / 7", decimal(2.0 / 7.0)),
-        ("DIVIDE(Sales[Amount], 0, 2.5) / 7", decimal(2.5 / 7.0)),
+        // (Power BI Desktop 2.161.851.0, 2027-01-01: `COALESCE` as `IF`, a `DIVIDE` of the type of its quotient)
+        ("COALESCE(Sales[Qty], [a amount]) / 7", amount(2.0 / 7.0)),
+        ("COALESCE([a amount], Sales[Weight]) / 7", decimal(3.0 / 7.0)),
+        ("DIVIDE(Sales[Amount], 0, 2.5) / 7", amount(2.5 / 7.0)),
+        ("DIVIDE(Sales[Amount], 0, 1 / 3)", amount(1.0 / 3.0)),
+        ("DIVIDE(Sales[Qty], 0, [a amount]) / 7", decimal(3.0 / 7.0)),
+        (
+            "SUMX(Sales, COALESCE(IF(Sales[Qty] = 9, 1), Sales[Amount], 1.5) / 7)",
+            decimal(3.0 / 7.0 + 2.5 / 7.0),
+        ),
+        (
+            "SUMX(FILTER(Sales, Sales[Qty] = 2), DIVIDE(Sales[Amount], 0, Sales[Weight] / 7))",
+            amount(2.5 / 7.0),
+        ),
     ];
     let asked: Vec<String> = xs.iter().map(|(x, _)| (*x).to_string()).collect();
     let got = values(&mut s, MEASURES, &asked);

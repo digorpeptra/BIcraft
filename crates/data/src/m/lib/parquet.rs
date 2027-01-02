@@ -367,7 +367,7 @@ pub(super) fn cells(values: &ColumnValues, ty: ColumnType) -> Option<Builder> {
         ColumnValues::Time { ticks, valid } => {
             each(&mut out, ticks, valid, |t| made(bicraft_parquet::Value::Time(t)))?;
         }
-        ColumnValues::Timestamp { ticks, valid } if ty != ColumnType::DateTimeZone => {
+        ColumnValues::Timestamp { ticks, valid } => {
             each(&mut out, ticks, valid, |t| {
                 made(bicraft_parquet::Value::Timestamp(t))
             })?;
@@ -517,7 +517,7 @@ impl Columnar {
         interp.check_room(rows.saturating_mul(kinds.len()).saturating_mul(9))?;
         let mut budget = bicraft_parquet::Budget::new(self.caps.max_value_bytes, self.caps.max_value_total);
         let mut parts: Vec<Vec<Builder>> = kinds.iter().map(|_| Vec::new()).collect();
-        // the columns with a value that has no cell (a date with a time zone, an error), made here
+        // the columns with a value that has no cell (a number no cell holds, an error), made here
         let mut odd: Vec<Option<Joined>> = kinds.iter().map(|_| None).collect();
         let mut left = rows;
         // (a file without a row group is read once)

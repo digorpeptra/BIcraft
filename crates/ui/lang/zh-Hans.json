@@ -5308,6 +5308,7 @@
     {"en": "The last save of this project did not complete. The project is as it was before that save.", "note": "in import_notes", "to": "此项目的上次保存未完成。项目保持该次保存之前的状态。"},
     {"en": "The last save of this project was interrupted, and its files changed since. They were left as they are; what was being saved is in the folder {folder}.", "note": "in import_notes; keep {folder}", "to": "此项目的上次保存被中断，此后其文件又有更改。这些文件保持原样；当时正在保存的内容位于文件夹 {folder} 中。"},
     {"en": "The last save of this project was interrupted. It is finished now: all of it is in the project.", "note": "in import_notes", "to": "此项目的上次保存曾被中断。现已完成：所有内容都在项目中。"},
+    {"en": "The legend zone has no effect here: no legend is drawn. Names at the ends of the lines or beside the parts stand for it, or it is switched off.", "note": "in zones_ui", "to": "图例区域在此处不起作用：没有绘制图例。线条末端或各部分旁边的名称代替了图例，或者图例已关闭。"},
     {"en": "The length or part of the text", "note": "in pq_tabs", "to": "文本的长度或一部分"},
     {"en": "The licence of BIcraft and of the software it contains", "note": "in backstage", "to": "BIcraft 及其所含软件的许可证"},
     {"en": "The lineage tags that are no identifier", "note": "in backstage", "to": "不是标识符的世系标记"},

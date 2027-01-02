@@ -33,7 +33,7 @@ One statement, one trailing `;` allowed, `--` and `/* */` comments:
 | Construct | Notes |
 |---|---|
 | `SELECT [DISTINCT \| ALL]` | `*`, `t.*`, expressions with `[AS] alias` |
-| `WITH name [(columns)] AS [[NOT] MATERIALIZED] (query), …` | before any query, a subquery's or a view's too ([WITH](#with)) |
+| `WITH [RECURSIVE] name [(columns)] AS [[NOT] MATERIALIZED] (query), …` | before any query, a subquery's or a view's too ([WITH](#with)) |
 | `FROM table [[AS] alias]` | a table, a view or a `WITH` name, `schema.name` allowed (SQLite: `main` only) |
 | `FROM (query) [[AS] alias]` | a subquery in `FROM`, in joins too ([Subqueries](#subqueries)) |
 | `[INNER] JOIN … ON`, `LEFT [OUTER] JOIN … ON` | any number, evaluated left to right |
@@ -55,23 +55,23 @@ One statement, one trailing `;` allowed, `--` and `/* */` comments:
 | DuckDB's `ORDER BY ALL [DESC] [NULLS …]` | every result column, left to right (2026-12-23) |
 | SQLite's `x COLLATE name` | `BINARY`, `NOCASE`, `RTRIM` ([Collations](#collations); 2026-12-23) |
 | `ORDER BY … [ASC \| DESC] [NULLS FIRST \| LAST]` | expressions, result positions, result names |
-| `LIMIT n [OFFSET m]`, `OFFSET m` | literal integers; SQLite reads a negative `LIMIT` as no limit |
-| Operators | `+ - * / %`, DuckDB's `//`, `\|\|`, `= == != <> < <= > >=`, `AND OR NOT`, `IS [NOT] NULL`, `[NOT] IN (list)`, `[NOT] IN (query)`, `[NOT] EXISTS (query)`, `(query)` as a value, `[NOT] BETWEEN`, `[NOT] LIKE`, DuckDB's `[NOT] ILIKE` and `~~ !~~ ~~* !~~*`, unary `-` and `+` |
+| `LIMIT n [OFFSET m]`, `OFFSET m` | literal integers; SQLite reads a negative `LIMIT` as no limit, and `LIMIT m, n` as `LIMIT n OFFSET m` |
+| Operators | `+ - * / %`, DuckDB's `//`, `\|\|`, `= == != <> < <= > >=`, `AND OR NOT`, `IS [NOT] NULL`, `[NOT] IN (list)`, `[NOT] IN (query)`, `[NOT] EXISTS (query)`, `(query)` as a value, `[NOT] BETWEEN`, `[NOT] LIKE … [ESCAPE 'c']`, DuckDB's `[NOT] ILIKE` and `~~ !~~ ~~* !~~*`, unary `-` and `+` |
 | `CASE [x] WHEN … THEN … [ELSE …] END` | both forms |
 | `CAST(x AS type)`, DuckDB's `x::type` | SQLite: any type name, by its affinity; DuckDB: `TINYINT`, `SMALLINT`, `INTEGER`, `BIGINT`, `HUGEINT`, `DOUBLE`, `VARCHAR`, `BOOLEAN`, `DECIMAL(p,s)`, `DATE`, `TIME`, `TIMESTAMP`, `INTERVAL` |
-| Aggregates | `COUNT(*)`, `COUNT(x)`, `SUM`, `AVG`, `MIN`, `MAX` (DuckDB's `count_star()` too), `GROUP_CONCAT`, `STRING_AGG`, DuckDB's `LISTAGG`; `f(DISTINCT x)`, `f(x ORDER BY y)`, `f(x) FILTER (WHERE …)` ([Aggregates](#aggregates); 2026-12-23) |
+| Aggregates | `COUNT(*)`, `COUNT(x)`, `SUM`, `AVG`, `MIN`, `MAX` (DuckDB's `count_star()` too), `GROUP_CONCAT`, `STRING_AGG`, DuckDB's `LISTAGG` and `MEDIAN`, SQLite's `TOTAL`; `f(DISTINCT x)`, `f(x ORDER BY y)`, `f(x) FILTER (WHERE …)` ([Aggregates](#aggregates); 2026-12-23) |
 | Window functions | `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `NTILE`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE` and the aggregates, with `OVER ([PARTITION BY …] [ORDER BY …] [frame])` ([Window functions](#window-functions)) |
 | Scalar functions | `LOWER`, `UPPER`, `LENGTH`, `SUBSTR` / `SUBSTRING`, `ABS`, `ROUND`, `COALESCE`, `IFNULL`, `NULLIF`; stage 3: `TRIM`, `LTRIM`, `RTRIM`, `REPLACE`, `INSTR`, `CONCAT`, `SIGN`, SQLite's `MAX`/`MIN` of several values, `TYPEOF`, `date`, `time`, `datetime`, `strftime`, DuckDB's `STRPOS`, `FLOOR`, `CEIL` / `CEILING`, `GREATEST`, `LEAST`, `date_trunc`, `year`, `month`, `day`, `strftime` ([Functions](#functions)) |
 | Literals | numbers, `'text'`, `NULL`, `TRUE`, `FALSE`; DuckDB's `DATE '…'`, `TIME '…'`, `TIMESTAMP '…'` (a `CAST` of the text) and `INTERVAL` ([INTERVAL arithmetic](#interval-arithmetic)) |
 
-Refused by name: other statements, `WITH RECURSIVE` (and a `WITH` name its own query names),
+Refused by name: other statements, a query that names itself otherwise than [WITH](#with) says,
 SQLite's `EXCEPT ALL` and `INTERSECT ALL` (no such syntax there), `LATERAL`, a subquery of more than one column in `IN` or as a value, row
 values, a correlated subquery in an aggregate query's result or `HAVING`, window functions outside
 the result, `ORDER BY` and `QUALIFY` of a query without aggregates, `RANGE` frames with offsets,
 `IGNORE NULLS`, `DISTINCT` and `ORDER BY` inside an aggregate over a window, `GROUP BY ALL` in
-SQLite or over `*`, `COLLATE` in DuckDB, `ESCAPE`, `GLOB`, `REGEXP`, `IS`
+SQLite or over `*`, `COLLATE` in DuckDB, an `ESCAPE` that is not one character written there, `GLOB`, `REGEXP`, `IS`
 other than `IS [NOT] NULL`, parameters, table functions, other functions and casts, blob and escaped
-string literals, typed literals in SQLite, `LIMIT a, b`, and, in an aggregate query, a column neither
+string literals, typed literals in SQLite, and, in an aggregate query, a column neither
 grouped nor aggregated (SQLite would take it from an arbitrary row). A DuckDB `Odbc.Query` result
 column without `AS` that holds a number with an exponent or another
 construct whose printing is not listed in [Names](#names) is refused naming it; a view's columns
@@ -98,6 +98,11 @@ the values that are not NULL, a comma by default, NULL when there are none, in t
 without an `ORDER BY`. In SQLite the separator is each row's own, put before its value, none for a
 NULL one, and is not allowed with `DISTINCT`; `STRING_AGG` needs one. In DuckDB it is a text in
 quotes, and DOUBLE and FLOAT values are refused (their text is not reproduced).
+
+SQLite's `TOTAL(x)` is its `SUM` as a REAL, 0.0 when there is nothing to add, and past 64 bits too. DuckDB's
+`MEDIAN(x)` is the middle value, NULLs left out, NULL when there is none. Of an even number of values: halfway between
+the two in the middle, a DOUBLE for integers; for a DECIMAL at its own scale, rounded down (`-3.01` and `-3.02` give
+`-3.02`). Dates and timestamps give a TIMESTAMP. Refused: the median of texts, which DuckDB answers, and `MEDIAN` over a window.
 
 SQLite gives groups in the order of their `GROUP BY`. When a `GROUP BY` puts together values written
 differently (`a` and `A` by NOCASE, `1` and `1.0`) the group shows the first; beside a `MIN` or
@@ -149,10 +154,18 @@ a view's, a subquery's). Each name is seen by the queries after it in the same `
 query's body and by its subqueries, and hides a table or view of the same name; the column list
 renames its columns. Each `WITH` query runs at most once per run of the query that holds it, when
 it is first named; one never named never runs. `MATERIALIZED` and `NOT MATERIALIZED` (hints in
-both engines) are accepted and change nothing. Refused: `WITH RECURSIVE`, a name its own query
-names (SQLite treats it as recursive, DuckDB as the table of that name), two names alike in one
-`WITH`. The nesting of queries in queries (views, subqueries, `WITH` queries) is bounded at 32
+both engines) are accepted and change nothing. Refused: a name its own query
+names in DuckDB without `RECURSIVE` (the table of that name there), two names alike in one `WITH`. The nesting of queries in queries (views, subqueries, `WITH` queries) is bounded at 32
 levels at run time.
+
+**A query that names itself** (`WITH RECURSIVE`; SQLite does not ask for the word). Its parts before the last are run
+once. The last, after `UNION` or `UNION ALL`, is run over the rows the turn before gave, until a turn gives none; `UNION`
+drops a row met before. The last part reads the name once, in its own `FROM`, and has no `DISTINCT`, group, aggregate or
+window: a turn is then the same row by row, as SQLite runs it, or at once, as DuckDB does. In SQLite a `LIMIT` and `OFFSET`
+of the query stop it, and may be the only end it has; DuckDB allows none. In DuckDB the columns have the types of the first
+parts: integers are cast to them (an error when they do not fit); a DECIMAL column, and one whose types differ, are
+refused, for DuckDB casts to a width BIcraft does not know. Every turn that goes on adds a row, so a query without an
+end stops at the caps on rows and steps. Code: `local_sql/recursive.rs`.
 
 ## Window functions
 
@@ -222,7 +235,7 @@ and in DuckDB by the expression printed back as DuckDB v1.5.6 prints it (its ans
 | `f(DISTINCT x ORDER BY y DESC) FILTER (WHERE c)` | the same, `ASC` and `NULLS …` only as written: `count(DISTINCT city) FILTER (WHERE (id > 1))` |
 | `DATE 'text'`, `TIMESTAMP 'text'` | `CAST('text' AS "DATE")`, `CAST('text' AS TIMESTAMP)` |
 | `INTERVAL n unit` | the function DuckDB makes of it: `to_days(CAST(trunc(CAST(n AS DOUBLE)) AS INTEGER))` (`to_millennia`, `to_centuries`, `to_decades`, `to_years`, `to_quarters`, `to_months`, `to_weeks` alike), `AS BIGINT` for `to_hours`, `to_minutes` and `to_microseconds`, `to_seconds(CAST(n AS DOUBLE))` and `to_milliseconds` alike; `INTERVAL 'text'` as `CAST('text' AS INTERVAL)` |
-| functions | `name(arg, …)`, the name lower-cased, except `COALESCE` (also for `IFNULL`), `"nullif"`, `"replace"`, `"year"`, `"month"`, `"day"`, `main."substring"`, `main."trim"` and `count_star()` for `COUNT(*)` |
+| functions | `name(arg, …)`, the name lower-cased, except `COALESCE` (also for `IFNULL`), `"nullif"`, `"replace"`, `"year"`, `"month"`, `"day"`, `"hour"`, `"quarter"`, `"left"` and the like (DuckDB's keywords), `main.date_part('year', x)` for `EXTRACT`, `main.like_escape(x, p, 'c')` for `LIKE … ESCAPE`, `main."substring"`, `main."trim"` and `count_star()` for `COUNT(*)` |
 | `f(x) OVER (…)` | `f(x) OVER (PARTITION BY a ORDER BY b DESC frame)`: `ASC` and `NULLS …` only as written, `count()` for `COUNT(*)`, the default frame left out, a `RANGE` frame over everything as `ROWS`, a window named in `WINDOW` written out |
 | `(query)`, `EXISTS (query)` | the query printed whole in parentheses: keywords in capitals, `INNER JOIN … ON ((…))`, conditions in parentheses |
 | `x IN (query)`, `x NOT IN (query)` | `(x = ANY(query))`, `(NOT (x = ANY(query)))` |
@@ -250,6 +263,10 @@ NULL unless the row says otherwise.
 | `FLOOR(x)`, `CEIL(x)`, `CEILING(x)` | refused: SQLite builds include its math functions only on request, and the build the tests use has none | an integer or a DOUBLE gives a DOUBLE; a `DECIMAL(p,s)` gives a `DECIMAL(p,0)` |
 | `MAX(a, b, …)`, `MIN(…)` (SQLite) | the largest or smallest by SQLite's order (NULL < numbers < text < blobs); NULL when an argument is NULL; of equal values, `MAX` keeps the first and `MIN` takes the last (`min(1.0, 1)` is the integer 1) | — (`GREATEST`, `LEAST`) |
 | `GREATEST(a, …)`, `LEAST(…)` (DuckDB) | — | the arguments in their common type (as `COALESCE`), NULLs skipped, NULL when all are; an integer literal takes the other arguments' integer type when it fits (`greatest(tiny, 1)` is TINYINT); a column's declared integer type counts on the rows where it is NULL too, as DuckDB types the whole result column (`greatest(tiny, 1)` is TINYINT 1 where `tiny` is NULL; checked against DuckDB's answers, `localsql-answers4.json`) |
+| `LEFT(s, n)`, `RIGHT(s, n)` (DuckDB) | — | the first or last `n` characters; below 0, all but `-n` |
+| `SPLIT_PART(s, separator, n)` (DuckDB) | — | the `n`th piece from 1, from the end below 0, `''` when there is none; an empty separator parts the characters |
+| `CONTAINS(s, t)`, `STARTS_WITH` (`PREFIX`), `ENDS_WITH` (`SUFFIX`) (DuckDB) | — | BOOLEAN, letter case counting; VARCHAR only |
+| `PRINTF(format, …)`, `FORMAT` (SQLite) | `%d %i %x %X %f %s %%` with the flags `-`, `+`, `0`, a space and `,` (integers), a width and a precision; a real has 16 significant digits, half rounded up; a missing argument is 0 or `''`. Any other conversion is refused by name | refused |
 | `TYPEOF(x)` (SQLite) | `'null'`, `'integer'`, `'real'`, `'text'` or `'blob'` | refused |
 
 Dates in SQLite (`date`, `time`, `datetime`, `strftime(format, …)`): the time value is text
@@ -261,7 +278,8 @@ time value only before the `unixepoch` modifier (seconds since 1970). Modifiers,
 change the month or year and carry the day: `2024-01-31` `+1 month` is `2024-03-02`), `start of
 day`, `start of month`, `start of year`, `weekday N` (the next day that is weekday `N`, 0 for
 Sunday, the day itself when it is). A result outside the years 0000 to 9999 is refused (SQLite
-prints such years in a form BIcraft does not copy). `date` gives `YYYY-MM-DD`, `time`
+prints such years in a form BIcraft does not copy). `julianday(…)` takes the same arguments and gives the days since noon
+of November 24th, 4714 BC, as a REAL; `unixepoch(…)` the whole seconds since 1970. `date` gives `YYYY-MM-DD`, `time`
 `HH:MM:SS`, `datetime` both. `strftime` formats: `%d %e %f %F %H %I %j %k %l %m %M %p %P %R %s
 %S %T %u %U %w %W %Y %%`.
 
@@ -269,7 +287,14 @@ Dates in DuckDB: `year(x)`, `month(x)`, `day(x)` of a DATE or TIMESTAMP as BIGIN
 `date_trunc(part, x)` a TIMESTAMP (from a DATE too) at the start of the `year`, `quarter`,
 `month`, `week` (Monday), `day`, `hour`, `minute` or `second`; `strftime(x, format)` with
 `%a %A %b %h %B %d %-d %m %-m %y %-y %Y %H %-H %I %-I %M %-M %S %-S %p %f %g %j %-j %u %w %U
-%W %%` (names in English). A text first argument (`year('2024-01-02')`) is an error in DuckDB
+%W %%` (names in English). `EXTRACT(part FROM x)`, `date_part(part, x)` and `datepart` give a part as a BIGINT: `year`, `month`,
+`day`, `decade`, `century`, `millennium`, `quarter`, `week` (ISO), `isoyear`, `yearweek`, `dow` (Sunday 0), `isodow`
+(Monday 1), `doy`, `hour`, `minute`, `second`, `millisecond` and `microsecond` (those of the minute), by any of DuckDB's names for
+them, and `epoch`, the seconds since 1970 as a DOUBLE. Those with a name of their own are functions too (`quarter(x)`,
+`weekofyear(x)`, `dayofweek(x)`, `epoch_ms(x)`, …). `date_diff(part, a, b)` and `datediff` count the starts of the part
+passed from `a` to `b` (`date_diff('year', '2023-12-31', '2024-01-01')` of two dates is 1), but whole weeks of seven days
+for `week`. `dayname`, `monthname`, `last_day(x)` (a DATE) and `make_date(y, m, d)`. The part is a text written
+there. A text first argument (`year('2024-01-02')`) is an error in DuckDB
 and refused.
 
 ### INTERVAL arithmetic
@@ -302,6 +327,9 @@ Refused by name: an interval with a TIMESTAMPTZ or a TIME, an interval minus a d
 of intervals (`SUM` is an error in DuckDB too), an interval times or divided by a number that is not
 an integer, `INTERVAL '3'` without a unit, a fraction of weeks or longer units in text, and ISO 8601
 forms.
+
+Parts of dates, pieces of texts, `MEDIAN`, `ESCAPE` and `WITH RECURSIVE` follow DuckDB's answers in
+`localsql-answers11.json` and SQLite's own at test time.
 
 Refused by name: `now` and the functions and modifiers that read the clock or the machine's time
 zone (`CURRENT_DATE`, `now()`, `localtime`, `utc`), Julian day numbers, time zones in time
@@ -340,6 +368,7 @@ all NULL. This is BIcraft's choice: the ODBC drivers' column types were not obse
 | Comparing classes | affinity first (datatype3 §4.2: a numeric column makes number-like text a number; a TEXT column makes a number text; the values of an `IN` list have none, and the numeric columns of a `UNION` keep one), then NULL < numbers < text < blobs | one type: numbers of any types together, a string literal read as the other side's type (`id = '3'`, `born > '2000-01-01'`); text against a number column is refused |
 | Text order | the collation's ([Collations](#collations)), bytes by default | bytes |
 | `LIKE` | `%`, `_`; ASCII letters without regard to case | exact; `ILIKE` without regard to case |
+| `LIKE … ESCAPE 'c'` | the character after `c` stands for itself; `c` at the end of the pattern matches nothing | the same; `c` at the end is an error once the text reaches it, and `''` is no escape |
 | Truth | a number other than 0, text by its leading number | BOOLEAN; an integer other than 0 |
 | NULL order (no `NULLS`) | NULLs are the smallest values: first ascending, last descending | NULLs last both ways |
 | `LOWER`, `UPPER` | ASCII letters only | every letter; a character whose case is several characters (`ß` upper-cased) is refused |
@@ -364,14 +393,20 @@ statement runs, each table and each view once per statement, under the evaluatio
 step budget. The result is written into the evaluator's columns, not kept as rows.
 
 A query over one table that keeps or drops each row by itself (columns, `*`, expressions of the row,
-`WHERE`) is run row by row as the table is read (`local_sql/stream.rs`, since 2026-12-23, G261): neither
-the table nor the result is held as rows. A join, a group, an aggregate, a window function, a
-subquery, `WITH`, `DISTINCT`, `QUALIFY`, `ORDER BY`, `LIMIT`, a set operator or a view in `FROM` reads the tables
-first, and so does a query that fails on the way, which gives its error. The test
-`statements_and_views_by_column_are_their_rows` compares the two on every test query.
+`WHERE`) is run row by row as the table is read (`local_sql/stream.rs`): neither the table nor the result is held as
+rows. For the others (`local_sql/exec.rs`):
 
-Joins are nested loops over rows already read: every pair costs a step and the join's result is
-held to the row cap (a join that would pass it is an error, never a partial result); groups,
+- **A table alone in `FROM`** is read as its rows are asked for. A group keeps its groups, not its rows; `LIMIT` without a
+  sort stops the reading; `ORDER BY` with a `LIMIT` keeps the rows it may still give (4,096 at most beside them).
+- **A join** whose condition asks a value of one side to equal one of the other (`ON`, `USING`, `NATURAL`, or `WHERE` after
+  a comma or a `CROSS JOIN`) looks the rows of the right side up by these values (`local_sql/matching.rs`), and asks the whole
+  condition of those it finds. Without an equality every pair is asked, and costs a step.
+- A window function, a sort without a limit, `DISTINCT` and a set operator hold the rows they work on. The right side of a join
+  is held, and a table a query reads twice.
+
+A join's result is held to the row cap (a join that would pass it is an error, never a partial result). Tests:
+`statements_and_views_by_column_are_their_rows` compares every test query with the same one run with each table held and
+each pair asked; `drawn_joins_groups_and_limits_are_sqlites` compares drawn queries with SQLite. Groups,
 sorts and filters spend steps too. The parser keeps a statement to 1 MiB, 50,000 tokens, 64
 nested levels, 20,000 expression nodes and an expression tree 256 operations deep (a chain such as
 `a + b + …` nests one level per operator without parentheses); anything past them is an error

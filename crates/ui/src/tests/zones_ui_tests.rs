@@ -76,6 +76,31 @@ fn a_gesture_gives_the_settings_of_its_side() {
     assert_eq!(get(&e, "beside"), Some(json!(22.0)));
 }
 
+/// A legend's zone on a visual that draws no legend is said to have no effect, beside what had no room.
+#[test]
+fn a_zone_without_a_legend_is_said() {
+    use crate::i18n::Lang;
+    use bicraft_render::zones::{NO_LEGEND, Zones};
+    let of = |lost: Vec<&'static str>| {
+        let z = Zones {
+            lost,
+            ..Zones::default()
+        };
+        crate::zones_ui::lost_text(&z, Lang::En).unwrap_or_default()
+    };
+    assert_eq!(of(vec![]), "");
+    let one = of(vec![NO_LEGEND]);
+    assert!(
+        one.contains("no legend is drawn") && !one.contains("Not enough room"),
+        "{one}"
+    );
+    let two = of(vec!["title", NO_LEGEND]);
+    assert!(
+        two.contains("no legend is drawn") && two.contains("the title"),
+        "{two}"
+    );
+}
+
 fn session() -> Session {
     session_of(
         "bicraftMarimekko",

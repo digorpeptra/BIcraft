@@ -73,6 +73,16 @@ impl Record {
     }
 }
 
+/// The fuzzers' entry ([`crate::fuzz`]): `data` as a record. One that reads is written, and reads back as itself.
+pub(crate) fn fuzz(data: &[u8]) {
+    let Some(r) = Record::parse(data) else { return };
+    assert!(r.entries.len() <= MAX_NOTES);
+    let again = Record::parse(&r.bytes());
+    assert!(again.is_some_and(|a| {
+        (a.version, a.path, a.file, a.entries) == (r.version, r.path, r.file, r.entries)
+    }));
+}
+
 /// The files the record at `path` is about: the PBIX, then what its tables were read from. `None`: it does not read.
 pub(crate) fn sources_of(path: &Path) -> Option<Vec<String>> {
     let r = Record::read(path)?;
@@ -168,4 +178,4 @@ fn keep(s: &Session, r: &PbixReuse) -> Option<()> {
 
 #[cfg(test)]
 #[path = "refresh_kept_tests.rs"]
-mod tests;
+pub(crate) mod tests;

@@ -1,4 +1,4 @@
-//! The first page on a phone (docs/dev/interface.md, "The first page on a phone"): the picture a server draws for its
+//! The first page on a phone (docs/dev/browser-app.md, "The first page on a phone"): the picture a server draws for its
 //! reader stands where the app then draws the page, a finger that scrolls or touches it meanwhile is not lost,
 //! and each reader's picture has their own figures. The app is held back until the test lets it go, so that
 //! each moment is looked at whatever the machine's speed.

@@ -238,7 +238,7 @@ and `pages_tests` for tables read from a source. The comparison is in `testsuppo
 
 ### Screenshots of the desktop app
 
-The tests of `bicraft-desktop` behind the feature `gpu-tests` draw the window with wgpu and save pictures in `BICRAFT_DESKTOP_SHOTS`. They need a graphics card or a software one. The gate does not
+The tests of `bicraft-desktop` behind the feature `gpu-tests` draw the window with wgpu and save pictures in `BICRAFT_DESKTOP_SHOTS`. They need a graphics card or a software one (on Ubuntu, the package `mesa-vulkan-drivers`). The gate does not
 run them; `cargo xtask heavy` ends with them, after `tests::gpu_adapter_probe` has found a card, and says so when it skips them. A change of the interface runs them by hand:
 `BICRAFT_DESKTOP_SHOTS="$PWD/target/shots" cargo nextest run -p bicraft-desktop --features gpu-tests`.
 
@@ -307,7 +307,7 @@ cargo xtask heavy [--list | --filter-out | --part N/M]
 ```
 
 It runs what the gate leaves out: the heavy tests, the long runs, the counted instructions, then the screenshots of the desktop app. It needs cargo-nextest and uses the gate's build. `nightly.yml`
-shares it between three machines on Linux and three on Windows (the last part has everything but the long runs; on Linux it has valgrind, for the counted instructions), and runs the whole gate on the
+shares it between three machines on Linux and three on Windows (the last part has everything but the long runs; on Linux it has valgrind, for the counted instructions). The long runs with other limits, for which the engine is compiled again, are together in one part. It also runs the whole gate on the
 latest stable Rust. `--list` prints both lists below,
 `--filter-out` the filter of the gate's tests. A failing run prints its seed or saves its input: replay it with the same variables.
 
@@ -339,17 +339,17 @@ The mutated inputs of each `fuzz_smoke` binary:
 | Nightly setting | Packages |
 |---|---|
 | `BICRAFT_FUZZ_SMOKE_ITERS=1500` | `bicraft-vertipaq`, its test `waiting_columns` alone: each input stands for many rows |
-| `BICRAFT_FUZZ_SMOKE_ITERS=6000` | `bicraft-layout`, `bicraft-pbir`, `bicraft-engine-tests` |
-| `BICRAFT_FUZZ_SMOKE_ITERS=15000` | `bicraft-render`, `bicraft-tsbuild` |
-| `BICRAFT_FUZZ_SMOKE_ITERS=20000` | `bicraft-mcp` |
-| `BICRAFT_FUZZ_SMOKE_ITERS=30000` | `bicraft-pbix`, `bicraft-data` |
+| `BICRAFT_FUZZ_SMOKE_ITERS=6000` | `bicraft-layout`, `bicraft-pbir`, `bicraft-engine-tests`, `bicraft-powerpivot` |
+| `BICRAFT_FUZZ_SMOKE_ITERS=15000` | `bicraft-render`, `bicraft-tsbuild`, `bicraft-rdl`, `bicraft-duckdb` |
+| `BICRAFT_FUZZ_SMOKE_ITERS=20000` | `bicraft-mcp`, `bicraft-lsp`, `bicraft-access` |
+| `BICRAFT_FUZZ_SMOKE_ITERS=30000` | `bicraft-pbix`, `bicraft-data`, `bicraft-xpress8`, `bicraft-diff` |
 | `BICRAFT_FUZZ_SMOKE_ITERS=60000` | `bicraft-metadata`, `bicraft-bpa` |
-| `BICRAFT_FUZZ_SMOKE_ITERS=100000` | `bicraft-tmdl`, `bicraft-xpress9`, `bicraft-controller` |
-| `BICRAFT_FUZZ_SMOKE_ITERS=150000` | `bicraft-abf`, `bicraft-sqlite` |
-| `BICRAFT_FUZZ_SMOKE_ITERS=200000` | `bicraft-tmsl`, `bicraft-web` |
+| `BICRAFT_FUZZ_SMOKE_ITERS=100000` | `bicraft-tmdl`, `bicraft-xpress9`, `bicraft-controller`, `bicraft-oracle` |
+| `BICRAFT_FUZZ_SMOKE_ITERS=150000` | `bicraft-abf`, `bicraft-sqlite`, `bicraft-rdata` |
+| `BICRAFT_FUZZ_SMOKE_ITERS=200000` | `bicraft-tmsl`, `bicraft-web`, `bicraft-db2`, `bicraft-exasol`, `bicraft-hana`, `bicraft-mysql`, `bicraft-postgres`, `bicraft-sqlserver`, `bicraft-http`, `bicraft-webdata`, `bicraft-parquet` |
 | `BICRAFT_FUZZ_SMOKE_ITERS=300000` | `bicraft-auth`, `bicraft-scripts` |
-| `BICRAFT_FUZZ_SMOKE_ITERS=400000` | `bicraft-dax`, `bicraft-locale` |
-| `BICRAFT_FUZZ_SMOKE_ITERS=500000` | `bicraft-opc`, `bicraft-vertipaq` |
+| `BICRAFT_FUZZ_SMOKE_ITERS=400000` | `bicraft-dax`, `bicraft-locale`, `bicraft-hive` |
+| `BICRAFT_FUZZ_SMOKE_ITERS=500000` | `bicraft-opc`, `bicraft-amazons3`, `bicraft-athena`, `bicraft-azstorage`, `bicraft-bigquery`, `bicraft-clickhouse`, `bicraft-cosmosdb`, `bicraft-databricks`, `bicraft-deltasharing`, `bicraft-fhir`, `bicraft-kusto`, `bicraft-opensearch`, `bicraft-resourcegraph`, `bicraft-salesforce`, `bicraft-snowflake`, `bicraft-trino`, `bicraft-xmla`, `bicraft-ldap`, `bicraft-vertipaq` |
 
 The random comparisons and the rest. `BICRAFT_FUZZ_SEED=N` draws other cases (`BICRAFT_UNSEEN_SEED` for `unseen_tests`):
 
@@ -438,7 +438,7 @@ it answers (`# ok` beside it, `# {…}` under it) is compared. A server with a c
 
 ### Assets and dependencies
 
-- **`cargo xtask assets`**: every logo, icon, picture, template, map and font of the project has a row in `ATTRIBUTION.md` that names it by its path, its folder or a pattern (`ASSET_DIRS`,
+- **`cargo xtask assets`**: a folder of answers recorded from another program (`expected.json`) has a `SOURCE.txt`; every logo, icon, picture, template, map and font of the project has a row in `ATTRIBUTION.md` that names it by its path, its folder or a pattern (`ASSET_DIRS`,
   `FONT_DIRS` and `FILES` in `xtask/src/assets.rs`). A row that names a file that is gone fails too. Scripts and page sources live only in the folders of `SCRIPT_PLACES`: tooling is Rust.
 - **`cargo xtask deny`** checks `deny.toml` when cargo-deny is installed: permissive licences only, exceptions for one crate each with its reason, crates.io as the only source, no known
   vulnerability, no `ring` (one cryptography provider). No advisory is ignored; one that would be says why it does not reach BIcraft. An advisory published today can fail the job with no change in
@@ -453,7 +453,7 @@ finds the other replays:
 
 | Layer | Where | Runs |
 |---|---|---|
-| Smoke tests | `tests/fuzz_smoke.rs` of the crate | on stable Rust, in the gate; many again at night with more inputs |
+| Smoke tests | `tests/fuzz_smoke.rs` of the crate | on stable Rust, in the gate; all of them again at night with more inputs (`every_smoke_test_runs_longer_at_night`) |
 | cargo-fuzz targets | `fuzz/fuzz_targets/`, their bodies in `fuzz/src/lib.rs` | on Linux with nightly Rust, by hand |
 
 ### The smoke tests
@@ -472,8 +472,9 @@ A run fails when an input panics, takes over 3 seconds (`SLOW_INPUT`, judged by 
 
 - Small changed inputs do not show a time that grows with the square of the size. A reader also gets long inputs, once each: `smoke::long`, as in `long_documents` and `long_expressions`.
 - When a checksum, a signature or a compression would refuse every change at once, make the changes after it, as `xpress9_blocks` and `package_ranges` do.
-- Eight crates have a loop of their own that these variables do not reach: `bicraft-access`, `-hive`, `-oracle`, `-parquet`, `-powerpivot`, `-rdata`, `-rdl` and `-xpress8`.
-- Private readers of the engine are fuzzed inside it: `kept_files` (`crates/engine/src/preview_fuzz.rs`) for the files kept in the person's cache folder, `column_parts` for columns cut in parts.
+- A format that plain changes seldom reach makes its inputs its own way: `smoke::run_made` takes what makes them, and everything above holds (`bicraft-access` changes the pages that the reader reads).
+  What is drawn while an input is read comes from `Rng::of` the input, so that a replay draws the same.
+- Private readers of the engine are fuzzed inside it: `kept_files` (`crates/engine/src/preview_fuzz.rs`) for the files kept in the person's cache folder (what is known of columns too), `column_parts` for columns cut in parts.
 
 ### The cargo-fuzz targets
 

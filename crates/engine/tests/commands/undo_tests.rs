@@ -1301,6 +1301,49 @@ fn undo_gives_back_what_was_there_and_redo_the_changed_one() {
     }
 }
 
+/// A dry run leaves the session as it is, its revision too, or the next edit of another caller would be refused
+/// (G1409).
+#[test]
+fn a_dry_run_leaves_the_session_and_its_revision() {
+    let tmp = TempDir::new("engine-dry-runs");
+    let files = tmp.path().join("files");
+    let dir = tmp.path().join("base");
+    for d in [&files, &dir] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    write_files(&files);
+    let base = build(&dir, 0);
+    let mut s = Session::new();
+    run(&mut s, "file.open", json!({"path": dir.join(base.file)}));
+    let takes = |c: &&bicraft_engine::Command| c.params.contains("dry_run") && is_mutating(c.id);
+    let (mut ran, mut never) = (Vec::new(), Vec::new());
+    for id in COMMANDS.iter().filter(takes).map(|c| c.id) {
+        if NOT_UNDONE.iter().any(|(x, _)| *x == id) {
+            continue;
+        }
+        let done = (0..40).any(|seed| {
+            let drawn = Draw {
+                r: Rng::new(seed),
+                s: &mut s,
+                files: &files,
+            }
+            .params(id);
+            let Some(mut p) = drawn else { return false };
+            p["dry_run"] = json!(true);
+            let (before, revision) = (shot(&s, &base), s.revision);
+            let done = s.execute(id, &p).is_ok();
+            same_shot(&shot(&s, &base), &before).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+            assert_eq!(s.revision, revision, "{id} {p}");
+            done
+        });
+        if done { ran.push(id) } else { never.push(id) }
+    }
+    assert!(
+        never.is_empty(),
+        "no dry run of {never:?} was done, of {ran:?} one was"
+    );
+}
+
 /// The commands undo does not take back say so wherever they are offered (`list_commands`, the
 /// app's tooltips and forms), and no other one does.
 #[test]

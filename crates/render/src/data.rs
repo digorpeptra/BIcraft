@@ -303,7 +303,7 @@ fn mark_spellings(visual: &mut Value, same: TextIdentity) {
 
 /// Tells the web page what it has no way to compute, the order and the identity of texts
 /// ([`mark_orders`]'s fields, and the values a selection or a colour names written as the rows
-/// spell them, docs/dev/interface.md, "The older HTML page"). `culture`: the model's language.
+/// spell them, docs/dev/viewer.md, "The older HTML page"). `culture`: the model's language.
 pub fn mark_texts(visual: &mut Value, culture: Option<&str>) {
     mark_spellings(visual, TextIdentity::for_culture(culture));
     mark_orders(visual, culture.unwrap_or_default());
@@ -360,7 +360,7 @@ fn mark_wholes(visual: &mut Value) {
 }
 
 /// Tells the web page the order this renderer lists a visual's values in, which a browser has no
-/// way to compute (docs/dev/interface.md, "The older HTML page"): `data.columns[].order` on the grouping columns of
+/// way to compute (docs/dev/viewer.md, "The older HTML page"): `data.columns[].order` on the grouping columns of
 /// texts
 /// (dates aside) or with a sort-by column, `"rows"` when the rows come in the order of the values,
 /// else the first row of each value in that order; and
@@ -2612,7 +2612,7 @@ pub struct Fmt {
     /// Container padding (top, bottom, left, right) when the report or theme sets it.
     pub padding: Option<(f32, f32, f32, f32)>,
     /// The snapshot `format` itself, for the renderer formatting keys (labels, lines, card,
-    /// gauge, pie: docs/dev/interface.md "Formatting keys for the renderer").
+    /// gauge, pie: docs/dev/viewer.md "Formatting keys for the renderer").
     pub raw: Value,
     /// The visual's drill hierarchy (`drill` in the snapshot, `Null` without one).
     pub drill: Value,

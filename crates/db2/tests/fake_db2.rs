@@ -144,6 +144,28 @@ fn items_columns() -> Vec<Col> {
     ["KEPT", "N"].map(|n| Col::new(n, sqltype::SMALL)).to_vec()
 }
 
+const LARGE: &str = "SELECT LARGE";
+
+/// Texts and bytes longer than a block, short, empty and null.
+fn large() -> Reply {
+    let text = |t: &str| Some(t.to_string());
+    let mut rows: Vec<Vec<Option<String>>> = (0..40)
+        .map(|i| {
+            let t = "Zoë 5€ ".repeat(i * 30 + 1);
+            vec![text(&i.to_string()), text(&t), text("00FF"), text(&t)]
+        })
+        .collect();
+    rows.push(vec![text("40"), None, None, text("")]);
+    rows.push(vec![text("41"), text(""), text(""), text("x")]);
+    let columns = vec![
+        Col::new("ID", sqltype::INTEGER).not_null(),
+        Col::new("DOC", sqltype::CLOB),
+        Col::new("RAW", sqltype::BLOB),
+        Col::new("WIDE", sqltype::DBCLOB).not_null(),
+    ];
+    Reply::Rows { columns, rows }
+}
+
 /// The answers of the fake `SAMPLE` database.
 fn answer(q: &str) -> Reply {
     let all = names();
@@ -209,7 +231,7 @@ fn answer(q: &str) -> Reply {
         "SELECT \"ID\" FROM \"SHOP\".\"RECENT\"" => {
             Reply::rows(&[Col::new("ID", sqltype::INTEGER).not_null()], &[&[Some("7")]])
         }
-        "SELECT LOB" => Reply::rows(&[Col::new("DOC", sqltype::BLOB)], &[]),
+        LARGE => large(),
         "SELECT BAD" => Reply::error(-104, "42601", "BAD;SELECT;<select_list>"),
         _ => Reply::error(-204, "42704", "SHOP.NOTHERE"),
     }
@@ -693,11 +715,56 @@ fn server_errors_are_catchable_m_errors() {
     let e = s.fetch(&view, 10).unwrap_err();
     assert!(e.message.contains("SQLCODE -204"), "{}", e.message);
     assert_eq!(s.fetch(&orders_query(), 10).unwrap().rows.len(), 2);
-    // a large-object column: refused with advice, not misread
-    let e = source(&srv, Some("SELECT LOB"))
-        .fetch(&RemoteQuery::default(), 10)
+}
+
+/// Large objects come whole, each in its row, whatever the blocks cut, and an answer of more of them than the largest reply
+/// is read: a row's are held, not a block's.
+#[test]
+fn large_objects_are_read_a_row_at_a_time() {
+    let Reply::Rows { rows, .. } = large() else {
+        unreachable!()
+    };
+    for (little, block) in [(true, 7), (false, 50), (true, 32_000)] {
+        let srv = fake::start(Script {
+            little,
+            block,
+            ..script()
+        })
+        .unwrap();
+        let settings = Settings {
+            max_reply_bytes: 60_000,
+            ..trusted()
+        };
+        let args = [
+            Arg::Text(srv.server()),
+            Arg::Text(DATABASE.into()),
+            Arg::Record(vec![("Query".into(), Arg::Text(LARGE.into()))]),
+        ];
+        let got = connector_with(USER, PASSWORD, settings)
+            .open("DB2.Database", &args)
+            .unwrap()
+            .fetch(&RemoteQuery::default(), 100)
+            .unwrap();
+        assert_eq!(got.rows.len(), rows.len());
+        for (got, sent) in got.rows.iter().zip(&rows) {
+            let text = |c: &Option<String>| c.clone().map_or(RemoteValue::Null, RemoteValue::Text);
+            let raw = match sent[2].as_deref() {
+                None => RemoteValue::Null,
+                Some("") => RemoteValue::Binary(vec![]),
+                Some(_) => RemoteValue::Binary(vec![0, 255]),
+            };
+            assert_eq!(got[1..], [text(&sent[1]), raw, text(&sent[3])]);
+        }
+    }
+    let srv = fake::start(Script {
+        lose_object: true,
+        ..script()
+    })
+    .unwrap();
+    let e = source(&srv, Some(LARGE))
+        .fetch(&RemoteQuery::default(), 100)
         .unwrap_err();
-    assert!(e.message.contains("CAST"), "{}", e.message);
+    assert!(e.message.contains("large object"), "{}", e.message);
 }
 
 /// One DSS of `kind` with `data`, as a hostile server's answer.

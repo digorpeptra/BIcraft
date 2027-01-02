@@ -3,6 +3,7 @@
 //! BIcraft's own writer with bytes changed or cut, never panic, what reads stays within the caps,
 //! and the typed columns a load reads hold the same values.
 
+use std::cell::Cell;
 use std::sync::Arc;
 
 use bicraft_parquet::nested::Nested;
@@ -10,12 +11,8 @@ use bicraft_parquet::write::{Codec, Column, Encoding, File, Logical, Unit};
 use bicraft_parquet::write_nested::{self, Field, Kind, Pages};
 use bicraft_parquet::{Budget, Caps, ColumnValues, Few, Reader, TextValues, Value};
 
-fn xorshift(state: &mut u64) -> u64 {
-    *state ^= *state << 13;
-    *state ^= *state >> 7;
-    *state ^= *state << 17;
-    *state
-}
+#[path = "../../../testsupport/smoke.rs"]
+mod smoke;
 
 fn seeds() -> Vec<Vec<u8>> {
     let n = 40;
@@ -146,19 +143,18 @@ fn pieces(
 
 #[test]
 fn random_inputs_never_panic() {
-    let mut state = 0x2545_F491_4F6C_DD1Du64;
-    for len in 0..400 {
-        let mut data: Vec<u8> = (0..len).map(|_| (xorshift(&mut state) >> 24) as u8).collect();
-        bicraft_parquet::fuzz(&data);
+    let bytes = |rng: &mut smoke::Rng| {
+        let mut data = smoke::random(rng, 400);
+        let n = data.len();
         // with the magic numbers and a plausible footer length
-        if len >= 12 {
+        if n >= 12 && rng.below(2) == 0 {
             data[..4].copy_from_slice(b"PAR1");
-            let n = data.len();
             data[n - 4..].copy_from_slice(b"PAR1");
-            data[n - 8..n - 4].copy_from_slice(&((len as u32 - 12) / 2).to_le_bytes());
-            bicraft_parquet::fuzz(&data);
+            data[n - 8..n - 4].copy_from_slice(&((n as u32 - 12) / 2).to_le_bytes());
         }
-    }
+        data
+    };
+    smoke::run_made("parquet_random", &[Vec::new()], 800, bytes, bicraft_parquet::fuzz);
 }
 
 #[test]
@@ -168,94 +164,97 @@ fn mutated_files_never_panic() {
         max_value_total: 1 << 20,
         ..Default::default()
     };
-    let mut state = 0x9E37_79B9_7F4A_7C15u64;
-    let (mut read, mut coded, mut paged, mut narrow) = (0, 0, 0, 0);
-    for good in seeds() {
-        assert!(bicraft_parquet::read(&good, &caps).is_ok());
-        for _ in 0..1500 {
-            let mut bytes = good.clone();
-            for _ in 0..1 + xorshift(&mut state) % 4 {
-                let at = (xorshift(&mut state) as usize) % bytes.len();
-                bytes[at] = (xorshift(&mut state) >> 40) as u8;
-            }
-            let cut = (xorshift(&mut state) as usize) % (bytes.len() + 1);
-            for input in [&bytes[..], &bytes[..cut]] {
-                if let Ok(doc) = bicraft_parquet::read(input, &caps) {
-                    assert!(doc.rows <= 1000);
-                    assert!(doc.columns.iter().all(|c| c.values.len() == doc.rows));
-                }
-                bicraft_parquet::fuzz(input);
-                let values = groups(input, &caps, |r, i, n, b| r.read_group(i, n, b));
-                let typed = groups(input, &caps, |r, i, n, b| r.read_group_typed(i, n, b));
-                let few = |r: &mut Reader<&[u8]>, scale: Option<u32>| {
-                    let few = Few {
-                        scale,
-                        most_scale: 4,
-                        parts: &[1.0, 100.0],
-                    };
-                    r.keep_few(vec![Some(few); r.width()]);
-                };
-                let whole = |r: &mut Reader<&[u8]>, i, n, b: &mut Budget| {
-                    few(r, cut.is_multiple_of(3).then_some(4));
-                    r.mark_texts(|texts, _| u8::from(texts.is_empty()), cut.is_multiple_of(2));
-                    pieces(r, input, (i, &[0, n]), true, b)
-                };
-                let codes = groups(input, &caps, whole).map(|groups| {
-                    let first = |mut pieces: Vec<ColumnValues>| pieces.remove(0);
-                    let columns = |g: Vec<_>| g.into_iter().map(first).collect();
-                    groups.into_iter().map(columns).collect::<Vec<Vec<_>>>()
-                });
-                // rows cut anywhere: the same values one range after the other
-                let apart = groups(input, &caps, |r, i, n, b| {
-                    let mut cuts = [
-                        0,
-                        xorshift(&mut state) as usize % (n + 1),
-                        xorshift(&mut state) as usize % (n + 1),
-                        n,
-                    ];
-                    cuts.sort_unstable();
-                    let coded = xorshift(&mut state).is_multiple_of(2);
-                    if xorshift(&mut state).is_multiple_of(2) {
-                        few(r, None);
-                    }
-                    if xorshift(&mut state).is_multiple_of(2) {
-                        r.mark_texts(|texts, _| u8::from(texts.is_empty()), cut.is_multiple_of(2));
-                    }
-                    pieces(r, input, (i, &cuts), coded, b)
-                });
-                assert_eq!(values.is_some(), apart.is_some());
-                for (v, pieces) in values
-                    .iter()
-                    .flatten()
-                    .flatten()
-                    .zip(apart.iter().flatten().flatten())
-                {
-                    let all: Vec<Value> = pieces.iter().flat_map(ColumnValues::to_values).collect();
-                    assert_eq!(format!("{v:?}"), format!("{all:?}"));
-                }
-                assert_eq!(
-                    (values.is_some(), typed.is_some()),
-                    (typed.is_some(), codes.is_some())
-                );
-                let columns = |g: Option<Vec<Vec<ColumnValues>>>| g.into_iter().flatten().flatten();
-                let values = values.into_iter().flatten().flatten();
-                for ((v, t), c) in values.zip(columns(typed)).zip(columns(codes)) {
-                    // compared as text: a changed byte can make a NaN
-                    assert_eq!(format!("{v:?}"), format!("{:?}", t.to_values()));
-                    assert_eq!(format!("{v:?}"), format!("{:?}", c.to_values()));
-                    read += 1;
-                    coded += usize::from(matches!(
-                        c,
-                        ColumnValues::Coded { .. } | ColumnValues::Text(TextValues::Few { .. })
-                    ));
-                    narrow += usize::from(matches!(c, ColumnValues::Few { .. }));
-                    paged += usize::from(matches!(c, ColumnValues::Text(TextValues::Pages { .. })));
-                }
-            }
-        }
-    }
+    let seeds = seeds();
     assert!(
-        read > 1000 && coded > 100 && paged > 100 && narrow > 100,
+        seeds
+            .iter()
+            .all(|good| bicraft_parquet::read(good, &caps).is_ok())
+    );
+    let [read, coded, paged, narrow] = [const { Cell::new(0usize) }; 4];
+    let bump = |count: &Cell<usize>, seen: bool| count.set(count.get() + usize::from(seen));
+    let change = |rng: &mut smoke::Rng| smoke::bytes_set(rng, &seeds, 4);
+    let made = smoke::run_made("parquet_read", &seeds, 24_000, change, |input| {
+        let mut rng = smoke::Rng::of(input);
+        if let Ok(doc) = bicraft_parquet::read(input, &caps) {
+            assert!(doc.rows <= 1000);
+            assert!(doc.columns.iter().all(|c| c.values.len() == doc.rows));
+        }
+        bicraft_parquet::fuzz(input);
+        let values = groups(input, &caps, |r, i, n, b| r.read_group(i, n, b));
+        let typed = groups(input, &caps, |r, i, n, b| r.read_group_typed(i, n, b));
+        let few = |r: &mut Reader<&[u8]>, scale: Option<u32>| {
+            let few = Few {
+                scale,
+                most_scale: 4,
+                parts: &[1.0, 100.0],
+            };
+            r.keep_few(vec![Some(few); r.width()]);
+        };
+        let whole = |r: &mut Reader<&[u8]>, i, n, b: &mut Budget| {
+            few(r, input.len().is_multiple_of(3).then_some(4));
+            r.mark_texts(
+                |texts, _| u8::from(texts.is_empty()),
+                input.len().is_multiple_of(2),
+            );
+            pieces(r, input, (i, &[0, n]), true, b)
+        };
+        let codes = groups(input, &caps, whole).map(|groups| {
+            let first = |mut pieces: Vec<ColumnValues>| pieces.remove(0);
+            let columns = |g: Vec<_>| g.into_iter().map(first).collect();
+            groups.into_iter().map(columns).collect::<Vec<Vec<_>>>()
+        });
+        // rows cut anywhere: the same values one range after the other
+        let apart = groups(input, &caps, |r, i, n, b| {
+            let mut cuts = [0, rng.below(n + 1), rng.below(n + 1), n];
+            cuts.sort_unstable();
+            let coded = rng.below(2) == 0;
+            if rng.below(2) == 0 {
+                few(r, None);
+            }
+            if rng.below(2) == 0 {
+                r.mark_texts(
+                    |texts, _| u8::from(texts.is_empty()),
+                    input.len().is_multiple_of(2),
+                );
+            }
+            pieces(r, input, (i, &cuts), coded, b)
+        });
+        assert_eq!(values.is_some(), apart.is_some());
+        for (v, pieces) in values
+            .iter()
+            .flatten()
+            .flatten()
+            .zip(apart.iter().flatten().flatten())
+        {
+            let all: Vec<Value> = pieces.iter().flat_map(ColumnValues::to_values).collect();
+            assert_eq!(format!("{v:?}"), format!("{all:?}"));
+        }
+        assert_eq!(
+            (values.is_some(), typed.is_some()),
+            (typed.is_some(), codes.is_some())
+        );
+        let columns = |g: Option<Vec<Vec<ColumnValues>>>| g.into_iter().flatten().flatten();
+        let values = values.into_iter().flatten().flatten();
+        for ((v, t), c) in values.zip(columns(typed)).zip(columns(codes)) {
+            // compared as text: a changed byte can make a NaN
+            assert_eq!(format!("{v:?}"), format!("{:?}", t.to_values()));
+            assert_eq!(format!("{v:?}"), format!("{:?}", c.to_values()));
+            bump(&read, true);
+            bump(
+                &coded,
+                matches!(
+                    c,
+                    ColumnValues::Coded { .. } | ColumnValues::Text(TextValues::Few { .. })
+                ),
+            );
+            bump(&narrow, matches!(c, ColumnValues::Few { .. }));
+            bump(&paged, matches!(c, ColumnValues::Text(TextValues::Pages { .. })));
+        }
+    });
+    let [read, coded, paged, narrow] = [read, coded, paged, narrow].map(Cell::into_inner);
+    // (one input replayed, or the seeds alone, reads few)
+    assert!(
+        made < 24_000 || read > 1000 && coded > 100 && paged > 100 && narrow > 100,
         "{read} columns read, {coded} coded, {narrow} in few bytes, {paged} texts as in their pages"
     );
 }
@@ -270,20 +269,18 @@ fn mutated_nested_files_never_panic() {
         ..Default::default()
     };
     let read = |bytes: &[u8]| bicraft_parquet::nested::read(bytes, &caps, &|_| true);
-    let mut state = 0x0DDB_1A5E_5BAD_5EEDu64;
-    let mut ok = 0;
-    for good in nested() {
-        assert_eq!(read(&good).map(|rows| rows.len()).ok(), Some(30));
-        for _ in 0..4000 {
-            let mut bytes = good.clone();
-            for _ in 0..1 + xorshift(&mut state) % 4 {
-                let at = (xorshift(&mut state) as usize) % bytes.len();
-                bytes[at] = (xorshift(&mut state) >> 40) as u8;
-            }
-            let cut = (xorshift(&mut state) as usize) % (bytes.len() + 1);
-            ok += usize::from(read(&bytes).is_ok_and(|rows| rows.len() <= 1000));
-            assert!(read(&bytes[..cut]).is_err() || cut == bytes.len());
-        }
+    let seeds = nested();
+    for good in &seeds {
+        assert_eq!(read(good).map(|rows| rows.len()).ok(), Some(30));
     }
-    assert!(ok > 100, "{ok} read");
+    let ok = Cell::new(0usize);
+    let change = |rng: &mut smoke::Rng| smoke::bytes_set(rng, &seeds, 4);
+    let made = smoke::run_made("parquet_nested", &seeds, 16_000, change, |input| {
+        ok.set(ok.get() + usize::from(read(input).is_ok_and(|rows| rows.len() <= 1000)));
+        // the footer comes last: a file cut anywhere does not read
+        let cut = smoke::Rng::of(input).below(input.len());
+        assert!(read(&input[..cut]).is_err());
+    });
+    let ok = ok.into_inner();
+    assert!(made < 16_000 || ok > 100, "{ok} read");
 }

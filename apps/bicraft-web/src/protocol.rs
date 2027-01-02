@@ -3,7 +3,7 @@
 //! tested natively (`cargo test -p bicraft-web`); `web.rs` only moves bytes with `fetch` and
 //! `EventSource`.
 //!
-//! The routes are the HTML page's (`docs/dev/interface.md`, "Routes, tokens and limits", `docs/dev/web-deployment.md`,
+//! The routes are the HTML page's (`docs/dev/viewer.md`, "Routes, tokens and limits", `docs/dev/web-deployment.md`,
 //! "The pages on a server"):
 //!
 //! ```text
@@ -342,7 +342,7 @@ pub fn report_link(origin: &str, pathname: &str, report: &str) -> String {
     format!("{origin}{pathname}{}", with_report("", report))
 }
 
-/// The answer of [`Route::OpenInDesktop`] (docs/dev/interface.md): the path opened and whether
+/// The answer of [`Route::OpenInDesktop`] (docs/dev/viewer.md): the path opened and whether
 /// the session has changes that file does not hold, or why nothing was opened.
 pub fn opened(status: u16, body: &[u8]) -> Result<(String, bool), String> {
     let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
@@ -367,7 +367,7 @@ pub const NO_START_WHY: &str = "data-why";
 pub const MAX_PART_BYTES: u64 = bicraft_parts::MAX_PART_BYTES as u64;
 
 /// The URL of part `name` of the app, relative to the page (`…/app/`, `…/embed/`), whose files it
-/// is one of (docs/dev/interface.md, "Parts loaded when asked for").
+/// is one of (docs/dev/browser-app.md, "Parts loaded when asked for").
 pub fn part_url(name: &str) -> String {
     format!("parts/{name}")
 }
@@ -599,7 +599,7 @@ pub fn session_url(root: &str, page_view: Option<&str>) -> String {
 }
 
 /// The body of `POST …/api/session` that opens a document view on workspace file `file` (a
-/// browser document tab, docs/dev/interface.md, "Document tabs in the browser").
+/// browser document tab, docs/dev/browser-app.md, "Document tabs in the browser").
 pub fn session_body(file: &str) -> String {
     serde_json::json!({ "file": file }).to_string()
 }
@@ -671,7 +671,7 @@ pub fn close_url(root: &str, cfg: &Config) -> Option<String> {
 }
 
 /// The document views this page holds open on the server, so that the page going away
-/// (`pagehide`) releases them now instead of leaving them to `--view-idle` (docs/dev/interface.md,
+/// (`pagehide`) releases them now instead of leaving them to `--view-idle` (docs/dev/browser-app.md,
 /// "Document tabs in the browser"). Each entry is a view's close request: its URL and token.
 #[derive(Debug, Default)]
 pub struct Held(std::collections::BTreeMap<String, String>);
@@ -814,7 +814,7 @@ pub fn file_name(rel: &str) -> &str {
 }
 
 /// Whether the page stops the browser's own action for a key press (`code` is the physical key,
-/// `KeyN`): F5 alone (the browser's reload; the app's Refresh or Reload, docs/dev/interface.md "Keyboard in the
+/// `KeyN`): F5 alone (the browser's reload; the app's Refresh or Reload, docs/dev/browser-app.md "Keyboard in the
 /// browser") and Alt+N (the app's New in a browser, which never hands Ctrl+N to a page).
 /// Ctrl+F5, Shift+F5 and Ctrl+R still reload the page. F6, Ctrl+F6 and with Shift too are the
 /// window's sections (Firefox moves the focus out of the page), Ctrl+M a new page (Firefox mutes the

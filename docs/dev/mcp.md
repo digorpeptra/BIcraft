@@ -390,7 +390,7 @@ Two reads give pages instead of whole answers, and evaluate nothing twice:
 ### Query detail
 
 `dax.evaluate {detail: true}` and the Performance analyzer (`perf.*`) say where the engine spent its time: BIcraft's measure of itself, never compared with another product's. How it is
-traced, and what a change must respect: [engine](engine.md#query-detail). `requests` lists the requests to the column store; one made inside another (`level` above 0) counts in its parent.
+traced, and what a change must respect: [engine](column-store.md#query-detail). `requests` lists the requests to the column store; one made inside another (`level` above 0) counts in its parent.
 
 | `kind` | Asks the store for |
 |---|---|
@@ -492,7 +492,7 @@ theme's text class for titles and axis labels: to change those, use `theme.set_v
 bytes, at most 16 MB, and kept once however often it is used. A pasted clip is hostile input, checked like a file. Actions and states of buttons: [buttons](../formats/buttons.md); icons:
 [icons](../formats/icons.md); the phone's layout: [mobile layout](interface.md#mobile-layout); reading from right to left: [right to left](right-to-left.md).
 
-`view.interact` is what a reader does (a click, a slicer, a drill), and changes neither the model nor the report: [what a reader does](interface.md#what-a-reader-does-on-a-page).
+`view.interact` is what a reader does (a click, a slicer, a drill), and changes neither the model nor the report: [what a reader does](viewer.md#what-a-reader-does-on-a-page).
 
 ## Checks and their repairs
 
@@ -545,7 +545,7 @@ The [Problems pane](interface.md#problems-pane) runs them after each edit, and [
 ## Live viewer
 
 `bicraft-cli mcp --view` serves a page that follows the agent's session, and `bicraft-cli view` one that follows a file. How to use them: [for agents](../agents/mcp.md#watch-it-work),
-[in a browser](../browser.md). The server, its routes, its limits and what protects it: [the viewer server](interface.md#the-viewer-server). What belongs here, of
+[in a browser](../browser.md). The server, its routes, its limits and what protects it: [the viewer server](viewer.md#the-viewer-server). What belongs here, of
 `apps/bicraft-cli/src/view_cmd.rs`:
 
 - A snapshot is published after every call, failed ones too, so the page shows the last command and its error. Each evaluates the visuals for a bounded time; while some still wait, the idle
@@ -556,7 +556,7 @@ The [Problems pane](interface.md#problems-pane) runs them after each edit, and [
 ## Document views
 
 On `bicraft-cli serve` a workspace has one session, at `/w/<id>/mcp`. A **document view** is a session of its own on one file, beside it. The browser app opens one for each tab
-([document tabs](interface.md#document-tabs-in-the-browser)); any client with credentials may.
+([document tabs](browser-app.md#document-tabs-in-the-browser)); any client with credentials may.
 
 | Request | Does |
 |---|---|

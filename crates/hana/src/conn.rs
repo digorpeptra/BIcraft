@@ -24,7 +24,7 @@ use crate::cesu;
 use crate::proto::{
     self, Head, Message, OptValue, PRODUCT, Part, Rd, ServerError, attr, io_error, message, part, protocol,
 };
-use crate::types::{self, Meta};
+use crate::types::{self, Large, Meta};
 
 /// What [`open`] needs.
 pub struct Target<'a> {
@@ -42,6 +42,8 @@ pub struct Target<'a> {
 
 /// Rows asked for by each `FETCHNEXT`.
 pub const FETCH_SIZE: i32 = 1000;
+/// Most of a large object asked for at a time, in the units of its positions.
+const LOB_PIECE: i32 = 1 << 18;
 /// The client id BIcraft sends.
 pub const CLIENT_ID: &str = "bicraft";
 /// The data format version asked for (`DATAFORMATVERSION2`).
@@ -282,6 +284,41 @@ impl Conn {
         Ok(())
     }
 
+    /// The value of a large object: what its row does not hold is asked for, [`LOB_PIECE`] at a time.
+    fn large(&mut self, mut l: Large) -> Result<RemoteValue, ConnectError> {
+        while !l.whole() {
+            let mut request = l.id.to_vec();
+            request.extend_from_slice(&l.next.to_le_bytes());
+            request.extend_from_slice(&LOB_PIECE.to_le_bytes());
+            request.extend_from_slice(&[0; 4]);
+            self.send(
+                message::READ_LOB,
+                false,
+                &[Part::new(part::READ_LOB_REQUEST, 1, request)],
+            )?;
+            let reply = self.reply()?;
+            let p = reply
+                .part(part::READ_LOB_REPLY)
+                .ok_or_else(|| protocol("no answer to the reading of a large object (READLOBREPLY)"))?;
+            let mut r = Rd::new(&p.data);
+            let before = l.next;
+            let read = |r: &mut Rd<'_>, l: &mut Large| -> Result<(), String> {
+                if r.array::<8>()? != l.id {
+                    return Err("a piece of another large object".into());
+                }
+                let options = r.u8()?;
+                let n = usize::try_from(r.i32()?).map_err(|_| "a negative length")?;
+                r.skip(3)?;
+                l.piece(r.bytes(n)?, options, self.max_value)
+            };
+            read(&mut r, &mut l).map_err(protocol)?;
+            if l.next == before && !l.whole() {
+                return Err(protocol("a large object whose next piece is empty"));
+            }
+        }
+        l.value().map_err(protocol)
+    }
+
     /// Runs `sql` (a statement that returns no rows, e.g. `SELECT * FROM t LIMIT 0`): its
     /// columns, those of a type BIcraft does not read too (a query that leaves them out runs).
     /// A row is [`ConnectErrorKind::Limit`], so the answer is one reply at most.
@@ -355,7 +392,7 @@ impl Conn {
             if let Some(p) = rows {
                 let mut r = Rd::new(&p.data);
                 for _ in 0..p.args {
-                    let row = types::row(&mut r, &meta, self.max_value).map_err(protocol)?;
+                    let (mut row, large) = types::row(&mut r, &meta, self.max_value).map_err(protocol)?;
                     if kept >= max_rows {
                         return Err(ConnectError::new(
                             ConnectErrorKind::Limit,
@@ -364,6 +401,13 @@ impl Conn {
                     }
                     kept += 1;
                     count += 1;
+                    for l in large {
+                        let at = l.at;
+                        let v = self.large(l)?;
+                        if let Some(cell) = row.get_mut(at) {
+                            *cell = v;
+                        }
+                    }
                     sink(&columns, row)?;
                 }
             }

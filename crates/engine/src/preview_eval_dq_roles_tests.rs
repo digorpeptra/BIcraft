@@ -1156,6 +1156,13 @@ fn drawn_roles_over_a_fake_source_ask_for_groups_that_answer_as_its_tables_impor
     judged(&[Server::fake()], 0x1152_0001, 240, true);
 }
 
+/// Models that the nightly run drew (G1486): one in them has a role that fails (`RELATED` through a relationship of two sources), and the
+/// table read to judge it is told all the same.
+#[test]
+fn a_role_that_fails_tells_what_was_read_for_it() {
+    judged(&[Server::fake()], 286_654_597, 30, false);
+}
+
 #[test]
 fn drawn_roles_over_a_source_keep_the_rows_of_its_tables_imported() {
     judged(&servers(), 0x1116_A001, 120, false);

@@ -2,10 +2,10 @@
 
 BIcraft is before its version 1.0. This page says what to check before you rely on it.
 
-- **Queries.** 438 of the 472 DAX functions are computed; the others are refused by name. An unusual model can make a
+- **Queries.** 439 of the 472 DAX functions are computed; the others are refused by name. An unusual model can make a
   query slow, or stop it at its time limit. BIcraft rounds a sum of decimal numbers once, Desktop at each step: where large
-  numbers cancel out, the two can differ. With two slicers on columns of one table, a measure that lifts one of them
-  (`ALL` of a column) counts values that Power BI leaves out when they have no row in the other slicer's choice.
+  numbers cancel out, the two can differ. Two slicers on columns of one table are read as Power BI reads them; three columns,
+  two tables that lead one to the other and a live database follow the same rule, which was not seen there.
 - **Tables read live (DirectQuery).** They give the same figures as the same rows imported on PostgreSQL, MySQL,
   MariaDB, SQL Server, ClickHouse, Trino, Db2 and Spark. They were not compared with Power BI Desktop. Some visuals still read
   many rows, up to a limit. An amount beyond 900 trillion on one row can give a number where Power BI gives an error.
@@ -21,7 +21,7 @@ BIcraft is before its version 1.0. This page says what to check before you rely 
 - **Scatter charts of many points.** Past 10,000 points they are a heat map of every row, in BIcraft. Asked for one by one, 100,000 points at most are drawn, a sample of more, and the chart says it. A point that others hide does not
   answer the pointer: the one over it does. In Power BI, BIcraft Scatter+ is given 30,000 rows at most, and a map by the names of places shows its first 1,000 rows in BIcraft.
 - **Long tables on a page.** A table of millions of rows shows its first rows, and makes the others when you scroll far
-  down or search. Sorted from the smallest value of a measure computed row by row, a table of more than some five million
+  down or search. Sorted by a share, a rank or another value that its own rows do not bound, a table of many millions of
   rows can be refused.
 - **Server and Kubernetes: a preview.** Sign-in was tried with Keycloak, Dex and oauth2-proxy on one machine, with no
   cloud provider. Kubernetes was tried on a local cluster of one node. Several copies of the server share their sign-ins when they

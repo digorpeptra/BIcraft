@@ -518,11 +518,17 @@ pub(crate) fn without_rows(mut d: Value) -> Value {
 }
 
 /// Whether visual `v`'s windows are ranges of its rows: a table, a multi-row card, a slicer of one
-/// field.
+/// field, BIcraft's List slicer, or its Card with a card for each value.
 pub(crate) fn by_rows(v: &bicraft_report::Visual) -> bool {
     match v.visual_type.as_deref() {
         Some("tableEx" | "multiRowCard") => true,
         Some("slicer" | "listSlicer" | "advancedSlicerVisual") => v.fields.len() <= 1,
+        // BIcraft's own two whose layout takes a window of them (`bicraft_render::further`)
+        Some(own) => match crate::identity::kind_of(own) {
+            Some("slicer") => v.fields.len() <= 1,
+            Some("card") => v.fields.iter().any(|b| b.role.eq_ignore_ascii_case("category")),
+            _ => false,
+        },
         _ => false,
     }
 }

@@ -122,6 +122,9 @@ export function layout(d: Data, o: any, w: number, h: number, out?: Out): Prim[]
     return prims;
 }
 
+/** The order of the categories: the data's, or that of the value marked in their middle. */
+export const ORDERS = ["data", "highest", "lowest"];
+
 /** Lays the boxes out; `out` gets one unit per box (stats: n, min, q1, median, q3, max, mean, outliers). */
 function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
     const prims: Prim[] = [];
@@ -155,6 +158,13 @@ function draw(d: Data, o: any, w: number, h: number, out?: Out): Prim[] {
         out.things = boxes.length;
     }
     const shape = optChoice(o, "box", "shape", SHAPES);
+    // the value a reader sees in the middle: a box's stroke is its median, whatever the other shapes mark
+    const mean = shape !== "boxes" && optChoice(o, "box", "center", ["median", "mean"]) === "mean";
+    const middle = (b: { s: Stats }) => (mean ? b.s.mean : b.s.median);
+    const order = optChoice(o, "box", "order", ORDERS);
+    if (order !== "data") {
+        boxes.sort((a, b) => (order === "highest" ? middle(b) - middle(a) : middle(a) - middle(b)));
+    }
     if (shape === "ranges") {
         return ranges(d, o, k, boxes, fill, w, h, out);
     }

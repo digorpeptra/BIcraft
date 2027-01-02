@@ -1,4 +1,4 @@
-//! A grouped scan read from a kept one instead of the table's rows (`docs/dev/engine.md`,
+//! A grouped scan read from a kept one instead of the table's rows (`docs/dev/kept-results.md`,
 //! "A kept scan that answers another question"): sales by month in one year from sales by date, by
 //! category from by product.
 //! Role: reuse aggregation (fast-path)
@@ -16,6 +16,7 @@
 //! The scan by dates has to come first: [`Engine::read_dates_first`] sees to it where a sum is shown
 //! beside its running total or its value a year before.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::{
@@ -36,7 +37,7 @@ const MOST_FILTERS: usize = 16;
 /// Bytes to spare under which no such scan is made.
 const LEAST_ROOM: usize = 1 << 20;
 
-/// Kept scans tried for one request.
+/// Kept scans tried for one request, of those that group by what it reads ([`Engine::telling`]).
 const MAX_TRIED: usize = 4;
 
 /// Filters made to keep the rows of several others that are known at once.
@@ -54,6 +55,9 @@ impl Lut {
         Coded(self.map.as_deref())
     }
 }
+
+/// A kept scan: the columns it groups by, its filters and what it holds.
+type Kept = (Vec<ColId>, Vec<u64>, Arc<Entry>);
 
 /// The filters of a column that the last question asked scans of a table under ([`Engine::by_choices`]).
 #[derive(Clone, Default)]
@@ -182,7 +186,7 @@ impl Engine<'_, '_> {
         // (and those under filters known to keep more: whether they keep all that is asked for is told code by code)
         let mut known = fps.to_vec();
         known.extend(store.wider.keys().filter(|fp| !fps.contains(fp)));
-        let mut kept: Vec<(Vec<ColId>, Vec<u64>, Arc<Entry>)> = store
+        let mut kept: Vec<Kept> = store
             .entries
             .under((agg, c), &rels, &known)
             .filter(|(k, e)| {
@@ -206,6 +210,8 @@ impl Engine<'_, '_> {
             .map(|(k, e)| (k.groups.clone(), k.base.clone(), Arc::clone(e)))
             .collect();
         kept.sort_by_key(|(groups, _, e)| (size(e), groups.clone()));
+        // (the scans of the other visuals and pages are more than are tried, and the smallest: those that cannot tell are passed over)
+        let kept = self.telling(kept, t, base, fps, keys)?;
         for (groups, held, fine) in kept.into_iter().take(MAX_TRIED) {
             if let Some(e) = self.refold_from((&groups, &held, &fine), (t, n), base, fps, keys)? {
                 hit();
@@ -213,6 +219,43 @@ impl Engine<'_, '_> {
             }
         }
         Ok(None)
+    }
+
+    /// Those of the scans `kept` that group by columns read through the same ones as what is asked for, `keys` and the filters of
+    /// `base` they do not have: no other may answer. (A filter by rows may be one on a key: it is looked at when the scan is read.)
+    fn telling(
+        &mut self,
+        mut kept: Vec<Kept>,
+        t: TabId,
+        base: &FCtx,
+        fps: &[u64],
+        keys: &[(ColId, Arc<Lut>)],
+    ) -> Result<Vec<Kept>, Fail> {
+        if kept.len() <= MAX_TRIED {
+            return Ok(kept);
+        }
+        let filters: Vec<(ColId, u64)> = (base.filters.iter().zip(fps))
+            .filter_map(|(f, fp)| match (&f.kind, f.cols.as_slice()) {
+                (FKind::Code(_) | FKind::Codes(_), [g]) => Some((*g, *fp)),
+                _ => None,
+            })
+            .collect();
+        // the column of `t` that each is read through
+        let mut through: HashMap<ColId, Option<ColId>> = HashMap::new();
+        let grouped = kept.iter().flat_map(|(groups, _, _)| groups.iter().copied());
+        for g in grouped.chain(filters.iter().map(|(g, _)| *g)) {
+            if let std::collections::hash_map::Entry::Vacant(e) = through.entry(g) {
+                e.insert(self.lut_unmade(base, t, g)?.map(|l| l.col));
+            }
+        }
+        let of = |g: &ColId| through.get(g).copied().flatten();
+        kept.retain(|(groups, held, _)| {
+            let reads = |c: ColId| groups.iter().any(|g| of(g) == Some(c));
+            keys.iter().all(|(_, l)| reads(l.col))
+                && (filters.iter().filter(|(_, fp)| !held.contains(fp)))
+                    .all(|(g, _)| of(g).is_some_and(reads))
+        });
+        Ok(kept)
     }
 
     /// Notes that `f`, a filter on the values of one column, was made to keep the rows of several others: a scan under it may
@@ -298,8 +341,17 @@ impl Engine<'_, '_> {
             return Ok(None);
         }
         by.extend(keys.iter().cloned());
-        if self.entry_scan(agg, c, d, t, n, base, rest, &by)?.is_none() {
+        let held = (rest.iter().map(|f| self.filter_fp(f))).collect::<Result<Vec<u64>, Fail>>()?;
+        let Some(made) = self.entry_scan(agg, c, d, t, n, base, rest, &by)? else {
             return Ok(None);
+        };
+        // (read from that one, not looked for among the others: it would have been made for nothing)
+        if made.by.is_none() && !by.iter().any(|(_, l)| l.has_ids()) {
+            let groups: Vec<ColId> = by.iter().map(|(g, _)| *g).collect();
+            if let Some(e) = self.refold_from((&groups, &held, &made), (t, n), base, fps, keys)? {
+                hit();
+                return Ok(Some(e));
+            }
         }
         self.refold((state_of(agg, true, true), c), (t, n), base, fps, keys)
     }

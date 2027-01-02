@@ -108,6 +108,31 @@ Over 10 and 1,000 rows every figure is within its aim but the map's first drawin
 - **The pictures**: of 84 (each visual at each number of rows), 82 are the same to the pixel in Chromium, before and after, and each visual shows after all its updates what it showed at first.
   The two others are a gauge's trend of 10,000 points and of 30,000, one line now, and whole where it stopped at the 20,000th point.
 
+## The packaged scripts after 0.16.3 (2027-01-01)
+
+0.16.3 had made them slower ([G1511](../gaps-open.md#g1511-the-packaged-scripts-slower-than-in-0162-2027-01-01)). Each visual by 0.16.2, by 0.16.3 and with the correction, in turn, three times, in one Chromium on a quiet machine (Linux, 4 slow cores, no
+graphics card); the least of three medians of five. Milliseconds, 0.16.2 / 0.16.3 / now, 10,000 rows:
+
+| Visual | Load | First | Filter | Selection | Size | Setting | Hover |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Scatter+ | 9.7 / 11 / 12 | 44 / 222 / 178 | 12 / 107 / 66 | 3.3 / 47 / 47 | 14 / 95 / 66 | 11 / 67 / 17 | 1.6 / 17 / 19 |
+| Map | 18 / 38 / 32 | 143 / 199 / 122 | 17 / 15 / 14 | 1.0 / 1.2 / 1.1 | 12 / 12 / 13 | 7.6 / 7.8 / 10 | 2.0 / 2.1 / 2.1 |
+| List slicer | 7.0 / 8.4 / 8.6 | 25 / 28 / 24 | 6.4 / 8.1 / 5.6 | 2.4 / 2.5 / 1.1 | 8.7 / 12 / 6.4 | 8.3 / 12 / 5.9 | 0.7 / 0.9 / 0.7 |
+| Matrix | 10 / 11 / 11 | 46 / 48 / 45 | 14 / 20 / 13 | 8.4 / 9.9 / 9.5 | 21 / 22 / 19 | 18 / 18 / 14 | 1.8 / 1.8 / 1.9 |
+| Dumbbell | 7.6 / 8.9 / 9.0 | 74 / 72 / 77 | 27 / 25 / 16 | 3.4 / 5.7 / 5.1 | 29 / 29 / 21 | 26 / 25 / 15 | 3.2 / 3.3 / 2.8 |
+| Ring | 7.4 / 9.5 / 9.7 | 33 / 43 / 34 | 6.9 / 9.0 / 7.2 | 1.2 / 1.3 / 1.5 | 9.0 / 13 / 9.4 | 8.8 / 11 / 8.3 | 1.3 / 1.2 / 1.2 |
+| Bullet | 7.9 / 11 / 9.5 | 71 / 74 / 63 | 28 / 26 / 21 | 3.1 / 4.6 / 4.6 | 31 / 24 / 25 | 30 / 28 / 24 | 2.3 / 2.5 / 2.4 |
+| Spec | 8.7 / 9.9 / 10 | 48 / 47 / 49 | 11 / 12 / 15 | 6.4 / 6.3 / 6.9 | 13 / 13 / 15 | 5.4 / 5.7 / 5.6 | 2.8 / 2.6 / 2.9 |
+| Line / Area+ | 10 / 11 / 12 | 74 / 79 / 81 | 21 / 23 / 21 | 26 / 3.2 / 3.2 | 24 / 26 / 24 | 21 / 23 / 23 | 1.1 / 0.8 / 0.8 |
+
+- **Of 462 measures** (each visual over 1,000 and 10,000 rows), 127 were slower in 0.16.3 than in 0.16.2 by more than a tenth and a millisecond, and 85 are now: 34 are the loading of scripts that are a tenth longer, 9 the Scatter+, which draws 10,000 points where 0.16.2 drew 370 marks, and the others
+  are 1 to 5 ms more, up to 11 for some first drawings. Against 0.16.3, 92 are faster.
+- **The Scatter+ is under the limits**, and its aims are met for a setting and a selection only. Its first drawing is for more than half the browser's: 10,000 elements made, styled and painted take about 110 ms with nothing else.
+- **Where the time went**: numbers turned into digits twice, formats read for each number, attributes alike written on each point, every mark written again after a filter.
+- **The pointer** is now timed once the last drawing is painted, 150 ms after it: the browser paints on other threads, and a move that came before the end was told their time. The 0.7 then 12 ms of a line in G1511 were that. Each move did have the whole
+  drawing painted again on these threads, 42 ms for a line of 10,000 points, and no longer does.
+- **The pictures**: 42 (each visual over 1,000 and 10,000 rows) at first, after two filters, at another size and with a mark chosen are the same to the pixel and to the attribute, by 0.16.3 and now. Under the pointer, 4 pixels of a line's dot differ, by one level of 255.
+
 ## The renderer (2026-12-31)
 
 Of the thirty-one visuals, their other ways and a page of ten, those over an aim, with what they took before this work where it was measured. Milliseconds; "again" stands for a click or a setting. The usual visuals are given

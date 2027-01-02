@@ -12,7 +12,7 @@ use bicraft_scan::pool::Looking as _;
 
 use super::super::super::calendar_ti::{Calendar, cal_reads, cal_value, takes_calendar};
 use super::super::super::finance::{Flow, flows_worth, no_day, no_rate, worth};
-use super::super::super::linest::{constant_flag, fitted_cols, fitted_row, no_intercept, no_value};
+use super::super::super::linest::{Through, blank_is_0, constant_flag, fitted_cols, fitted_row, no_value};
 use super::super::super::math::Closed;
 use super::super::super::pick::{count, sampled};
 use super::super::super::tables::{datatable_items, sort_rows, typed};
@@ -152,6 +152,8 @@ pub(in super::super) enum Only {
     On(ColId),
     /// Those on these columns and no other (`ALLEXCEPT` as a table).
     Within(Rc<HashSet<ColId>>),
+    /// All but those on these columns alone (`ALLSELECTED` of several columns as a table: the others of their table).
+    But(Rc<HashSet<ColId>>),
 }
 
 fn rows_of(eng: &mut Engine<'_, '_>, t: Result<Tab, Fail>) -> Result<Gives, Wrong> {
@@ -469,8 +471,18 @@ impl Planner<'_, '_, '_> {
         let t = T::Filter(Box::new(all), rows, tests);
         let t = T::Select(Box::new(t), made, false, vec![X::Row(made, own)]);
         let t = Box::new(T::Distinct(Box::new(t)));
+        self.given = None;
         let x = match other {
-            Some(e) => X::Lone(t, Box::new(self.scalar(e)?)),
+            // (of one type: that of the column and of what stands for no row)
+            Some(e) => {
+                let own = self.eng.col_type(c);
+                let e = self.last_of("LOOKUPVALUE", &[of, e], &[own])?;
+                let x = X::Lone(t, Box::new(e));
+                match own.zip(self.given.flatten()) {
+                    Some((own, to)) => self.turned_into(x, own, to),
+                    None => x,
+                }
+            }
             None => X::Sole(t),
         };
         Ok(match held.is_empty() {
@@ -873,19 +885,19 @@ impl Planner<'_, '_, '_> {
     fn line(&mut self, up: &str, args: &[Option<Expr>]) -> Out<(T, Shape)> {
         let over = up == "LINESTX";
         let mut exprs: Vec<&Expr> = args.iter().skip(usize::from(over)).flatten().collect();
-        let mut flag = None;
+        let mut through = Through::Anywhere;
         if let Some(last) = exprs.last().copied()
             && exprs.len() > 2
-            && constant_flag(last)
+            && let Some(free) = constant_flag(last)
         {
             exprs.pop();
-            flag = Some(self.scalar(last)?);
+            through = Through::of(free);
         }
         if exprs.len() < 2 {
             let f = Fail::dax(format!("{up}() needs the values of y and of an x"));
             return Self::failing(f, Vec::new());
         }
-        let cols = fitted_cols(exprs.len().saturating_sub(1));
+        let cols = fitted_cols(exprs.len().saturating_sub(1), through);
         let whole = if over {
             let Some(of) = arg(args, 0) else { return missing() };
             self.whole(of, &exprs)?.0
@@ -912,27 +924,21 @@ impl Planner<'_, '_, '_> {
             }
         };
         let up = up.to_string();
-        let args: Vec<X> = flag.into_iter().collect();
-        let through = args.len() == 1;
         let own = up.clone();
-        let (mut t, shape) = Self::over(vec![whole], args, cols, move |eng, g| {
-            if through && !truth(g.arg(0)?)? {
-                no_intercept::<()>(&own)?;
-            }
+        let (mut t, shape) = Self::over(vec![whole], Vec::new(), cols, move |eng, g| {
             let t = g.table(0)?;
-            let made = eng.fitted(&own, &t.made, t.tab.len());
+            let made = eng.fitted(&own, &t.made, t.tab.len(), through);
             rows_of(eng, made)
         });
         if let T::Over(o) = &mut t {
-            o.flat = Some(Box::new(move |t, args| {
-                if through && !truth(read(args, 0)?)? {
-                    no_intercept::<()>(&up)?;
-                }
-                if t.blank.contains(&true) {
+            o.flat = Some(Box::new(move |t, _| {
+                // (an ordinate left blank is 0 in the numbers)
+                let counted = usize::from(blank_is_0(&up));
+                if t.blank.iter().skip(counted).any(|b| *b) {
                     no_value::<()>(&up)?;
                 }
                 let n = t.cols.first().map_or(0, |y| y.len());
-                let row = fitted_row(&up, &t.cols, n)?;
+                let row = fitted_row(&up, &t.cols, n, through)?;
                 Ok(Gives::Rows(vec![row.into_iter().map(V::Num).collect()]))
             }));
         }
@@ -1309,7 +1315,7 @@ impl Planner<'_, '_, '_> {
             "ALLEXCEPT" => {
                 let (t, kept) = self.scope_of(|eng, s| eng.except_cols(args, s.rc))?;
                 (
-                    T::Under(Only::Within(Rc::new(kept)), Box::new(T::Model(t, false))),
+                    T::Under(Only::Within(Rc::new(kept)), Box::new(T::Model(t, true))),
                     self.model_shape(t),
                 )
             }

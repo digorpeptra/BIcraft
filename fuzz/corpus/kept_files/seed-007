@@ -1,0 +1,1 @@
+{"version":"0.16.3","path":"reports/shop.pbix","file":"000000000000002a","entries":["{\"table\":\"Sales\",\"key\":\"0123456789abcdef\",\"sources\":[[\"file\",\"data/sales.csv\"],[\"folder\",\"data\"]],\"said\":[\"2 texts read as blank\"]}","{\"table\":\"Targets\",\"key\":\"0123456789abcdef\",\"sources\":[]}"]}

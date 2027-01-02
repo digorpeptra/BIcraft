@@ -37,9 +37,13 @@ pub struct Script {
     pub page_max: usize,
     /// Refuse StartTLS.
     pub refuse_start_tls: bool,
-    /// Send the first page's cookie again instead of the next one.
+    /// After the first page, send empty pages and its cookie again.
     pub repeat_cookie: bool,
+    /// Name the search by one cookie, the same with every page, and keep the place of the next one here, as Samba does.
+    pub one_cookie: bool,
 }
+
+const ONE_COOKIE: &str = "the search";
 
 /// What the server saw, in order: `bind <name>`, `bind ok`/`bind refused`, `search <base>
 /// <scope> page <n>`, `starttls`, `unbind`, `sasl <mechanism>`; with `plain:` before each
@@ -183,6 +187,7 @@ impl Script {
             page_max: 2,
             refuse_start_tls: false,
             repeat_cookie: false,
+            one_cookie: false,
         }
     }
 }
@@ -330,6 +335,7 @@ fn serve(tcp: TcpStream, script: &Script, tls: Arc<ServerConfig>, seen: &Mutex<S
     };
     let limits = Limits::default();
     let mut bound = false;
+    let mut place = 0;
     loop {
         let bytes = io.read_message()?;
         let secure = matches!(io, Io::Tls(_));
@@ -391,7 +397,13 @@ fn serve(tcp: TcpStream, script: &Script, tls: Arc<ServerConfig>, seen: &Mutex<S
                 let offset: usize = paging
                     .as_ref()
                     .and_then(|p| std::str::from_utf8(&p.cookie).ok())
-                    .and_then(|c| c.parse().ok())
+                    .and_then(|c| {
+                        if c == ONE_COOKIE {
+                            Some(place)
+                        } else {
+                            c.parse().ok()
+                        }
+                    })
                     .unwrap_or(0);
                 let scope = match s.scope {
                     Scope::Base => "base",
@@ -411,6 +423,11 @@ fn serve(tcp: TcpStream, script: &Script, tls: Arc<ServerConfig>, seen: &Mutex<S
                     .filter(|n| *n > 0)
                     .unwrap_or(usize::MAX)
                     .min(script.page_max.max(1));
+                let size = if script.repeat_cookie && offset > 0 {
+                    0
+                } else {
+                    size
+                };
                 let page: Vec<&&Entry> = found.iter().skip(offset).take(size).collect();
                 for e in &page {
                     io.write_all(&message::entry_response(id, &select(e, &s.attributes)))?;
@@ -425,6 +442,9 @@ fn serve(tcp: TcpStream, script: &Script, tls: Arc<ServerConfig>, seen: &Mutex<S
                     Vec::new()
                 } else if script.repeat_cookie && offset > 0 {
                     offset.to_string().into_bytes()
+                } else if script.one_cookie {
+                    place = next;
+                    ONE_COOKIE.into()
                 } else {
                     next.to_string().into_bytes()
                 };

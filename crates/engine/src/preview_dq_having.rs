@@ -25,11 +25,13 @@ use bicraft_report::{FieldBinding, FieldRef, Visual};
 
 use super::super::super::filters::{Applied, CmpOp, Cond, Item, Operand, TopN, Val};
 use super::super::super::general::{CCond, Matched, V};
-use super::super::super::store::model_table;
+use super::super::super::store::{ColData, LiteralTable, model_table};
 use super::super::super::{PreviewLimits, State, operand_field, plan, untotalled};
-use super::super::{MAX_EXACT, MAX_LISTED, Pushed, conjuncts, m_text, pushable, single_column, texts};
+use super::super::{
+    MAX_EXACT, MAX_LISTED, Pushed, conjuncts, m_text, measures_narrow, pushable, single_column, texts,
+};
 use super::{
-    Agg, Func, Grouped, MAX_READ_WHOLE, Reading, SLOW_JOINS, Way, answer, cell, data_column, dax_ref,
+    Agg, Answer, Func, Grouped, MAX_READ_WHOLE, Reading, SLOW_JOINS, Way, answer, cell, data_column, dax_ref,
     dim_col, dim_key, grouped, joins, others, runs_on, shows_all, slim,
 };
 use crate::Session;
@@ -274,7 +276,7 @@ fn single_groups(
 }
 
 /// Whether `c` holds where every value it reads is blank.
-fn holds_blank(model: &SemanticModel, c: &Cond) -> bool {
+pub(in super::super) fn holds_blank(model: &SemanticModel, c: &Cond) -> bool {
     let lang = TextOrder::for_culture(model.culture.as_deref());
     CCond::compile(c, &|_| Some(0), &|_| Matched::default(), lang).is_none_or(|cc| cc.holds(&[V::Blank]))
 }
@@ -344,6 +346,124 @@ pub(super) fn of(
         return After::default();
     }
     After { conds, first: None }
+}
+
+/// Whether the first rows of `v`, an export, may be those of the first groups of its source: each of its values is that of its group,
+/// and none reads the others.
+pub(super) fn may_cut(model: &SemanticModel, v: &Visual, applied: &Applied, limits: &PreviewLimits) -> bool {
+    let plain = |f: &FieldBinding| f.show_as.is_none();
+    limits.top_rows
+        && limits.offset == 0
+        && limits.rows_per_visual > 0
+        && matches!(v.visual_type.as_deref(), Some("tableEx"))
+        && v.fields.iter().all(plain)
+        && !super::super::super::viscalc::split(v).is_some_and(|sp| sp.has_calculations())
+        && plan(applied).values.is_empty()
+        && applied.items.iter().all(|it| matches!(it, Item::Cond(_)))
+        && !model
+            .tables
+            .iter()
+            .any(|t| t.extra.contains_key("calculationGroup"))
+        && measures_narrow(model, v, applied)
+}
+
+/// The first groups of `g` in the order of visual `v`, a few more than `n`: those of the first values of a number or a day, where
+/// each group is a row of it. `None`: another order, or so many groups have one value that these would be too many.
+pub(super) fn first_groups(
+    s: &Session,
+    model: &SemanticModel,
+    (v, applied): (&Visual, &Applied),
+    g: &Grouped<'_>,
+    pushed: &[(&Table, Vec<Pushed>)],
+    n: usize,
+) -> Option<After> {
+    if !g.held.is_empty() || !runs_on(s, g.table, CONNECTORS) {
+        return None;
+    }
+    let is_column: Vec<bool> = (v.fields.iter())
+        .map(|f| matches!(f.field, FieldRef::Column { .. }))
+        .collect();
+    let (at, desc) = super::super::super::order_spec(v, &is_column).first().copied()?;
+    let FieldRef::Column { table, column } = &v.fields.get(at)?.field else {
+        return None;
+    };
+    let t = model_table(model, table)?;
+    let c = data_column(t, column)?;
+    let ordered = matches!(
+        c.data_type,
+        DataType::Int64 | DataType::Decimal | DataType::DateTime
+    );
+    if !ordered || c.sort_by_column.is_some() {
+        return None;
+    }
+    let (alias, _) = names_of(g, t, c)?;
+    let extra = (n / 2).checked_add(TIES)?;
+    let rows = super::super::counted::rows(s, model, g.table)?;
+    let values = super::super::counted::values(s, model, t, c)?;
+    if rows <= n.saturating_mul(4) && !s.direct_query.sent || rows / values.max(1) > extra / 2 {
+        return None;
+    }
+    let conds = single_groups(s, model, v, applied, g, pushed, true)?;
+    Some(After {
+        conds,
+        first: Some((alias, desc, n.checked_add(extra)?)),
+    })
+}
+
+/// What the groups of `g` name the column `c` of `t` they are keyed by: in their query, and in what it sends.
+fn names_of(g: &Grouped<'_>, t: &Table, c: &Column) -> Option<(String, String)> {
+    if std::ptr::eq(t, g.table) {
+        let keyed = g.keys.iter().any(|k| std::ptr::eq(*k, c));
+        let source = c.source_column.clone().unwrap_or_else(|| c.name.clone());
+        return keyed.then(|| (source, c.name.to_lowercase()));
+    }
+    let (j, d) = (g.dims.iter().enumerate()).find(|(_, d)| d.keyed && std::ptr::eq(d.table, t))?;
+    if std::ptr::eq(d.key, c) && !d.keyless {
+        let sent = match d.via {
+            None => d.fk.name.to_lowercase(),
+            Some(_) => dim_key(d.pass, j).to_lowercase(),
+        };
+        return Some((dim_key(d.pass, j), sent));
+    }
+    let k = d.cols.iter().position(|x| std::ptr::eq(*x, c))?;
+    let name = dim_col(d.pass, j, k);
+    Some((name.clone(), name.to_lowercase()))
+}
+
+/// Leaves of the groups `a` of `g` those before the last value they are in the order of, where the source was to send no more: others
+/// may have it too. Whether it was; `None`: no more than `n` are left.
+pub(super) fn those_before_the_last(g: &Grouped<'_>, a: &mut Answer, n: usize) -> Option<bool> {
+    let (alias, _, most) = g.after.first.as_ref()?;
+    let rows = a.data.rows;
+    if rows < *most {
+        return Some(false);
+    }
+    let keys = (g.keys.iter().map(|c| (g.table, *c))).chain((g.dims.iter()).flat_map(|d| {
+        std::iter::once(d.key)
+            .chain(d.cols.iter().copied())
+            .map(|c| (d.table, c))
+    }));
+    let mut named = keys.filter_map(|(t, c)| names_of(g, t, c));
+    let (_, sent) = named.find(|(x, _)| x == alias)?;
+    let by = a.data.columns.get(&sent)?;
+    let last = by.codes.get(rows.checked_sub(1)?)?;
+    let mut kept = rows;
+    while kept > 0 && by.codes.get(kept - 1) == Some(last) {
+        kept -= 1;
+    }
+    if kept <= n {
+        return None;
+    }
+    let mut columns = std::collections::HashMap::new();
+    for (name, c) in &a.data.columns {
+        let values = (0..kept).map(|r| cell(c, r)).collect();
+        columns.insert(
+            name.clone(),
+            std::sync::Arc::new(ColData::from_stored(values).ok()?),
+        );
+    }
+    a.data = std::sync::Arc::new(LiteralTable::of(kept, columns));
+    Some(true)
 }
 
 /// `applied` with each top N filter the source answers replaced by the list of the values it

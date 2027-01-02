@@ -115,21 +115,51 @@ pub(crate) fn drawing(v: &Visual) -> Drawing {
 
 /// How many points Power BI shows of its scatter chart `v`: its General card's number of data points (the
 /// public theme schema's `general.dataVolume`, "Adjust the data point limit for this chart"), else its usual
-/// one.
+/// one. The one a theme sets is written in the chart evaluated ([`with_theme`]).
 pub(crate) fn volume(v: &Visual) -> usize {
-    let n = v
-        .visual_extra
+    match set_volume(v) {
+        Some(n) if n >= 1.0 => (n as usize).min(crowd::MANY),
+        _ => crowd::USUAL,
+    }
+}
+
+/// The number of data points the scatter chart `v` has of its own.
+fn set_volume(v: &Visual) -> Option<f64> {
+    v.visual_extra
         .get("objects")
         .and_then(|o| o.get("general"))
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .find_map(|e| e.pointer("/properties/dataVolume/expr/Literal/Value")?.as_str())
-        .and_then(|t| t.trim_end_matches(['L', 'D']).parse::<f64>().ok());
-    match n {
-        Some(n) if n >= 1.0 => (n as usize).min(crowd::MANY),
-        _ => crowd::USUAL,
+        .and_then(|t| t.trim_end_matches(['L', 'D']).parse::<f64>().ok())
+}
+
+/// The number of data points that `theme` sets for Power BI's scatter chart `v`, which has none of its own.
+pub(crate) fn theme_volume(v: &Visual, theme: Option<&crate::theme::Theme>) -> Option<u32> {
+    if !is_classic(v) || set_volume(v).is_some() {
+        return None;
     }
+    let said = crate::theme::visual_sources(v, theme, "general");
+    let n = said.into_iter().rev().find_map(|(entry, from_theme)| {
+        crate::theme::entry_value(entry, "dataVolume", from_theme, theme)?.as_f64()
+    })?;
+    (n >= 1.0).then_some((n as usize).min(crowd::MANY) as u32)
+}
+
+/// The scatter chart `v` with the number of data points its theme sets, as if it were its own: what evaluates a
+/// chart has no theme at hand. `None`: the chart as it is.
+pub(super) fn with_theme(v: &Visual, theme: Option<&crate::theme::Theme>) -> Option<Visual> {
+    let n = theme_volume(v, theme)?;
+    let mut v = v.clone();
+    let objects = v.visual_extra.entry("objects").or_insert_with(|| json!({}));
+    let general = objects
+        .as_object_mut()?
+        .entry("general")
+        .or_insert_with(|| json!([]));
+    let set = json!({"properties": {"dataVolume": {"expr": {"Literal": {"Value": format!("{n}L")}}}}});
+    general.as_array_mut()?.push(set);
+    Some(v)
 }
 
 /// What `v` asks for its points; `None` for a visual that is no scatter chart nor a map of places, or whose places are not told by
@@ -251,7 +281,7 @@ pub(super) fn every_row(
     let why = d.get("reason").and_then(Value::as_str);
     let rows = rows.ok_or_else(|| why.unwrap_or("its rows are not kept").to_string())?;
     // (as its fields are at the level it is drilled to, which its rows follow)
-    Ok((at_drill_level(v).unwrap_or_else(|| v.clone()), rows))
+    Ok((as_evaluated(s, v).unwrap_or_else(|| v.clone()), rows))
 }
 
 fn rows_of(
@@ -275,7 +305,7 @@ fn rows_of(
         utc_offset: filters::utc_offset(s),
     };
     let applied = filters::collect(report, page, v, now);
-    let drilled = at_drill_level(v);
+    let drilled = as_evaluated(s, v);
     let v = drilled.as_ref().unwrap_or(v);
     let mut rows = None;
     let made = catch_unwind(AssertUnwindSafe(|| {

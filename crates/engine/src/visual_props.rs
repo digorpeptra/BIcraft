@@ -3196,7 +3196,7 @@ pub(crate) fn extract_filters(cfg: Option<&Value>) -> Option<Value> {
     }
 }
 
-/// One filter card of a `filterConfig` as the snapshot lists it (docs/dev/interface.md, "Filter cards"): `{name,
+/// One filter card of a `filterConfig` as the snapshot lists it (docs/dev/viewer.md, "Filter cards"): `{name,
 /// field, kind, table, column | measure, function, type, condition, how_created,
 /// hidden, locked, single_select}`. `type` is `basic`, `advanced`, `topn` or `relative` for a condition BIcraft reads,
 /// `include` or `exclude` for an Include or Exclude card (`kind: points`, the condition

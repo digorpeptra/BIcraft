@@ -50,7 +50,7 @@ Any of the first four turns into another. Files are checked in Power BI Desktop.
   translations, parameters, groups.
 - Roles: which rows and which columns people see, and **View as** to try them.
 - Date tables made in one step, and quick measures.
-- DAX with completion, signatures and errors as you type; 438 of its 472 functions are computed, and the others are
+- DAX with completion, signatures and errors as you type; 439 of its 472 functions are computed, and the others are
   refused by name.
 - Queries in DAX, and the model edited as TMDL text.
 - [Changes to many objects at once](bulk-editing.md), and a list of what nothing uses.

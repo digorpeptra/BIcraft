@@ -53,6 +53,9 @@ pub(crate) const CARRIED_BLOCK: usize = if cfg!(test) { BLOCK } else { 1 << 10 }
 /// Fewest rows a function is carried for.
 pub(crate) const CARRIED_MIN: usize = if cfg!(test) { 1 } else { 1 << 10 };
 
+/// The steps of a call of `Record.Field` beside those of the name: the call, its function, calling it, and the row.
+const PICKED: u64 = 4;
+
 /// The library functions run by the workers: a scalar of scalars, that reads nothing but its
 /// arguments, the culture and the limits.
 const PURE: &[&str] = &[
@@ -291,6 +294,9 @@ enum Node {
     Apply(Vec<(usize, Option<Type>)>, Box<Node>),
     /// `List.Contains` of the list, or `List.PositionOf` (`true`).
     Among(Box<Among>, Box<Node>, bool),
+    /// The field of the row that this names, among its columns; with a default, which a row without that field has
+    /// (`Record.Field`, `Record.FieldOrDefault`).
+    Pick(HashMap<Box<str>, usize>, Box<Node>, Option<Box<Node>>),
     /// `x{i}` of a list of the query; `true`: optional.
     Nth(Vec<Cell<'static>>, Box<Node>, bool),
     /// `is` (`false`) or `as` (`true`) of a type.
@@ -361,7 +367,7 @@ fn scalar_key(c: &Cell<'_>) -> Option<(u8, u64)> {
     let bits = match c {
         Cell::Null | Cell::Text(_) => 0,
         Cell::Logical(b) => u64::from(*b),
-        Cell::Date(x) | Cell::DateTime(x) | Cell::Time(x) | Cell::Duration(x) => *x as u64,
+        Cell::Date(x) | Cell::DateTime(x) | Cell::Time(x) | Cell::Duration(x) | Cell::Utc(x) => *x as u64,
         Cell::Double(_) | Cell::Decimal(..) => match c.double()? {
             x if x.is_nan() => return None,
             0.0 => 0,
@@ -778,6 +784,39 @@ impl<'a> Compiler<'a> {
         Some(Node::Blank(Box::new(Among::of(values.iter(), steps)?), width))
     }
 
+    /// The field of the row that `args` name ([`Node::Pick`]); `None`: of another record.
+    fn picked(&mut self, b: &lib::Builtin, args: &'a [Expr]) -> Option<Node> {
+        let Input::Row(t) = self.input else { return None };
+        let (of, name, default) = match (b.name, args) {
+            ("Record.Field", [of, name]) => (of, name, None),
+            ("Record.FieldOrDefault", [of, name, default]) => (of, name, Some(default)),
+            _ => return None,
+        };
+        if !matches!(of, Expr::Ident(row) if self.is_param(row)) {
+            return None;
+        }
+        let name = self.node(name)?;
+        let default = match default {
+            Some(d) => Some(self.node(d)?),
+            None => None,
+        };
+        let steps = match &name {
+            Node::Const(_) => 1,
+            Node::Made(_, steps) => *steps,
+            _ => 0,
+        };
+        // the same name for every row: a column
+        if let (Node::Const(Cell::Text(n)) | Node::Made(Cell::Text(n), _), None) = (&name, &default) {
+            return Some(match t.index(n) {
+                Some(i) => Node::Read(i, steps.saturating_add(PICKED)),
+                None => Node::Slow,
+            });
+        }
+        let columns = t.columns.iter().enumerate();
+        let columns = columns.map(|(i, c)| (Box::from(&*c.name), i)).collect();
+        Some(Node::Pick(columns, Box::new(name), default.map(Box::new)))
+    }
+
     /// The function `name` of the query called with `args`: its body in the place of the call.
     fn apply(&mut self, name: &str, args: &'a [Expr]) -> Option<Node> {
         if self.is_ours(name) {
@@ -996,6 +1035,9 @@ impl<'a> Compiler<'a> {
                     && (place || b.name == "List.Contains")
                     && let Some(n) = self.among(list, x, place)
                 {
+                    return Some(n);
+                }
+                if let Some(n) = self.picked(b, args) {
                     return Some(n);
                 }
                 // a list is only an argument ([`Self::arg`])
@@ -1639,6 +1681,7 @@ impl<'a> Worker<'a> {
             Node::Among(list, ..) => list.steps.saturating_add(2),
             // the item, and the name of its list
             Node::Nth(..) => 2,
+            Node::Pick(..) => PICKED,
             Node::Made(_, steps) => *steps,
             Node::Blank(list, _) => list.steps,
             // counted by what evaluates them
@@ -1726,6 +1769,24 @@ impl<'a> Worker<'a> {
                     true => Cell::Double(at.map_or(-1.0, f64::from)),
                     false => Cell::Logical(at.is_some()),
                 })
+            }
+            Node::Pick(columns, name, default) => {
+                let name = self.eval(name, row)?;
+                let default = match default {
+                    Some(d) => Some(self.eval(d, row)?),
+                    None => None,
+                };
+                let Cell::Text(name) = name else {
+                    return Err(Raised);
+                };
+                match (columns.get(&*name), default) {
+                    (Some(c), _) => {
+                        let c = row.cols.get(*c).copied().flatten();
+                        c.and_then(|c| c.cell(row.at)).ok_or(Slow)
+                    }
+                    (None, Some(default)) => Ok(default),
+                    (None, None) => Err(Raised),
+                }
             }
             Node::Nth(list, i, opt) => {
                 let i = self.eval(i, row)?.double().ok_or(Raised)?;
@@ -2646,6 +2707,12 @@ fn reads(n: &Node, used: &mut [bool]) {
         }
         // a binding is marked with the others
         Node::Blank(..) => used.fill(true),
+        // any of them
+        Node::Pick(_, name, default) => {
+            used.fill(true);
+            reads(name, used);
+            default.iter().for_each(|d| reads(d, used));
+        }
         Node::Const(_) | Node::Made(..) | Node::Slow | Node::Missing | Node::Local(_) | Node::Record(_) => {}
         Node::Held(..) | Node::Several(_) | Node::Turn(_) => {}
         Node::If(p) => p.iter().for_each(|n| reads(n, used)),

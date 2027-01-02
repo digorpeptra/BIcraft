@@ -5354,10 +5354,11 @@ pub fn scatter_chart(cv: &mut Canvas, ds: &Dataset, b: Bx, f: &Fmt, ctx: &Ctx<'_
         // (the cells name the legend's values in the order of the points, the legend in its own)
         let names = crate::heat::legend_of(ds).iter().map(|l| leg_at.get(&key_of(l)));
         let inks: Vec<(String, Rgb)> = names.filter_map(|i| its.get(*i?).cloned()).collect();
+        let past = crowd.map(|c| crate::heat::past_ends(c, f));
         let plot = crate::heat::Plot {
             x: &xf,
             y: &yf,
-            ends: ([tkx.lo, tkx.hi], [tky.lo, tky.hi]),
+            past: &|x, y| past.as_ref().is_some_and(|p| p(x, y)),
             columns: (xi, yi),
         };
         crate::heat::cells(cv, ds, h, &plot, (one_color, &inks), ctx);

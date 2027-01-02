@@ -18,6 +18,8 @@ pub(super) struct Rowed {
     pub(super) of: Arc<Vec<u32>>,
     pub(super) lists: Rc<Lists>,
     pub(super) from: Origin,
+    /// It says the rows of a cell (`preview_eval_as_one.rs`).
+    pub(super) of_cell: bool,
 }
 
 /// The parts of a filter context that depend on the row.
@@ -355,6 +357,7 @@ impl Run<'_, '_, '_> {
         Ok(Among {
             of: a.of,
             led: a.led,
+            of_cell: a.of_cell,
             ..made
         })
     }
@@ -491,6 +494,7 @@ impl Run<'_, '_, '_> {
                     of: self.moved(&of, &map)?,
                     lists,
                     from: from.clone(),
+                    of_cell: false,
                 });
                 continue;
             };
@@ -573,6 +577,7 @@ impl Run<'_, '_, '_> {
                     of: self.table_of_rows(t, f.n),
                     lists: Rc::new((first, own)),
                     from: from.clone(),
+                    of_cell: false,
                 });
                 continue;
             };

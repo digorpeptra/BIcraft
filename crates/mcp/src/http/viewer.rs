@@ -6,7 +6,7 @@
 //! |---|---|
 //! | `GET /w/<id>/view` | 308 to `/w/<id>/view/` |
 //! | `GET /w/<id>/view/` | the page, with a new private view (id and interaction token embedded) |
-//! | `GET /w/<id>/view/app/` | the browser app (docs/dev/interface.md, "Serving") with a new private view, as the
+//! | `GET /w/<id>/view/app/` | the browser app (docs/dev/browser-app.md, "Serving") with a new private view, as the
 //! page; its files under `app/` |
 //! | `GET /w/<id>/view/embed/` | the browser app for another site's frame: no credential, framed only by the `--embed-origin` origins; it signs in with an embed token (docs/dev/embedding.md) |
 //! | `POST …/api/session` | bearer or proxy credentials only: a new private view for a native client, `{version, view, token, access}` |
@@ -154,6 +154,8 @@ struct SnapKey {
     embed_admin: bool,
     /// What the workspace holds, as the snapshot tells an editor.
     storage: Option<u64>,
+    /// Another program changed the file.
+    outside: bool,
     /// The exports the snapshot says a frame's token allows.
     embed_exports: Option<Exports>,
     doc: bool,
@@ -357,6 +359,17 @@ pub(super) struct Viewer {
     /// The scope of the embed token that opened it ([`bicraft_auth::embed::EmbedGrant::scope`]):
     /// a token of the same scope may take it over ([`adopt_embed_views`]).
     scope: Option<String>,
+}
+
+impl Viewer {
+    /// Whether a page shows it now.
+    pub(super) fn is_open(&self) -> bool {
+        self.streams > 0
+    }
+
+    pub(super) fn document(&self) -> Option<&DocView> {
+        self.doc.as_ref()
+    }
 }
 
 /// Where a reader's view is with the state kept from their last visit.
@@ -833,7 +846,7 @@ fn adopt_embed_views(views: &Views, vid: &str, key: &str, scope: &str) {
 const EMBED_REVOKE_ROUTE: &str = "/embed-revoke";
 
 /// `POST /w/<id>/view/embed-revoke` (docs/dev/embedding.md, "Revoking a token"): an owner of the
-/// workspace, with a bearer credential or the proxy's headers (never the browser cookie), revokes
+/// workspace, with a bearer credential, the proxy's headers or the viewer's login cookie, revokes
 /// one embed token of the workspace, named by `{"token": "bce_…"}` or by `{"id": "<its id>"}`.
 /// The token is refused from now on until its expiry (an id alone is kept for the longest life
 /// of a token), and the views it opened close at once. Answers `{"revoked": true, "id",
@@ -1098,7 +1111,7 @@ fn owner_asks<'s>(
 const EMBED_TOKEN_ROUTE: &str = "/embed-token";
 
 /// `POST /w/<id>/view/embed-token` (docs/dev/embedding.md): an owner of the workspace, with a bearer
-/// credential or the proxy's headers (never the browser cookie), asks an embed token for one of
+/// credential, the proxy's headers or the viewer's login cookie, asks an embed token for one of
 /// its files: `{"file", "ttl_secs"?, "model_roles"?, "user"?, "custom_data"?, "export"?, "lang"?}` answers `{"token",
 /// "expires_at", "expires_in", "id", "page"}` (`page`: the frame's address). 404 when the
 /// server has no embed secret, 403 for anyone but an owner.
@@ -1403,7 +1416,7 @@ pub(super) fn serve(
             Ok(Done::Answered)
         }
         "/app/" | "/app/index.html" => {
-            // the browser app (docs/dev/interface.md, "Serving"): its own private view, as the HTML page
+            // the browser app (docs/dev/browser-app.md, "Serving"): its own private view, as the HTML page
             super::reqlog::view("app");
             if let Some(r) = only(stream, "GET") {
                 return r;
@@ -2481,6 +2494,15 @@ fn snapshot_for(
     if views.renew_live_copies(Some(&ix)) {
         views.bump();
     }
+    // another program changed the file since the session read it
+    let outside = editor
+        && match &doc {
+            Some(DocView::Edit(w)) => w.changed_outside(),
+            _ => state.checkout_open(id).is_some_and(|w| {
+                let _queued = Queued(&w.pending);
+                w.changed_outside()
+            }),
+        };
     let mut holds = None;
     // (the HTML page asks for the pictures of what it does not draw)
     let drawn = head.query_param("drawn") == Some("1");
@@ -2499,6 +2521,7 @@ fn snapshot_for(
             editor,
             embed_admin,
             storage: storage.as_ref().map(|s| s["used"].as_u64().unwrap_or(u64::MAX)),
+            outside,
             embed_exports: caller.embed_exports,
             doc: doc.is_some(),
             roles: caller.roles.clone(),
@@ -2588,6 +2611,9 @@ fn snapshot_for(
                 built.snap.get_mut("view").and_then(Value::as_object_mut),
             ) {
                 view.insert("storage".into(), storage.clone());
+            }
+            if outside && let Some(view) = built.snap.get_mut("view").and_then(Value::as_object_mut) {
+                view.insert("changed_outside".into(), Value::Bool(true));
             }
             if kept.is_some()
                 && let Some(view) = built.snap.get_mut("view").and_then(Value::as_object_mut)
@@ -2855,7 +2881,7 @@ impl PageStream {
 }
 
 /// The views of the other documents of the window that shows `vid` whose file was written since their
-/// last state: they wait in tabs behind it, without a stream of their own (docs/dev/interface.md,
+/// last state: they wait in tabs behind it, without a stream of their own (docs/dev/browser-app.md,
 /// "Document tabs").
 fn written_behind(views: &Views, vid: &str) -> Vec<String> {
     let map = views.viewers.lock().unwrap_or_else(|e| e.into_inner());
@@ -2967,7 +2993,7 @@ pub(super) struct Drawing {
 /// …/api/drawn/<page>?v=<view>`: the page of the view's own snapshot (its slicers, selections
 /// and page, on the session it reads, with the caller's model roles) drawn by the renderer in
 /// high contrast or in its own colours (a report-page tooltip), as `bicraft-cli view` answers
-/// `GET /api/contrast/<page>` and `GET /api/drawn/<page>` (docs/dev/interface.md, "The older HTML page" and "Drill,
+/// `GET /api/contrast/<page>` and `GET /api/drawn/<page>` (docs/dev/viewer.md, "The older HTML page" and "Drill,
 /// drillthrough and page tooltips"). Read-only, for readers and editors
 /// alike; the image goes to the view that asked, which keeps its latest drawing of each kind.
 #[allow(clippy::too_many_arguments)]
@@ -4810,6 +4836,7 @@ mod tests {
                     editor: false,
                     embed_admin: false,
                     storage: None,
+                    outside: false,
                     embed_exports: None,
                     doc: false,
                     roles: None,

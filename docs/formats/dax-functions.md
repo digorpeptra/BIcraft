@@ -163,7 +163,7 @@ combinations, that the visual's or query's outer filters leave
 blank row that unmatched rows of another table add, and keeps the table's own blanks
 ([ALLNOBLANKROW](https://learn.microsoft.com/dax/allnoblankrow-function-dax)); `REMOVEFILTERS` and `ALLCROSSFILTERED`
 are no tables and an error there. What is not observed is in
-[G545](../gaps-open.md#g545-two-readings-of-the-all-functions-not-observed-2026-12-24).
+[G545](../history/gaps-done.md#g545-two-readings-of-the-all-functions-not-observed-2026-12-24-closed-2027-01-01).
 
 ## VALUES, ALL and ALLNOBLANKROW take a reference
 
@@ -333,11 +333,13 @@ What a function that chooses gives has one type, told by all its results before 
 | `IFERROR` | amount | decimal number | Desktop: `IFERROR(CURRENCY(1) / 0, 7)` and `IFERROR(CURRENCY(1), 2.5)` (`fn-iferror-divcur`, `fn-iferror-cur-dbl` of `tests/dax_coverage`) |
 | `SELECTEDVALUE` with another result | amount | decimal number | [its page](https://learn.microsoft.com/dax/selectedvalue-function-dax): an `IF` of the column's value and the other result |
 | `MIN`, `MAX` of two values | amount | decimal number | Desktop (`fn-min-cur-int`, `fn-max-mixed`) |
-| `COALESCE` | amount where the amount is first; not told otherwise | not told | today's rule for sums (G656); [its page](https://learn.microsoft.com/dax/coalesce-function-dax) allows results of several types and says nothing of what they become |
-| `DIVIDE` with an alternate result | amount where the quotient is one | not told | the same |
+| `COALESCE` | amount | decimal number | Desktop, 2027-01-01: `COALESCE(2, CURRENCY(3)) / 7` is 0.2857, and with a decimal number that is not taken 0.428571… |
+| `DIVIDE` with an alternate result | that of the quotient | that of the quotient: an amount for `DIVIDE(CURRENCY(1), 2, 1.5)`, a decimal number for `DIVIDE(1, 0, CURRENCY(3))` | Desktop, 2027-01-01: 0.0714 and 0.428571… once divided by 7 |
+| `LOOKUPVALUE` with an alternate result | amount | decimal number | Desktop, 2027-01-01, for the first: 0.2857 where no row is found and the alternate result is 2; the second by the same rule |
 | `MINX`, `MAXX`, variables, measures, calculation items | that of their expression | that of their expression | |
 
-- **Not told**: each value keeps its own type, as before; the questions for Desktop are in [G1056](../gaps-open.md#g1056-the-type-of-coalesce-divide-and-lookupvalue-of-two-number-types-2026-12-28).
+- **An alternate result of a quotient that is an amount** is rounded to one: `DIVIDE(CURRENCY(1), 0, 1 / 3)` is 0.3333.
+- **Where BIcraft departs**: `MAXX({1, 2}, IF([Value] = 1, 4611686018427387905, CURRENCY(3)))` is 3 in Desktop, for the whole number made an amount goes round to 1. Here it is the true number, [on purpose](#past-the-largest-amount).
 - **Results that are not all numbers** (a text, a date, a truth beside a number) vary, as the page of `IF` says of `IF(…, TRUE(), 0)`: each keeps its own.
 - `BLANK()` and `ERROR()` among the results have no type of their own; a blank stays blank.
 - A decimal number is a double: an amount beside one has its nearest double, a whole number past 2^53 too.
@@ -438,9 +440,10 @@ may stand where `DATE` may not, in the rows of `DATATABLE`.
 | What | BIcraft | From |
 |---|---|---|
 | The month and the day | one digit or two | the page's example, `2015-1-9T02:30:00` |
-| The year; the hour, the minute and the second | four digits; two digits each | the page's forms |
+| The year; the hour; the minute and the second | four digits; one or two; two digits each | the page's forms, and Desktop (2027-01-01) for an hour of one digit |
+| A fraction of a second | one to three digits after a point | Desktop (2027-01-01) takes `.5`, and shows it to the second; more digits were not asked |
 | The range | 0100-01-01 to 9999-12-31 00:00:00 | the last from the page, the first as `DATE` |
-| `DT"…"`; `dt "…"` | the same date; a syntax error | not on the page |
+| `DT"…"`; `dt "…"`; a `Z` at the end | the same date; refused; refused | Desktop (2027-01-01) |
 | A day the calendar does not have, any other text | `invalid-date-literal`, on the literal | |
 
 ## Reserved words
@@ -932,13 +935,13 @@ typed `double`.
 
 A test calls every function of the catalogue once (`crates/engine/src/preview_eval_catalog_tests.rs`),
 so the count is measured, and a function that starts or stops being evaluated fails it. On
-2026-12-23: **437 of 472 evaluated**, 306 before; since 2026-12-24 **438**, with `USERCULTURE`; 34 refused, listed below. The row-by-row evaluator
+2026-12-23: **437 of 472 evaluated**, 306 before; since 2026-12-24 438, with `USERCULTURE`; since 2027-01-01 **439**, with `AMORDEGRC`; 33 refused, listed below. The row-by-row evaluator
 (`preview.rs`), a fast path over one table, computes 36 of them and none the general evaluator does
 not.
 
 | Module | Functions |
 |---|---|
-| `preview_eval_finance.rs` | `PMT`, `PV`, `FV`, `NPER`, `RATE`, `IPMT`, `PPMT`, `ISPMT`, `CUMIPMT`, `CUMPRINC`, `EFFECT`, `NOMINAL`, `PDURATION`, `RRI`, `SLN`, `SYD`, `DB`, `DDB`, `VDB`, `AMORLINC`, `DOLLARDE`, `DOLLARFR`, `XNPV`, `XIRR` |
+| `preview_eval_finance.rs` | `PMT`, `PV`, `FV`, `NPER`, `RATE`, `IPMT`, `PPMT`, `ISPMT`, `CUMIPMT`, `CUMPRINC`, `EFFECT`, `NOMINAL`, `PDURATION`, `RRI`, `SLN`, `SYD`, `DB`, `DDB`, `VDB`, `AMORLINC`, `AMORDEGRC`, `DOLLARDE`, `DOLLARFR`, `XNPV`, `XIRR` |
 | `preview_eval_bonds.rs` | `COUPDAYBS`, `COUPDAYS`, `COUPDAYSNC`, `COUPNCD`, `COUPNUM`, `COUPPCD`, `PRICE`, `YIELD`, `DURATION`, `MDURATION`, `ODDFPRICE`, `ODDFYIELD`, `ODDLPRICE`, `ODDLYIELD`, `PRICEMAT`, `YIELDMAT`, `ACCRINT`, `ACCRINTM`, `DISC`, `INTRATE`, `RECEIVED`, `PRICEDISC`, `YIELDDISC`, `TBILLEQ`, `TBILLPRICE`, `TBILLYIELD` |
 | `preview_eval_stats.rs` | `NORM.DIST`, `NORM.INV`, `NORM.S.DIST`, `NORM.S.INV`, `CHISQ.DIST`, `CHISQ.DIST.RT`, `CHISQ.INV`, `CHISQ.INV.RT`, `T.DIST`, `T.DIST.2T`, `T.DIST.RT`, `T.INV`, `T.INV.2T`, `BETA.DIST`, `BETA.INV`, `EXPON.DIST`, `POISSON.DIST`, `CONFIDENCE.NORM`, `CONFIDENCE.T` |
 | `preview_eval_linest.rs` | `LINEST`, `LINESTX` |
@@ -967,7 +970,6 @@ settled in Power BI Desktop.
 | `EXTERNALMEASURE`, `APPROXIMATEDISTINCTCOUNT` | they need a model of a service, or a DirectQuery source that has the function |
 | `USEROBJECTID` | the reader's identifier in Microsoft Entra ID, which the evaluator is not given |
 | `TEXTCONTAINS`, `TEXTSIMILARITY` | they read the engine's full-text index |
-| `AMORDEGRC` | its page does not say how the amount of a period is rounded |
 | `SAMPLECARTESIANPOINTSBYCOVER` | its page does not say which points it keeps (an empty table for a size of 0 or less) |
 | `NATURALJOINUSAGE` | it has no page |
 | `INFO.CALCDEPENDENCY`, `INFO.DEPENDENCIES`, `INFO.FUNCTIONS`, `INFO.CSDLMETADATA`, `INFO.CATALOGS`, `INFO.PROPERTIES` | what a running engine works out, or knows of its server and connection |
@@ -985,7 +987,7 @@ settled in Power BI Desktop.
   Where only one of several row contexts holds the column, both are refused.
 - In the condition of a `FILTER` or the expression of an iterator, an `EARLIER` outside any inner row or
   filter context has one value for all the rows: it is read once and stands as a variable, so the
-  condition takes the paths of a comparison with one ([engine.md](../dev/engine.md#conditions-on-one-column)
+  condition takes the paths of a comparison with one ([engine.md](../dev/column-store.md#conditions-on-one-column)
   "Conditions of a `FILTER`").
 - `ISONORAFTER(a, b [, order], …)` tells whether a row sorts after the values `b`, or at them;
   `ISAFTER` the same without the equal ones. The first pair that differs decides, as `ORDER BY a, …
@@ -1009,12 +1011,13 @@ settled in Power BI Desktop.
   30/360 counts whose two parts do not make a coupon period, a whole coupon period by actual/360 or
   actual/365, `ODDFPRICE` and `ODDFYIELD` with a first coupon longer than the others, `PRICEMAT`
   and `YIELDMAT` by actual days over years of different lengths, `ACCRINT` with `calc_method` FALSE
-  (the page's text and example disagree), `VDB` from the middle of a period, and `VDB` and `DDB` of an
-  asset worth more at the end than it cost.
+  (the page's text and example disagree), and `VDB` and `DDB` of an asset worth more at the end than it cost.
+- `VDB` of a part of a period is that part of its depreciation, at the start as at the end (Desktop, 2027-01-01: 3,200 from 0.5 to 1.5).
+- `AMORDEGRC` gives whole amounts (Desktop, 2027-01-01: 776 for the page's example). Refused: the last periods, whose higher shares the page
+  gives without saying which they are, an amount that depends on whether those before were rounded, and one that leaves less than the salvage value.
 - `YIELD` and `ODDFYIELD` are solved to the last digits; the pages' results differ from them at the
   tenth.
-- `XIRR` does not depend on the order of the rows. `XNPV` discounts from its first row's date and is
-  refused when a row is earlier.
+- Neither `XIRR` nor `XNPV` depends on the order of the rows: `XNPV` discounts from the earliest date (Desktop, 2027-01-01).
 
 ### Distributions, regressions, random numbers and types
 
@@ -1022,22 +1025,23 @@ settled in Power BI Desktop.
   agree with 378 values worked out with mpmath 1.4.1 within 2·10⁻¹³ of each (measured; two more of its
   values, about 10⁻⁵⁷, were negative by its own rounding). The
   example of `CHISQ.INV`'s page (5.318520074 for a probability of 0.93 and 1 degree of freedom) is the value for
-  2 degrees; for 1, the definition gives 3.28302, and so does BIcraft. Refused: degrees of freedom of
-  the t distribution and parameters of the beta distribution that are not whole, `T.DIST.2T` of a
-  negative number, and more than 10¹⁰ events of `POISSON.DIST` or an `alpha` or `beta` above 10¹⁰, whose
-  series would need too many terms.
+  2 degrees; for 1, the definition gives 3.28302, and so does BIcraft. `T.DIST` rounds its degrees of freedom, and the parameters of
+  the beta distribution are taken as they are (Desktop, 2027-01-01). Refused: degrees of freedom that are not whole in the other functions
+  of the t distribution, `T.DIST.2T` of a negative number, more than 10¹⁵ events of `POISSON.DIST` (from 10¹⁰ on, by the expansion for large
+  parameters, [DLMF 8.12](https://dlmf.nist.gov/8.12)), and an `alpha` or `beta` above 10¹⁰, whose series would need too many terms.
 - The t distribution holds its digits for any degrees of freedom: from 10⁶ to 10¹⁶, 50 values agree within
   2·10⁻¹⁴ with its expansion around the normal distribution, or the integral itself where that expansion
   has fewer digits (measured 2026-12-24). The density of the
-  beta distribution at a bound is its limit: 0, or the other parameter when the bound's own is 1. An
+  beta distribution at a bound is its limit: 0, or the other parameter when the bound's own is 1, but for `BETA.DIST(0, 1, 1, FALSE())`, an error in Desktop (2027-01-01). An
   infinite bound is an error.
-- `LINEST` and `LINESTX` give one row with the page's columns. Refused: a row without a value,
-  `const` FALSE, an x that is constant or depends on the others, as many coefficients as rows.
+- `LINEST` and `LINESTX` give one row with the page's columns. With `const` FALSE the line goes through the origin: the two columns of the
+  intercept are not there, and the sums of squares are those of the values themselves. A blank y of `LINEST` is 0 (both: Desktop, 2027-01-01).
+  Refused: a blank x, a blank of `LINESTX`, an x that is constant or depends on the others, as many coefficients as rows.
 - `RAND` and `RANDBETWEEN` draw another number at each call and evaluation. They are never kept nor
   shared by a fast path.
 - `ISCURRENCY` and `ISDECIMAL` are true of a fixed decimal number; `ISINT64`, `ISINTEGER` and `ISDOUBLE`
   go by the type of the expression, a number without decimals whose type is not known being
-  refused. `ACOT` of a negative number is refused.
+  refused. `ACOT` of a negative number is past a right angle: `ACOT(-2)` is 2.678 (Desktop, 2027-01-01).
 - `EVALUATEANDLOG` gives its argument, without a trace event. `DETAILROWS([Measure])` evaluates the
   measure's detail rows expression, else its table's, else gives the table's rows. `TABLEOF` takes a
   column, a measure or a calendar.
@@ -1056,8 +1060,7 @@ the first two and `USERCULTURE()` have a value (signature corpus).
   table have none: refused there. It is a dependency on that table (`crates/dax/src/home.rs`).
 - `ALLEXCEPT(table, column, …)` read as a table has the rows of the table that the filters on these columns leave, and no
   other filter: neither those on its other columns nor those of related tables, unless the column named is one of theirs.
-  A row context is not a filter. Refused when the table has a blank row for facts without a match and the filters kept leave
-  it: `ALL` has that row, and the page does not say of `ALLEXCEPT`.
+  A row context is not a filter. The blank row for facts without a match is one of its rows where the filters kept leave it, as of `ALL` (Desktop, 2027-01-01).
 - `FIRSTNONBLANK` and `LASTNONBLANK` take "a table with a single column": its values in the current context, in their order,
   the expression evaluated with each as the row context. A table of several columns is refused.
 - `USERCULTURE()` is the culture whose translations are shown (`view.set_culture`, `report.render {culture}`), else the
@@ -1069,9 +1072,10 @@ the first two and `USERCULTURE()` have a value (signature corpus).
 
 `TOCSV(table [, rows [, delimiter [, headers]]])` and `TOJSON(table [, rows])` write 10 rows unless told
 otherwise, the columns named `'Table'[Column]`, in the layout of the pages' examples (`rowCount` is the
-whole table's). Those hold whole numbers and texts: a table with another type, a blank, or, in
-`TOCSV`, a text with a quote, a line end or the delimiter is refused, the pages not saying how
-they are written.
+whole table's). Those hold whole numbers and texts. `TOCSV` writes the others as Desktop did (2027-01-01): a date `2/29/2024`, `1.5`, `TRUE`,
+nothing for a blank, and a text with a quote or the delimiter between quotes, its own doubled. Not asked, so refused: a fixed
+decimal number, a moment of the day, a text on several lines, a date or a decimal number in another culture than `en-US`, and all but
+whole numbers and texts in `TOJSON`.
 
 `COLUMNSTATISTICS()` gives, for each column of the model, its smallest and largest value, how many
 different values it holds (a blank is one) and the length of its longest text. It is an error under a
@@ -1089,10 +1093,12 @@ lists what to try there.
 
 - **`year_end_date`.** The page of `STARTOFYEAR` takes "any string that resolves to a month/day": month and day in the
   culture's order (`6/30`, `30/06`; `ja-JP` is month first; a model without a culture reads as `en-US`), a year
-  first (`2023-06-30`) or a month's name, in the culture's language or in English (`Jun 30`, `30 juin`). The
-  year is dropped. A day no year has (`6/31`) is refused.
-- **February.** `2/28` is that day in every year: February 29 then opens the next one. `2/29` is February's
-  last day.
+  first (`2023-06-30`) or a month's name in the culture's language (`Jun 30` in English, `30 juin` in French). The
+  year is dropped. A day no year has (`6/31`) is refused. Desktop, 2027-01-01, in French on a model in `en-US`: `3/6` is the 3rd of June and `Jun 30` is refused. So it
+  reads the text in the language of Windows, and BIcraft in that of the model, which is what a reader in the United States has.
+- **February.** `2/28` is that day in every year: February 29 then opens the next one. `2/29` is no day of most years: Desktop takes it, and the year to date on
+  2008-03-31 has the sales since January or the start of February (136). It is read as a month and a year, the first of February 2029: a text that is no date is
+  refused there, so it was one, and this is the only one that gives that figure. `2024-02-29`, with its year, is February's last day.
 - **Dates that hold a time.** A period has every value of its days, and the shifts and `DATESBETWEEN` work on days:
   a start or an end at 10:00 counts for its whole day. `FIRSTDATE`, `LASTDATE`, `STARTOF*` and `ENDOF*` give one
   value, the balances read a whole day.
@@ -1130,12 +1136,12 @@ the page of each function unless said otherwise:
   `20/4/2018` in a month-first culture, and a date without its year as one of this year; `MIN` and `MAX` of two
   dates are a date; `CONVERT` to a date refuses what is after 9999; `NETWORKDAYS` of two blanks is blank.
 - **Texts.** `SEARCH` and `CONTAINSSTRING` take hiragana, katakana, half-width and full-width letters for the same;
-  `REPT` zero times is blank, and past 32,767 characters an error; `UNICHAR` refuses what XML has no character for.
+  `REPT` zero times is an empty text (Desktop, 2027-01-01; its page says a blank), and past 32,767 characters an error; `UNICHAR` refuses what XML has no character for.
 - **Tables.** `FIRSTNONBLANKVALUE` and `LASTNONBLANKVALUE` add the column's value to the filter context: over
   `SUM(…)`, without a measure, they gave the sum of every row. `GENERATESERIES` of fixed decimal numbers counts in
   ten thousandths: from 0 to 0.3 by 0.1 it lost 0.3. `NATURALINNERJOIN` and `NATURALLEFTOUTERJOIN` join columns made in
   the query by their name. `RANK.EQ` of a value that is not in the column is blank.
-- **Bounds.** `GCD` and `LCM` refuse 2^53 and more, `COT` angles of 2^27 and more, `PERMUT` a number of 0;
+- **Bounds.** `LCM` refuses a result of 2^53 and more, `COT` angles of 2^27 and more. `GCD` takes such numbers and `PERMUT(0, 0)` is 1, whatever their pages say (Desktop, 2027-01-01).
   `PERMUT` counts past 170; `PATHITEM` of a blank path is blank, and refuses a type other than 0 and 1.
 - **Digits.** `NPER` keeps its digits for a small rate or a large payment, `ACOT` for a large number.
 
@@ -1149,25 +1155,25 @@ lists those to try first in Desktop.
 | `YEARFRAC` | a blank date | that of 1899-12-30 |
 | `CALENDAR` | a blank date | an error |
 | `DATEVALUE`, `TIMEVALUE` | a blank text; for the first, a time alone | blank; 1899-12-30 |
-| `HOUR`, `MINUTE`, `SECOND` | a time before 1899-12-30 | that of the day it falls in (−0.25 is 18:00) |
+| `HOUR`, `MINUTE`, `SECOND` | a number below 0; a date before 1899-12-30 | its fraction without the sign, −0.25 is 06:00 (Desktop, 2027-01-01); the time it was made with |
 | `TIME` | one negative part, the whole being positive | the time they add up to |
 | `WEEKDAY`, `WEEKNUM`, `NETWORKDAYS` | a return type or a weekend number not listed; holidays of several columns | an error |
-| `ACOSH`, `ACOTH` | a blank, 0 being out of their domain | not a number |
+| `ACOSH`; `ACOTH` | a blank, 0 being out of their domain | an error (Desktop, 2027-01-01); not a number |
 | `COT`, `COTH` | a blank | an error |
-| `ACOT` | a negative number | refused |
 | `POWER` | 0 to a negative power | an error |
 | `DIVIDE` | a blank divided by 0 | the alternate result |
 | `GCD`, `LCM` | blanks only; a blank | 0 |
 | `FLOOR`, `ISO.CEILING`, `MROUND` | a multiple of 0 | 0 (as the engine for `CEILING`) |
 | `ROUND` | 1.005 at two decimals, whose binary value is below | 1.01, by the digits written (Desktop, [above](#round-by-the-digits-written)) |
-| `MROUND` | the same | that of the binary value (1) |
+| `MROUND` | a half whose binary value is below | by the digits written: `MROUND(0.15, 0.1)` is 0.2 (Desktop, 2027-01-01) |
 | `ROUND`, `ROUNDUP`, `ROUNDDOWN`, `TRUNC`, `FIXED` | a number of digits that is not whole | truncated |
 | `QUOTIENT` | 0.6 by 0.2, whose binary quotient is below 3 | 2 |
 | `FACT` | −0.5 | 1 |
 | `BITAND`, `BITOR`, `BITXOR`, `BITLSHIFT`, `BITRSHIFT` | a number that is not whole: "truncated", where the engine rounds in `GCD` and `ISEVEN` | rounded |
 | `BITLSHIFT`, `BITRSHIFT` | 64 bits and more; a negative number to the right | shifted by 63 at most; its sign comes in |
 | `LEFT`, `RIGHT`, `MID`, `REPLACE`, `FIND`, `SEARCH`, `SUBSTITUTE`, `REPT` | negative counts, positions and instances below 1 | an error, or for the searches the value when not found |
-| the same | counts that are not whole | truncated |
+| `LEFT`, `RIGHT`, `MID` | counts and positions that are not whole | rounded (Desktop, 2027-01-01) |
+| `REPLACE`, `FIND`, `SEARCH`, `SUBSTITUTE`, `REPT` | the same | truncated |
 | `REPLACE` | a position past the end; a blank by a blank | added at the end; an empty text |
 | `FIND`, `SEARCH` | an empty text looked for from another start, or in an empty text | the start |
 | `UNICODE` | an empty text, a blank | an error |
@@ -1186,7 +1192,7 @@ lists those to try first in Desktop.
 | `STDEV.*`, `VAR.*` and their `X` | fewer than two values: "an error" | not a number for `.S` of one value (an error for `STDEV.S` of a fixed decimal one), 0 for `.P` (Desktop, [above](#deviations-of-one-row)); blank for none |
 | `AVERAGE`, `AVERAGEX` | rows of blanks only: blank, or the 0 the page speaks of | blank |
 | `AVERAGEA` | whether a blank cell counts; whether fixed decimal numbers give one | no; no |
-| `MEDIANX` | a blank: "does not ignore blanks", and "equivalent" to `MEDIAN`, which does | left out |
+| `MEDIANX` | a blank: "does not ignore blanks", and "equivalent" to `MEDIAN`, which does | 0 among numbers (Desktop, 2027-01-01: the median of 1, a blank and 4 is 1); blank of blanks alone, which was not asked |
 | `MEDIAN`, `PRODUCT`, `GEOMEAN`, `PERCENTILE.*`, `DISTINCTCOUNTNOBLANK`, `CONCATENATEX` | no value at all | blank |
 | `GEOMEAN`, `GEOMEANX` | 0 or a negative number | an error |
 | `PATHITEM`, `PATHCONTAINS` | an empty item; a position that is not whole; a blank item | an empty text; rounded; found in a path with an empty item |
@@ -1449,7 +1455,7 @@ the slicers; `preview_dq_others.rs` for the groups a DirectQuery source computes
 ## What `ALLSELECTED` goes back to (2026-12-29)
 
 One rule gives every answer of Power BI Desktop 2.161.851.0 to the questions of [G1062](../gaps-open.md#g1062-what-allselected-goes-back-to-when-it-is-another-calculation-item-2026-12-29),
-[G986](../history/gaps-done.md#g986-filters-windows-and-roles-the-next-questions-for-desktop-2026-12-28-closed-2026-12-31) (3 and 4) and [G1053](../gaps-open.md#g1053-roles-and-rows-without-a-match-the-questions-for-desktop-2026-12-28) (iterators).
+[G986](../history/gaps-done.md#g986-filters-windows-and-roles-the-next-questions-for-desktop-2026-12-28-closed-2026-12-31) (3 and 4) and [G1053](../history/gaps-done.md#g1053-roles-and-rows-without-a-match-the-questions-for-desktop-2026-12-28-closed-2027-01-01) (iterators).
 **A filter is known by where it comes from**:
 
 | It comes from | `ALLSELECTED` |
@@ -1477,10 +1483,44 @@ What follows from it, by land under a slicer of 2024, `[Total by selection]` bei
 
 Not told apart by an answer, and read so here: of iterators one in another, the rows of each are in the place of its row.
 
+**As a table of several columns**, `ALLSELECTED(Town[Land], Town[Town])` does not keep a filter on another column of their table: under two keys of the towns it lists every town, the blank one too
+(Desktop, 2027-01-01: 5). Filters on the columns named and on other tables are kept. Of one column, and of the columns a window function goes by without naming a relation, nobody asked: they keep that filter ([G1498](../gaps-open.md#g1498-what-the-answers-of-2027-01-01-leave-to-ask-2027-01-01)).
+
 **A filter on columns named and on others** (the pairs of a land and a year that a filter on a measure keeps, in a visual by both) stays whole where it is in both contexts: `ALLSELECTED(Cal)` takes the group of the year away and leaves the pairs, of which the land of the row keeps its own years.
 Read as a table (`FILTER(ALLSELECTED(Cal), …)`), it has the days of the pairs of the row, unless the model's `valueFilterBehavior` is `independent`, as in the models BIcraft makes: there it has the days of every pair (316.5 for 276.5; asked of Desktop on 2027-01-01 with each setting).
 As a table, `ALLSELECTED(Cal)` has the days that the pairs leave under the filters on their other columns: in France, the years kept for France. So for two columns of one table. Power BI Desktop 2.161.851.0, 22 questions of 2027-01-01
 ([G1487](../history/gaps-done.md#g1487-a-filter-on-pairs-of-columns-of-two-tables-is-undone-by-allselected-of-one-of-them-where-the-query-has-groups-2027-01-01-closed-2027-01-01)); what they do not tell is in [G1489](../gaps-open.md#g1489-what-power-bi-desktop-answers-to-allselected-beside-pairs-where-the-questions-of-g1487-do-not-tell-2027-01-01).
+
+**A table given as a filter** (`FILTER(Sales, …)`) filters its own columns and those of every table that its rows lead to, together: it is such a filter on many columns, and stays whole in the same way. As a table, `ALLSELECTED(Cal)` has the days of the sales kept
+that meet the filters on the other columns: by land, those on which the land had such a sale. And a group is listed when a row kept leads to it: a land and a year without one have no row, whatever the measure gives there. Power BI Desktop 2.161.851.0, 2027-01-01, the
+fifth question of [G1489](../gaps-open.md#g1489-what-power-bi-desktop-answers-to-allselected-beside-pairs-where-the-questions-of-g1487-do-not-tell-2027-01-01), whose running total by land and year is told by the section below; the land iterated, no rule explains yet.
+
+## Filters given to a query, and the model's value filter behavior (2027-01-01)
+
+A model may say how the filters of a query are read: `valueFilterBehavior`, *automatic* when nothing is said, *coalesced* or *independent* (Microsoft's page on
+[value filter behavior](https://learn.microsoft.com/power-bi/transform-model/value-filter-behavior)). The models BIcraft makes are *independent*. Power BI Desktop 2.161.851.0, asked on 2027-01-01 with each
+setting, gave the same under *automatic* and *coalesced* in every question ([G1501](../history/gaps-done.md#g1501-filters-on-columns-of-one-table-are-not-made-one-as-the-models-value-filter-behavior-says-2027-01-01-closed-2027-01-01)). With these two:
+
+1. **Filters given to a query on several columns of one table are one filter**, of the combinations that the table has. The filters of a query are the arguments of `SUMMARIZECOLUMNS`, so the slicers, the filters
+   of the visual, the page and the report, and the first N. Under the year 2024 and the colours Red and Blue, no product being Blue in 2024, `ALL('Catalog'[Year])` leaves Red alone.
+2. **In a cell, a filter on several columns has the rows of the cell alone.** By year under the pairs (FR, 2007), (DE, 2008), (FR, 2009) of two tables, `CALCULATE([Total], ALL(Cal))` in 2008 is the total of DE over
+   every year: what the cell's pairs had on the land stays once the year is taken away. So for what rule 1 makes one, and for the rows of a table given as a filter (`FILTER(Sales, …)`).
+
+With *independent* neither happens: each filter says its own values, and a filter on several columns stays whole in every cell.
+
+| Not read so, whatever the setting | |
+|---|---|
+| the filters of `CALCULATE` and `CALCULATETABLE`, one beside another or one in another; the click that lights up a part of a visual is one | each by itself |
+| filters on two tables | each by itself |
+| a filter on one column, and the group of a cell on another column of its table | the group is no part of it: by year under the colours alone, `ALL` of the year has every colour |
+| `ALLSELECTED` | gives back the filter as it was given, not as the cell has it: by land, `CALCULATE([Total], ALLSELECTED(Town))` is the total of every pair |
+
+Read by the same words, no answer telling them: three columns of one table, or more; a filter on a measure beside a slicer; the columns of a cell that are on no column of the filter cut nothing (by month under pairs of a land and a
+year); two tables that lead one to the other stay two; a role is no filter of the query; a live source gives the same as its rows imported. To be asked: [G1503](../gaps-open.md#g1503-what-power-bi-desktop-was-not-asked-of-the-value-filter-behavior-2027-01-01).
+
+**How.** `crates/engine/src/preview_eval_as_one.rs`, the one place that reads the setting. The filters given stay as they are, and one more stands beside them that says nothing until some of its columns are filtered no more: a page that
+takes nothing away reads what it read. The rows of a cell are told by a list on the columns that are not grouped (`preview_eval_batch_cut.rs`), made where a value may read it. Cases: `crates/engine/tests/documented/desktop.json` (`shop`,
+`catalog`, and the same `-coalesced` and `-independent`); against combinations listed by hand: `preview_eval_as_one_tests.rs`; every kind of visual: `preview_visual_query_one_tests.rs`.
 
 ## Calculation items and what is selected (2026-12-29)
 
@@ -1517,6 +1557,7 @@ every way of evaluating. The questions and the answers are `crates/engine/tests/
 |---|---|
 | Pairs of values as a filter of `SUMMARIZECOLUMNS`, on columns that no one table leads to (a channel, and a panel reached through a bridge) | a group is one of the pairs, and a row counts where one pair shows it with the other filters there: a respondent of two panels meets a pair by one of them, that of the cell where the panels are the rows of a visual (2026-12-29, [G986](../history/gaps-done.md#g986-filters-windows-and-roles-the-next-questions-for-desktop-2026-12-28-closed-2026-12-31)) |
 | The same pairs, and a group by another column of a filtered table (by day and land, under pairs of a land and a year) | a group has rows, one of each table, whose own values are a pair kept: the days of 2008 have no row for a land whose 2008 is not kept, whatever the measure gives there (2027-01-01, [G1494](../history/gaps-done.md#g1494-by-day-and-land-under-a-filter-on-pairs-of-a-land-and-a-year-the-days-of-pairs-left-out-have-a-row-2027-01-01-closed-2027-01-01)) |
+| The same pairs, a group by one of their tables alone, and a filter on the other (by year, under these pairs and the land FR) | the years of the pairs of that land: 2008 has no row, whatever the measure gives there (2027-01-01, the third question of [G1489](../gaps-open.md#g1489-what-power-bi-desktop-answers-to-allselected-beside-pairs-where-the-questions-of-g1487-do-not-tell-2027-01-01)) |
 | Rows of a variable as a filter where another relationship is in use (`USERELATIONSHIP`) | they filter by the relationships in use where the variable is defined (2026-12-29, [G942](../history/gaps-done.md#g942-what-only-power-bi-desktop-can-say-of-the-answers-of-the-engine-2026-12-28-closed-2026-12-31)); rows written in place, by those in use around the `CALCULATE` |
 | `ALLSELECTED()` where neither an iterator nor a visual is around | it takes nothing away: the filters there are were written ([the rule](#what-allselected-goes-back-to-2026-12-29)) |
 | A window function that names no relation, inside an iterator | `ALLSELECTED` of its columns goes back to the iterator's rows |
@@ -1543,7 +1584,8 @@ Under roles, and why no row that a role hides is told:
 - **`USERELATIONSHIP` is refused** where a role limits the rows of the one side of the relationship it names, by its own condition or through another table.
   [The page](https://learn.microsoft.com/dax/userelationship-function-dax) says so of a table that has row-level security. No figure comes out, and the words name no table.
 - **A role two tables away hides the rows without a match** unless its condition keeps a blank: the blank product is of the blank family. Over many to many there is no blank member, and a role shows the rows that match those it keeps
-  ([Learn](https://learn.microsoft.com/power-bi/transform-model/desktop-relationships-understand), "Limited relationships"). Not asked of Desktop ([G1053](../gaps-open.md#g1053-roles-and-rows-without-a-match-the-questions-for-desktop-2026-12-28)).
+  ([Learn](https://learn.microsoft.com/power-bi/transform-model/desktop-relationships-understand), "Limited relationships"). Not asked of Desktop ([G1053](../history/gaps-done.md#g1053-roles-and-rows-without-a-match-the-questions-for-desktop-2026-12-28-closed-2027-01-01)).
+- **The blank member of a far table stays**: over two relationships that apply security both ways one after the other, a sale of a product that is not listed shows the blank family (Desktop, 2027-01-01, one role).
 - The blank member keeps what it had: it stands for facts that the reader sees already, by `COUNTROWS` of their table.
 
 ## Sources

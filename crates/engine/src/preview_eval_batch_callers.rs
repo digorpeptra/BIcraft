@@ -396,7 +396,7 @@ impl Engine<'_, '_> {
                 |p| items.iter().map(|i| Ok((0, p.item(i)?))).collect(),
                 |run, top, xs| {
                     let xs: Vec<&X> = xs.iter().map(|(_, x)| x).collect();
-                    run.in_cells(&xs, base.child(), groups, combos, top)
+                    run.in_cells(&xs, (base.child(), true), groups, combos, top)
                 },
             )?;
             Ok(InCells {
@@ -605,7 +605,7 @@ impl Engine<'_, '_> {
                 |p| Ok(vec![(0, p.alone_value(e)?)]),
                 |run, at, xs| {
                     let xs: Vec<&X> = xs.iter().map(|(_, x)| x).collect();
-                    run.in_cells(&xs, s.fc.child(), groups, combos, at)
+                    run.in_cells(&xs, (s.fc.child(), false), groups, combos, at)
                 },
             )?;
             Ok(made.first().map_or_else(Vec::new, |c| values(c, combos.len())))
